@@ -962,11 +962,11 @@ mod tests {
         morsel_produced: file1.parquet, MorselId(10)
         morsel_stream_started: MorselId(10)
         morsel_stream_batch_produced: MorselId(10), BatchId(41)
-        morsel_stream_finished: MorselId(10)
         morselize_file: file2.parquet
         planner_created: file2.parquet
         planner_called: file2.parquet
         morsel_produced: file2.parquet, MorselId(11)
+        morsel_stream_finished: MorselId(10)
         morsel_stream_started: MorselId(11)
         morsel_stream_batch_produced: MorselId(11), BatchId(42)
         morsel_stream_finished: MorselId(11)
@@ -1231,10 +1231,10 @@ mod tests {
         // partition 0 has populated the shared queue.
         insta::assert_snapshot!(test.run().await.unwrap(), @r"
         ----- Partition 0 -----
-        Batch: 102
         Done
         ----- Partition 1 -----
         Batch: 101
+        Batch: 102
         Done
         ----- File Stream Events -----
         (omitted due to with_file_stream_events(false))
@@ -1347,11 +1347,11 @@ mod tests {
         ----- Partition 0 -----
         Done
         ----- Partition 1 -----
-        Batch: 103
         Done
         ----- Partition 2 -----
         Batch: 101
         Batch: 102
+        Batch: 103
         Done
         ----- File Stream Events -----
         (omitted due to with_file_stream_events(false))
