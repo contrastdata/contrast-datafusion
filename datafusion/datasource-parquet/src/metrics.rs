@@ -75,6 +75,11 @@ pub struct ParquetFileMetrics {
     pub row_groups_pruned_dynamic_filter: Count,
     /// Total number of bytes scanned
     pub bytes_scanned: Count,
+    /// Bytes of later row groups requested ahead of the decoder (see
+    /// [`CachedParquetFileReaderFactory::with_readahead`])
+    ///
+    /// [`CachedParquetFileReaderFactory::with_readahead`]: crate::CachedParquetFileReaderFactory::with_readahead
+    pub bytes_prefetched: Count,
     /// Total rows filtered out by predicates pushed into parquet scan
     pub pushdown_rows_pruned: Count,
     /// Total rows passed predicates pushed into parquet scan
@@ -216,6 +221,12 @@ impl ParquetFileMetrics {
             .with_type(MetricType::Summary)
             .bytes_counter("bytes_scanned", partition);
 
+        let bytes_prefetched = builder
+            .clone()
+            .with_type(MetricType::Dev)
+            .with_category(MetricCategory::Bytes)
+            .counter("bytes_prefetched", partition);
+
         let metadata_load_time = builder
             .clone()
             .with_type(MetricType::Summary)
@@ -291,6 +302,7 @@ impl ParquetFileMetrics {
             row_groups_pruned_statistics,
             row_groups_pruned_dynamic_filter,
             bytes_scanned,
+            bytes_prefetched,
             pushdown_rows_pruned,
             pushdown_rows_matched,
             row_pushdown_eval_time,
