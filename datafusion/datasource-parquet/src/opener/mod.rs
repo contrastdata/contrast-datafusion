@@ -1894,11 +1894,13 @@ impl RowGroupsPrunedParquetOpen {
             .file_metrics
             .row_groups_pruned_dynamic_filter
             .clone();
-        let stream = PushDecoderStreamState {
+        let mut stream = PushDecoderStreamState {
             decoder: Some(decoder),
             active_reader: None,
             rg_plan,
-            reader: prepared.async_file_reader,
+            reader: Some(prepared.async_file_reader),
+            first_fetch: None,
+            finished: false,
             decoder_projection,
             arrow_reader_metrics,
             predicate_cache_inner_records,
@@ -1910,8 +1912,9 @@ impl RowGroupsPrunedParquetOpen {
             filter_installed,
             row_filter_skipped_fully_matched,
             byte_progress,
-        }
-        .into_stream();
+        };
+        stream.start_first_fetch()?;
+        let stream = stream.into_stream();
 
         // Wrap the stream so a dynamic filter can stop the file scan early, but
         // only when the pruner is still watching a filter that can change

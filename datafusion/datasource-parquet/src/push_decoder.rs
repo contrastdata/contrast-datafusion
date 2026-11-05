@@ -23,10 +23,13 @@
 //! [`PushDecoderStreamState::into_stream`] for consumption.
 
 use std::collections::VecDeque;
+use std::ops::Range;
 use std::sync::Arc;
 
 use arrow::array::RecordBatch;
 use arrow::datatypes::SchemaRef;
+use bytes::Bytes;
+use datafusion_common_runtime::SpawnedTask;
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use log::debug;
@@ -266,11 +269,24 @@ impl RowGroupPruner {
 /// byte ranges from the [`AsyncFileReader`], pushes the fetched data into the
 /// [`ParquetPushDecoder`], and yields projected [`RecordBatch`]es until the file is
 /// fully consumed.
+/// The reader, and the data it fetched for the decoder, from
+/// [`PushDecoderStreamState::start_first_fetch`].
+type FirstFetch = (
+    Box<dyn AsyncFileReader>,
+    Vec<Range<u64>>,
+    parquet::errors::Result<Vec<Bytes>>,
+);
+
 pub(crate) struct PushDecoderStreamState {
     pub(crate) decoder: Option<ParquetPushDecoder>,
     pub(crate) active_reader: Option<ParquetRecordBatchReader>,
     pub(crate) rg_plan: VecDeque<RgPlanEntry>,
-    pub(crate) reader: Box<dyn AsyncFileReader>,
+    /// The file reader; away in [`Self::first_fetch`] while it runs.
+    pub(crate) reader: Option<Box<dyn AsyncFileReader>>,
+    /// The fetch of the decoder's first data, started when the file was opened.
+    pub(crate) first_fetch: Option<SpawnedTask<FirstFetch>>,
+    /// The decoder finished before the stream was first polled.
+    pub(crate) finished: bool,
     /// Per-file projection: the mask installed on every decoder and the
     /// per-batch transform applied by [`Self::project_batch`].
     pub(crate) decoder_projection: DecoderProjection,
@@ -399,6 +415,48 @@ impl RowFilterContext {
 }
 
 impl PushDecoderStreamState {
+    /// Starts fetching the data the decoder needs first, so that it arrives while the stream
+    /// waits for its turn, as a file opened ahead of the one being decoded does.
+    ///
+    /// Not done with a runtime row-group pruner: it prunes at row-group boundaries, and
+    /// fetching the first row group now would take the decoder past the first one. Nor
+    /// when the per-row filter installed for the first planned row group does not suit
+    /// the row group the decoder will actually read first, which the boundary toggle
+    /// in [`Self::transition`] has to fix before any data is pushed.
+    pub(crate) fn start_first_fetch(&mut self) -> Result<()> {
+        if self.row_group_pruner.is_some() {
+            return Ok(());
+        }
+        if self.row_filter_context.is_some() {
+            self.sync_rg_plan_to_decoder_frontier()?;
+            let needs_toggle = self
+                .rg_plan
+                .front()
+                .is_some_and(|e| e.fully_matched == self.filter_installed);
+            if needs_toggle {
+                return Ok(());
+            }
+        }
+        let decoder = self.decoder.as_mut().expect("decoder present");
+        match decoder.try_next_reader()? {
+            DecodeResult::NeedsData(ranges) => {
+                let mut reader = self.reader.take().expect("reader present");
+                self.first_fetch = Some(SpawnedTask::spawn(async move {
+                    let data = reader.get_byte_ranges(ranges.clone()).await;
+                    (reader, ranges, data)
+                }));
+            }
+            DecodeResult::Data(reader) => {
+                if let Some(entry) = self.rg_plan.pop_front() {
+                    self.byte_progress.credit(entry.bytes);
+                }
+                self.active_reader = Some(reader);
+            }
+            DecodeResult::Finished => self.finished = true,
+        }
+        Ok(())
+    }
+
     /// Drive the state machine to completion as a [`futures::Stream`] of record batches.
     ///
     /// The returned stream is fused and boxed so the caller can wrap it (for
@@ -495,6 +553,35 @@ impl PushDecoderStreamState {
                 }
             }
 
+            if self.finished {
+                return None;
+            }
+            // The data fetched when the file was opened.
+            if let Some(task) = self.first_fetch.take() {
+                // I/O, not compute.
+                timer.stop();
+                let joined = task.join().await;
+                timer.restart();
+                let (reader, ranges, data) = match joined {
+                    Ok(fetched) => fetched,
+                    Err(e) => {
+                        let e = DataFusionError::ExecutionJoin(Box::new(e));
+                        return Some((Err(e), self));
+                    }
+                };
+                self.reader = Some(reader);
+                let pushed = data.and_then(|data| {
+                    self.decoder
+                        .as_mut()
+                        .expect("decoder present")
+                        .push_ranges(ranges, data)
+                });
+                if let Err(e) = pushed {
+                    return Some((Err(DataFusionError::from(e)), self));
+                }
+                continue;
+            }
+
             // Step 3: drive the decoder.
             let decoder = self.decoder.as_mut().expect("decoder present");
             match decoder.try_next_reader() {
@@ -503,6 +590,8 @@ impl PushDecoderStreamState {
                     timer.stop();
                     let data = self
                         .reader
+                        .as_mut()
+                        .expect("reader present")
                         .get_byte_ranges(ranges.clone())
                         .await
                         .map_err(DataFusionError::from);
