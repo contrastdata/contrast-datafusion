@@ -122,6 +122,7 @@ impl ParquetFileReaderFactory for DefaultParquetFileReaderFactory {
 pub struct CachedParquetFileReaderFactory {
     store: Arc<dyn ObjectStore>,
     metadata_cache: Arc<FileMetadataCache>,
+    readahead_row_groups: usize,
 }
 
 impl CachedParquetFileReaderFactory {
@@ -132,7 +133,21 @@ impl CachedParquetFileReaderFactory {
         Self {
             store,
             metadata_cache,
+            readahead_row_groups: 0,
         }
+    }
+
+    /// Requests the column chunks of up to `row_groups` later row groups of the file range
+    /// while the decoder works on the current one: once a row group's column chunk is read
+    /// whole, the same column of the following row groups is requested too, and the results
+    /// are dropped.
+    ///
+    /// This overlaps object store latency with decoding, and only helps when `store` keeps
+    /// what it reads (a cache layer that also coalesces concurrent requests for the same
+    /// bytes), since the decoder requests the same ranges again.
+    pub fn with_readahead(mut self, row_groups: usize) -> Self {
+        self.readahead_row_groups = row_groups;
+        self
     }
 }
 
@@ -150,13 +165,16 @@ impl ParquetFileReaderFactory for CachedParquetFileReaderFactory {
             metrics,
         );
 
-        let reader = ParquetFileReader::new(
+        let mut reader = ParquetFileReader::new(
             file_metrics,
             Arc::clone(&self.store),
             partitioned_file,
         )
         .with_metadata_hint(metadata_size_hint)
         .with_metadata_cache(Some(Arc::clone(&self.metadata_cache)));
+        if self.readahead_row_groups > 0 {
+            reader.readahead = Some(Readahead::new(self.readahead_row_groups));
+        }
 
         Ok(Box::new(reader))
     }
@@ -182,6 +200,92 @@ pub struct ParquetFileReader {
     partitioned_file: PartitionedFile,
     metadata_cache: Option<Arc<FileMetadataCache>>,
     metadata_size_hint: Option<usize>,
+    readahead: Option<Readahead>,
+}
+
+/// Read-ahead state of one [`ParquetFileReader`].
+struct Readahead {
+    row_groups: usize,
+    /// Requests in flight; dropping the reader cancels them.
+    requests: tokio::task::JoinSet<()>,
+    /// Column chunks by start offset: (row group, column, end offset), once metadata is known.
+    chunks: Option<HashMap<u64, (usize, usize, u64)>>,
+    metadata: Option<Arc<ParquetMetaData>>,
+    /// Row groups at or below this index have been requested (by the decoder or ahead).
+    requested_through: Option<usize>,
+}
+
+impl Readahead {
+    fn new(row_groups: usize) -> Self {
+        Self {
+            row_groups,
+            requests: tokio::task::JoinSet::new(),
+            chunks: None,
+            metadata: None,
+            requested_through: None,
+        }
+    }
+
+    fn set_metadata(&mut self, metadata: &Arc<ParquetMetaData>) {
+        let mut chunks = HashMap::new();
+        for (rg, row_group) in metadata.row_groups().iter().enumerate() {
+            for (col, column) in row_group.columns().iter().enumerate() {
+                let (start, length) = column.byte_range();
+                chunks.insert(start, (rg, col, start + length));
+            }
+        }
+        self.chunks = Some(chunks);
+        self.metadata = Some(Arc::clone(metadata));
+    }
+
+    /// The byte ranges to request ahead of a read of `ranges`, restricted to row groups that
+    /// start within `file_range`.
+    fn ahead(
+        &mut self,
+        ranges: &[Range<u64>],
+        file_range: &Range<u64>,
+    ) -> Vec<Range<u64>> {
+        let (Some(chunks), Some(metadata)) = (&self.chunks, &self.metadata) else {
+            return vec![];
+        };
+        // Columns this read takes whole, and the latest row group it touches.
+        let mut columns = vec![];
+        let mut current = None;
+        for range in ranges {
+            if let Some(&(rg, col, end)) = chunks.get(&range.start)
+                && end == range.end
+            {
+                columns.push(col);
+                current = current.max(Some(rg));
+            }
+        }
+        let Some(current) = current else {
+            return vec![];
+        };
+        let first = self.requested_through.map_or(current, |r| r.max(current)) + 1;
+        let last =
+            (current + self.row_groups).min(metadata.num_row_groups().saturating_sub(1));
+        self.requested_through = self.requested_through.max(Some(current));
+        let mut ahead = vec![];
+        for rg in first..=last {
+            let row_group = metadata.row_group(rg);
+            let column = row_group.column(0);
+            let start = column
+                .dictionary_page_offset()
+                .unwrap_or_else(|| column.data_page_offset())
+                as u64;
+            // The row group belongs to another file range: so do the ones after it.
+            if !file_range.contains(&start) {
+                break;
+            }
+            for &col in &columns {
+                let (start, length) = row_group.column(col).byte_range();
+                ahead.push(start..start + length);
+            }
+            self.requested_through = Some(rg);
+        }
+        ahead
+    }
 }
 
 impl ParquetFileReader {
@@ -204,6 +308,7 @@ impl ParquetFileReader {
             partitioned_file,
             metadata_cache: None,
             metadata_size_hint: None,
+            readahead: None,
         }
     }
 
@@ -257,6 +362,28 @@ impl AsyncFileReader for ParquetFileReader {
     {
         let total: u64 = ranges.iter().map(|r| r.end - r.start).sum();
         self.file_metrics.bytes_scanned.add(total as usize);
+        if let Some(readahead) = &mut self.readahead {
+            let file_range = self
+                .partitioned_file
+                .range
+                .as_ref()
+                .map(|r| r.start as u64..r.end as u64)
+                .unwrap_or(0..self.partitioned_file.object_meta.size);
+            let ahead = readahead.ahead(&ranges, &file_range);
+            if !ahead.is_empty() {
+                let bytes: u64 = ahead.iter().map(|r| r.end - r.start).sum();
+                self.file_metrics.bytes_prefetched.add(bytes as usize);
+                let store = Arc::clone(&self.store);
+                let location = self.partitioned_file.object_meta.location.clone();
+                while readahead.requests.try_join_next().is_some() {}
+                // The store keeps the bytes for the decoder's later read of them.
+                readahead.requests.spawn(async move {
+                    if let Err(e) = store.get_ranges(&location, &ahead).await {
+                        log::debug!("read-ahead of {location} failed: {e}");
+                    }
+                });
+            }
+        }
         async move {
             self.store
                 .get_ranges(&self.partitioned_file.object_meta.location, &ranges)
@@ -274,31 +401,48 @@ impl AsyncFileReader for ParquetFileReader {
         let metadata_cache = self.metadata_cache.clone();
 
         async move {
-            #[cfg(feature = "parquet_encryption")]
-            let file_decryption_properties = options
-                .and_then(|o| o.file_decryption_properties())
-                .map(Arc::clone);
-
-            #[cfg(not(feature = "parquet_encryption"))]
-            let file_decryption_properties = None;
-
-            let page_index_policy = options.map(|o| o.column_index_policy());
-
-            DFParquetMetadata::new(&self.store, &object_meta)
-                .with_decryption_properties(file_decryption_properties)
-                .with_file_metadata_cache(metadata_cache)
-                .with_metadata_size_hint(self.metadata_size_hint)
-                .with_page_index_policy(page_index_policy)
-                .fetch_metadata()
-                .await
-                .map_err(|e| {
-                    ParquetError::General(format!(
-                        "Failed to fetch metadata for file {}: {e}",
-                        object_meta.location,
-                    ))
-                })
+            let metadata = self
+                .fetch_metadata(object_meta, metadata_cache, options)
+                .await?;
+            if let Some(readahead) = &mut self.readahead {
+                readahead.set_metadata(&metadata);
+            }
+            Ok(metadata)
         }
         .boxed()
+    }
+}
+
+impl ParquetFileReader {
+    async fn fetch_metadata(
+        &self,
+        object_meta: object_store::ObjectMeta,
+        metadata_cache: Option<Arc<FileMetadataCache>>,
+        options: Option<&ArrowReaderOptions>,
+    ) -> parquet::errors::Result<Arc<ParquetMetaData>> {
+        #[cfg(feature = "parquet_encryption")]
+        let file_decryption_properties = options
+            .and_then(|o| o.file_decryption_properties())
+            .map(Arc::clone);
+
+        #[cfg(not(feature = "parquet_encryption"))]
+        let file_decryption_properties = None;
+
+        let page_index_policy = options.map(|o| o.column_index_policy());
+
+        DFParquetMetadata::new(&self.store, &object_meta)
+            .with_decryption_properties(file_decryption_properties)
+            .with_file_metadata_cache(metadata_cache)
+            .with_metadata_size_hint(self.metadata_size_hint)
+            .with_page_index_policy(page_index_policy)
+            .fetch_metadata()
+            .await
+            .map_err(|e| {
+                ParquetError::General(format!(
+                    "Failed to fetch metadata for file {}: {e}",
+                    object_meta.location,
+                ))
+            })
     }
 }
 
@@ -340,5 +484,82 @@ impl FileMetadata for CachedParquetMetaData {
         let page_index =
             self.0.column_index().is_some() && self.0.offset_index().is_some();
         HashMap::from([("page_index".to_owned(), page_index.to_string())])
+    }
+}
+
+#[cfg(test)]
+mod readahead_tests {
+    use super::*;
+    use arrow::array::{Int64Array, RecordBatch, StringArray};
+    use arrow::datatypes::{DataType, Field, Schema};
+    use parquet::arrow::ArrowWriter;
+    use parquet::file::metadata::ParquetMetaDataReader;
+    use parquet::file::properties::WriterProperties;
+
+    /// A file of six row groups with two columns.
+    fn metadata() -> Arc<ParquetMetaData> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Utf8, false),
+        ]));
+        let properties = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(100))
+            .build();
+        let mut buffer = vec![];
+        let mut writer =
+            ArrowWriter::try_new(&mut buffer, Arc::clone(&schema), Some(properties))
+                .unwrap();
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from_iter_values(0..600)),
+                Arc::new(StringArray::from_iter_values(
+                    (0..600).map(|i| i.to_string()),
+                )),
+            ],
+        )
+        .unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let bytes = Bytes::from(buffer);
+        Arc::new(
+            ParquetMetaDataReader::new()
+                .parse_and_finish(&bytes)
+                .unwrap(),
+        )
+    }
+
+    fn chunk(metadata: &ParquetMetaData, rg: usize, col: usize) -> Range<u64> {
+        let (start, length) = metadata.row_group(rg).column(col).byte_range();
+        start..start + length
+    }
+
+    #[test]
+    fn whole_chunks_are_read_ahead_once_within_the_file_range() {
+        let metadata = metadata();
+        assert_eq!(metadata.num_row_groups(), 6);
+        let mut readahead = Readahead::new(2);
+        readahead.set_metadata(&metadata);
+        // The file range ends where row group 4 starts.
+        let file_range = 0..chunk(&metadata, 4, 0).start;
+
+        let ahead = readahead.ahead(&[chunk(&metadata, 0, 1)], &file_range);
+        assert_eq!(ahead, [chunk(&metadata, 1, 1), chunk(&metadata, 2, 1)]);
+        // Row group 1 was requested already; row group 3 is next.
+        let ahead = readahead.ahead(&[chunk(&metadata, 1, 1)], &file_range);
+        assert_eq!(ahead, [chunk(&metadata, 3, 1)]);
+        // Row group 4 belongs to the next file range.
+        assert!(
+            readahead
+                .ahead(&[chunk(&metadata, 2, 1)], &file_range)
+                .is_empty()
+        );
+
+        // A partial read (pages selected by the page index) reads nothing ahead.
+        let mut readahead = Readahead::new(2);
+        readahead.set_metadata(&metadata);
+        let partial = chunk(&metadata, 0, 0);
+        let partial = partial.start..partial.end - 1;
+        assert!(readahead.ahead(&[partial], &(0..u64::MAX)).is_empty());
     }
 }
