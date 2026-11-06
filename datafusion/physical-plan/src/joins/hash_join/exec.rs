@@ -2300,6 +2300,11 @@ async fn collect_left_input(
         _ => None,
     };
 
+    // Either map indexes one concatenated copy of the batches, which exists beside them until
+    // they are dropped. Reserve the copy before it is made, so that the pool sees the build
+    // side's peak and a build side that does not fit fails here instead of exceeding the pool.
+    let collected = reservation.size();
+    reservation.try_grow(collected)?;
     let (join_hash_map, batch, left_values) =
         if let Some((array_map, batch, left_value)) = try_create_array_map(
             &bounds,
@@ -2368,6 +2373,9 @@ async fn collect_left_input(
 
             (Map::HashMap(hashmap), batch, left_values)
         };
+    // Only the copy is kept.
+    drop(batches);
+    reservation.shrink(collected);
 
     // Reserve additional memory for visited indices bitmap and create shared builder
     let visited_indices_bitmap = if with_visited_indices_bitmap {
@@ -2488,6 +2496,7 @@ mod tests {
     use arrow::datatypes::{DataType, Field};
     use datafusion_common::hash_utils::create_hashes;
     use datafusion_common::test_util::{batches_to_sort_string, batches_to_string};
+    use datafusion_common::utils::memory::get_record_batch_memory_size;
     use datafusion_common::{
         ScalarValue, assert_batches_eq, assert_batches_sorted_eq, assert_contains,
         exec_err, internal_err,
@@ -6014,6 +6023,68 @@ mod tests {
         let num_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
         assert_eq!(num_rows, 2);
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn build_side_copy_is_reserved() -> Result<()> {
+        // The build side is concatenated into one batch beside the collected batches: a pool
+        // that holds the batches and the hash table but not the copy must refuse the build.
+        let v: Vec<i32> = (0..4096).map(|i| i * 7).collect();
+        let left_batch = build_table_i32(("a1", &v), ("b1", &v), ("c1", &v));
+        let collected = get_record_batch_memory_size(&left_batch);
+        let right_batch = build_table_i32(
+            ("a2", &vec![10, 11]),
+            ("b2", &vec![0, 7]),
+            ("c2", &vec![14, 15]),
+        );
+        let run = |limit: usize| {
+            let left = TestMemoryExec::try_new_exec(
+                &[vec![left_batch.clone()]],
+                left_batch.schema(),
+                None,
+            )
+            .unwrap();
+            let right = TestMemoryExec::try_new_exec(
+                &[vec![right_batch.clone()]],
+                right_batch.schema(),
+                None,
+            )
+            .unwrap();
+            let on = vec![(
+                Arc::new(Column::new_with_schema("b1", &left_batch.schema()).unwrap())
+                    as _,
+                Arc::new(Column::new_with_schema("b2", &right_batch.schema()).unwrap())
+                    as _,
+            )];
+            let join = join(
+                left,
+                right,
+                on,
+                &JoinType::Inner,
+                NullEquality::NullEqualsNothing,
+            )
+            .unwrap();
+            let runtime = RuntimeEnvBuilder::new()
+                .with_memory_limit(limit, 1.0)
+                .build_arc()
+                .unwrap();
+            let task_ctx = Arc::new(TaskContext::default().with_runtime(runtime));
+            async move {
+                let result = common::collect(join.execute(0, task_ctx)?).await;
+                let used = join
+                    .metrics()
+                    .and_then(|m| m.sum_by_name("build_mem_used"))
+                    .map_or(0, |v| v.as_usize());
+                result.map(|batches| (batches, used))
+            }
+        };
+        let (batches, used) = run(usize::MAX / 2).await?;
+        assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 2);
+        // The batches and the map fit, the copy does not.
+        let err = run(used + collected / 2).await.unwrap_err();
+        assert_contains!(err.to_string(), "Resources exhausted");
+        run(used + collected).await?;
         Ok(())
     }
 
