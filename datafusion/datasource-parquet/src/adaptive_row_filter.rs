@@ -42,8 +42,8 @@
 //! checked enough rows without paying, files opened after do without it while
 //! decoding, until it is sampled again in one file some files later: the data
 //! may change along the scan, as sorted data does, and a dynamic filter
-//! tightens as it learns. A dynamic filter also stops checking in the files
-//! being decoded. The static conjuncts evaluated while decoding keep their
+//! tightens as it learns. It also stops checking in the files being decoded:
+//! a static one is then checked on their decoded batches instead. The static conjuncts evaluated while decoding keep their
 //! order, and the dynamic ones follow, the cheapest per row they reject first,
 //! so that a costly filter checks only the rows cheaper ones kept; like a
 //! filter's conjunction, the order does not make one conjunct a guard for
@@ -103,11 +103,24 @@ const PROMISING_RATIO: usize = 4;
 #[derive(Debug, Default)]
 pub struct FilePredicate {
     /// Static conjuncts to evaluate while decoding, in order.
-    pub static_row_filters: Vec<Arc<dyn PhysicalExpr>>,
+    pub static_row_filters: Vec<StaticRowFilter>,
     /// Dynamic conjuncts to evaluate while decoding, after the static ones.
     pub dynamic_row_filters: Vec<Arc<dyn PhysicalExpr>>,
     /// Static conjuncts to evaluate on each decoded batch.
     pub after_decoding: Vec<Arc<dyn PhysicalExpr>>,
+}
+
+/// A static conjunct one file evaluates while decoding.
+#[derive(Debug)]
+pub struct StaticRowFilter {
+    /// Evaluated while decoding, until it proves not to pay.
+    pub while_decoding: Arc<dyn PhysicalExpr>,
+    /// Evaluated on each decoded batch, checking the rows once
+    /// `while_decoding` has stopped checking them. Rows it checked are kept
+    /// again, so evaluating both on a batch keeps the same rows.
+    pub after_decoding: Arc<dyn PhysicalExpr>,
+    /// The conjunct, for a file whose decoder cannot evaluate it.
+    pub conjunct: Arc<dyn PhysicalExpr>,
 }
 
 /// What the conjuncts of one scan's predicate checked and kept, shared by all
@@ -247,7 +260,21 @@ impl AdaptiveRowFilters {
                 .then(|| sampled(&mut counts, key, false, files, || !promising()))
                 .flatten();
             match counts {
-                Some(counts) => file.static_row_filters.push(counted(conjunct, counts)),
+                Some(counts) => {
+                    let stopped = Arc::new(AtomicBool::new(false));
+                    file.static_row_filters.push(StaticRowFilter {
+                        while_decoding: Arc::new(Counted {
+                            filter: Arc::clone(conjunct),
+                            counts,
+                            stopped: Some(Arc::clone(&stopped)),
+                        }),
+                        after_decoding: Arc::new(Deferred {
+                            filter: Arc::clone(conjunct),
+                            stopped,
+                        }),
+                        conjunct: Arc::clone(conjunct),
+                    });
+                }
                 None => file.after_decoding.push(Arc::clone(conjunct)),
             }
         }
@@ -314,6 +341,7 @@ fn counted(filter: &Arc<dyn PhysicalExpr>, counts: Arc<Counts>) -> Arc<dyn Physi
     Arc::new(Counted {
         filter: Arc::clone(filter),
         counts,
+        stopped: None,
     })
 }
 
@@ -346,6 +374,9 @@ fn pending_or_checking(conjunct: &Arc<dyn PhysicalExpr>) -> bool {
 struct Counted {
     filter: Arc<dyn PhysicalExpr>,
     counts: Arc<Counts>,
+    /// For a static filter, set before it first keeps rows unchecked, so that
+    /// its [`Deferred`] twin checks them after decoding.
+    stopped: Option<Arc<AtomicBool>>,
 }
 
 impl PartialEq for Counted {
@@ -378,9 +409,13 @@ impl PhysicalExpr for Counted {
     }
 
     fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
-        // A dynamic filter that proved not to pay keeps every row without
-        // checking it; a static one is the scan's to apply.
-        if self.counts.dynamic && !self.counts.pays() {
+        // A filter that proved not to pay keeps every row without checking
+        // it: the operator that made a dynamic one applies it, and a static
+        // one is checked after decoding from now on.
+        if !self.counts.pays() && (self.counts.dynamic || self.stopped.is_some()) {
+            if let Some(stopped) = &self.stopped {
+                stopped.store(true, Ordering::Release);
+            }
             return Ok(ColumnarValue::Scalar(ScalarValue::Boolean(Some(true))));
         }
         let start = datafusion_common::instant::Instant::now();
@@ -424,6 +459,75 @@ impl PhysicalExpr for Counted {
         Ok(Arc::new(Counted {
             filter: Arc::clone(&children[0]),
             counts: Arc::clone(&self.counts),
+            stopped: self.stopped.clone(),
+        }))
+    }
+
+    fn fmt_sql(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.filter.fmt_sql(f)
+    }
+}
+
+/// A static filter checked after decoding once its twin evaluated while
+/// decoding has stopped checking.
+#[derive(Debug)]
+struct Deferred {
+    filter: Arc<dyn PhysicalExpr>,
+    stopped: Arc<AtomicBool>,
+}
+
+impl PartialEq for Deferred {
+    fn eq(&self, other: &Self) -> bool {
+        self.filter.eq(&other.filter) && Arc::ptr_eq(&self.stopped, &other.stopped)
+    }
+}
+
+impl Eq for Deferred {}
+
+impl Hash for Deferred {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.filter.hash(state);
+    }
+}
+
+impl fmt::Display for Deferred {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{}", self.filter)
+    }
+}
+
+impl PhysicalExpr for Deferred {
+    fn data_type(&self, input_schema: &Schema) -> Result<DataType> {
+        self.filter.data_type(input_schema)
+    }
+
+    fn nullable(&self, input_schema: &Schema) -> Result<bool> {
+        self.filter.nullable(input_schema)
+    }
+
+    fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
+        if self.stopped.load(Ordering::Acquire) {
+            self.filter.evaluate(batch)
+        } else {
+            Ok(ColumnarValue::Scalar(ScalarValue::Boolean(Some(true))))
+        }
+    }
+
+    fn return_field(&self, input_schema: &Schema) -> Result<FieldRef> {
+        self.filter.return_field(input_schema)
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> {
+        vec![&self.filter]
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn PhysicalExpr>>,
+    ) -> Result<Arc<dyn PhysicalExpr>> {
+        Ok(Arc::new(Deferred {
+            filter: Arc::clone(&children[0]),
+            stopped: Arc::clone(&self.stopped),
         }))
     }
 
@@ -612,7 +716,8 @@ mod tests {
         let counted = filters
             .file_predicate(&long_runs, &projected, sizes)
             .static_row_filters
-            .remove(0);
+            .remove(0)
+            .while_decoding;
         assert_eq!(
             true_count(kept(&counted, &batch), batch.num_rows()),
             rows as usize / 8
@@ -636,14 +741,27 @@ mod tests {
             lit(0),
         ));
         let filters = AdaptiveRowFilters::default();
-        let counted = filters
+        let StaticRowFilter {
+            while_decoding,
+            after_decoding,
+            ..
+        } = filters
             .file_predicate(&modulo, &projected, sizes)
             .static_row_filters
             .remove(0);
-        kept(&counted, &batch);
-        // A static filter keeps checking in the file that measured it.
+        // Until it stops checking while decoding, its twin keeps every row.
+        assert!(matches!(
+            kept(&after_decoding, &batch),
+            ColumnarValue::Scalar(ScalarValue::Boolean(Some(true)))
+        ));
+        kept(&while_decoding, &batch);
+        // Then the file checks it after decoding.
+        assert!(matches!(
+            kept(&while_decoding, &batch),
+            ColumnarValue::Scalar(ScalarValue::Boolean(Some(true)))
+        ));
         assert_eq!(
-            true_count(kept(&counted, &batch), batch.num_rows()),
+            true_count(kept(&after_decoding, &batch), batch.num_rows()),
             rows as usize / 4
         );
         // Later files evaluate it after decoding, until the scan has opened
