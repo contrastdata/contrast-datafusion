@@ -21,7 +21,7 @@ use std::sync::Arc;
 use super::{ParquetAccessPlan, ParquetFileMetrics, RowGroupAccess};
 use crate::bloom_filter::BloomFilterStatistics;
 use arrow::array::{ArrayRef, BooleanArray, UInt64Array};
-use arrow::datatypes::Schema;
+use arrow::datatypes::{Schema, SchemaRef};
 use datafusion_common::pruning::PruningStatistics;
 use datafusion_common::{Column, Result, ScalarValue};
 use datafusion_datasource::FileRange;
@@ -458,6 +458,57 @@ impl RowGroupAccessPlanFilter {
 
 /// Wraps a slice of [`RowGroupMetaData`] in a way that implements [`PruningStatistics`].
 ///
+/// Whether the statistics of `groups` prove that every one of their rows
+/// passes `conjunct`: neither its inversion nor a NULL in a nullable column it
+/// reads can match any of them. False when the statistics cannot tell.
+pub(crate) fn proven_by_statistics(
+    conjunct: &Arc<dyn PhysicalExpr>,
+    arrow_schema: &SchemaRef,
+    parquet_schema: &SchemaDescriptor,
+    groups: &[RowGroupMetaData],
+) -> bool {
+    if groups.is_empty() {
+        return false;
+    }
+    let mut inverted: Arc<dyn PhysicalExpr> =
+        Arc::new(NotExpr::new(Arc::clone(conjunct)));
+    for column in collect_columns(conjunct) {
+        if arrow_schema
+            .fields()
+            .get(column.index())
+            .is_none_or(|field| field.is_nullable())
+        {
+            inverted = Arc::new(BinaryExpr::new(
+                inverted,
+                Operator::Or,
+                Arc::new(IsNullExpr::new(Arc::new(column))),
+            ));
+        }
+    }
+    let Ok(inverted) = PhysicalExprSimplifier::new(arrow_schema).simplify(inverted)
+    else {
+        return false;
+    };
+    let Ok(predicate) = PruningPredicateBuilder::new()
+        .with_file_schema(Arc::clone(arrow_schema))
+        .try_build(inverted)
+    else {
+        return false;
+    };
+    if predicate.always_true() {
+        return false;
+    }
+    let statistics = RowGroupPruningStatistics {
+        parquet_schema,
+        row_group_metadatas: groups.iter().collect(),
+        arrow_schema,
+        missing_null_counts_as_zero: false,
+    };
+    predicate
+        .prune(&statistics)
+        .is_ok_and(|may_match| may_match.iter().all(|may| !may))
+}
+
 /// Visible to sibling modules so runtime row-group pruners (e.g. the dynamic
 /// TopK pruner in `push_decoder.rs`) can reuse this adapter without
 /// duplicating the statistics-to-`PruningStatistics` plumbing.

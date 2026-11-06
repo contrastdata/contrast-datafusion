@@ -30,7 +30,7 @@ use crate::push_decoder::{
     DecoderBuilderConfig, PushDecoderStreamState, RgPlanEntry, RowGroupPruner,
 };
 use crate::row_filter::{RowFilterGenerator, decodes_with_filter, root_column_bytes};
-use crate::row_group_filter::RowGroupAccessPlanFilter;
+use crate::row_group_filter::{RowGroupAccessPlanFilter, proven_by_statistics};
 use crate::{
     BloomFilterStatistics, Int96Coercer, ParquetAccessPlan, ParquetFileMetrics,
     ParquetFileReaderFactory, ParquetRowSelection, ParquetVirtualColumn,
@@ -59,9 +59,11 @@ use datafusion_common::{
     ColumnStatistics, HashSet, Result, ScalarValue, Statistics, exec_err, internal_err,
 };
 use datafusion_datasource::{PartitionedFile, TableSchema};
-use datafusion_physical_expr::expressions::{Column, DynamicFilterTracking};
+use datafusion_physical_expr::expressions::{
+    Column, DynamicFilterPhysicalExpr, DynamicFilterTracking,
+};
 use datafusion_physical_expr::simplifier::PhysicalExprSimplifier;
-use datafusion_physical_expr::utils::conjunction;
+use datafusion_physical_expr::utils::{conjunction, split_conjunction};
 use datafusion_physical_expr_adapter::PhysicalExprAdapterFactory;
 use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
 use datafusion_physical_expr_common::sort_expr::LexOrdering;
@@ -1439,7 +1441,27 @@ impl RowGroupsPrunedParquetOpen {
         // the static ones evaluated on the decoded batches instead.
         let mut after_decoding = Vec::new();
         let row_filter = if prepared.adaptive_row_filters {
-            match prepared.predicate.as_ref() {
+            // A static filter this file's statistics prove true for every row
+            // is not evaluated in it, as sorted data's range filters often are.
+            let predicate = prepared.predicate.as_ref().and_then(|predicate| {
+                let conjuncts: Vec<Arc<dyn PhysicalExpr>> = split_conjunction(predicate)
+                    .into_iter()
+                    .filter(|conjunct| {
+                        conjunct
+                            .downcast_ref::<DynamicFilterPhysicalExpr>()
+                            .is_some()
+                            || !proven_by_statistics(
+                                conjunct,
+                                &prepared.physical_file_schema,
+                                file_metadata.file_metadata().schema_descr(),
+                                file_metadata.row_groups(),
+                            )
+                    })
+                    .cloned()
+                    .collect();
+                (!conjuncts.is_empty()).then(|| conjunction(conjuncts))
+            });
+            match predicate.as_ref() {
                 Some(predicate) => {
                     let FilePredicate {
                         static_row_filters,
@@ -1486,11 +1508,11 @@ impl RowGroupsPrunedParquetOpen {
                     .next_filter();
                     // A static filter evaluated while decoding is checked after
                     // decoding once it stops checking there.
-                    after_decoding.extend(decoded.into_iter().map(|filter| {
+                    after_decoding.extend(decoded.into_iter().filter_map(|filter| {
                         if row_filter.is_some() {
                             filter.after_decoding
                         } else {
-                            filter.conjunct
+                            Some(filter.conjunct)
                         }
                     }));
                     row_filter
@@ -2577,6 +2599,53 @@ mod test {
             expr.children().into_iter().map(Arc::clone).collect(),
             expr,
         ))
+    }
+
+    #[tokio::test]
+    async fn a_filter_proven_by_statistics_still_drops_nulls() {
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let values: Vec<Option<i32>> = (0..1000).map(|i| (i != 5).then_some(i)).collect();
+        let batch = record_batch!(
+            ("a", Int32, values),
+            ("b", Int32, (0..1000).map(Some).collect::<Vec<_>>())
+        )
+        .unwrap();
+        let data_size =
+            write_parquet(Arc::clone(&store), "test.parquet", batch.clone()).await;
+        let schema = batch.schema();
+        let file = PartitionedFile::new(
+            "test.parquet".to_string(),
+            u64::try_from(data_size).unwrap(),
+        );
+        let open = |predicate: Arc<dyn PhysicalExpr>| {
+            let opener = ParquetMorselizerBuilder::new()
+                .with_store(Arc::clone(&store))
+                .with_schema(Arc::clone(&schema))
+                .with_projection_indices(&[0, 1])
+                .with_predicate(predicate)
+                .with_pushdown_filters(false)
+                .with_adaptive_row_filters(true)
+                .build();
+            let file = file.clone();
+            async move {
+                let stream = open_file(&opener, file).await.unwrap();
+                count_batches_and_rows(stream).await.1
+            }
+        };
+        // `a >= 0` holds for every non-NULL value, but the NULL row fails it.
+        assert_eq!(
+            open(logical2physical(&col("a").gt_eq(lit(0)), &schema)).await,
+            999
+        );
+        // `b >= 0` holds for every row: the statistics prove it.
+        assert_eq!(
+            open(logical2physical(&col("b").gt_eq(lit(0)), &schema)).await,
+            1000
+        );
+        assert_eq!(
+            open(logical2physical(&col("b").lt(lit(10)), &schema)).await,
+            10
+        );
     }
 
     #[tokio::test]

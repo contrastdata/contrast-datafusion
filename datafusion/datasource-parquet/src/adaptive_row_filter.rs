@@ -117,8 +117,10 @@ pub struct StaticRowFilter {
     pub while_decoding: Arc<dyn PhysicalExpr>,
     /// Evaluated on each decoded batch, checking the rows once
     /// `while_decoding` has stopped checking them. Rows it checked are kept
-    /// again, so evaluating both on a batch keeps the same rows.
-    pub after_decoding: Arc<dyn PhysicalExpr>,
+    /// again, so evaluating both on a batch keeps the same rows. None when the
+    /// scan does not output the filter's columns: `while_decoding` then checks
+    /// every row of the file.
+    pub after_decoding: Option<Arc<dyn PhysicalExpr>>,
     /// The conjunct, for a file whose decoder cannot evaluate it.
     pub conjunct: Arc<dyn PhysicalExpr>,
 }
@@ -255,22 +257,36 @@ impl AdaptiveRowFilters {
             })
         };
         for (conjunct, key) in fixed.into_iter().zip(keys) {
+            // A filter whose columns the scan outputs can hand its rows to the
+            // decoded batches when it stops paying; one whose columns it does
+            // not would have them decoded twice for that, so it is sampled in
+            // one file before others evaluate it while decoding, and checks
+            // to the end of the files that do.
+            let hands_off = collect_columns(conjunct)
+                .iter()
+                .all(|column| projected.contains(&column.index()));
             // A volatile filter is evaluated once, after decoding.
             let counts = (!saved.is_empty() && !is_volatile(conjunct))
-                .then(|| sampled(&mut counts, key, false, files, || !promising()))
+                .then(|| {
+                    sampled(&mut counts, key, false, files, || {
+                        !hands_off || !promising()
+                    })
+                })
                 .flatten();
             match counts {
                 Some(counts) => {
-                    let stopped = Arc::new(AtomicBool::new(false));
+                    let stopped = hands_off.then(|| Arc::new(AtomicBool::new(false)));
                     file.static_row_filters.push(StaticRowFilter {
                         while_decoding: Arc::new(Counted {
                             filter: Arc::clone(conjunct),
                             counts,
-                            stopped: Some(Arc::clone(&stopped)),
+                            stopped: stopped.clone(),
                         }),
-                        after_decoding: Arc::new(Deferred {
-                            filter: Arc::clone(conjunct),
-                            stopped,
+                        after_decoding: stopped.map(|stopped| {
+                            Arc::new(Deferred {
+                                filter: Arc::clone(conjunct),
+                                stopped,
+                            }) as Arc<dyn PhysicalExpr>
                         }),
                         conjunct: Arc::clone(conjunct),
                     });
@@ -697,6 +713,25 @@ mod tests {
     }
 
     #[test]
+    fn a_filter_on_columns_the_scan_does_not_output_is_sampled_in_one_file() {
+        let schema = schema();
+        // Reads `b`; the scan outputs only `a`.
+        let other: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            col("b", &schema).unwrap(),
+            Operator::Lt,
+            lit(10),
+        ));
+        let filters = AdaptiveRowFilters::default();
+        let wide = |columns: &[usize]| columns.len() * 100;
+        let first = filters.file_predicate(&other, &[0], wide);
+        assert_eq!(first.static_row_filters.len(), 1);
+        assert!(first.static_row_filters[0].after_decoding.is_none());
+        let second = filters.file_predicate(&other, &[0], wide);
+        assert!(second.static_row_filters.is_empty());
+        assert_eq!(second.after_decoding.len(), 1);
+    }
+
+    #[test]
     fn a_true_literal_is_not_a_filter() {
         let filters = AdaptiveRowFilters::default();
         let file = filters.file_predicate(&lit(true), &[0, 1], sizes);
@@ -749,6 +784,7 @@ mod tests {
             .file_predicate(&modulo, &projected, sizes)
             .static_row_filters
             .remove(0);
+        let after_decoding = after_decoding.expect("the scan outputs its columns");
         // Until it stops checking while decoding, its twin keeps every row.
         assert!(matches!(
             kept(&after_decoding, &batch),
