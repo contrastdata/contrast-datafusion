@@ -17,7 +17,8 @@ use crate::joins::hash_join::exec::HASH_JOIN_SEED;
 use crate::joins::hash_join::inlist_builder::build_struct_fields;
 use crate::joins::hash_join::not_in::NotIn;
 use crate::joins::hash_join::partitioned_hash_eval::{
-    HashExpr, HashTableLookupExpr, PartitionRouter, SeededRandomState,
+    HashExpr, HashTableLookupExpr, PartitionMembership, PartitionRouter,
+    PartitionedLookupExpr, SeededRandomState,
 };
 use crate::joins::join_hash_map::{JoinHashMapType, JoinHashMapU32};
 use crate::joins::key_range_bitmap::{KeyRangeBitmap, KeyRangePart};
@@ -704,6 +705,13 @@ impl SharedBuildAccumulator {
         // one membership filter below; `None` once a partition cannot be merged.
         let mut members = Some(Vec::with_capacity(partitions.len()));
         let mut merged_bounds: Option<PartitionBounds> = None;
+        // Checked in one pass when the merged filter cannot express the partitions
+        // (a canceled partition or an array map), for hash partitioning.
+        let partitioned_lookup = if self.probe_range_partitioning.is_none() {
+            self.partitioned_lookup(&partitions)?
+        } else {
+            None
+        };
 
         for (partition_id, partition) in partitions.into_iter().enumerate() {
             match partition {
@@ -789,6 +797,15 @@ impl SharedBuildAccumulator {
                 merged_bounds,
                 partition_filters.len(),
             )?
+        } else if let Some(lookup) = partitioned_lookup {
+            // One lookup per row in the table of its partition, within the range
+            // of all build-side keys, which pruning can use. Rows routed to a
+            // canceled partition pass, so no range bounds them then.
+            let bounds = merged_bounds
+                .filter(|_| !has_canceled_unknown)
+                .and_then(|bounds| create_bounds_predicate(&self.on_right, &bounds));
+            combine_membership_and_bounds(Some(lookup), bounds)
+                .unwrap_or_else(|| lit(true))
         } else {
             // Builds the shared sparse `CASE` for partition filter routing.
             // Without cancellation, omitted branches are known empty and safely fall
@@ -1000,6 +1017,44 @@ impl SharedBuildAccumulator {
             return None;
         }
         KeyRangeBitmap::union(&merged.min, &merged.max, &parts).map(Arc::new)
+    }
+
+    /// A [`PartitionedLookupExpr`] over the partitions' hash tables, if some
+    /// partition has one and none has an `IN` list.
+    fn partitioned_lookup(
+        &self,
+        partitions: &[PartitionStatus],
+    ) -> Result<Option<Arc<dyn PhysicalExpr>>> {
+        if !partitions.iter().any(|partition| {
+            matches!(partition, PartitionStatus::Reported(data)
+                if matches!(data.pushdown, PushdownStrategy::Map(..)))
+        }) {
+            return Ok(None);
+        }
+        let mut memberships = Vec::with_capacity(partitions.len());
+        for partition in partitions {
+            memberships.push(match partition {
+                PartitionStatus::Reported(data) => match &data.pushdown {
+                    PushdownStrategy::Map(map, _) => {
+                        PartitionMembership::Map(Arc::clone(map))
+                    }
+                    PushdownStrategy::Empty => PartitionMembership::Empty,
+                    PushdownStrategy::InList(_) => return Ok(None),
+                },
+                PartitionStatus::CanceledUnknown => PartitionMembership::Unknown,
+                PartitionStatus::Pending => {
+                    return datafusion_common::internal_err!(
+                        "attempted to finalize dynamic filter with pending partition"
+                    );
+                }
+            });
+        }
+        Ok(Some(Arc::new(PartitionedLookupExpr::new(
+            self.on_right.clone(),
+            self.repartition_random_state.clone(),
+            HASH_JOIN_SEED,
+            memberships.into(),
+        ))))
     }
 
     /// Keeps probe rows with a NULL key when the join semantics need them.
@@ -1505,6 +1560,66 @@ mod tests {
         let expr = current_expr(&acc);
         in_list_expr(&expr);
         assert!(expr.downcast_ref::<CaseExpr>().is_none());
+    }
+
+    #[test]
+    fn partitioned_hash_tables_are_checked_in_one_pass() -> Result<()> {
+        use crate::joins::join_hash_map::{JoinHashMapType, JoinHashMapU32};
+        use datafusion_common::hash_utils::create_hashes;
+
+        let acc = make_partitioned_expr_accumulator_for_test(3);
+        let probe: Vec<i32> = (0..64).collect();
+        let probe_array: ArrayRef = Arc::new(Int32Array::from(probe.clone()));
+        let mut routes = vec![0; probe.len()];
+        create_hashes(
+            &[Arc::clone(&probe_array)],
+            acc.repartition_random_state.random_state(),
+            &mut routes,
+        )?;
+        let mut lookups = vec![0; probe.len()];
+        create_hashes(
+            &[Arc::clone(&probe_array)],
+            HASH_JOIN_SEED.random_state(),
+            &mut lookups,
+        )?;
+        // Partition 0 holds the even keys routed to it, 1 is empty and 2 was
+        // canceled.
+        let mut map = JoinHashMapU32::with_capacity(probe.len());
+        let held: Vec<(usize, &u64)> = lookups
+            .iter()
+            .enumerate()
+            .filter(|(row, _)| routes[*row].is_multiple_of(3) && probe[*row] % 2 == 0)
+            .collect();
+        map.update_from_iter(Box::new(held.into_iter()), 0);
+        acc.build_filter(FinalizeInput::Partitioned(vec![
+            reported(
+                PushdownStrategy::Map(Arc::new(Map::HashMap(Box::new(map))), None),
+                bounds(0, 62),
+            ),
+            reported(PushdownStrategy::Empty, no_bounds()),
+            PartitionStatus::CanceledUnknown,
+        ]))?;
+
+        let expr = current_expr(&acc);
+        assert!(expr.downcast_ref::<PartitionedLookupExpr>().is_some());
+        let batch = RecordBatch::try_new(test_probe_schema(), vec![probe_array])?;
+        let result = expr.evaluate(&batch)?.into_array(batch.num_rows())?;
+        let expected: BooleanArray = probe
+            .iter()
+            .zip(&routes)
+            .map(|(key, route)| {
+                Some(match route % 3 {
+                    0 => key % 2 == 0,
+                    1 => false,
+                    _ => true,
+                })
+            })
+            .collect();
+        assert_eq!(
+            result.as_any().downcast_ref::<BooleanArray>(),
+            Some(&expected)
+        );
+        Ok(())
     }
 
     #[test]
