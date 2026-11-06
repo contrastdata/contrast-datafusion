@@ -3,6 +3,7 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! ParquetSource implementation for reading parquet files
+use crate::dynamic_row_filter::DynamicFilterSelectivity;
 use std::fmt::Debug;
 use std::fmt::Formatter;
 use std::sync::Arc;
@@ -312,6 +313,8 @@ pub struct ParquetSource {
     /// Evaluate dynamic filters while decoding even when `pushdown_filters`
     /// is off; see [`Self::with_pushdown_dynamic_filters`].
     pushdown_dynamic_filters: bool,
+    /// How selective the scan's dynamic filters proved, across its files.
+    dynamic_filter_selectivity: Arc<DynamicFilterSelectivity>,
 }
 
 impl ParquetSource {
@@ -340,6 +343,7 @@ impl ParquetSource {
             reverse_row_groups: false,
             sort_order_for_reorder: None,
             pushdown_dynamic_filters: false,
+            dynamic_filter_selectivity: Arc::default(),
         }
     }
 
@@ -433,7 +437,8 @@ impl ParquetSource {
     /// decoding, as `pushdown_filters` evaluates every filter, so that the
     /// other columns of rows they reject are not decoded. Static filters
     /// still follow `pushdown_filters`. A dynamic filter that is still `true`
-    /// when a file is opened is not evaluated in that file.
+    /// when a file is opened is not evaluated in that file, nor is one that
+    /// kept most of the rows it checked in the scan's earlier files.
     ///
     /// Defaults to false. Not carried by the Parquet table options, so it is
     /// not serialized with a plan.
@@ -634,6 +639,7 @@ impl FileSource for ParquetSource {
             schema_provider: self.schema_provider.clone(),
             pushdown_filters: self.pushdown_filters(),
             pushdown_dynamic_filters: self.pushdown_dynamic_filters,
+            dynamic_filter_selectivity: Arc::clone(&self.dynamic_filter_selectivity),
             reorder_filters: self.reorder_filters(),
             force_filter_selections: self.force_filter_selections(),
             enable_page_index: self.enable_page_index(),
@@ -1123,6 +1129,7 @@ impl FileSource for ParquetSource {
             sort_order_for_reorder,
             // Not carried by the Parquet table options, so not serialized.
             pushdown_dynamic_filters: _,
+            dynamic_filter_selectivity: _,
         } = self;
 
         if schema_provider.is_some() {
