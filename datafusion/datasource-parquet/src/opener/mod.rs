@@ -29,7 +29,7 @@ use crate::page_filter::PagePruningAccessPlanFilter;
 use crate::push_decoder::{
     DecoderBuilderConfig, PushDecoderStreamState, RgPlanEntry, RowGroupPruner,
 };
-use crate::row_filter::RowFilterGenerator;
+use crate::row_filter::{RowFilterGenerator, decodes_with_filter, root_column_bytes};
 use crate::row_group_filter::RowGroupAccessPlanFilter;
 use crate::{
     BloomFilterStatistics, Int96Coercer, ParquetAccessPlan, ParquetFileMetrics,
@@ -37,6 +37,7 @@ use crate::{
     apply_file_schema_type_coercions,
 };
 use arrow::array::RecordBatch;
+use arrow::compute::BatchCoalescer;
 use arrow::datatypes::DataType;
 use datafusion_datasource::morsel::{Morsel, MorselPlan, MorselPlanner, Morselizer};
 use datafusion_physical_expr::projection::ProjectionExprs;
@@ -48,7 +49,7 @@ use std::future::Future;
 use std::mem;
 use std::sync::Arc;
 
-use crate::dynamic_row_filter::DynamicFilterSelectivity;
+use crate::adaptive_row_filter::{AdaptiveRowFilters, FilePredicate};
 use arrow::datatypes::{FieldRef, Schema, SchemaRef, TimeUnit};
 #[cfg(feature = "parquet_encryption")]
 use datafusion_common::encryption::FileDecryptionProperties;
@@ -60,6 +61,7 @@ use datafusion_common::{
 use datafusion_datasource::{PartitionedFile, TableSchema};
 use datafusion_physical_expr::expressions::{Column, DynamicFilterTracking};
 use datafusion_physical_expr::simplifier::PhysicalExprSimplifier;
+use datafusion_physical_expr::utils::conjunction;
 use datafusion_physical_expr_adapter::PhysicalExprAdapterFactory;
 use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
 use datafusion_physical_expr_common::sort_expr::LexOrdering;
@@ -260,11 +262,11 @@ pub(super) struct ParquetMorselizer {
     /// Should the filters be evaluated during the parquet scan using
     /// [`DatafusionArrowPredicate`](crate::row_filter::DatafusionArrowPredicate)?
     pub pushdown_filters: bool,
-    /// Should the dynamic filters be evaluated during the parquet scan when
-    /// `pushdown_filters` is off?
-    pub pushdown_dynamic_filters: bool,
-    /// How selective the scan's dynamic filters proved, across its files.
-    pub dynamic_filter_selectivity: Arc<DynamicFilterSelectivity>,
+    /// Should the filters be evaluated during the parquet scan only where
+    /// they pay? See `ParquetSource::with_adaptive_row_filters`.
+    pub adaptive_row_filters: bool,
+    /// What the scan's filters checked and kept, across its files.
+    pub row_filter_stats: Arc<AdaptiveRowFilters>,
     /// Should the filters be reordered to optimize the scan?
     pub reorder_filters: bool,
     /// Should we force the reader to use RowSelections for filtering
@@ -452,8 +454,8 @@ struct PreparedParquetOpen {
     virtual_state: Option<Arc<VirtualColumnsState>>,
     reorder_predicates: bool,
     pushdown_filters: bool,
-    pushdown_dynamic_filters: bool,
-    dynamic_filter_selectivity: Arc<DynamicFilterSelectivity>,
+    adaptive_row_filters: bool,
+    row_filter_stats: Arc<AdaptiveRowFilters>,
     force_filter_selections: bool,
     enable_page_index: bool,
     enable_bloom_filter: bool,
@@ -851,8 +853,8 @@ impl ParquetMorselizer {
             virtual_state: self.virtual_state.as_ref().map(Arc::clone),
             reorder_predicates: self.reorder_filters,
             pushdown_filters: self.pushdown_filters,
-            pushdown_dynamic_filters: self.pushdown_dynamic_filters,
-            dynamic_filter_selectivity: Arc::clone(&self.dynamic_filter_selectivity),
+            adaptive_row_filters: self.adaptive_row_filters,
+            row_filter_stats: Arc::clone(&self.row_filter_stats),
             force_filter_selections: self.force_filter_selections,
             enable_page_index: self.enable_page_index,
             enable_bloom_filter: self.enable_bloom_filter,
@@ -1433,6 +1435,72 @@ impl RowGroupsPrunedParquetOpen {
 
         let arrow_reader_metrics = ArrowReaderMetrics::enabled();
 
+        // The filters evaluated while decoding, and with adaptive row filters
+        // the static ones evaluated on the decoded batches instead.
+        let mut after_decoding = Vec::new();
+        let row_filter = if prepared.adaptive_row_filters {
+            match prepared.predicate.as_ref() {
+                Some(predicate) => {
+                    let FilePredicate {
+                        static_row_filters,
+                        dynamic_row_filters,
+                        after_decoding: after,
+                    } = prepared.row_filter_stats.file_predicate(
+                        predicate,
+                        &prepared.projection.column_indices(),
+                        |roots| root_column_bytes(roots, file_metadata.as_ref()),
+                    );
+                    after_decoding = after;
+                    // A static filter the decoder cannot evaluate in this file
+                    // is evaluated after it.
+                    let mut decoded = Vec::with_capacity(static_row_filters.len());
+                    for filter in static_row_filters {
+                        if decodes_with_filter(
+                            &filter,
+                            &prepared.physical_file_schema,
+                            file_metadata.as_ref(),
+                        )? {
+                            decoded.push(filter);
+                        } else {
+                            after_decoding.push(filter);
+                        }
+                    }
+                    let row_predicate = (!decoded.is_empty()
+                        || !dynamic_row_filters.is_empty())
+                    .then(|| {
+                        conjunction(decoded.iter().cloned().chain(dynamic_row_filters))
+                    });
+                    // The filters come in the order they are to be evaluated.
+                    let row_filter = RowFilterGenerator::new(
+                        row_predicate.as_ref(),
+                        &prepared.physical_file_schema,
+                        file_metadata.as_ref(),
+                        false,
+                        &prepared.file_metrics,
+                    )
+                    .next_filter();
+                    if row_filter.is_none() {
+                        after_decoding.extend(decoded);
+                    }
+                    row_filter
+                }
+                None => None,
+            }
+        } else if prepared.pushdown_filters {
+            RowFilterGenerator::new(
+                prepared.predicate.as_ref(),
+                &prepared.physical_file_schema,
+                file_metadata.as_ref(),
+                prepared.reorder_predicates,
+                &prepared.file_metrics,
+            )
+            .next_filter()
+        } else {
+            None
+        };
+        let after_decoding =
+            (!after_decoding.is_empty()).then(|| conjunction(after_decoding));
+
         // Build the decoder projection (mask + per-batch transform) in a
         // single call. Encapsulating it behind `DecoderProjection` keeps the
         // opener's orchestration body focused on filter / decoder / stream
@@ -1443,30 +1511,10 @@ impl RowGroupsPrunedParquetOpen {
             reader_metadata.parquet_schema(),
             &prepared.output_schema,
             prepared.virtual_state.as_deref(),
+            after_decoding.as_ref(),
         )?;
 
         let (decoder, rg_plan, has_row_selection) = {
-            let dynamic_predicate = (!prepared.pushdown_filters
-                && prepared.pushdown_dynamic_filters)
-                .then(|| {
-                    prepared.predicate.as_ref().and_then(|predicate| {
-                        prepared.dynamic_filter_selectivity.row_filter(predicate)
-                    })
-                })
-                .flatten();
-            let pushdown_predicate = if prepared.pushdown_filters {
-                prepared.predicate.as_ref()
-            } else {
-                dynamic_predicate.as_ref()
-            };
-            let mut row_filter_generator = RowFilterGenerator::new(
-                pushdown_predicate,
-                &prepared.physical_file_schema,
-                file_metadata.as_ref(),
-                prepared.reorder_predicates,
-                &prepared.file_metrics,
-            );
-
             // Build the prepared access plan first — `prepare_access_plan` may
             // call `reorder_by_statistics` (for `sort_order_for_reorder`) and
             // `reverse` (for `reverse_row_groups`), both of which mutate
@@ -1479,7 +1527,13 @@ impl RowGroupsPrunedParquetOpen {
                 batch_size: prepared.batch_size,
                 arrow_reader_metrics: &arrow_reader_metrics,
                 force_filter_selections: prepared.force_filter_selections,
-                decoder_limit: prepared.limit,
+                // The limit counts rows that every filter kept: with filters
+                // evaluated after decoding, the file stream applies it.
+                decoder_limit: if after_decoding.is_some() {
+                    None
+                } else {
+                    prepared.limit
+                },
             };
 
             let prepared_access_plan = prepare_access_plan(access_plan)?;
@@ -1504,7 +1558,7 @@ impl RowGroupsPrunedParquetOpen {
 
             let mut builder =
                 decoder_config.build(prepared_access_plan, reader_metadata.clone());
-            if let Some(row_filter) = row_filter_generator.next_filter() {
+            if let Some(row_filter) = row_filter {
                 builder = builder.with_row_filter(row_filter);
                 if let Some(max_predicate_cache_size) = prepared.max_predicate_cache_size
                 {
@@ -1580,7 +1634,15 @@ impl RowGroupsPrunedParquetOpen {
             row_groups_pruned_dynamic,
         };
         stream.start_first_fetch()?;
-        let stream = stream.into_stream();
+        let mut stream = stream.into_stream();
+        if after_decoding.is_some() {
+            // Filters that follow the decoder leave its batches short, and the
+            // decoder does not apply the limit.
+            stream = coalesce_batches(stream, prepared.batch_size);
+            if let Some(limit) = prepared.limit {
+                stream = limit_rows(stream, limit);
+            }
+        }
 
         // Wrap the stream so a dynamic filter can stop the file scan early, but
         // only when the pruner is still watching a filter that can change
@@ -1599,6 +1661,74 @@ impl RowGroupsPrunedParquetOpen {
             _ => Ok(stream),
         }
     }
+}
+
+/// Merges the short batches of `stream` into batches of about `batch_size`
+/// rows; one at least half that size passes as it is.
+fn coalesce_batches(
+    stream: BoxStream<'static, Result<RecordBatch>>,
+    batch_size: usize,
+) -> BoxStream<'static, Result<RecordBatch>> {
+    let mut coalescer: Option<BatchCoalescer> = None;
+    let mut stream = stream;
+    let mut done = false;
+    futures::stream::poll_fn(move |cx| {
+        loop {
+            if let Some(batch) = coalescer.as_mut().and_then(|c| c.next_completed_batch())
+            {
+                return std::task::Poll::Ready(Some(Ok(batch)));
+            }
+            if done {
+                return std::task::Poll::Ready(None);
+            }
+            match futures::ready!(stream.poll_next_unpin(cx)) {
+                Some(Ok(batch)) => {
+                    if batch.num_rows() == 0 {
+                        continue;
+                    }
+                    let coalescer = coalescer.get_or_insert_with(|| {
+                        BatchCoalescer::new(batch.schema(), batch_size)
+                            .with_biggest_coalesce_batch_size(Some(batch_size / 2))
+                    });
+                    if let Err(e) = coalescer.push_batch(batch) {
+                        return std::task::Poll::Ready(Some(Err(e.into())));
+                    }
+                }
+                Some(Err(e)) => return std::task::Poll::Ready(Some(Err(e))),
+                None => {
+                    done = true;
+                    if let Some(Err(e)) =
+                        coalescer.as_mut().map(|c| c.finish_buffered_batch())
+                    {
+                        return std::task::Poll::Ready(Some(Err(e.into())));
+                    }
+                }
+            }
+        }
+    })
+    .boxed()
+}
+
+/// Ends `stream` once it has produced `limit` rows, cutting the batch that
+/// reaches the limit.
+fn limit_rows(
+    stream: BoxStream<'static, Result<RecordBatch>>,
+    limit: usize,
+) -> BoxStream<'static, Result<RecordBatch>> {
+    stream
+        .scan(limit, |remaining, batch| {
+            let batch = match batch {
+                Ok(_) if *remaining == 0 => return futures::future::ready(None),
+                Ok(batch) => {
+                    let rows = batch.num_rows().min(*remaining);
+                    *remaining -= rows;
+                    Ok(batch.slice(0, rows))
+                }
+                Err(e) => Err(e),
+            };
+            futures::future::ready(Some(batch))
+        })
+        .boxed()
 }
 
 type ConstantColumns = HashMap<String, ScalarValue>;
@@ -1822,7 +1952,7 @@ mod test {
         metrics: ExecutionPlanMetricsSet,
         parquet_file_reader_factory: Option<Arc<dyn ParquetFileReaderFactory>>,
         pushdown_filters: bool,
-        pushdown_dynamic_filters: bool,
+        adaptive_row_filters: bool,
         reorder_filters: bool,
         force_filter_selections: bool,
         enable_page_index: bool,
@@ -2034,7 +2164,7 @@ mod test {
                 metrics: ExecutionPlanMetricsSet::new(),
                 parquet_file_reader_factory: None,
                 pushdown_filters: false,
-                pushdown_dynamic_filters: false,
+                adaptive_row_filters: false,
                 reorder_filters: false,
                 force_filter_selections: false,
                 enable_page_index: false,
@@ -2100,8 +2230,8 @@ mod test {
             self
         }
 
-        fn with_pushdown_dynamic_filters(mut self, enable: bool) -> Self {
-            self.pushdown_dynamic_filters = enable;
+        fn with_adaptive_row_filters(mut self, enable: bool) -> Self {
+            self.adaptive_row_filters = enable;
             self
         }
 
@@ -2209,8 +2339,8 @@ mod test {
                         Arc::new(DefaultParquetFileReaderFactory::new(store)) as _
                     }),
                 pushdown_filters: self.pushdown_filters,
-                pushdown_dynamic_filters: self.pushdown_dynamic_filters,
-                dynamic_filter_selectivity: Arc::default(),
+                adaptive_row_filters: self.adaptive_row_filters,
+                row_filter_stats: Arc::default(),
                 reorder_filters: self.reorder_filters,
                 force_filter_selections: self.force_filter_selections,
                 enable_page_index: self.enable_page_index,
@@ -2439,6 +2569,54 @@ mod test {
     }
 
     #[tokio::test]
+    async fn adaptive_row_filters_apply_static_filters_exactly() {
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let rows = 100_000;
+        let batch = record_batch!(
+            ("a", Int32, (0..rows).map(Some).collect::<Vec<_>>()),
+            ("b", Int32, (0..rows).map(Some).collect::<Vec<_>>())
+        )
+        .unwrap();
+        let data_size =
+            write_parquet(Arc::clone(&store), "test.parquet", batch.clone()).await;
+        let schema = batch.schema();
+        let file = PartitionedFile::new(
+            "test.parquet".to_string(),
+            u64::try_from(data_size).unwrap(),
+        );
+        let open = |predicate: Arc<dyn PhysicalExpr>,
+                    projection: &'static [usize],
+                    limit: Option<usize>| {
+            let mut builder = ParquetMorselizerBuilder::new()
+                .with_store(Arc::clone(&store))
+                .with_schema(Arc::clone(&schema))
+                .with_projection_indices(projection)
+                .with_predicate(predicate)
+                .with_pushdown_filters(false)
+                .with_adaptive_row_filters(true);
+            if let Some(limit) = limit {
+                builder = builder.with_limit(limit);
+            }
+            let opener = builder.build();
+            let file = file.clone();
+            async move {
+                let stream = open_file(&opener, file).await.unwrap();
+                count_batches_and_rows(stream).await.1
+            }
+        };
+        let first = logical2physical(&col("a").lt(lit(10)), &schema);
+        let scattered = logical2physical(&(col("a") % lit(4)).eq(lit(0)), &schema);
+        // While decoding, where the scan outputs a column the filter does not read.
+        assert_eq!(open(Arc::clone(&first), &[0, 1], None).await, 10);
+        assert_eq!(open(Arc::clone(&scattered), &[0, 1], None).await, 25_000);
+        // After decoding, where it does not.
+        assert_eq!(open(first, &[0], None).await, 10);
+        assert_eq!(open(Arc::clone(&scattered), &[0], None).await, 25_000);
+        // A limit counts only the rows every filter kept.
+        assert_eq!(open(scattered, &[0], Some(10)).await, 10);
+    }
+
+    #[tokio::test]
     async fn dynamic_filters_can_filter_rows_without_static_pushdown() {
         let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
         let batch = record_batch!(
@@ -2460,7 +2638,7 @@ mod test {
                 .with_projection_indices(&[0, 1])
                 .with_predicate(predicate)
                 .with_pushdown_filters(false)
-                .with_pushdown_dynamic_filters(dynamic_pushdown)
+                .with_adaptive_row_filters(dynamic_pushdown)
                 .build();
             let file = file.clone();
             async move {
@@ -2471,7 +2649,9 @@ mod test {
         let static_part = logical2physical(&col("b").gt(lit(0)), &schema);
         let dynamic = make_dynamic_expr(logical2physical(&col("a").eq(lit(1)), &schema));
         let predicate = conjunction([static_part, Arc::clone(&dynamic)]);
-        // The dynamic filter drops rows while decoding; the static one is left to the plan.
+        // The dynamic filter drops rows while decoding, and with adaptive row
+        // filters the scan applies the static one too; without, it is left to
+        // the plan.
         assert_eq!(open(Arc::clone(&predicate), true).await, 1);
         assert_eq!(open(predicate, false).await, 8);
         // A dynamic filter that is still `true` checks nothing.

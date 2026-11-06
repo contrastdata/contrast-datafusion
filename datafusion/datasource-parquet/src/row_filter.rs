@@ -227,6 +227,41 @@ impl FilterCandidateBuilder {
     }
 }
 
+/// The compressed bytes of the file's top-level columns at `roots`.
+pub(crate) fn root_column_bytes(roots: &[usize], metadata: &ParquetMetaData) -> usize {
+    let schema = metadata.file_metadata().schema_descr();
+    let mut wanted = vec![false; schema.root_schema().get_fields().len()];
+    for &root in roots {
+        if let Some(wanted) = wanted.get_mut(root) {
+            *wanted = true;
+        }
+    }
+    let leaves: Vec<bool> = (0..schema.num_columns())
+        .map(|leaf| wanted[schema.get_column_root_idx(leaf)])
+        .collect();
+    metadata
+        .row_groups()
+        .iter()
+        .flat_map(|row_group| row_group.columns().iter().zip(&leaves))
+        .filter(|(_, wanted)| **wanted)
+        .map(|(column, _)| column.compressed_size() as usize)
+        .sum()
+}
+
+/// Whether the decoder can evaluate `expr` while reading this file, as a row
+/// filter does.
+pub(crate) fn decodes_with_filter(
+    expr: &Arc<dyn PhysicalExpr>,
+    file_schema: &SchemaRef,
+    metadata: &ParquetMetaData,
+) -> Result<bool> {
+    Ok(
+        FilterCandidateBuilder::new(Arc::clone(expr), Arc::clone(file_schema))
+            .build(metadata)?
+            .is_some(),
+    )
+}
+
 /// Checks if a given expression can be pushed down to the parquet decoder.
 ///
 /// Returns `Some(PushdownColumns)` if the expression can be pushed down,
