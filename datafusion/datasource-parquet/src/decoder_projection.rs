@@ -10,9 +10,9 @@
 //! * the [`ProjectionMask`] installed on the parquet decoder (and on any
 //!   rebuild performed via `into_builder` at a row-group boundary), and
 //! * the per-batch transform ([`DecoderProjection::map`]) that applies the
-//!   projector and, when needed, rebuilds the batch with the user's
-//!   `output_schema` to recover metadata / nullability the file schema does
-//!   not carry.
+//!   scan's filters evaluated after decoding, then the projector and, when
+//!   needed, rebuilds the batch with the user's `output_schema` to recover
+//!   metadata / nullability the file schema does not carry.
 //!
 //! The opener constructs one [`DecoderProjection`] per file via
 //! [`DecoderProjection::try_new`] and hands it to the push-decoder stream,
@@ -21,9 +21,12 @@
 use std::sync::Arc;
 
 use arrow::array::{RecordBatch, RecordBatchOptions};
+use arrow::compute::filter_record_batch;
 use arrow::datatypes::SchemaRef;
 
 use datafusion_common::Result;
+use datafusion_common::cast::as_boolean_array;
+use datafusion_physical_expr::PhysicalExpr;
 use datafusion_physical_expr::projection::{ProjectionExprs, Projector};
 use datafusion_physical_expr::utils::reassign_expr_columns;
 use datafusion_physical_expr_adapter::replace_columns_with_literals;
@@ -44,6 +47,9 @@ use crate::projection_read_plan::build_projection_read_plan;
 /// boundary) and calls [`Self::map`] on every decoded batch.
 pub(crate) struct DecoderProjection {
     projection_mask: ProjectionMask,
+    /// The filter evaluated on each decoded batch before it is projected,
+    /// over the decoder's stream schema.
+    filter: Option<Arc<dyn PhysicalExpr>>,
     projector: Projector,
     output_schema: SchemaRef,
     /// `true` when the projector's output schema differs from `output_schema`
@@ -60,6 +66,10 @@ impl DecoderProjection {
     /// corresponding parquet [`SchemaDescriptor`]. `output_schema` is what
     /// consumers of the scan stream expect.
     ///
+    /// `filter`, over `physical_file_schema` too, is evaluated on each decoded
+    /// batch, whose rows it rejects are dropped before the projection; the
+    /// decoder reads its columns as well.
+    ///
     /// `virtual_state`, when present, describes virtual columns the reader
     /// will append to each decoded batch (e.g. parquet `row_number`). Virtual
     /// columns are stripped from the projection fed into
@@ -71,6 +81,7 @@ impl DecoderProjection {
         parquet_schema: &SchemaDescriptor,
         output_schema: &SchemaRef,
         virtual_state: Option<&VirtualColumnsState>,
+        filter: Option<&Arc<dyn PhysicalExpr>>,
     ) -> Result<Self> {
         // Virtual columns are produced by the reader separately from the
         // projection mask, so strip them from the expressions we feed into
@@ -84,8 +95,19 @@ impl DecoderProjection {
                 replace_columns_with_literals(expr, state.null_replacements())
             })?,
         };
+        let filter_for_read_plan = filter
+            .map(|filter| match virtual_state {
+                None => Ok(Arc::clone(filter)),
+                Some(state) => replace_columns_with_literals(
+                    Arc::clone(filter),
+                    state.null_replacements(),
+                ),
+            })
+            .transpose()?;
         let read_plan = build_projection_read_plan(
-            projection_for_read_plan.expr_iter(),
+            projection_for_read_plan
+                .expr_iter()
+                .chain(filter_for_read_plan),
             physical_file_schema,
             parquet_schema,
         );
@@ -106,6 +128,9 @@ impl DecoderProjection {
             .clone()
             .try_map_exprs(|expr| reassign_expr_columns(expr, &stream_schema))?;
         let projector = rebased_projection.make_projector(&stream_schema)?;
+        let filter = filter
+            .map(|filter| reassign_expr_columns(Arc::clone(filter), &stream_schema))
+            .transpose()?;
 
         // Compare against the projector's *output* schema rather than the
         // stream schema, so future widening of the mask (e.g. for post-scan
@@ -114,6 +139,7 @@ impl DecoderProjection {
 
         Ok(Self {
             projection_mask: read_plan.projection_mask,
+            filter,
             projector,
             output_schema: Arc::clone(output_schema),
             replace_schema,
@@ -133,7 +159,13 @@ impl DecoderProjection {
     /// the data has no nulls; some logical schemas carry field-level metadata
     /// the file schema does not).
     pub(crate) fn map(&self, batch: &RecordBatch) -> Result<RecordBatch> {
-        let projected = self.projector.project_batch(batch)?;
+        let mut projected = self.projector.project_batch(batch)?;
+        if let Some(filter) = &self.filter {
+            // Evaluated over the decoded columns, then applied to the projected
+            // ones only.
+            let kept = filter.evaluate(batch)?.into_array(batch.num_rows())?;
+            projected = filter_record_batch(&projected, as_boolean_array(&kept)?)?;
+        }
         if !self.replace_schema {
             return Ok(projected);
         }

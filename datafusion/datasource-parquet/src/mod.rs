@@ -12,9 +12,9 @@
 #![cfg_attr(test, allow(clippy::needless_pass_by_value))]
 
 pub mod access_plan;
+mod adaptive_row_filter;
 mod bloom_filter;
 mod decoder_projection;
-mod dynamic_row_filter;
 pub mod file_format;
 mod leaf_resolver;
 pub mod metadata;

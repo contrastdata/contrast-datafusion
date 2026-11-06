@@ -3,7 +3,7 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! ParquetSource implementation for reading parquet files
-use crate::dynamic_row_filter::DynamicFilterSelectivity;
+use crate::adaptive_row_filter::AdaptiveRowFilters;
 use std::fmt::Debug;
 use std::fmt::Formatter;
 use std::sync::Arc;
@@ -310,11 +310,11 @@ pub struct ParquetSource {
     /// Sort order driving `PreparedAccessPlan::reorder_by_statistics`
     /// in the opener.
     sort_order_for_reorder: Option<LexOrdering>,
-    /// Evaluate dynamic filters while decoding even when `pushdown_filters`
-    /// is off; see [`Self::with_pushdown_dynamic_filters`].
-    pushdown_dynamic_filters: bool,
-    /// How selective the scan's dynamic filters proved, across its files.
-    dynamic_filter_selectivity: Arc<DynamicFilterSelectivity>,
+    /// Evaluate filters while decoding only where they pay; see
+    /// [`Self::with_adaptive_row_filters`].
+    adaptive_row_filters: bool,
+    /// What the scan's filters checked and kept, across its files.
+    row_filter_stats: Arc<AdaptiveRowFilters>,
 }
 
 impl ParquetSource {
@@ -342,8 +342,8 @@ impl ParquetSource {
             encryption_factory: None,
             reverse_row_groups: false,
             sort_order_for_reorder: None,
-            pushdown_dynamic_filters: false,
-            dynamic_filter_selectivity: Arc::default(),
+            adaptive_row_filters: false,
+            row_filter_stats: Arc::default(),
         }
     }
 
@@ -432,19 +432,36 @@ impl ParquetSource {
         self
     }
 
-    /// If true, the dynamic filters in the predicate (from hash joins, TopK
-    /// or other operators that learn them while running) are evaluated during
-    /// decoding, as `pushdown_filters` evaluates every filter, so that the
-    /// other columns of rows they reject are not decoded. Static filters
-    /// still follow `pushdown_filters`. A dynamic filter that is still `true`
-    /// when a file is opened is not evaluated in that file, nor is one that
-    /// kept most of the rows it checked in the scan's earlier files.
+    /// If true, the scan applies its static filters itself, as with
+    /// `pushdown_filters`, and evaluates each conjunct of the predicate while
+    /// decoding, so that the other columns of the rows it rejects are not
+    /// decoded, only where that pays, as measured across the scan's files:
+    ///
+    /// - A static filter while its rejected rows come in runs long enough for
+    ///   the reader to skip them and the scan outputs columns it does not read;
+    ///   otherwise it is evaluated on each decoded batch.
+    /// - A dynamic filter (from a hash join, TopK or another operator that
+    ///   learns it while running) while it rejects most of the rows it checks,
+    ///   cheaply, or nearly all of them; otherwise it is not evaluated, since
+    ///   the operator that made it applies it. One that is still `true` when a
+    ///   file is opened is not evaluated in that file.
+    ///
+    /// A filter that stopped paying is sampled again some files later. The
+    /// conjuncts are evaluated in an order of their own: static ones first, as
+    /// given, then dynamic ones, the cheapest per rejected row first;
+    /// `reorder_filters` does not apply.
     ///
     /// Defaults to false. Not carried by the Parquet table options, so it is
     /// not serialized with a plan.
-    pub fn with_pushdown_dynamic_filters(mut self, enable: bool) -> Self {
-        self.pushdown_dynamic_filters = enable;
+    pub fn with_adaptive_row_filters(mut self, enable: bool) -> Self {
+        self.adaptive_row_filters = enable;
         self
+    }
+
+    /// Whether the scan evaluates its filters as [`Self::with_adaptive_row_filters`]
+    /// describes.
+    pub fn adaptive_row_filters(&self) -> bool {
+        self.adaptive_row_filters
     }
 
     /// Return the value described in [`Self::with_pushdown_filters`]
@@ -638,8 +655,8 @@ impl FileSource for ParquetSource {
             parquet_file_reader_factory,
             schema_provider: self.schema_provider.clone(),
             pushdown_filters: self.pushdown_filters(),
-            pushdown_dynamic_filters: self.pushdown_dynamic_filters,
-            dynamic_filter_selectivity: Arc::clone(&self.dynamic_filter_selectivity),
+            adaptive_row_filters: self.adaptive_row_filters,
+            row_filter_stats: Arc::clone(&self.row_filter_stats),
             reorder_filters: self.reorder_filters(),
             force_filter_selections: self.force_filter_selections(),
             enable_page_index: self.enable_page_index(),
@@ -859,7 +876,10 @@ impl FileSource for ParquetSource {
         // because even if scan pushdown is disabled we can still use the filters for stats pruning.
         let config_pushdown_enabled = config.execution.parquet.pushdown_filters;
         let table_pushdown_enabled = self.pushdown_filters();
-        let pushdown_filters = table_pushdown_enabled || config_pushdown_enabled;
+        // A scan with adaptive row filters applies its static filters itself.
+        let pushdown_filters = table_pushdown_enabled
+            || config_pushdown_enabled
+            || self.adaptive_row_filters;
 
         let mut source = self.clone();
         let filters: Vec<PushedDownPredicate> = filters
@@ -1128,8 +1148,8 @@ impl FileSource for ParquetSource {
             reverse_row_groups,
             sort_order_for_reorder,
             // Not carried by the Parquet table options, so not serialized.
-            pushdown_dynamic_filters: _,
-            dynamic_filter_selectivity: _,
+            adaptive_row_filters: _,
+            row_filter_stats: _,
         } = self;
 
         if schema_provider.is_some() {
