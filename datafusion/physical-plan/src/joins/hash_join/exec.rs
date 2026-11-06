@@ -7942,6 +7942,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn build_side_copy_is_reserved() -> Result<()> {
+        // The build side is concatenated into one batch beside the collected batches: a pool
+        // that holds the batches and the hash table but not the copy must refuse the build.
+        // A single batch is concatenated without a copy, so the build side has two.
+        let left_batches: Vec<RecordBatch> = [0..2048, 2048..4096]
+            .into_iter()
+            .map(|rows| {
+                let v: Vec<i32> = rows.map(|i| i * 7).collect();
+                build_table_i32(("a1", &v), ("b1", &v), ("c1", &v))
+            })
+            .collect();
+        let left_batch = left_batches[0].clone();
+        let collected: usize =
+            left_batches.iter().map(get_record_batch_memory_size).sum();
+        let right_batch = build_table_i32(
+            ("a2", &vec![10, 11]),
+            ("b2", &vec![0, 7]),
+            ("c2", &vec![14, 15]),
+        );
+        let run = |limit: usize| {
+            let left = TestMemoryExec::try_new_exec(
+                &[left_batches.clone()],
+                left_batch.schema(),
+                None,
+            )
+            .unwrap();
+            let right = TestMemoryExec::try_new_exec(
+                &[vec![right_batch.clone()]],
+                right_batch.schema(),
+                None,
+            )
+            .unwrap();
+            let on = vec![(
+                Arc::new(Column::new_with_schema("b1", &left_batch.schema()).unwrap())
+                    as _,
+                Arc::new(Column::new_with_schema("b2", &right_batch.schema()).unwrap())
+                    as _,
+            )];
+            let join = join(
+                left,
+                right,
+                on,
+                &JoinType::Inner,
+                NullEquality::NullEqualsNothing,
+            )
+            .unwrap();
+            let runtime = RuntimeEnvBuilder::new()
+                .with_memory_limit(limit, 1.0)
+                .build_arc()
+                .unwrap();
+            let task_ctx = Arc::new(TaskContext::default().with_runtime(runtime));
+            async move {
+                let result = common::collect(join.execute(0, task_ctx)?).await;
+                let used = join
+                    .metrics()
+                    .and_then(|m| m.sum_by_name("build_mem_used"))
+                    .map_or(0, |v| v.as_usize());
+                result.map(|batches| (batches, used))
+            }
+        };
+        let (batches, used) = run(usize::MAX / 2).await?;
+        assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 2);
+        // The batches and the map fit, the copy does not.
+        let err = run(used + collected / 2).await.unwrap_err();
+        assert_contains!(err.to_string(), "Resources exhausted");
+        run(used + collected).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn partitioned_join_overallocation() -> Result<()> {
         // Prepare partitioned inputs for HashJoinExec
         // No need to adjust partitioning, as execution should fail with `Resources exhausted` error
