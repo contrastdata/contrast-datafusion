@@ -114,6 +114,23 @@ impl JoinBloom {
 
     /// Without a branch per word: the filters that pay are those that reject
     /// most keys, on which an early exit would mispredict.
+    /// Whether each of `hashes` may be in the filter. A filter larger than a
+    /// core's cache costs a memory access a row: the blocks of rows ahead are
+    /// prefetched, so the accesses overlap instead of following one another.
+    pub(crate) fn contains_each(&self, hashes: &[u64]) -> BooleanBuffer {
+        if self.size() <= PREFETCH_ABOVE_BYTES {
+            return BooleanBuffer::collect_bool(hashes.len(), |row| {
+                self.contains(hashes[row])
+            });
+        }
+        BooleanBuffer::collect_bool(hashes.len(), |row| {
+            if let Some(&ahead) = hashes.get(row + PREFETCH_ROWS) {
+                prefetch(&self.blocks[self.block(ahead)]);
+            }
+            self.contains(hashes[row])
+        })
+    }
+
     pub(crate) fn contains(&self, hash: u64) -> bool {
         let block = &self.blocks[self.block(hash)].0;
         let mask = Self::mask(hash);
@@ -127,6 +144,39 @@ impl JoinBloom {
     pub(crate) fn size(&self) -> usize {
         self.blocks.len() * size_of::<Block>()
     }
+}
+
+/// Filters larger than this are checked with the blocks of rows ahead
+/// prefetched.
+const PREFETCH_ABOVE_BYTES: usize = 1 << 20;
+/// How many rows ahead a check prefetches, enough to cover a memory access at a
+/// few nanoseconds a row.
+const PREFETCH_ROWS: usize = 32;
+
+/// Asks the core to load the cache line holding `value` without waiting for it.
+#[inline(always)]
+fn prefetch<T>(value: &T) {
+    let address = std::ptr::from_ref(value);
+    // SAFETY: a prefetch is a hint: it loads no register and cannot fault.
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        std::arch::asm!(
+            "prfm pldl1keep, [{0}]",
+            in(reg) address,
+            options(nostack, preserves_flags, readonly)
+        );
+    }
+    // SAFETY: as above.
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        std::arch::asm!(
+            "prefetcht0 [{0}]",
+            in(reg) address,
+            options(nostack, preserves_flags, readonly)
+        );
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    let _ = address;
 }
 
 /// Physical expression that keeps the rows whose join keys may be in a hash
@@ -235,9 +285,7 @@ impl PhysicalExpr for BloomLookupExpr {
             .collect::<Result<Vec<_>>>()?;
         let mut matched =
             with_hashes(&keys, self.random_state.random_state(), |hashes| {
-                Ok(BooleanBuffer::collect_bool(rows, |row| {
-                    self.bloom.contains(hashes[row])
-                }))
+                Ok(self.bloom.contains_each(hashes))
             })?;
         for key in &keys {
             if let Some(nulls) = key.logical_nulls() {
@@ -309,6 +357,21 @@ mod tests {
             assert!(false_positives < 500, "{false_positives} of 100000");
             assert_eq!(bloom.size(), JoinBloom::size_for(10_000));
         }
+    }
+
+    #[test]
+    fn a_filter_beyond_the_caches_checks_a_batch_as_it_checks_each_key() {
+        let keys = 1_000_000;
+        let mut bloom = JoinBloom::with_keys(keys);
+        assert!(bloom.size() > PREFETCH_ABOVE_BYTES);
+        let hashes =
+            join_hashes(&[Arc::new(Int64Array::from_iter_values(0..3 * keys as i64))]);
+        hashes[..keys].iter().for_each(|&hash| bloom.insert(hash));
+        let each = bloom.contains_each(&hashes);
+        assert!(
+            (0..hashes.len()).all(|row| each.value(row) == bloom.contains(hashes[row]))
+        );
+        assert!((0..keys).all(|row| each.value(row)));
     }
 
     #[test]
