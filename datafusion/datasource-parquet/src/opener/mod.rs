@@ -49,9 +49,11 @@ use datafusion_common::{
     ColumnStatistics, HashSet, Result, ScalarValue, Statistics, exec_err, internal_err,
 };
 use datafusion_datasource::{PartitionedFile, TableSchema};
-use datafusion_physical_expr::expressions::{Column, DynamicFilterTracking, Literal};
+use datafusion_physical_expr::expressions::{
+    Column, DynamicFilterPhysicalExpr, DynamicFilterTracking, Literal,
+};
 use datafusion_physical_expr::simplifier::PhysicalExprSimplifier;
-use datafusion_physical_expr::utils::collect_columns;
+use datafusion_physical_expr::utils::{collect_columns, conjunction, split_conjunction};
 use datafusion_physical_expr_adapter::PhysicalExprAdapterFactory;
 use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
 use datafusion_physical_expr_common::sort_expr::LexOrdering;
@@ -173,6 +175,28 @@ pub(crate) fn build_virtual_columns_state(
     Ok(Some(Arc::new(state)))
 }
 
+/// The conjuncts of `predicate` that are dynamic filters with something to
+/// check: a filter that is still `true` would only cost its columns' decoding.
+fn dynamic_row_filter(
+    predicate: &Arc<dyn PhysicalExpr>,
+) -> Option<Arc<dyn PhysicalExpr>> {
+    let dynamic: Vec<Arc<dyn PhysicalExpr>> = split_conjunction(predicate)
+        .into_iter()
+        .filter(|conjunct| {
+            conjunct
+                .downcast_ref::<DynamicFilterPhysicalExpr>()
+                .and_then(|filter| filter.current().ok())
+                .is_some_and(|current| {
+                    !current.downcast_ref::<Literal>().is_some_and(|literal| {
+                        literal.value() == &ScalarValue::Boolean(Some(true))
+                    })
+                })
+        })
+        .cloned()
+        .collect();
+    (!dynamic.is_empty()).then(|| conjunction(dynamic))
+}
+
 /// Return `base` unchanged when `extra` is empty; otherwise build a new schema
 /// with `extra` appended to `base`'s fields.
 pub(crate) fn append_fields(base: &SchemaRef, extra: &[FieldRef]) -> SchemaRef {
@@ -255,6 +279,9 @@ pub(super) struct ParquetMorselizer {
     /// Should the filters be evaluated during the parquet scan using
     /// [`DatafusionArrowPredicate`](crate::row_filter::DatafusionArrowPredicate)?
     pub pushdown_filters: bool,
+    /// Should the dynamic filters be evaluated during the parquet scan when
+    /// `pushdown_filters` is off?
+    pub pushdown_dynamic_filters: bool,
     /// Should the filters be reordered to optimize the scan?
     pub reorder_filters: bool,
     /// Should we force the reader to use RowSelections for filtering
@@ -457,6 +484,7 @@ struct PreparedParquetOpen {
     virtual_state: Option<Arc<VirtualColumnsState>>,
     reorder_predicates: bool,
     pushdown_filters: bool,
+    pushdown_dynamic_filters: bool,
     force_filter_selections: bool,
     enable_page_index: bool,
     enable_bloom_filter: bool,
@@ -550,10 +578,15 @@ impl DecoderReadPlans {
             &prepared.output_schema,
             prepared.virtual_state.as_deref(),
         )?;
-        let pushdown_predicate = prepared
-            .pushdown_filters
-            .then_some(prepared.predicate.as_ref())
+        let dynamic_predicate = (!prepared.pushdown_filters
+            && prepared.pushdown_dynamic_filters)
+            .then(|| prepared.predicate.as_ref().and_then(dynamic_row_filter))
             .flatten();
+        let pushdown_predicate = if prepared.pushdown_filters {
+            prepared.predicate.as_ref()
+        } else {
+            dynamic_predicate.as_ref()
+        };
         // Precompute the candidate list once per file. Both the initial
         // `RowFilter` and any per-RG rebuilds (via
         // `RowFilterContext::build_row_filter`) reuse it, so tree walks
@@ -998,6 +1031,7 @@ impl ParquetMorselizer {
             virtual_state: self.virtual_state.as_ref().map(Arc::clone),
             reorder_predicates: self.reorder_filters,
             pushdown_filters: self.pushdown_filters,
+            pushdown_dynamic_filters: self.pushdown_dynamic_filters,
             force_filter_selections: self.force_filter_selections,
             enable_page_index: self.enable_page_index,
             enable_bloom_filter: self.enable_bloom_filter,
@@ -2220,6 +2254,7 @@ mod test {
         metrics: ExecutionPlanMetricsSet,
         parquet_file_reader_factory: Option<Arc<dyn ParquetFileReaderFactory>>,
         pushdown_filters: bool,
+        pushdown_dynamic_filters: bool,
         reorder_filters: bool,
         force_filter_selections: bool,
         enable_page_index: bool,
@@ -2440,6 +2475,7 @@ mod test {
                 metrics: ExecutionPlanMetricsSet::new(),
                 parquet_file_reader_factory: None,
                 pushdown_filters: false,
+                pushdown_dynamic_filters: false,
                 reorder_filters: false,
                 force_filter_selections: false,
                 enable_page_index: false,
@@ -2504,6 +2540,11 @@ mod test {
         /// Enable pushdown filters.
         fn with_pushdown_filters(mut self, enable: bool) -> Self {
             self.pushdown_filters = enable;
+            self
+        }
+
+        fn with_pushdown_dynamic_filters(mut self, enable: bool) -> Self {
+            self.pushdown_dynamic_filters = enable;
             self
         }
 
@@ -2637,6 +2678,7 @@ mod test {
                     }),
                 schema_provider: None,
                 pushdown_filters: self.pushdown_filters,
+                pushdown_dynamic_filters: self.pushdown_dynamic_filters,
                 reorder_filters: self.reorder_filters,
                 force_filter_selections: self.force_filter_selections,
                 enable_page_index: self.enable_page_index,
@@ -3205,6 +3247,48 @@ mod test {
             assert_eq!(rows, 2);
             assert_eq!(bytes_processed(&metrics), data_len);
         }
+    }
+
+    #[tokio::test]
+    async fn dynamic_filters_can_filter_rows_without_static_pushdown() {
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let batch = record_batch!(
+            ("a", Int32, (1..=8).map(Some).collect::<Vec<_>>()),
+            ("b", Int32, (1..=8).map(Some).collect::<Vec<_>>())
+        )
+        .unwrap();
+        let data_size =
+            write_parquet(Arc::clone(&store), "test.parquet", batch.clone()).await;
+        let schema = batch.schema();
+        let file = PartitionedFile::new(
+            "test.parquet".to_string(),
+            u64::try_from(data_size).unwrap(),
+        );
+        let open = |predicate: Arc<dyn PhysicalExpr>, dynamic_pushdown: bool| {
+            let opener = ParquetMorselizerBuilder::new()
+                .with_store(Arc::clone(&store))
+                .with_schema(Arc::clone(&schema))
+                .with_projection_indices(&[0, 1])
+                .with_predicate(predicate)
+                .with_pushdown_filters(false)
+                .with_pushdown_dynamic_filters(dynamic_pushdown)
+                .build();
+            let file = file.clone();
+            async move {
+                let stream = open_file(&opener, file).await.unwrap();
+                count_batches_and_rows(stream).await.1
+            }
+        };
+        let static_part = logical2physical(&col("b").gt(lit(0)), &schema);
+        let dynamic = make_dynamic_expr(logical2physical(&col("a").eq(lit(1)), &schema));
+        let predicate = conjunction([static_part, Arc::clone(&dynamic)]);
+        // The dynamic filter drops rows while decoding; the static one is left to the plan.
+        assert_eq!(open(Arc::clone(&predicate), true).await, 1);
+        assert_eq!(open(predicate, false).await, 8);
+        // A dynamic filter that is still `true` checks nothing.
+        let pending =
+            make_dynamic_expr(Arc::new(Literal::new(ScalarValue::Boolean(Some(true)))));
+        assert_eq!(open(pending, true).await, 8);
     }
 
     #[tokio::test]
