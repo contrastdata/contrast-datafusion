@@ -37,8 +37,9 @@ use arrow::array::{RecordBatch, RecordBatchOptions};
 use arrow::compute::filter_record_batch;
 use arrow::datatypes::SchemaRef;
 
-use datafusion_common::Result;
 use datafusion_common::cast::as_boolean_array;
+use datafusion_common::{Result, ScalarValue};
+use datafusion_expr::ColumnarValue;
 use datafusion_physical_expr::PhysicalExpr;
 use datafusion_physical_expr::projection::{ProjectionExprs, Projector};
 use datafusion_physical_expr::utils::reassign_expr_columns;
@@ -176,8 +177,14 @@ impl DecoderProjection {
         if let Some(filter) = &self.filter {
             // Evaluated over the decoded columns, then applied to the projected
             // ones only.
-            let kept = filter.evaluate(batch)?.into_array(batch.num_rows())?;
-            projected = filter_record_batch(&projected, as_boolean_array(&kept)?)?;
+            let kept = filter.evaluate(batch)?;
+            if !matches!(
+                kept,
+                ColumnarValue::Scalar(ScalarValue::Boolean(Some(true)))
+            ) {
+                let kept = kept.into_array(batch.num_rows())?;
+                projected = filter_record_batch(&projected, as_boolean_array(&kept)?)?;
+            }
         }
         if !self.replace_schema {
             return Ok(projected);

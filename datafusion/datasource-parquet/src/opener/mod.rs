@@ -1456,19 +1456,24 @@ impl RowGroupsPrunedParquetOpen {
                     let mut decoded = Vec::with_capacity(static_row_filters.len());
                     for filter in static_row_filters {
                         if decodes_with_filter(
-                            &filter,
+                            &filter.while_decoding,
                             &prepared.physical_file_schema,
                             file_metadata.as_ref(),
                         )? {
                             decoded.push(filter);
                         } else {
-                            after_decoding.push(filter);
+                            after_decoding.push(filter.conjunct);
                         }
                     }
                     let row_predicate = (!decoded.is_empty()
                         || !dynamic_row_filters.is_empty())
                     .then(|| {
-                        conjunction(decoded.iter().cloned().chain(dynamic_row_filters))
+                        conjunction(
+                            decoded
+                                .iter()
+                                .map(|filter| Arc::clone(&filter.while_decoding))
+                                .chain(dynamic_row_filters),
+                        )
                     });
                     // The filters come in the order they are to be evaluated.
                     let row_filter = RowFilterGenerator::new(
@@ -1479,9 +1484,15 @@ impl RowGroupsPrunedParquetOpen {
                         &prepared.file_metrics,
                     )
                     .next_filter();
-                    if row_filter.is_none() {
-                        after_decoding.extend(decoded);
-                    }
+                    // A static filter evaluated while decoding is checked after
+                    // decoding once it stops checking there.
+                    after_decoding.extend(decoded.into_iter().map(|filter| {
+                        if row_filter.is_some() {
+                            filter.after_decoding
+                        } else {
+                            filter.conjunct
+                        }
+                    }));
                     row_filter
                 }
                 None => None,
