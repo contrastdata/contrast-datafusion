@@ -29,7 +29,8 @@ use crate::joins::PartitionMode;
 use crate::joins::hash_join::exec::HASH_JOIN_SEED;
 use crate::joins::hash_join::inlist_builder::build_struct_fields;
 use crate::joins::hash_join::partitioned_hash_eval::{
-    HashExpr, HashTableLookupExpr, SeededRandomState,
+    HashExpr, HashTableLookupExpr, PartitionMembership, PartitionedLookupExpr,
+    SeededRandomState,
 };
 use crate::repartition::RangeExpr;
 use arrow::array::ArrayRef;
@@ -189,6 +190,71 @@ fn create_bounds_predicate(
                 .unwrap(),
         )
     }
+}
+
+/// The range of each join key over the partitions that reported build-side
+/// rows; a key is left unbounded from the first one some partition has no
+/// comparable bounds for, and every key when a partition's build is unknown.
+fn merged_bounds(partitions: &[PartitionStatus]) -> PartitionBounds {
+    if partitions
+        .iter()
+        .any(|partition| matches!(partition, PartitionStatus::CanceledUnknown))
+    {
+        return PartitionBounds::new(vec![]);
+    }
+    let reported: Vec<&PartitionBounds> = partitions
+        .iter()
+        .filter_map(|partition| match partition {
+            PartitionStatus::Reported(data)
+                if !matches!(data.pushdown, PushdownStrategy::Empty) =>
+            {
+                Some(&data.bounds)
+            }
+            _ => None,
+        })
+        .collect();
+    let mut merged = Vec::new();
+    'columns: for index in 0.. {
+        let mut column: Option<ColumnBounds> = None;
+        for bounds in &reported {
+            let Some(next) = bounds.get_column_bounds(index) else {
+                break 'columns;
+            };
+            // A partition whose keys are all NULL holds no value a probe key
+            // can equal.
+            if next.min.is_null() || next.max.is_null() {
+                continue;
+            }
+            column = Some(match column {
+                None => next.clone(),
+                Some(current) => {
+                    let (Some(min_order), Some(max_order)) = (
+                        next.min.partial_cmp(&current.min),
+                        next.max.partial_cmp(&current.max),
+                    ) else {
+                        break 'columns;
+                    };
+                    ColumnBounds::new(
+                        if min_order.is_lt() {
+                            next.min.clone()
+                        } else {
+                            current.min
+                        },
+                        if max_order.is_gt() {
+                            next.max.clone()
+                        } else {
+                            current.max
+                        },
+                    )
+                }
+            });
+        }
+        match column {
+            Some(column) => merged.push(column),
+            None => break,
+        }
+    }
+    PartitionBounds::new(merged)
 }
 
 /// Combines a membership predicate and a bounds predicate with logical AND.
@@ -744,6 +810,18 @@ impl SharedBuildAccumulator {
                         when_then_expr,
                         Some(else_expr),
                     )?) as Arc<dyn PhysicalExpr>
+                } else if let Some(lookup) = self.partitioned_lookup(&partitions)? {
+                    // Hash partitioning, every partition with a hash table: one
+                    // lookup per row in the table of its partition, within the
+                    // range of all build-side keys, which pruning can use.
+                    combine_membership_and_bounds(
+                        Some(lookup),
+                        create_bounds_predicate(
+                            &self.on_right,
+                            &merged_bounds(&partitions),
+                        ),
+                    )
+                    .unwrap_or_else(|| lit(true))
                 } else {
                     // Hash partitioning
                     let routing_hash_expr = Arc::new(HashExpr::new(
@@ -793,6 +871,44 @@ impl SharedBuildAccumulator {
         }
 
         Ok(())
+    }
+
+    /// A [`PartitionedLookupExpr`] over the partitions' hash tables, if some
+    /// partition has one and none has an `IN` list.
+    fn partitioned_lookup(
+        &self,
+        partitions: &[PartitionStatus],
+    ) -> Result<Option<Arc<dyn PhysicalExpr>>> {
+        if !partitions.iter().any(|partition| {
+            matches!(partition, PartitionStatus::Reported(data)
+                if matches!(data.pushdown, PushdownStrategy::Map(_)))
+        }) {
+            return Ok(None);
+        }
+        let mut memberships = Vec::with_capacity(partitions.len());
+        for partition in partitions {
+            memberships.push(match partition {
+                PartitionStatus::Reported(data) => match &data.pushdown {
+                    PushdownStrategy::Map(map) => {
+                        PartitionMembership::Map(Arc::clone(map))
+                    }
+                    PushdownStrategy::Empty => PartitionMembership::Empty,
+                    PushdownStrategy::InList(_) => return Ok(None),
+                },
+                PartitionStatus::CanceledUnknown => PartitionMembership::Unknown,
+                PartitionStatus::Pending => {
+                    return datafusion_common::internal_err!(
+                        "attempted to finalize dynamic filter with pending partition"
+                    );
+                }
+            });
+        }
+        Ok(Some(Arc::new(PartitionedLookupExpr::new(
+            self.on_right.clone(),
+            self.repartition_random_state.clone(),
+            HASH_JOIN_SEED,
+            memberships.into(),
+        ))))
     }
 
     /// Keeps probe rows with a NULL key when the join semantics need them.
@@ -1126,6 +1242,96 @@ mod tests {
         let expr = current_expr(&acc);
         in_list_expr(&expr);
         assert!(expr.downcast_ref::<CaseExpr>().is_none());
+    }
+
+    #[test]
+    fn partitioned_hash_tables_are_checked_in_one_pass() -> Result<()> {
+        use crate::joins::join_hash_map::{JoinHashMapType, JoinHashMapU32};
+        use datafusion_common::hash_utils::create_hashes;
+
+        let acc = make_partitioned_expr_accumulator_for_test(3);
+        let probe: Vec<i32> = (0..64).collect();
+        let probe_array: ArrayRef = Arc::new(Int32Array::from(probe.clone()));
+        let mut routes = vec![0; probe.len()];
+        create_hashes(
+            &[Arc::clone(&probe_array)],
+            acc.repartition_random_state.random_state(),
+            &mut routes,
+        )?;
+        let mut lookups = vec![0; probe.len()];
+        create_hashes(
+            &[Arc::clone(&probe_array)],
+            HASH_JOIN_SEED.random_state(),
+            &mut lookups,
+        )?;
+        // Partition 0 holds the even keys routed to it, 1 is empty and 2 was
+        // canceled.
+        let mut map = JoinHashMapU32::with_capacity(probe.len());
+        let held: Vec<(usize, &u64)> = lookups
+            .iter()
+            .enumerate()
+            .filter(|(row, _)| routes[*row].is_multiple_of(3) && probe[*row] % 2 == 0)
+            .collect();
+        map.update_from_iter(Box::new(held.into_iter()), 0);
+        acc.build_filter(FinalizeInput::Partitioned(vec![
+            reported(
+                PushdownStrategy::Map(Arc::new(Map::HashMap(Box::new(map)))),
+                bounds(0, 62),
+            ),
+            reported(PushdownStrategy::Empty, no_bounds()),
+            PartitionStatus::CanceledUnknown,
+        ]))?;
+
+        let expr = current_expr(&acc);
+        assert!(expr.downcast_ref::<PartitionedLookupExpr>().is_some());
+        let batch = RecordBatch::try_new(test_probe_schema(), vec![probe_array])?;
+        let result = expr.evaluate(&batch)?.into_array(batch.num_rows())?;
+        let expected: BooleanArray = probe
+            .iter()
+            .zip(&routes)
+            .map(|(key, route)| {
+                Some(match route % 3 {
+                    0 => key % 2 == 0,
+                    1 => false,
+                    _ => true,
+                })
+            })
+            .collect();
+        assert_eq!(
+            result.as_any().downcast_ref::<BooleanArray>(),
+            Some(&expected)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn merged_bounds_span_the_reported_partitions() {
+        let merged = merged_bounds(&[
+            reported(in_list(&[5]), bounds(5, 9)),
+            reported(PushdownStrategy::Empty, no_bounds()),
+            reported(in_list(&[1]), bounds(1, 7)),
+        ]);
+        let column = merged.get_column_bounds(0).expect("bounds of the key");
+        assert_eq!(column.min, ScalarValue::Int32(Some(1)));
+        assert_eq!(column.max, ScalarValue::Int32(Some(9)));
+        let with_nulls = merged_bounds(&[
+            reported(in_list(&[5]), bounds(5, 9)),
+            reported(
+                in_list(&[5]),
+                PartitionBounds::new(vec![ColumnBounds::new(
+                    ScalarValue::Int32(None),
+                    ScalarValue::Int32(None),
+                )]),
+            ),
+        ]);
+        let column = with_nulls.get_column_bounds(0).expect("bounds of the key");
+        assert_eq!(column.min, ScalarValue::Int32(Some(5)));
+        assert_eq!(column.max, ScalarValue::Int32(Some(9)));
+        let with_unknown = merged_bounds(&[
+            reported(in_list(&[5]), bounds(5, 9)),
+            PartitionStatus::CanceledUnknown,
+        ]);
+        assert!(with_unknown.get_column_bounds(0).is_none());
     }
 
     #[test]

@@ -20,7 +20,10 @@
 use std::{fmt::Display, hash::Hash, sync::Arc};
 
 use arrow::{
-    array::{ArrayRef, UInt64Array},
+    array::{
+        Array, ArrayRef, BooleanArray, BooleanBufferBuilder, UInt32Array, UInt64Array,
+    },
+    compute::take,
     datatypes::{DataType, Schema},
     record_batch::RecordBatch,
 };
@@ -420,6 +423,234 @@ impl PhysicalExpr for HashTableLookupExpr {
     }
     fn fmt_sql(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.description)
+    }
+}
+
+/// What one partition of a partitioned hash join's build side holds, for
+/// checking the probe rows routed to it.
+#[derive(Clone)]
+pub(crate) enum PartitionMembership {
+    /// The partition's build side is empty: no probe row routed to it matches.
+    Empty,
+    /// The partition's build side is unknown, its build having been canceled:
+    /// any probe row routed to it may match.
+    Unknown,
+    /// The partition's build-side keys.
+    Map(Arc<Map>),
+}
+
+/// Physical expression that checks whether each row's join keys are in the
+/// build side of the partition that the row is routed to, as a partitioned
+/// hash join routes its probe rows.
+///
+/// It hashes each row once for routing and once for the lookup, and checks
+/// each partition's rows together, rather than evaluating one branch per
+/// partition. A row with a NULL key does not match. Like
+/// [`HashTableLookupExpr`], it may keep a row whose keys only share a hash
+/// with a build-side key.
+pub struct PartitionedLookupExpr {
+    /// Columns in the ON clause used to compute the join key for lookups
+    on_columns: Vec<PhysicalExprRef>,
+    /// Random state of the repartitioning that routes probe rows
+    routing: SeededRandomState,
+    /// Random state of the build-side hash tables
+    lookup: SeededRandomState,
+    /// One per partition, in routing order
+    partitions: Arc<[PartitionMembership]>,
+}
+
+impl PartitionedLookupExpr {
+    pub(crate) fn new(
+        on_columns: Vec<PhysicalExprRef>,
+        routing: SeededRandomState,
+        lookup: SeededRandomState,
+        partitions: Arc<[PartitionMembership]>,
+    ) -> Self {
+        Self {
+            on_columns,
+            routing,
+            lookup,
+            partitions,
+        }
+    }
+}
+
+impl std::fmt::Debug for PartitionedLookupExpr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self}")
+    }
+}
+
+impl Hash for PartitionedLookupExpr {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.on_columns.dyn_hash(state);
+        self.routing.seed().hash(state);
+        self.lookup.seed().hash(state);
+        // The build-side tables are compared by identity.
+        Arc::as_ptr(&self.partitions).cast::<()>().hash(state);
+    }
+}
+
+impl PartialEq for PartitionedLookupExpr {
+    fn eq(&self, other: &Self) -> bool {
+        self.on_columns == other.on_columns
+            && self.routing.seed() == other.routing.seed()
+            && self.lookup.seed() == other.lookup.seed()
+            && Arc::ptr_eq(&self.partitions, &other.partitions)
+    }
+}
+
+impl Eq for PartitionedLookupExpr {}
+
+impl Display for PartitionedLookupExpr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let columns = self
+            .on_columns
+            .iter()
+            .map(|e| e.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        write!(
+            f,
+            "partitioned_hash_lookup({columns}; {} partitions)",
+            self.partitions.len()
+        )
+    }
+}
+
+impl PhysicalExpr for PartitionedLookupExpr {
+    fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> {
+        self.on_columns.iter().collect()
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn PhysicalExpr>>,
+    ) -> Result<Arc<dyn PhysicalExpr>> {
+        Ok(Arc::new(PartitionedLookupExpr::new(
+            children,
+            self.routing.clone(),
+            self.lookup.clone(),
+            Arc::clone(&self.partitions),
+        )))
+    }
+
+    fn data_type(&self, _input_schema: &Schema) -> Result<DataType> {
+        Ok(DataType::Boolean)
+    }
+
+    fn nullable(&self, _input_schema: &Schema) -> Result<bool> {
+        Ok(false)
+    }
+
+    fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
+        let rows = batch.num_rows();
+        let keys = evaluate_columns(&self.on_columns, batch)?;
+        let count = self.partitions.len();
+
+        // The rows of each partition, in order: partition `p`'s are
+        // `order[starts[p]..starts[p + 1]]`.
+        let mut routing = vec![0; rows];
+        create_hashes(&keys, self.routing.random_state(), &mut routing)?;
+        let partition_of = |hash: u64| (hash % count as u64) as usize;
+        let mut starts = vec![0usize; count + 1];
+        for &hash in &routing {
+            starts[partition_of(hash) + 1] += 1;
+        }
+        for p in 0..count {
+            starts[p + 1] += starts[p];
+        }
+        let mut next = starts.clone();
+        let mut order = vec![0u32; rows];
+        for (row, &hash) in routing.iter().enumerate() {
+            let p = partition_of(hash);
+            order[next[p]] = row as u32;
+            next[p] += 1;
+        }
+
+        let hashes = if self.partitions.iter().any(|p| {
+            matches!(p, PartitionMembership::Map(map) if matches!(**map, Map::HashMap(_)))
+        }) {
+            let mut hashes = vec![0; rows];
+            create_hashes(&keys, self.lookup.random_state(), &mut hashes)?;
+            hashes
+        } else {
+            vec![]
+        };
+
+        let mut matched = BooleanBufferBuilder::new(rows);
+        matched.append_n(rows, false);
+        let mut gathered = Vec::new();
+        for (p, membership) in self.partitions.iter().enumerate() {
+            let routed = &order[starts[p]..starts[p + 1]];
+            if routed.is_empty() {
+                continue;
+            }
+            let found = match membership {
+                PartitionMembership::Empty => continue,
+                PartitionMembership::Unknown => {
+                    for &row in routed {
+                        matched.set_bit(row as usize, true);
+                    }
+                    continue;
+                }
+                PartitionMembership::Map(map) => match map.as_ref() {
+                    Map::HashMap(map) => {
+                        gathered.clear();
+                        gathered.extend(routed.iter().map(|&row| hashes[row as usize]));
+                        map.contain_hashes(&gathered)
+                    }
+                    Map::ArrayMap(map) => {
+                        let indices = UInt32Array::from(routed.to_vec());
+                        let routed_keys = keys
+                            .iter()
+                            .map(|key| take(key.as_ref(), &indices, None))
+                            .collect::<std::result::Result<Vec<_>, _>>()?;
+                        map.contain_keys(&routed_keys)?
+                    }
+                },
+            };
+            for (i, &row) in routed.iter().enumerate() {
+                if found.is_valid(i) && found.value(i) {
+                    matched.set_bit(row as usize, true);
+                }
+            }
+        }
+
+        let mut matched = matched.finish();
+        for key in &keys {
+            if let Some(nulls) = key.logical_nulls() {
+                matched = &matched & nulls.inner();
+            }
+        }
+        Ok(ColumnarValue::Array(Arc::new(BooleanArray::new(
+            matched, None,
+        ))))
+    }
+
+    #[cfg(feature = "proto")]
+    fn try_to_proto(
+        &self,
+        _ctx: &datafusion_physical_expr_common::physical_expr::proto_encode::PhysicalExprEncodeCtx<'_>,
+    ) -> Result<Option<datafusion_proto_models::protobuf::PhysicalExprNode>> {
+        use datafusion_proto_models::protobuf;
+        use datafusion_proto_models::protobuf::physical_expr_node::ExprType;
+
+        // The build-side tables are runtime state that cannot be serialized; as
+        // for `HashTableLookupExpr`, `true` keeps the result correct.
+        let value = datafusion_proto_common::ScalarValue {
+            value: Some(datafusion_proto_common::scalar_value::Value::BoolValue(
+                true,
+            )),
+        };
+        Ok(Some(protobuf::PhysicalExprNode {
+            expr_id: None,
+            expr_type: Some(ExprType::Literal(value)),
+        }))
+    }
+
+    fn fmt_sql(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "partitioned_hash_lookup")
     }
 }
 
