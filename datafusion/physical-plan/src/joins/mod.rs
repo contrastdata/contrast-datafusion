@@ -11,6 +11,13 @@ use arrow::array::BooleanBufferBuilder;
 pub use asof_join::{AsOfJoinExec, AsOfMatchExpr};
 pub use cross_join::CrossJoinExec;
 use datafusion_physical_expr::PhysicalExprRef;
+/// The bloom filter a hash join publishes as its dynamic filter.
+///
+/// This is not a public API and is for internal use only; see [API policy] for details.
+///
+/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+#[doc(hidden)]
+pub use hash_join::BloomLookupExpr;
 /// # Public Only for Internal Use:
 ///
 /// This is not a public API and is for internal use only; see [API policy] for details.

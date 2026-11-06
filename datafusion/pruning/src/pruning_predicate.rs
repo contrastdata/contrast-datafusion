@@ -38,7 +38,8 @@ use datafusion_expr_common::operator::Operator;
 use datafusion_physical_expr::utils::{Guarantee, LiteralGuarantee};
 use datafusion_physical_expr::{PhysicalExprRef, expressions as phys_expr};
 use datafusion_physical_expr_common::physical_expr::snapshot_physical_expr_opt;
-use datafusion_physical_plan::joins::HashTableLookupExpr;
+use datafusion_physical_plan::joins::key_range_bitmap::KeyRangeBitmap;
+use datafusion_physical_plan::joins::{BloomLookupExpr, HashTableLookupExpr};
 use datafusion_physical_plan::{ColumnarValue, PhysicalExpr};
 
 /// Used to prove that arbitrary predicates (boolean expression) can not
@@ -1543,17 +1544,18 @@ fn min_max_non_null_exprs(
     statistics
 }
 
-/// Builds a "may match" expression for a [`HashTableLookupExpr`] (a large join
-/// build side pushed down as an opaque hash-table lookup): tests container
-/// min/max stats against the build side's key-range bitmap, which is fixed size
-/// and built once with the join's hash table.
+/// Builds a "may match" expression for a [`HashTableLookupExpr`] or a
+/// [`BloomLookupExpr`] (a large join build side pushed down as an opaque
+/// lookup), given its join key columns `on_columns` and `bitmap`: tests
+/// container min/max stats against the build side's key-range bitmap, which is
+/// fixed size and built once with the join's hash table.
 fn build_hash_lookup_pruning_expr(
-    lookup: &HashTableLookupExpr,
+    on_columns: Vec<&Arc<dyn PhysicalExpr>>,
+    bitmap: Option<&Arc<KeyRangeBitmap>>,
     schema: &Schema,
     required_columns: &mut RequiredColumns,
 ) -> Option<Arc<dyn PhysicalExpr>> {
-    let bitmap = Arc::clone(lookup.pruning_bitmap()?);
-    let on_columns = lookup.children();
+    let bitmap = Arc::clone(bitmap?);
     let [column_expr] = on_columns[..] else {
         return None;
     };
@@ -1862,8 +1864,22 @@ fn build_predicate_expression(
         }
     }
     if let Some(lookup) = expr.downcast_ref::<HashTableLookupExpr>() {
-        return build_hash_lookup_pruning_expr(lookup, schema, required_columns)
-            .unwrap_or_else(|| unhandled_hook.handle(expr));
+        return build_hash_lookup_pruning_expr(
+            lookup.children(),
+            lookup.pruning_bitmap(),
+            schema,
+            required_columns,
+        )
+        .unwrap_or_else(|| unhandled_hook.handle(expr));
+    }
+    if let Some(lookup) = expr.downcast_ref::<BloomLookupExpr>() {
+        return build_hash_lookup_pruning_expr(
+            lookup.children(),
+            lookup.pruning_bitmap(),
+            schema,
+            required_columns,
+        )
+        .unwrap_or_else(|| unhandled_hook.handle(expr));
     }
     // A partitioned hash join hides its per-partition filters under a `CASE` on the
     // repartition hash. A row takes exactly one branch, so a container may match
