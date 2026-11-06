@@ -2831,11 +2831,12 @@ async fn test_hashjoin_hash_table_pushdown_partitioned() {
     config.optimizer.enable_dynamic_filter_pushdown = true;
     let (plan, batches) = optimize_and_collect_pushdown_plan(plan, config).await;
 
-    // Verify that hash_lookup is used instead of IN (SET)
+    // Verify that the hash table strategy is used instead of IN (SET): a bloom
+    // over the build side's keys
     let plan_str = format_plan_for_test(&plan).to_string();
     assert!(
-        plan_str.contains("hash_lookup"),
-        "Expected hash_lookup in plan but got: {plan_str}"
+        plan_str.contains("bloom_lookup"),
+        "Expected bloom_lookup in plan but got: {plan_str}"
     );
     assert!(
         !plan_str.contains("IN (SET)"),
@@ -2932,11 +2933,12 @@ async fn test_hashjoin_hash_table_pushdown_collect_left() {
     config.optimizer.enable_dynamic_filter_pushdown = true;
     let (plan, batches) = optimize_and_collect_pushdown_plan(plan, config).await;
 
-    // Verify that hash_lookup is used instead of IN (SET)
+    // Verify that the hash table strategy is used instead of IN (SET): a bloom
+    // over the build side's keys
     let plan_str = format_plan_for_test(&plan).to_string();
     assert!(
-        plan_str.contains("hash_lookup"),
-        "Expected hash_lookup in plan but got: {plan_str}"
+        plan_str.contains("bloom_lookup"),
+        "Expected bloom_lookup in plan but got: {plan_str}"
     );
     assert!(
         !plan_str.contains("IN (SET)"),

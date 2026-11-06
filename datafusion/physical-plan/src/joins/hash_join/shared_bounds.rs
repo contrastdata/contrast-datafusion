@@ -26,6 +26,7 @@ use crate::ExecutionPlanProperties;
 use crate::Partitioning;
 use crate::joins::Map;
 use crate::joins::PartitionMode;
+use crate::joins::hash_join::bloom::{self, BloomLookupExpr, JoinBloom};
 use crate::joins::hash_join::exec::HASH_JOIN_SEED;
 use crate::joins::hash_join::inlist_builder::build_struct_fields;
 use crate::joins::hash_join::partitioned_hash_eval::{
@@ -49,6 +50,7 @@ use datafusion_physical_expr::{
     PhysicalExpr, PhysicalExprRef, RangePartitioning, ScalarFunctionExpr,
 };
 
+use datafusion_execution::memory_pool::MemoryReservation;
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 
@@ -336,6 +338,13 @@ pub(crate) struct SharedBuildAccumulator {
     /// Null-aware anti join (`NOT IN`). A probe-side NULL must reach the join so its
     /// three-valued logic can collapse the result, so the pushed filter keeps NULL rows.
     null_aware: bool,
+    /// The random state the build side hashed its keys with.
+    lookup_random_state: SeededRandomState,
+    /// Whether build and probe keys have the same types, so that equal keys hash
+    /// alike: a bloom over the build's hashes is published only then.
+    keys_hash_alike: bool,
+    /// Holds the memory of the bloom filter published to the probe side.
+    bloom_reservation: Mutex<MemoryReservation>,
 }
 
 /// Strategy for filter pushdown (decided at collection time)
@@ -447,6 +456,9 @@ impl SharedBuildAccumulator {
         repartition_random_state: SeededRandomState,
         null_equality: NullEquality,
         null_aware: bool,
+        lookup_random_state: SeededRandomState,
+        keys_hash_alike: bool,
+        bloom_reservation: MemoryReservation,
     ) -> Self {
         // Troubleshooting: If partition counts are incorrect, verify this logic matches
         // the actual execution pattern in collect_build_side()
@@ -504,7 +516,65 @@ impl SharedBuildAccumulator {
             probe_range_partitioning,
             null_equality,
             null_aware,
+            lookup_random_state,
+            keys_hash_alike,
+            bloom_reservation: Mutex::new(bloom_reservation),
         }
+    }
+
+    /// A [`BloomLookupExpr`] over the keys of `maps`, if every one is a hash table,
+    /// build and probe keys hash alike, and the filter fits its cap and the
+    /// query's memory.
+    fn bloom_lookup(&self, maps: &[&Map]) -> Option<Arc<dyn PhysicalExpr>> {
+        if !self.keys_hash_alike || maps.is_empty() {
+            return None;
+        }
+        let mut keys = 0;
+        for map in maps {
+            match map {
+                Map::HashMap(map) => keys += map.len(),
+                Map::ArrayMap(_) => return None,
+            }
+        }
+        let size = JoinBloom::size_for(keys);
+        if size > bloom::MAX_BYTES
+            || self.bloom_reservation.lock().try_grow(size).is_err()
+        {
+            return None;
+        }
+        let mut filter = JoinBloom::with_keys(keys);
+        for map in maps {
+            if let Map::HashMap(map) = map {
+                map.for_each_hash(&mut |hash| filter.insert(hash));
+            }
+        }
+        Some(Arc::new(BloomLookupExpr::new(
+            self.on_right.clone(),
+            self.lookup_random_state.clone(),
+            Arc::new(filter),
+        )))
+    }
+
+    /// A bloom over every partition's keys, when every partition with rows
+    /// reported a hash table and none was canceled.
+    fn partitioned_bloom(
+        &self,
+        partitions: &[PartitionStatus],
+    ) -> Option<Arc<dyn PhysicalExpr>> {
+        let mut maps = Vec::with_capacity(partitions.len());
+        for partition in partitions {
+            match partition {
+                PartitionStatus::Reported(data) => match &data.pushdown {
+                    PushdownStrategy::Map(map) => maps.push(map.as_ref()),
+                    PushdownStrategy::Empty => {}
+                    PushdownStrategy::InList(_) => return None,
+                },
+                PartitionStatus::CanceledUnknown | PartitionStatus::Pending => {
+                    return None;
+                }
+            }
+        }
+        self.bloom_lookup(&maps)
     }
 
     /// Report build-side data from a partition
@@ -679,12 +749,19 @@ impl SharedBuildAccumulator {
         match finalize_input {
             FinalizeInput::CollectLeft(partition) => match partition {
                 PartitionStatus::Reported(partition_data) => {
-                    let membership_expr = create_membership_predicate(
-                        &self.on_right,
-                        partition_data.pushdown.clone(),
-                        &HASH_JOIN_SEED,
-                        self.probe_schema.as_ref(),
-                    )?;
+                    let bloom = match &partition_data.pushdown {
+                        PushdownStrategy::Map(map) => self.bloom_lookup(&[map.as_ref()]),
+                        _ => None,
+                    };
+                    let membership_expr = match bloom {
+                        Some(bloom) => Some(bloom),
+                        None => create_membership_predicate(
+                            &self.on_right,
+                            partition_data.pushdown.clone(),
+                            &HASH_JOIN_SEED,
+                            self.probe_schema.as_ref(),
+                        )?,
+                    };
                     let bounds_expr =
                         create_bounds_predicate(&self.on_right, &partition_data.bounds);
 
@@ -810,6 +887,18 @@ impl SharedBuildAccumulator {
                         when_then_expr,
                         Some(else_expr),
                     )?) as Arc<dyn PhysicalExpr>
+                } else if let Some(bloom) = self.partitioned_bloom(&partitions) {
+                    // Hash partitioning, every partition with a hash table: one
+                    // check per row in a bloom over all of their keys, within
+                    // the range of all build-side keys.
+                    combine_membership_and_bounds(
+                        Some(bloom),
+                        create_bounds_predicate(
+                            &self.on_right,
+                            &merged_bounds(&partitions),
+                        ),
+                    )
+                    .unwrap_or_else(|| lit(true))
                 } else if let Some(lookup) = self.partitioned_lookup(&partitions)? {
                     // Hash partitioning, every partition with a hash table: one
                     // lookup per row in the table of its partition, within the
@@ -967,6 +1056,15 @@ impl fmt::Debug for SharedBuildAccumulator {
 }
 
 #[cfg(test)]
+fn test_bloom_reservation() -> MemoryReservation {
+    use datafusion_execution::memory_pool::{
+        MemoryConsumer, MemoryPool, UnboundedMemoryPool,
+    };
+    let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+    MemoryConsumer::new("test").register(&pool)
+}
+
+#[cfg(test)]
 pub(super) fn make_partitioned_accumulator_for_test(
     num_partitions: usize,
 ) -> SharedBuildAccumulator {
@@ -992,6 +1090,9 @@ pub(super) fn make_partitioned_accumulator_for_test(
         probe_range_partitioning: None,
         null_equality: NullEquality::NullEqualsNothing,
         null_aware: false,
+        lookup_random_state: HASH_JOIN_SEED,
+        keys_hash_alike: false,
+        bloom_reservation: Mutex::new(test_bloom_reservation()),
     }
 }
 
@@ -1057,6 +1158,9 @@ mod tests {
             probe_range_partitioning: None,
             null_equality: NullEquality::NullEqualsNothing,
             null_aware: false,
+            lookup_random_state: HASH_JOIN_SEED,
+            keys_hash_alike: false,
+            bloom_reservation: Mutex::new(test_bloom_reservation()),
         }
     }
 
@@ -1301,6 +1405,59 @@ mod tests {
             result.as_any().downcast_ref::<BooleanArray>(),
             Some(&expected)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn partitioned_hash_tables_are_checked_in_one_bloom() -> Result<()> {
+        use crate::joins::join_hash_map::{JoinHashMapType, JoinHashMapU32};
+        use datafusion_common::hash_utils::create_hashes;
+
+        let mut acc = make_partitioned_expr_accumulator_for_test(3);
+        acc.keys_hash_alike = true;
+        let probe: Vec<i32> = (0..30_000).collect();
+        let probe_array: ArrayRef = Arc::new(Int32Array::from(probe.clone()));
+        let mut lookups = vec![0; probe.len()];
+        create_hashes(
+            &[Arc::clone(&probe_array)],
+            HASH_JOIN_SEED.random_state(),
+            &mut lookups,
+        )?;
+        // The build holds the multiples of 100, split over two partitions; the
+        // third is empty.
+        let held = |part: usize| {
+            let mut map = JoinHashMapU32::with_capacity(probe.len());
+            let rows: Vec<(usize, &u64)> = lookups
+                .iter()
+                .enumerate()
+                .filter(|(row, _)| {
+                    probe[*row] % 100 == 0 && (probe[*row] / 100) % 2 == part as i32
+                })
+                .collect();
+            map.update_from_iter(Box::new(rows.into_iter()), 0);
+            reported(
+                PushdownStrategy::Map(Arc::new(Map::HashMap(Box::new(map)))),
+                bounds(0, 29_900),
+            )
+        };
+        acc.build_filter(FinalizeInput::Partitioned(vec![
+            held(0),
+            held(1),
+            reported(PushdownStrategy::Empty, no_bounds()),
+        ]))?;
+
+        let expr = current_expr(&acc);
+        assert!(expr.to_string().contains("bloom_lookup"), "{expr}");
+        let batch = RecordBatch::try_new(test_probe_schema(), vec![probe_array])?;
+        let result = expr.evaluate(&batch)?.into_array(batch.num_rows())?;
+        let kept = result.as_any().downcast_ref::<BooleanArray>().unwrap();
+        // Every build key passes, and few others do.
+        assert!(
+            probe
+                .iter()
+                .all(|key| key % 100 != 0 || kept.value(*key as usize))
+        );
+        assert!(kept.true_count() < 300 + 100, "{}", kept.true_count());
         Ok(())
     }
 
@@ -1626,6 +1783,9 @@ mod tests {
             probe_range_partitioning: None,
             null_equality,
             null_aware,
+            lookup_random_state: HASH_JOIN_SEED,
+            keys_hash_alike: false,
+            bloom_reservation: Mutex::new(test_bloom_reservation()),
         }
     }
 

@@ -105,6 +105,10 @@ impl JoinHashMapType for PruningJoinHashMap {
         contain_hashes(&self.map, hash_values)
     }
 
+    fn for_each_hash(&self, f: &mut dyn FnMut(u64)) {
+        self.map.iter().for_each(|(hash, _)| f(*hash));
+    }
+
     fn is_empty(&self) -> bool {
         self.map.is_empty()
     }
