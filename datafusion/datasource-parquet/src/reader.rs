@@ -132,6 +132,7 @@ pub struct CachedParquetFileReaderFactory {
     store: Arc<dyn ObjectStore>,
     metadata_cache: Arc<FileMetadataCache>,
     readahead_row_groups: usize,
+    readahead_alignment: u64,
 }
 
 impl CachedParquetFileReaderFactory {
@@ -143,6 +144,7 @@ impl CachedParquetFileReaderFactory {
             store,
             metadata_cache,
             readahead_row_groups: 0,
+            readahead_alignment: 0,
         }
     }
 
@@ -156,6 +158,14 @@ impl CachedParquetFileReaderFactory {
     /// bytes), since the decoder requests the same ranges again.
     pub fn with_readahead(mut self, row_groups: usize) -> Self {
         self.readahead_row_groups = row_groups;
+        self
+    }
+
+    /// Splits each request ahead at multiples of `bytes`, so that a store that caches aligned
+    /// blocks of that size serves every piece from one block, without assembling a copy of the
+    /// range that the reader would only drop. 0 (the default) does not split.
+    pub fn with_readahead_alignment(mut self, bytes: u64) -> Self {
+        self.readahead_alignment = bytes;
         self
     }
 }
@@ -182,7 +192,10 @@ impl ParquetFileReaderFactory for CachedParquetFileReaderFactory {
         .with_metadata_hint(metadata_size_hint)
         .with_metadata_cache(Some(Arc::clone(&self.metadata_cache)));
         if self.readahead_row_groups > 0 {
-            reader.readahead = Some(Readahead::new(self.readahead_row_groups));
+            reader.readahead = Some(Readahead::new(
+                self.readahead_row_groups,
+                self.readahead_alignment,
+            ));
         }
 
         Ok(Box::new(reader))
@@ -215,6 +228,8 @@ pub struct ParquetFileReader {
 /// Read-ahead state of one [`ParquetFileReader`].
 struct Readahead {
     row_groups: usize,
+    /// Requests are split at multiples of this many bytes; 0 does not split.
+    alignment: u64,
     /// Requests in flight; dropping the reader cancels them.
     requests: tokio::task::JoinSet<()>,
     /// Column chunks by start offset: (row group, column, end offset), once metadata is known.
@@ -224,10 +239,28 @@ struct Readahead {
     requested_through: Option<usize>,
 }
 
+/// `ranges` split at multiples of `alignment`, which 0 leaves whole.
+fn split_at_multiples(ranges: Vec<Range<u64>>, alignment: u64) -> Vec<Range<u64>> {
+    if alignment == 0 {
+        return ranges;
+    }
+    let mut pieces = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        let mut start = range.start;
+        while start < range.end {
+            let end = ((start / alignment + 1) * alignment).min(range.end);
+            pieces.push(start..end);
+            start = end;
+        }
+    }
+    pieces
+}
+
 impl Readahead {
-    fn new(row_groups: usize) -> Self {
+    fn new(row_groups: usize, alignment: u64) -> Self {
         Self {
             row_groups,
+            alignment,
             requests: tokio::task::JoinSet::new(),
             chunks: None,
             metadata: None,
@@ -378,7 +411,10 @@ impl AsyncFileReader for ParquetFileReader {
                 .as_ref()
                 .map(|r| r.start as u64..r.end as u64)
                 .unwrap_or(0..self.partitioned_file.object_meta.size);
-            let ahead = readahead.ahead(&ranges, &file_range);
+            let ahead = split_at_multiples(
+                readahead.ahead(&ranges, &file_range),
+                readahead.alignment,
+            );
             if !ahead.is_empty() {
                 let bytes: u64 = ahead.iter().map(|r| r.end - r.start).sum();
                 self.file_metrics.bytes_prefetched.add(bytes as usize);
@@ -549,7 +585,7 @@ mod readahead_tests {
     fn whole_chunks_are_read_ahead_once_within_the_file_range() {
         let metadata = metadata();
         assert_eq!(metadata.num_row_groups(), 6);
-        let mut readahead = Readahead::new(2);
+        let mut readahead = Readahead::new(2, 0);
         readahead.set_metadata(&metadata);
         // The file range ends where row group 4 starts.
         let file_range = 0..chunk(&metadata, 4, 0).start;
@@ -567,10 +603,22 @@ mod readahead_tests {
         );
 
         // A partial read (pages selected by the page index) reads nothing ahead.
-        let mut readahead = Readahead::new(2);
+        let mut readahead = Readahead::new(2, 0);
         readahead.set_metadata(&metadata);
         let partial = chunk(&metadata, 0, 0);
         let partial = partial.start..partial.end - 1;
         assert!(readahead.ahead(&[partial], &(0..u64::MAX)).is_empty());
+    }
+
+    #[test]
+    fn requests_ahead_are_split_at_multiples() {
+        assert_eq!(
+            split_at_multiples(vec![3..10, 12..14], 4),
+            vec![3..4, 4..8, 8..10, 12..14]
+        );
+        assert_eq!(
+            split_at_multiples(vec![3..10, 12..14], 0),
+            vec![3..10, 12..14]
+        );
     }
 }
