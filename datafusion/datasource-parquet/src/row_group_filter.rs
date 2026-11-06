@@ -11,12 +11,13 @@ use crate::metadata::{has_untrusted_byte_array_stats, has_untrusted_min_max_orde
 use crate::pruning::build_inverted_predicate;
 use arrow::array::{ArrayRef, BooleanArray, UInt64Array};
 use arrow::compute::nullif;
-use arrow::datatypes::Schema;
+use arrow::datatypes::{Schema, SchemaRef};
 use datafusion_common::parquet_config::RowGroupRangeAssignment;
 use datafusion_common::pruning::PruningStatistics;
 use datafusion_common::{Column, Result, ScalarValue};
 use datafusion_datasource::FileRange;
-use datafusion_pruning::PruningPredicate;
+use datafusion_physical_expr::PhysicalExpr;
+use datafusion_pruning::{PruningPredicate, PruningPredicateBuilder};
 use parquet::arrow::arrow_reader::statistics::StatisticsConverter;
 use parquet::basic::ColumnOrder;
 use parquet::file::metadata::{ParquetMetaData, RowGroupMetaData};
@@ -499,6 +500,43 @@ impl RowGroupAccessPlanFilter {
             }
         }
     }
+}
+
+/// Whether the statistics of `metadata`'s row groups prove that every one of
+/// their rows passes `conjunct`: neither its inversion nor a NULL in a nullable
+/// column it reads can match any of them, as for fully matched row groups.
+/// False when the statistics cannot tell.
+pub(crate) fn proven_by_statistics(
+    conjunct: &Arc<dyn PhysicalExpr>,
+    arrow_schema: &SchemaRef,
+    metadata: &ParquetMetaData,
+) -> bool {
+    let groups = metadata.row_groups();
+    if groups.is_empty() {
+        return false;
+    }
+    let Ok(predicate) = PruningPredicateBuilder::new()
+        .with_file_schema(Arc::clone(arrow_schema))
+        .try_build(Arc::clone(conjunct))
+    else {
+        return false;
+    };
+    let Some(inverted) = build_inverted_predicate(&predicate, arrow_schema) else {
+        return false;
+    };
+    if inverted.always_true() {
+        return false;
+    }
+    let file_metadata = metadata.file_metadata();
+    let statistics = RowGroupPruningStatistics {
+        parquet_schema: file_metadata.schema_descr(),
+        column_orders: file_metadata.column_orders().map(Vec::as_slice),
+        row_group_metadatas: groups.iter().collect(),
+        arrow_schema,
+    };
+    inverted
+        .prune(&statistics)
+        .is_ok_and(|may_match| may_match.iter().all(|may| !may))
 }
 
 /// Wraps a slice of [`RowGroupMetaData`] in a way that implements [`PruningStatistics`].
