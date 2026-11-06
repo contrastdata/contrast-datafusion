@@ -48,6 +48,7 @@ use std::future::Future;
 use std::mem;
 use std::sync::Arc;
 
+use crate::dynamic_row_filter::DynamicFilterSelectivity;
 use arrow::datatypes::{FieldRef, Schema, SchemaRef, TimeUnit};
 #[cfg(feature = "parquet_encryption")]
 use datafusion_common::encryption::FileDecryptionProperties;
@@ -57,11 +58,8 @@ use datafusion_common::{
     ColumnStatistics, HashSet, Result, ScalarValue, Statistics, exec_err, internal_err,
 };
 use datafusion_datasource::{PartitionedFile, TableSchema};
-use datafusion_physical_expr::expressions::{
-    Column, DynamicFilterPhysicalExpr, DynamicFilterTracking, Literal,
-};
+use datafusion_physical_expr::expressions::{Column, DynamicFilterTracking};
 use datafusion_physical_expr::simplifier::PhysicalExprSimplifier;
-use datafusion_physical_expr::utils::{conjunction, split_conjunction};
 use datafusion_physical_expr_adapter::PhysicalExprAdapterFactory;
 use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
 use datafusion_physical_expr_common::sort_expr::LexOrdering;
@@ -181,28 +179,6 @@ pub(crate) fn build_virtual_columns_state(
     Ok(Some(Arc::new(state)))
 }
 
-/// The conjuncts of `predicate` that are dynamic filters with something to
-/// check: a filter that is still `true` would only cost its columns' decoding.
-fn dynamic_row_filter(
-    predicate: &Arc<dyn PhysicalExpr>,
-) -> Option<Arc<dyn PhysicalExpr>> {
-    let dynamic: Vec<Arc<dyn PhysicalExpr>> = split_conjunction(predicate)
-        .into_iter()
-        .filter(|conjunct| {
-            conjunct
-                .downcast_ref::<DynamicFilterPhysicalExpr>()
-                .and_then(|filter| filter.current().ok())
-                .is_some_and(|current| {
-                    !current.downcast_ref::<Literal>().is_some_and(|literal| {
-                        literal.value() == &ScalarValue::Boolean(Some(true))
-                    })
-                })
-        })
-        .cloned()
-        .collect();
-    (!dynamic.is_empty()).then(|| conjunction(dynamic))
-}
-
 /// Return `base` unchanged when `extra` is empty; otherwise build a new schema
 /// with `extra` appended to `base`'s fields.
 pub(crate) fn append_fields(base: &SchemaRef, extra: &[FieldRef]) -> SchemaRef {
@@ -287,6 +263,8 @@ pub(super) struct ParquetMorselizer {
     /// Should the dynamic filters be evaluated during the parquet scan when
     /// `pushdown_filters` is off?
     pub pushdown_dynamic_filters: bool,
+    /// How selective the scan's dynamic filters proved, across its files.
+    pub dynamic_filter_selectivity: Arc<DynamicFilterSelectivity>,
     /// Should the filters be reordered to optimize the scan?
     pub reorder_filters: bool,
     /// Should we force the reader to use RowSelections for filtering
@@ -475,6 +453,7 @@ struct PreparedParquetOpen {
     reorder_predicates: bool,
     pushdown_filters: bool,
     pushdown_dynamic_filters: bool,
+    dynamic_filter_selectivity: Arc<DynamicFilterSelectivity>,
     force_filter_selections: bool,
     enable_page_index: bool,
     enable_bloom_filter: bool,
@@ -873,6 +852,7 @@ impl ParquetMorselizer {
             reorder_predicates: self.reorder_filters,
             pushdown_filters: self.pushdown_filters,
             pushdown_dynamic_filters: self.pushdown_dynamic_filters,
+            dynamic_filter_selectivity: Arc::clone(&self.dynamic_filter_selectivity),
             force_filter_selections: self.force_filter_selections,
             enable_page_index: self.enable_page_index,
             enable_bloom_filter: self.enable_bloom_filter,
@@ -1468,7 +1448,11 @@ impl RowGroupsPrunedParquetOpen {
         let (decoder, rg_plan, has_row_selection) = {
             let dynamic_predicate = (!prepared.pushdown_filters
                 && prepared.pushdown_dynamic_filters)
-                .then(|| prepared.predicate.as_ref().and_then(dynamic_row_filter))
+                .then(|| {
+                    prepared.predicate.as_ref().and_then(|predicate| {
+                        prepared.dynamic_filter_selectivity.row_filter(predicate)
+                    })
+                })
                 .flatten();
             let pushdown_predicate = if prepared.pushdown_filters {
                 prepared.predicate.as_ref()
@@ -1801,6 +1785,7 @@ mod test {
     };
     use datafusion_execution::cache::default_cache::DefaultCache;
     use datafusion_expr::{Expr, col, lit};
+    use datafusion_physical_expr::utils::conjunction;
     use datafusion_physical_expr::{
         PhysicalExpr,
         expressions::{Column, DynamicFilterPhysicalExpr, Literal},
@@ -2225,6 +2210,7 @@ mod test {
                     }),
                 pushdown_filters: self.pushdown_filters,
                 pushdown_dynamic_filters: self.pushdown_dynamic_filters,
+                dynamic_filter_selectivity: Arc::default(),
                 reorder_filters: self.reorder_filters,
                 force_filter_selections: self.force_filter_selections,
                 enable_page_index: self.enable_page_index,

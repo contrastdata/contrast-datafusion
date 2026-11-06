@@ -27,6 +27,7 @@
 pub mod access_plan;
 mod bloom_filter;
 mod decoder_projection;
+mod dynamic_row_filter;
 pub mod file_format;
 pub mod metadata;
 mod metrics;
