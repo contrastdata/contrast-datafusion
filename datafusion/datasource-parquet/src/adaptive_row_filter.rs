@@ -67,17 +67,15 @@ use datafusion_physical_expr_common::physical_expr::{PhysicalExpr, is_volatile};
 
 /// Rows a filter checks before what it kept decides whether it pays.
 const SAMPLE_ROWS: u64 = 1 << 16;
-/// A dynamic filter that keeps more than this share of the rows it checks
-/// costs more while decoding than it saves: each row it keeps is checked twice,
-/// once more by the operator that made it.
-const MAX_DYNAMIC_KEPT: f64 = 0.2;
-/// A dynamic filter that takes longer than this to check a row, as a probe into
-/// a large hash table does, costs more than the operator that made it saves
-/// when it rejects the row ...
-const MAX_NANOS_PER_ROW: f64 = 10.0;
-/// ... unless it keeps at most this share of the rows: then the scan's output,
-/// and the work of every operator between the scan and the one that made the
-/// filter, shrinks a hundredfold.
+/// A row a dynamic filter rejects in the scan saves the work between the scan
+/// and the operator that made the filter, and that operator's own check: at
+/// least a repartition and a hash-table access, about this long. A dynamic
+/// filter checks every row and saves this for the rows it rejects; the rows it
+/// keeps are checked again by the operator.
+const SAVED_NANOS_PER_REJECTED_ROW: f64 = 40.0;
+/// A dynamic filter that keeps at most this share of the rows pays at any
+/// cost: the scan's output, and the work of every operator between the scan
+/// and the one that made the filter, shrinks a hundredfold.
 const MAX_COSTLY_DYNAMIC_KEPT: f64 = 0.01;
 /// The Parquet reader skips the rows a selection rejects only when its runs of
 /// kept and rejected rows average at least this many rows, the threshold of
@@ -176,6 +174,15 @@ impl Counts {
         self.checked.load(Ordering::Relaxed) < SAMPLE_ROWS
     }
 
+    /// Whether a full sample showed the rows the filter keeps and rejects in
+    /// runs long enough for the decoder to skip the rejected ones.
+    fn keeps_runs(&self) -> bool {
+        let checked = self.checked.load(Ordering::Relaxed);
+        checked >= SAMPLE_ROWS
+            && checked as f64 / self.runs.load(Ordering::Relaxed).max(1) as f64
+                >= MIN_MEAN_RUN
+    }
+
     /// Whether the filter has yet to prove that it does not pay.
     fn pays(&self) -> bool {
         let checked = self.checked.load(Ordering::Relaxed);
@@ -185,10 +192,9 @@ impl Counts {
         let checked = checked as f64;
         let kept = self.kept.load(Ordering::Relaxed) as f64 / checked;
         if self.dynamic {
+            let nanos = self.nanos.load(Ordering::Relaxed) as f64 / checked;
             kept <= MAX_COSTLY_DYNAMIC_KEPT
-                || (kept <= MAX_DYNAMIC_KEPT
-                    && self.nanos.load(Ordering::Relaxed) as f64
-                        <= MAX_NANOS_PER_ROW * checked)
+                || nanos <= (1.0 - kept) * SAVED_NANOS_PER_REJECTED_ROW
         } else {
             let runs = self.runs.load(Ordering::Relaxed).max(1) as f64;
             kept <= MAX_STATIC_KEPT && checked / runs >= MIN_MEAN_RUN
@@ -294,15 +300,28 @@ impl AdaptiveRowFilters {
                 None => file.after_decoding.push(Arc::clone(conjunct)),
             }
         }
-        let mut ranked: Vec<(f64, Arc<dyn PhysicalExpr>)> = dynamic
-            .into_iter()
-            .filter(|conjunct| pending_or_checking(conjunct))
-            .filter_map(|conjunct| {
-                let key = Key::Dynamic(conjunct.expression_id()?);
-                let counts = sampled(&mut counts, key, true, files, || false)?;
-                Some((counts.nanos_per_rejected_row(), counted(conjunct, counts)))
-            })
-            .collect();
+        let mut ranked: Vec<(f64, Arc<dyn PhysicalExpr>)> = vec![];
+        for conjunct in dynamic {
+            let state = DynamicState::of(conjunct);
+            if state == DynamicState::Settled {
+                continue;
+            }
+            let Some(counts) = conjunct.expression_id().and_then(|id| {
+                sampled(&mut counts, Key::Dynamic(id), true, files, || false)
+            }) else {
+                continue;
+            };
+            if state == DynamicState::Checking && counts.keeps_runs() {
+                ranked.push((counts.nanos_per_rejected_row(), counted(conjunct, counts)));
+            } else {
+                // The decoder masks rows kept here and there rather than
+                // skipping the others, at a cost of its own: such a filter,
+                // one not yet sampled, and one that its producer (a join still
+                // building) has yet to publish, check the decoded batches,
+                // which still spares the operators after the scan.
+                file.after_decoding.push(counted(conjunct, counts));
+            }
+        }
         ranked.sort_by(|(a, _), (b, _)| a.total_cmp(b));
         file.dynamic_row_filters = ranked.into_iter().map(|(_, filter)| filter).collect();
         file
@@ -372,17 +391,29 @@ fn hash(expr: &Arc<dyn PhysicalExpr>) -> u64 {
     hasher.finish()
 }
 
-/// Whether `conjunct` is a dynamic filter that checks something now: one that
-/// is still `true` would only cost the decoding of its columns.
-fn pending_or_checking(conjunct: &Arc<dyn PhysicalExpr>) -> bool {
-    conjunct
-        .downcast_ref::<DynamicFilterPhysicalExpr>()
-        .and_then(|filter| filter.current().ok())
-        .is_some_and(|current| {
-            !current.downcast_ref::<Literal>().is_some_and(|literal| {
-                literal.value() == &ScalarValue::Boolean(Some(true))
-            })
-        })
+/// What a dynamic filter checks when a file opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DynamicState {
+    /// It checks something.
+    Checking,
+    /// It is still `true` and may change: evaluating it while decoding would
+    /// only cost the decoding of its columns.
+    Pending,
+    /// It is `true` for good.
+    Settled,
+}
+
+impl DynamicState {
+    fn of(conjunct: &Arc<dyn PhysicalExpr>) -> Self {
+        let Some(filter) = conjunct.downcast_ref::<DynamicFilterPhysicalExpr>() else {
+            return Self::Settled;
+        };
+        match filter.current() {
+            Ok(current) if !is_true(&current) => Self::Checking,
+            Ok(_) if !filter.is_complete() => Self::Pending,
+            _ => Self::Settled,
+        }
+    }
 }
 
 /// A filter that counts the rows it checks and keeps.
@@ -436,6 +467,16 @@ impl PhysicalExpr for Counted {
         }
         let start = datafusion_common::instant::Instant::now();
         let result = self.filter.evaluate(batch)?;
+        // A dynamic filter still `true` checks nothing, so it has not yet
+        // shown whether it pays.
+        if self.counts.dynamic
+            && matches!(
+                result,
+                ColumnarValue::Scalar(ScalarValue::Boolean(Some(true)))
+            )
+        {
+            return Ok(result);
+        }
         self.counts
             .nanos
             .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -611,7 +652,7 @@ mod tests {
             lit(true),
         ));
         let filters = AdaptiveRowFilters::default();
-        // Still `true`: nothing to check.
+        // Still `true`: nothing to check while decoding.
         assert!(
             filters
                 .file_predicate(&filter, &[0], sizes)
@@ -622,10 +663,10 @@ mod tests {
         dynamic.update(compare(&schema, Operator::GtEq, 0)).unwrap();
         let rows = SAMPLE_ROWS as i32 + 1;
         let batch = batch(&schema, rows);
-        let counted = filters
-            .file_predicate(&filter, &[0], sizes)
-            .dynamic_row_filters
-            .remove(0);
+        // Not yet sampled, it checks the decoded batches.
+        let mut file = filters.file_predicate(&filter, &[0], sizes);
+        assert!(file.dynamic_row_filters.is_empty());
+        let counted = file.after_decoding.remove(0);
         assert_eq!(
             true_count(kept(&counted, &batch), batch.num_rows()),
             rows as usize
@@ -640,7 +681,89 @@ mod tests {
     }
 
     #[test]
-    fn every_static_filter_is_evaluated_and_pending_dynamic_ones_left_out() {
+    fn a_dynamic_filter_that_keeps_scattered_rows_checks_decoded_batches() {
+        let schema = schema();
+        let filter: Arc<dyn PhysicalExpr> = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![col("a", &schema).unwrap()],
+            lit(true),
+        ));
+        filter
+            .downcast_ref::<DynamicFilterPhysicalExpr>()
+            .unwrap()
+            .update(compare(&schema, Operator::Lt, SAMPLE_ROWS as i32 / 4))
+            .unwrap();
+        let filters = AdaptiveRowFilters::default();
+        // A permutation of the values: the filter keeps a quarter of the rows,
+        // scattered.
+        let rows = SAMPLE_ROWS as i32;
+        let scattered =
+            Int32Array::from_iter_values((0..rows).map(|i| (i * 7919) % rows));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(scattered.clone()), Arc::new(scattered)],
+        )
+        .unwrap();
+        let after = filters
+            .file_predicate(&filter, &[0, 1], sizes)
+            .after_decoding
+            .remove(0);
+        assert_eq!(
+            true_count(kept(&after, &batch), batch.num_rows()),
+            batch.num_rows() / 4
+        );
+        // It pays, in runs too short for the decoder to skip rows: it goes on
+        // checking decoded batches.
+        let file = filters.file_predicate(&filter, &[0, 1], sizes);
+        assert!(file.dynamic_row_filters.is_empty());
+        assert_eq!(file.after_decoding.len(), 1);
+    }
+
+    #[test]
+    fn a_dynamic_filter_published_after_a_file_opens_checks_its_decoded_batches() {
+        let schema = schema();
+        let filter: Arc<dyn PhysicalExpr> = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![col("a", &schema).unwrap()],
+            lit(true),
+        ));
+        let filters = AdaptiveRowFilters::default();
+        let mut file = filters.file_predicate(&filter, &[0, 1], sizes);
+        assert!(file.dynamic_row_filters.is_empty());
+        let after = file.after_decoding.remove(0);
+        let rows = SAMPLE_ROWS as i32 + 1;
+        let batch = batch(&schema, rows);
+        // Unpublished, it keeps every row without counting them against it.
+        for _ in 0..2 {
+            assert!(matches!(
+                kept(&after, &batch),
+                ColumnarValue::Scalar(ScalarValue::Boolean(Some(true)))
+            ));
+        }
+        let dynamic = filter.downcast_ref::<DynamicFilterPhysicalExpr>().unwrap();
+        dynamic.update(compare(&schema, Operator::Lt, 10)).unwrap();
+        assert_eq!(true_count(kept(&after, &batch), batch.num_rows()), 10);
+        // It paid: the next file checks it while decoding.
+        assert_eq!(
+            filters
+                .file_predicate(&filter, &[0, 1], sizes)
+                .dynamic_row_filters
+                .len(),
+            1
+        );
+        // One that settled as `true` is not evaluated.
+        let settled: Arc<dyn PhysicalExpr> = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![col("a", &schema).unwrap()],
+            lit(true),
+        ));
+        settled
+            .downcast_ref::<DynamicFilterPhysicalExpr>()
+            .unwrap()
+            .mark_complete();
+        let file = filters.file_predicate(&settled, &[0, 1], sizes);
+        assert!(file.dynamic_row_filters.is_empty() && file.after_decoding.is_empty());
+    }
+
+    #[test]
+    fn every_static_filter_is_evaluated_and_pending_dynamic_ones_after_decoding() {
         let schema = schema();
         let fixed = compare(&schema, Operator::Gt, 5);
         let pending: Arc<dyn PhysicalExpr> = Arc::new(DynamicFilterPhysicalExpr::new(
@@ -655,11 +778,11 @@ mod tests {
         assert!(
             file.static_row_filters.is_empty() && file.dynamic_row_filters.is_empty()
         );
-        assert_eq!(file.after_decoding.len(), 1);
+        assert_eq!(file.after_decoding.len(), 2);
         assert_eq!(file.after_decoding[0].to_string(), fixed.to_string());
         let file = filters.file_predicate(&predicate, &[0, 1], sizes);
         assert_eq!(file.static_row_filters.len(), 1);
-        assert!(file.after_decoding.is_empty());
+        assert_eq!(file.after_decoding.len(), 1);
     }
 
     #[test]
