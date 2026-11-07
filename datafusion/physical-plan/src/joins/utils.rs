@@ -1015,6 +1015,25 @@ fn estimate_inner_join_cardinality(
         }
     }
 
+    // The keys together hold at least as many distinct values as their most selective one, and
+    // on each side at most the product of their distinct counts, or the side's rows. Where one
+    // side holds a key as unique, as a primary key, its bound is exact, and the join keeps about
+    // one row per row of the other side; the smaller of the two bounds, never below the most
+    // selective key, is taken.
+    if left_column_statistics.len() > 1
+        && let (Some(left), Some(right)) = (
+            composite_distinct_bound(&left_num_rows, &left_column_statistics),
+            composite_distinct_bound(&right_num_rows, &right_column_statistics),
+        )
+    {
+        let composite = Precision::Inexact(left.min(right));
+        join_selectivity = if join_selectivity.get_value().is_some() {
+            join_selectivity.max(&composite)
+        } else {
+            composite
+        };
+    }
+
     // With the assumption that the smaller input's domain is generally represented in the bigger
     // input's domain, we can estimate the inner join's cardinality by taking the cartesian product
     // of the two inputs and normalizing it by the selectivity factor.
@@ -1040,6 +1059,21 @@ fn estimate_inner_join_cardinality(
         // overestimation using just the cartesian product).
         _ => None,
     }
+}
+
+/// The most distinct values a side's join keys can hold together: the product of their distinct
+/// counts, or the side's rows if fewer. `None` unless every key's distinct count is known.
+fn composite_distinct_bound(
+    num_rows: &Precision<usize>,
+    keys: &[ColumnStatistics],
+) -> Option<usize> {
+    let product = keys.iter().try_fold(1usize, |product, key| {
+        Some(product.saturating_mul((*key.distinct_count.get_value()?).max(1)))
+    })?;
+    Some(match num_rows.get_value() {
+        Some(&rows) => product.min(rows),
+        None => product,
+    })
 }
 
 /// Estimates if inputs are non-overlapping, using input statistics.
@@ -3640,7 +3674,9 @@ mod tests {
         ];
 
         // We have statistics about 4 columns, where the highest distinct
-        // count is 200, so we are going to pick it.
+        // count is 200; together the keys may hold min(100 x 150, 400) = 400
+        // distinct values on the left and min(50 x 200, 400) = 400 on the
+        // right, so the smaller bound, 400, is the divisor.
         assert_eq!(
             estimate_inner_join_cardinality(
                 &Statistics {
@@ -3654,7 +3690,7 @@ mod tests {
                     column_statistics: right_col_stats,
                 },
             ),
-            Some(Inexact((400 * 400) / 200))
+            Some(Inexact((400 * 400) / 400))
         );
         Ok(())
     }
@@ -3929,8 +3965,9 @@ mod tests {
                 .collect();
             assert_eq!(null_counts, expected, "{join_type} {opposite_nulls:?}");
             if join_type == JoinType::Inner {
-                // A non-key column is still scaled, not made null-free.
-                assert_eq!(stats.column_statistics[0].null_count, Inexact(50));
+                // A non-key column is still scaled, not made null-free: the two keys
+                // hold up to 100 distinct pairs, so the join keeps 100 rows.
+                assert_eq!(stats.column_statistics[0].null_count, Inexact(5));
             }
         }
     }
