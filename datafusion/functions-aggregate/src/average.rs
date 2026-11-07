@@ -1011,8 +1011,21 @@ where
     /// Function that computes the final average (value / count)
     avg_fn: F,
 
+    /// For batches over few groups, [`LANES`] partial sums and counts of each
+    /// group, side by side.
+    sum_lanes: Vec<S::Native>,
+    count_lanes: Vec<u64>,
+
     _phantom: PhantomData<(I, O)>,
 }
+
+/// How many partial sums and counts of each group a batch over few groups
+/// accumulates into, row after row in turn: rows of the same group follow each
+/// other in clustered data, and each row's update of a single sum would wait
+/// for the previous one to be stored.
+const LANES: usize = 4;
+/// Batches over at most this many groups accumulate into lanes.
+const MAX_LANED_GROUPS: usize = 256;
 
 impl<I, F, S, O> AvgGroupsAccumulator<I, F, S, O>
 where
@@ -1035,6 +1048,8 @@ where
             sums: vec![],
             null_state: NullState::new(),
             avg_fn,
+            sum_lanes: vec![],
+            count_lanes: vec![],
             _phantom: PhantomData,
         }
     }
@@ -1090,6 +1105,47 @@ where
             .with_data_type(self.sum_data_type.clone());
         vec![Arc::new(counts), Arc::new(sums)]
     }
+
+    /// Adds `data` to the sums and counts of `group_indices`, row `i` in lane
+    /// `i % LANES` of its group, then folds the lanes into the totals.
+    fn accumulate_in_lanes(&mut self, group_indices: &[usize], data: &[I::Native]) {
+        let groups = self.sums.len();
+        self.sum_lanes.clear();
+        self.sum_lanes.resize(groups * LANES, S::default_value());
+        self.count_lanes.clear();
+        self.count_lanes.resize(groups * LANES, 0);
+        let (sums, counts) = (
+            self.sum_lanes.as_mut_slice(),
+            self.count_lanes.as_mut_slice(),
+        );
+        let mut rows = group_indices
+            .chunks_exact(LANES)
+            .zip(data.chunks_exact(LANES));
+        for (groups, values) in rows.by_ref() {
+            for lane in 0..LANES {
+                let slot = groups[lane] * LANES + lane;
+                sums[slot] = sums[slot].add_wrapping(values[lane].into());
+                counts[slot] += 1;
+            }
+        }
+        let done = group_indices.len() / LANES * LANES;
+        for (&group, &value) in group_indices[done..].iter().zip(&data[done..]) {
+            sums[group * LANES] = sums[group * LANES].add_wrapping(value.into());
+            counts[group * LANES] += 1;
+        }
+        for (((sum, count), lane_sums), lane_counts) in self
+            .sums
+            .iter_mut()
+            .zip(self.counts.iter_mut())
+            .zip(sums.chunks_exact(LANES))
+            .zip(counts.chunks_exact(LANES))
+        {
+            for (&partial, &n) in lane_sums.iter().zip(lane_counts) {
+                *sum = sum.add_wrapping(partial);
+                *count += n;
+            }
+        }
+    }
 }
 
 impl<I, F, S, O> GroupsAccumulator for AvgGroupsAccumulator<I, F, S, O>
@@ -1113,6 +1169,26 @@ where
         // increment counts, update sums
         self.counts.resize(total_num_groups, 0);
         self.sums.resize(total_num_groups, S::default_value());
+
+        // Lanes reorder the additions: exact for integers and decimals, not
+        // for floating point sums.
+        if values.null_count() == 0
+            && opt_filter.is_none()
+            && total_num_groups <= MAX_LANED_GROUPS
+            && !S::DATA_TYPE.is_floating()
+        {
+            // Without nulls, `NullState` tracks the groups that saw values
+            // without calling back per row.
+            self.null_state.accumulate(
+                group_indices,
+                values,
+                None,
+                total_num_groups,
+                |_, _| {},
+            );
+            self.accumulate_in_lanes(group_indices, values.values());
+            return Ok(());
+        }
 
         self.null_state.accumulate(
             group_indices,
@@ -1254,8 +1330,8 @@ where
     }
     fn size(&self) -> usize {
         // Heap buffers
-        self.counts.capacity() * size_of::<u64>()
-            + self.sums.capacity() * size_of::<S::Native>()
+        (self.counts.capacity() + self.count_lanes.capacity()) * size_of::<u64>()
+            + (self.sums.capacity() + self.sum_lanes.capacity()) * size_of::<S::Native>()
             // Null tracking buffers
             + self.null_state.size()
     }
@@ -1269,6 +1345,50 @@ mod tests {
         DurationSecondArray, Float64Array,
     };
     use arrow::datatypes::{Schema, i256};
+
+    /// Sums and counts of decimals in lanes are those of the rows one by one,
+    /// for few groups (in lanes) and many (not).
+    #[test]
+    fn decimal_averages_in_lanes_count_every_row() {
+        for groups in [5, MAX_LANED_GROUPS + 9] {
+            let data_type = DataType::Decimal128(38, 2);
+            let mut accumulator = AvgGroupsAccumulator::<Decimal128Type, _>::new(
+                &data_type,
+                &data_type,
+                |sum: i128, count: u64| Ok(sum / count as i128),
+            );
+            let mut expected = vec![(0_i128, 0_u64); groups];
+            for batch in 0..4_usize {
+                let rows = 1001 + batch;
+                let indices: Vec<usize> =
+                    (0..rows).map(|i| (i / 3 + batch) % groups).collect();
+                let values: Vec<i128> =
+                    (0..rows).map(|i| (i * 37 % 1000) as i128 - 300).collect();
+                let array: ArrayRef = Arc::new(
+                    Decimal128Array::from(values.clone())
+                        .with_data_type(data_type.clone()),
+                );
+                accumulator
+                    .update_batch(&[array], &indices, None, groups)
+                    .unwrap();
+                for (&group, &value) in indices.iter().zip(&values) {
+                    expected[group].0 += value;
+                    expected[group].1 += 1;
+                }
+            }
+            let state = accumulator.state(EmitTo::All).unwrap();
+            let counts = state[0].as_primitive::<UInt64Type>();
+            let sums = state[1].as_primitive::<Decimal128Type>();
+            for (group, &(sum, count)) in expected.iter().enumerate() {
+                assert_eq!(sums.value(group), sum, "sum of group {group} of {groups}");
+                assert_eq!(
+                    counts.value(group),
+                    count,
+                    "count of group {group} of {groups}"
+                );
+            }
+        }
+    }
 
     struct AvgCase {
         name: &'static str,
