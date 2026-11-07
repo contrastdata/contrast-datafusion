@@ -343,6 +343,26 @@ impl DynamicFilterPhysicalExpr {
         Ok(())
     }
 
+    /// Returns the filter to `expr` and to in progress, as when it was created, for a plan that
+    /// runs again: the next run updates it afresh, and what earlier updates held (such as a join
+    /// hash table) is released.
+    ///
+    /// Like the expression the filter was created with, `expr` refers to the original children.
+    pub fn reset(&self, expr: Arc<dyn PhysicalExpr>) {
+        let mut current = self.inner.write();
+        let new_generation = current.generation + 1;
+        *current = Inner {
+            expression_id: current.expression_id,
+            generation: new_generation,
+            expr,
+            is_complete: false,
+        };
+        drop(current);
+        let _ = self.state_watch.send(FilterState::InProgress {
+            generation: new_generation,
+        });
+    }
+
     /// Mark this dynamic filter as complete and broadcast to all waiters.
     ///
     /// This signals that all expected updates have been received.
