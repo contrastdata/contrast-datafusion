@@ -49,6 +49,7 @@ use crate::{
 
 use arrow::array::{Array, ArrayRef, BooleanArray, UInt32Array, UInt64Array};
 use arrow::buffer::{BooleanBuffer, NullBuffer};
+use arrow::compute::filter_record_batch;
 use arrow::datatypes::{Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use datafusion_common::{
@@ -789,6 +790,18 @@ impl HashJoinStream {
             }
         }
 
+        // For RightAnti: output RIGHT (probe) rows where RIGHT.key NOT IN LEFT.key.
+        // The build side is the subquery, complete before probing: if it contains
+        // NULL, no row is output.
+        if self.null_aware
+            && self.join_type == JoinType::RightAnti
+            && subquery_has_null(&build_side.left_data)
+        {
+            timer.done();
+            self.state = HashJoinStreamState::FetchProbeBatch;
+            return Ok(StatefulStreamResult::Continue);
+        }
+
         let is_empty = !build_side.left_data.has_matchable_build_rows();
 
         if is_empty {
@@ -930,6 +943,14 @@ impl HashJoinStream {
             join_side,
             self.join_type,
         )?;
+        if self.null_aware && self.join_type == JoinType::RightAnti {
+            batch = without_unknown_rows(
+                batch,
+                &build_side.left_data,
+                &state.values[0],
+                &right_indices,
+            )?;
+        }
         if self.null_aware && self.join_type == JoinType::RightMark {
             // The build side is the subquery, complete before probing.
             let build_keys = &build_side.left_data.values()[0];
@@ -1097,6 +1118,33 @@ impl Stream for HashJoinStream {
     ) -> Poll<Option<Self::Item>> {
         self.poll_next_impl(cx)
     }
+}
+
+/// Whether the subquery of a null-aware RightAnti join, its build side,
+/// holds a NULL: then no outer row is `NOT IN` it. Kept out of line, as the
+/// probe loop of every other join runs beside it.
+#[inline(never)]
+fn subquery_has_null(left_data: &JoinLeftData) -> bool {
+    left_data.values()[0].null_count() > 0
+}
+
+/// The rows of a null-aware RightAnti join's output whose key is known not
+/// to be in its subquery: all of them if the subquery is empty, otherwise
+/// those whose probe key is not NULL.
+#[inline(never)]
+fn without_unknown_rows(
+    batch: RecordBatch,
+    left_data: &JoinLeftData,
+    probe_keys: &ArrayRef,
+    right_indices: &UInt32Array,
+) -> Result<RecordBatch> {
+    if left_data.values()[0].is_empty() || probe_keys.null_count() == 0 {
+        return Ok(batch);
+    }
+    let known = (0..right_indices.len())
+        .map(|row| !probe_keys.is_null(right_indices.value(row) as usize))
+        .collect::<BooleanArray>();
+    Ok(filter_record_batch(&batch, &known)?)
 }
 
 /// Marks unknown, rather than false, the rows of a null-aware mark join that

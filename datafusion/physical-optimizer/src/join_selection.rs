@@ -224,9 +224,7 @@ pub(crate) fn try_collect_left(
 
     match (left_can_collect, right_can_collect) {
         (true, true) => {
-            // Don't swap null-aware anti joins as they have specific side requirements
             if hash_join.join_type().supports_swap()
-                && swaps_keep_semantics(hash_join)
                 && should_swap_join_order(&**left, &**right, config, registry)?
             {
                 Ok(Some(hash_join.swap_inputs(PartitionMode::CollectLeft)?))
@@ -246,11 +244,7 @@ pub(crate) fn try_collect_left(
                 .build()?,
         ))),
         (false, true) => {
-            // Don't swap null-aware anti joins as they have specific side requirements
-            if optimizer_config.join_reordering
-                && hash_join.join_type().supports_swap()
-                && swaps_keep_semantics(hash_join)
-            {
+            if optimizer_config.join_reordering && hash_join.join_type().supports_swap() {
                 hash_join.swap_inputs(PartitionMode::CollectLeft).map(Some)
             } else {
                 Ok(None)
@@ -258,17 +252,6 @@ pub(crate) fn try_collect_left(
         }
         (false, false) => Ok(None),
     }
-}
-
-/// Whether swapping the sides of a hash join keeps its semantics: not for a
-/// null-aware anti join, whose sides `NOT IN` fixes; a null-aware mark join
-/// becomes the mark join of the other side.
-fn swaps_keep_semantics(hash_join: &HashJoinExec) -> bool {
-    !hash_join.null_aware
-        || matches!(
-            hash_join.join_type(),
-            JoinType::LeftMark | JoinType::RightMark
-        )
 }
 
 /// Creates a partitioned hash join execution plan, swapping inputs if beneficial.
@@ -286,9 +269,7 @@ pub(crate) fn partitioned_hash_join(
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let left = hash_join.left();
     let right = hash_join.right();
-    // Don't swap null-aware anti joins as they have specific side requirements
     if hash_join.join_type().supports_swap()
-        && swaps_keep_semantics(hash_join)
         && should_swap_join_order(&**left, &**right, config, registry)?
     {
         // A null-aware join needs global knowledge of both sides.

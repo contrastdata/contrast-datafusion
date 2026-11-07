@@ -439,10 +439,13 @@ impl HashJoinExecBuilder {
             let join_type = exec.join_type();
             if !matches!(
                 join_type,
-                JoinType::LeftAnti | JoinType::LeftMark | JoinType::RightMark
+                JoinType::LeftAnti
+                    | JoinType::RightAnti
+                    | JoinType::LeftMark
+                    | JoinType::RightMark
             ) {
                 return plan_err!(
-                    "null_aware can only be true for LeftAnti and mark joins, got {join_type}"
+                    "null_aware can only be true for anti and mark joins, got {join_type}"
                 );
             }
             let on = exec.on();
@@ -6403,11 +6406,12 @@ mod tests {
         let again = Arc::clone(&join).reset_state()?;
         assert!(!dynamic_filter.is_complete());
         assert_eq!(dynamic_filter.current()?.to_string(), "true");
-        let reset = again
-            .downcast_ref::<HashJoinExec>()
-            .and_then(HashJoinExec::dynamic_filter_expr)
-            .expect("the reset join keeps its dynamic filter");
-        assert!(Arc::ptr_eq(reset, &dynamic_filter));
+        let produced = again.dynamic_expressions_produced();
+        let [reset] = produced.as_slice() else {
+            panic!("the reset join keeps its dynamic filter");
+        };
+        let expected: Arc<dyn PhysicalExpr> = Arc::clone(&dynamic_filter) as _;
+        assert!(Arc::ptr_eq(reset, &expected));
 
         let second = common::collect(again.execute(0, task_ctx)?).await?;
         assert!(dynamic_filter.is_complete());
@@ -7027,6 +7031,77 @@ mod tests {
     }
 
     /// Test that null_aware validation rejects non-LeftAnti join types
+    /// `outer NOT IN (subquery)` as a null-aware RightAnti join, whose build
+    /// side is the subquery: the outer values kept, sorted.
+    async fn not_in_subquery_built(
+        subquery: Vec<Option<i32>>,
+        outer: Vec<Option<i32>>,
+        batch_size: usize,
+    ) -> Result<Vec<Option<i32>>> {
+        let task_ctx = prepare_task_ctx(batch_size, false);
+        let left =
+            build_table_two_cols(("c1", &subquery), ("d1", &vec![None; subquery.len()]));
+        let right =
+            build_table_two_cols(("c2", &outer), ("d2", &vec![None; outer.len()]));
+        let on = vec![(
+            Arc::new(Column::new_with_schema("c1", &left.schema())?) as _,
+            Arc::new(Column::new_with_schema("c2", &right.schema())?) as _,
+        )];
+        let join = HashJoinExec::try_new(
+            left,
+            right,
+            on,
+            None,
+            &JoinType::RightAnti,
+            None,
+            PartitionMode::CollectLeft,
+            NullEquality::NullEqualsNothing,
+            true,
+        )?;
+        let batches = common::collect(join.execute(0, task_ctx)?).await?;
+        let mut kept = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .iter()
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        kept.sort();
+        Ok(kept)
+    }
+
+    /// A null-aware RightAnti join keeps the outer rows `NOT IN` a subquery
+    /// built on the left: none if the subquery has a NULL, every one (NULL
+    /// keys too) if it is empty, and otherwise those with a key not in it.
+    #[apply(hash_join_exec_configs)]
+    #[tokio::test]
+    async fn test_null_aware_right_anti_join(batch_size: usize) -> Result<()> {
+        let outer = vec![Some(1), Some(3), None, Some(4)];
+        assert_eq!(
+            not_in_subquery_built(vec![Some(1), Some(2)], outer.clone(), batch_size)
+                .await?,
+            vec![Some(3), Some(4)]
+        );
+        assert_eq!(
+            not_in_subquery_built(vec![Some(1), None], outer.clone(), batch_size).await?,
+            vec![]
+        );
+        assert_eq!(
+            not_in_subquery_built(vec![None, None], outer.clone(), batch_size).await?,
+            vec![]
+        );
+        assert_eq!(
+            not_in_subquery_built(vec![], outer, batch_size).await?,
+            vec![None, Some(1), Some(3), Some(4)]
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_null_aware_validation_wrong_join_type() {
         let left =
@@ -7057,7 +7132,7 @@ mod tests {
             result
                 .unwrap_err()
                 .to_string()
-                .contains("null_aware can only be true for LeftAnti and mark joins")
+                .contains("null_aware can only be true for anti and mark joins")
         );
     }
 
