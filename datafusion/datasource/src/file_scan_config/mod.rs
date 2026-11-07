@@ -48,10 +48,14 @@ use datafusion_expr::Operator;
 
 use crate::source::OpenArgs;
 use datafusion_common::stats::Precision;
-use datafusion_physical_expr::expressions::{BinaryExpr, Column};
+use datafusion_physical_expr::expressions::{
+    BinaryExpr, Column, DynamicFilterPhysicalExpr, Literal,
+};
 use datafusion_physical_expr::projection::{ProjectionExprs, ProjectionMapping};
 use datafusion_physical_expr::utils::reassign_expr_columns;
-use datafusion_physical_expr::{EquivalenceProperties, Partitioning, split_conjunction};
+use datafusion_physical_expr::{
+    EquivalenceProperties, Partitioning, conjunction, split_conjunction,
+};
 use datafusion_physical_expr_adapter::PhysicalExprAdapterFactory;
 use datafusion_physical_expr_common::physical_expr::{PhysicalExpr, is_volatile};
 use datafusion_physical_expr_common::sort_expr::{LexOrdering, PhysicalSortExpr};
@@ -1259,19 +1263,47 @@ impl FileScanConfig {
         self.file_source.table_schema().table_partition_cols()
     }
 
-    /// Returns the unprojected table statistics, marking them as inexact if filters are present.
+    /// Returns the unprojected table statistics, estimated after the source's
+    /// filter if it has one.
     ///
-    /// When filters are pushed down (including pruning predicates and bloom filters),
-    /// we can't guarantee the statistics are exact because we don't know how many
-    /// rows will be filtered out.
+    /// A filter pushed into the source (as a predicate the reader applies, for
+    /// pruning or row by row) leaves the statistics inexact. When the source
+    /// applies it to the rows it returns, the rows it keeps are estimated as a
+    /// filter above the scan would estimate them, from its conjuncts known when
+    /// planning: a dynamic filter tells nothing until its operator runs.
     pub fn statistics(&self) -> Statistics {
-        let filter_may_change_row_count = self.file_source.filter().is_some()
-            && self.statistics.num_rows != Precision::Exact(0);
-        if filter_may_change_row_count {
-            self.statistics.clone().to_inexact()
-        } else {
-            self.statistics.clone()
+        let Some(filter) = self.file_source.filter() else {
+            return self.statistics.clone();
+        };
+        if self.statistics.num_rows == Precision::Exact(0) {
+            return self.statistics.clone();
         }
+        let statistics = self.statistics.clone().to_inexact();
+        if !self.file_source.applies_filter() {
+            return statistics;
+        }
+        let fixed: Vec<_> = split_conjunction(&filter)
+            .into_iter()
+            .filter(|conjunct| {
+                conjunct
+                    .downcast_ref::<DynamicFilterPhysicalExpr>()
+                    .is_none()
+                    && !conjunct.downcast_ref::<Literal>().is_some_and(|literal| {
+                        literal.value() == &ScalarValue::Boolean(Some(true))
+                    })
+            })
+            .cloned()
+            .collect();
+        if fixed.is_empty() {
+            return statistics;
+        }
+        let schema = self.file_source.table_schema().table_schema();
+        datafusion_physical_plan::filter::filter_statistics(
+            schema,
+            statistics.clone(),
+            &conjunction(fixed),
+        )
+        .unwrap_or(statistics)
     }
 
     pub fn projected_schema(&self) -> Result<Arc<Schema>> {
@@ -2694,6 +2726,49 @@ mod tests {
 
             assert_eq!(config.statistics().num_rows, expected_num_rows,);
         }
+    }
+
+    #[test]
+    fn a_scan_estimates_the_rows_its_static_filter_keeps() {
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, false)]));
+        let stats = Statistics {
+            num_rows: Precision::Exact(1000),
+            total_byte_size: Precision::Absent,
+            column_statistics: vec![ColumnStatistics {
+                distinct_count: Precision::Exact(100),
+                ..Default::default()
+            }],
+        };
+        let rows = |filter: Arc<dyn PhysicalExpr>| {
+            FileScanConfigBuilder::new(
+                ObjectStoreUrl::parse("test:///").unwrap(),
+                Arc::new(
+                    MockSource::new(TableSchema::from(&schema))
+                        .with_filter(filter)
+                        .with_filter_applied(),
+                ),
+            )
+            .with_file_groups(vec![FileGroup::new(vec![PartitionedFile::new(
+                "test.parquet",
+                1024,
+            )])])
+            .with_statistics(stats.clone())
+            .build()
+            .statistics()
+            .num_rows
+        };
+        let equal = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("k", 0)),
+            Operator::Eq,
+            Arc::new(Literal::new(ScalarValue::Int32(Some(5)))),
+        ));
+        assert_eq!(rows(equal), Precision::Inexact(10));
+        // A dynamic filter tells nothing until its operator runs.
+        let dynamic = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![Arc::new(Column::new("k", 0)) as Arc<dyn PhysicalExpr>],
+            Arc::new(Literal::new(ScalarValue::Boolean(Some(true)))),
+        ));
+        assert_eq!(rows(dynamic), Precision::Inexact(1000));
     }
 
     /// Regression test for reusing a `DataSourceExec` after its execution-local

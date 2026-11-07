@@ -32,6 +32,7 @@ use object_store::ObjectStore;
 pub(crate) struct MockSource {
     metrics: ExecutionPlanMetricsSet,
     filter: Option<Arc<dyn PhysicalExpr>>,
+    applies_filter: bool,
     table_schema: crate::table_schema::TableSchema,
     projection: crate::projection::SplitProjection,
     file_opener: Option<Arc<dyn FileOpener>>,
@@ -44,6 +45,7 @@ impl Default for MockSource {
         Self {
             metrics: ExecutionPlanMetricsSet::new(),
             filter: None,
+            applies_filter: false,
             projection: crate::projection::SplitProjection::unprojected(&table_schema),
             table_schema,
             file_opener: None,
@@ -57,10 +59,17 @@ impl MockSource {
         Self {
             metrics: ExecutionPlanMetricsSet::new(),
             filter: None,
+            applies_filter: false,
             projection: crate::projection::SplitProjection::unprojected(&table_schema),
             table_schema,
             file_opener: None,
         }
+    }
+
+    /// Makes the source return only the rows its filter keeps.
+    pub fn with_filter_applied(mut self) -> Self {
+        self.applies_filter = true;
+        self
     }
 
     pub fn with_filter(mut self, filter: Arc<dyn PhysicalExpr>) -> Self {
@@ -88,6 +97,10 @@ impl FileSource for MockSource {
 
     fn filter(&self) -> Option<Arc<dyn PhysicalExpr>> {
         self.filter.clone()
+    }
+
+    fn applies_filter(&self) -> bool {
+        self.applies_filter
     }
 
     fn with_batch_size(&self, _batch_size: usize) -> Arc<dyn FileSource> {

@@ -725,6 +725,10 @@ impl FileSource for ParquetSource {
         self.predicate.clone()
     }
 
+    fn applies_filter(&self) -> bool {
+        self.pushdown_filters() || self.adaptive_row_filters
+    }
+
     fn with_batch_size(&self, batch_size: usize) -> Arc<dyn FileSource> {
         let mut conf = self.clone();
         conf.batch_size = Some(batch_size);
