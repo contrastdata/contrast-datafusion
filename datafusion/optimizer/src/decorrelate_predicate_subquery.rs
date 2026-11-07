@@ -30,8 +30,8 @@ use datafusion_expr::expr_rewriter::{
 use datafusion_expr::logical_plan::{JoinType, Subquery};
 use datafusion_expr::utils::{conjunction, expr_to_columns, split_conjunction_owned};
 use datafusion_expr::{
-    BinaryExpr, Expr, ExprSchemable, Filter, LogicalPlan, LogicalPlanBuilder, Operator,
-    exists, in_subquery, lit, not, not_exists, not_in_subquery, when,
+    Aggregate, BinaryExpr, Expr, ExprSchemable, Filter, LogicalPlan, LogicalPlanBuilder,
+    Operator, exists, in_subquery, lit, not, not_exists, not_in_subquery, when,
 };
 
 use log::debug;
@@ -88,6 +88,22 @@ impl OptimizerRule for DecorrelatePredicateSubquery {
                 .project(rewritten_exprs)?
                 .build()?;
             return Ok(Transformed::yes(new_plan));
+        }
+
+        if let LogicalPlan::Aggregate(aggregate) = plan {
+            if !aggregate
+                .group_expr
+                .iter()
+                .chain(&aggregate.aggr_expr)
+                .any(has_subquery)
+                || aggregate
+                    .group_expr
+                    .iter()
+                    .any(|e| matches!(e, Expr::GroupingSet(_)))
+            {
+                return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate)));
+            }
+            return rewrite_aggregate(aggregate, config);
         }
 
         let LogicalPlan::Filter(filter) = plan else {
@@ -414,6 +430,60 @@ fn extract_subquery_info(expr: Expr) -> SubqueryPredicate {
         }
         expr => SubqueryPredicate::Embedded(expr),
     }
+}
+
+/// Rewrites the `IN` and `EXISTS` subqueries in an aggregation's grouping and
+/// aggregate expressions into mark joins below it, as for a projection. The
+/// aggregation keeps its output names. Unchanged if a subquery cannot be
+/// rewritten.
+fn rewrite_aggregate(
+    aggregate: Aggregate,
+    config: &dyn OptimizerConfig,
+) -> Result<Transformed<LogicalPlan>> {
+    let original = aggregate.clone();
+    let Aggregate {
+        input,
+        group_expr,
+        aggr_expr,
+        schema,
+        ..
+    } = aggregate;
+    let groups = group_expr.len();
+    let mut input = Arc::unwrap_or_clone(input);
+    let mut rewrite = |exprs: Vec<Expr>, offset: usize| -> Result<Option<Vec<Expr>>> {
+        let mut rewritten = Vec::with_capacity(exprs.len());
+        for (index, expr) in exprs.into_iter().enumerate() {
+            if !has_subquery(&expr) {
+                rewritten.push(expr);
+                continue;
+            }
+            let (plan, expr) = rewrite_inner_subqueries(
+                std::mem::replace(&mut input, LogicalPlan::default()),
+                expr,
+                config,
+                true,
+                true,
+            )?;
+            input = plan;
+            if has_subquery(&expr) {
+                return Ok(None);
+            }
+            let (qualifier, field) = schema.qualified_field(offset + index);
+            rewritten.push(
+                expr.unalias()
+                    .alias_qualified(qualifier.cloned(), field.name()),
+            );
+        }
+        Ok(Some(rewritten))
+    };
+    let (Some(group_expr), Some(aggr_expr)) =
+        (rewrite(group_expr, 0)?, rewrite(aggr_expr, groups)?)
+    else {
+        return Ok(Transformed::no(LogicalPlan::Aggregate(original)));
+    };
+    Ok(Transformed::yes(LogicalPlan::Aggregate(
+        Aggregate::try_new(Arc::new(input), group_expr, aggr_expr)?,
+    )))
 }
 
 fn has_subquery(expr: &Expr) -> bool {
