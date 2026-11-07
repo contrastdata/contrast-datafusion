@@ -60,6 +60,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use arrow::array::Array;
+use arrow::buffer::BooleanBuffer;
 use arrow::datatypes::{DataType, FieldRef, Schema};
 use arrow::record_batch::RecordBatch;
 use datafusion_common::cast::as_boolean_array;
@@ -477,8 +478,10 @@ impl PhysicalExpr for Counted {
                     None => array.values().clone(),
                 };
                 // Runs of kept rows alternate with runs of rejected ones.
-                let kept_runs = selected.set_slices().count() as u64;
-                (selected.count_set_bits() as u64, 2 * kept_runs + 1)
+                (
+                    selected.count_set_bits() as u64,
+                    2 * set_runs(&selected) + 1,
+                )
             }
             ColumnarValue::Scalar(ScalarValue::Boolean(Some(true))) => (rows, 1),
             ColumnarValue::Scalar(_) => (0, 1),
@@ -579,6 +582,22 @@ impl PhysicalExpr for Deferred {
     fn fmt_sql(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.filter.fmt_sql(f)
     }
+}
+
+/// The runs of set bits in `bits`: the set bits whose predecessor is unset,
+/// counted a word at a time.
+fn set_runs(bits: &BooleanBuffer) -> u64 {
+    let chunks = bits.bit_chunks();
+    let mut runs = 0;
+    // The last bit of the previous word, as the predecessor of bit 0.
+    let mut carry = 0u64;
+    for word in chunks.iter() {
+        runs += u64::from((word & !((word << 1) | carry)).count_ones());
+        carry = word >> 63;
+    }
+    // Bits past the remainder are unset.
+    let word = chunks.remainder_bits();
+    runs + u64::from((word & !((word << 1) | carry)).count_ones())
 }
 
 #[cfg(test)]
@@ -918,6 +937,33 @@ mod tests {
                     .len(),
                 1
             );
+        }
+    }
+
+    #[test]
+    fn runs_of_set_bits_are_counted_across_words_and_offsets() {
+        let patterns: Vec<Vec<bool>> = vec![
+            vec![],
+            vec![true; 200],
+            vec![false; 130],
+            (0..300).map(|i| i % 3 == 0).collect(),
+            (0..300).map(|i| (i / 64) % 2 == 0).collect(),
+            (0..257).map(|i| i == 63 || i == 64 || i == 256).collect(),
+            (0..1000).map(|i| (i * 7919) % 13 < 5).collect(),
+        ];
+        for bits in patterns {
+            let buffer = BooleanBuffer::from(bits.clone());
+            for offset in [0, 1, 5, 63] {
+                if offset > bits.len() {
+                    continue;
+                }
+                let sliced = buffer.slice(offset, bits.len() - offset);
+                assert_eq!(
+                    set_runs(&sliced),
+                    sliced.set_slices().count() as u64,
+                    "{offset} {bits:?}"
+                );
+            }
         }
     }
 }
