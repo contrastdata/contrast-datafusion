@@ -27,6 +27,7 @@ use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use datafusion_common::hash_utils::create_hashes;
 use datafusion_common::tree_node::TreeNodeRecursion;
+use datafusion_common::utils::memory::RecordBatchMemoryCounter;
 use datafusion_common::{Result, internal_datafusion_err, internal_err};
 use datafusion_execution::TaskContext;
 use datafusion_execution::memory_pool::{MemoryConsumer, MemoryLimit};
@@ -234,12 +235,15 @@ impl Run {
                 .with_can_spill(true)
                 .register(pool);
         let (mut batches, mut rows, mut bytes) = (vec![], 0, 0);
+        // Batches can be slices of shared buffers, as decoded from an exchange:
+        // each buffer counts once, as the join reserves it.
+        let mut counter = RecordBatchMemoryCounter::new();
         let fits = loop {
             let Some(batch) = build.next().await.transpose()? else {
                 break true;
             };
             rows += batch.num_rows();
-            bytes += batch.get_array_memory_size();
+            bytes += counter.count_batch(&batch);
             batches.push(batch);
             // The rows, their copy into one batch, and the map of hashes.
             let needed = 2 * bytes + TABLE_BYTES_PER_ROW * rows;
@@ -704,6 +708,51 @@ mod tests {
         // One partition's sides went to buckets: 3000 build and 2000 probe rows.
         let spilled = grace.metrics().and_then(|m| m.spilled_rows()).unwrap_or(0);
         assert_eq!(spilled, 5000);
+    }
+
+    #[tokio::test]
+    async fn build_sides_sliced_from_shared_buffers_count_them_once() {
+        // One build batch of 20000 rows read as 200 zero-copy slices.
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Int32, false),
+        ]));
+        let whole = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from_iter_values(0..20_000)),
+                Arc::new(Int32Array::from_iter_values(0..20_000)),
+            ],
+        )
+        .unwrap();
+        let slices: Vec<_> = (0..200).map(|i| whole.slice(i * 100, 100)).collect();
+        let left =
+            TestMemoryExec::try_new_exec(&[slices], Arc::clone(&schema), None).unwrap();
+        let right = input(("c", "d"), 2000, 2000);
+        let on = vec![(
+            Arc::new(Column::new("a", 0)) as PhysicalExprRef,
+            Arc::new(Column::new("c", 0)) as PhysicalExprRef,
+        )];
+        let right = Arc::new(crate::coalesce_partitions::CoalescePartitionsExec::new(
+            right,
+        )) as Arc<dyn ExecutionPlan>;
+        let join = HashJoinExec::try_new(
+            left,
+            right,
+            on,
+            None,
+            &JoinType::Inner,
+            None,
+            PartitionMode::Partitioned,
+            NullEquality::NullEqualsNothing,
+            false,
+        )
+        .unwrap();
+        let grace = Arc::new(GraceHashJoinExec::try_new(Arc::new(join)).unwrap());
+        // About 160 KB of rows plus their copy and map fit in 2 MB; counted once
+        // per slice, the 160 KB of buffers would be 32 MB.
+        let (_, spilled) = rows(grace, Some(2 << 20)).await;
+        assert_eq!(spilled, 0);
     }
 
     #[test]
