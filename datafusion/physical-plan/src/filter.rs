@@ -63,7 +63,7 @@ use datafusion_execution::TaskContext;
 use datafusion_expr::Operator;
 use datafusion_physical_expr::equivalence::ProjectionMapping;
 use datafusion_physical_expr::expressions::{
-    BinaryExpr, Column, IsNotNullExpr, Literal, lit,
+    BinaryExpr, Column, InListExpr, IsNotNullExpr, Literal, lit,
 };
 use datafusion_physical_expr::intervals::utils::check_support;
 use datafusion_physical_expr::utils::{collect_columns, reassign_expr_columns};
@@ -358,17 +358,29 @@ impl FilterExec {
             (0.0, Precision::Exact(0), cs)
         } else {
             let null_rejecting_columns = collect_null_rejecting_columns(predicate);
+            // Conjuncts that compare a column with literals for equality are
+            // estimated from its distinct count; interval analysis, or the
+            // default, estimates the others.
+            let (equality, rest) =
+                EqualitySelectivity::of(predicate, &input_stats.column_statistics);
+            // Without such conjuncts, the predicate is analyzed as it is written.
+            let rest = if equality.values.is_empty() {
+                Some(Arc::clone(predicate))
+            } else {
+                conjunction_opt(rest)
+            };
 
-            if check_support(predicate, schema) {
+            if let Some(rest) = rest.as_ref().filter(|rest| check_support(rest, schema)) {
                 let input_analysis_ctx = AnalysisContext::try_from_statistics(
                     schema,
                     &input_stats.column_statistics,
                 )?;
-                let analysis_ctx = analyze(predicate, input_analysis_ctx, schema)?;
-                let selectivity = analysis_ctx.selectivity.unwrap_or(1.0);
+                let analysis_ctx = analyze(rest, input_analysis_ctx, schema)?;
+                let selectivity =
+                    analysis_ctx.selectivity.unwrap_or(1.0) * equality.selectivity;
                 let filtered_num_rows =
                     input_num_rows.with_estimated_selectivity(selectivity);
-                let cs = collect_new_statistics(
+                let mut cs = collect_new_statistics(
                     schema,
                     &input_stats.column_statistics,
                     analysis_ctx.boundaries,
@@ -376,12 +388,21 @@ impl FilterExec {
                     &null_rejecting_columns,
                     filtered_num_rows,
                 );
+                equality.restrict_distinct_counts(
+                    &mut cs,
+                    &eq_columns,
+                    filtered_num_rows,
+                );
                 (selectivity, filtered_num_rows, cs)
             } else {
-                // Without interval boundaries, use the default selectivity and
-                // apply the row-count constraints that still follow from the
-                // filter predicate.
-                let selectivity = default_selectivity as f64 / 100.0;
+                // Without interval boundaries, use the default selectivity for
+                // what the distinct counts did not estimate, and apply the
+                // row-count constraints that still follow from the predicate.
+                let rest_selectivity = match rest {
+                    Some(_) => default_selectivity as f64 / 100.0,
+                    None => 1.0,
+                };
+                let selectivity = rest_selectivity * equality.selectivity;
                 let filtered_num_rows =
                     input_num_rows.with_estimated_selectivity(selectivity);
                 let mut cs = input_stats.to_inexact().column_statistics;
@@ -402,6 +423,11 @@ impl FilterExec {
                         cap_at_rows(col_stat.distinct_count, filtered_num_rows)
                     };
                 }
+                equality.restrict_distinct_counts(
+                    &mut cs,
+                    &eq_columns,
+                    filtered_num_rows,
+                );
                 (selectivity, filtered_num_rows, cs)
             }
         };
@@ -959,6 +985,135 @@ impl EmbeddedProjection for FilterExec {
 ///
 /// Only AND conjunctions are traversed; OR is intentionally skipped
 /// since `a = 1 OR a = 2` does not pin NDV to 1.
+/// Estimates `input` filtered by `predicate`, as a [`FilterExec`] with the
+/// default selectivity does: for a source that applies a filter itself.
+pub fn filter_statistics(
+    schema: &SchemaRef,
+    input: Statistics,
+    predicate: &Arc<dyn PhysicalExpr>,
+) -> Result<Statistics> {
+    FilterExec::statistics_helper(
+        schema,
+        input,
+        predicate,
+        FILTER_EXEC_DEFAULT_SELECTIVITY,
+    )
+}
+
+/// The selectivity of the conjuncts of a predicate that compare a column with
+/// literals for equality, `col = v` or `col IN (v1, ..., vn)`, where the
+/// column's distinct count is known: `1 / ndv` and `n / ndv`, taking values as
+/// equally frequent. A column several such conjuncts compare counts once, by
+/// the most selective.
+struct EqualitySelectivity {
+    selectivity: f64,
+    /// The most values each column can keep.
+    values: HashMap<usize, usize>,
+}
+
+impl EqualitySelectivity {
+    /// The selectivity of the conjuncts of `predicate` it estimates, and the
+    /// other conjuncts.
+    fn of(
+        predicate: &Arc<dyn PhysicalExpr>,
+        column_statistics: &[ColumnStatistics],
+    ) -> (Self, Vec<Arc<dyn PhysicalExpr>>) {
+        let mut values: HashMap<usize, usize> = HashMap::new();
+        let mut rest = vec![];
+        for conjunct in split_conjunction(predicate) {
+            match compared_values(conjunct) {
+                Some((index, count))
+                    if column_statistics
+                        .get(index)
+                        .and_then(|stats| stats.distinct_count.get_value())
+                        .is_some_and(|&ndv| ndv > 0) =>
+                {
+                    let kept = values.entry(index).or_insert(count);
+                    *kept = (*kept).min(count);
+                }
+                _ => rest.push(Arc::clone(conjunct)),
+            }
+        }
+        let selectivity = values
+            .iter()
+            .map(|(&index, &count)| {
+                let ndv = column_statistics[index]
+                    .distinct_count
+                    .get_value()
+                    .copied()
+                    .unwrap_or(1);
+                (count as f64 / ndv as f64).min(1.0)
+            })
+            .product();
+        (
+            Self {
+                selectivity,
+                values,
+            },
+            rest,
+        )
+    }
+
+    /// Caps the distinct counts of the columns it compared at the values they
+    /// can keep; a column equal to one value keeps one.
+    fn restrict_distinct_counts(
+        &self,
+        column_statistics: &mut [ColumnStatistics],
+        eq_columns: &HashSet<usize>,
+        filtered_num_rows: Precision<usize>,
+    ) {
+        for (&index, &count) in &self.values {
+            let Some(stats) = column_statistics.get_mut(index) else {
+                continue;
+            };
+            stats.distinct_count = if eq_columns.contains(&index) {
+                distinct_count_for_singleton_domain(filtered_num_rows)
+            } else {
+                cap_at_rows(
+                    stats.distinct_count.min(&Precision::Inexact(count)),
+                    filtered_num_rows,
+                )
+            };
+        }
+    }
+}
+
+/// The column and the number of non-null literals that `conjunct` compares it
+/// with for equality, as `col = v` or `col IN (v1, ..., vn)`.
+fn compared_values(conjunct: &Arc<dyn PhysicalExpr>) -> Option<(usize, usize)> {
+    let literal = |expr: &Arc<dyn PhysicalExpr>| {
+        expr.downcast_ref::<Literal>()
+            .is_some_and(|literal| !literal.value().is_null())
+    };
+    if let Some(binary) = conjunct.downcast_ref::<BinaryExpr>()
+        && *binary.op() == Operator::Eq
+    {
+        let (left, right) = (binary.left(), binary.right());
+        if let Some(column) = left.downcast_ref::<Column>()
+            && literal(right)
+        {
+            return Some((column.index(), 1));
+        }
+        if let Some(column) = right.downcast_ref::<Column>()
+            && literal(left)
+        {
+            return Some((column.index(), 1));
+        }
+    }
+    let in_list = conjunct.downcast_ref::<InListExpr>()?;
+    let column = in_list.expr().downcast_ref::<Column>()?;
+    (!in_list.negated()
+        && !in_list.list().is_empty()
+        && in_list.list().iter().all(literal))
+    .then(|| (column.index(), in_list.list().len()))
+}
+
+fn conjunction_opt(
+    conjuncts: Vec<Arc<dyn PhysicalExpr>>,
+) -> Option<Arc<dyn PhysicalExpr>> {
+    (!conjuncts.is_empty()).then(|| conjunction(conjuncts))
+}
+
 fn collect_equality_columns(predicate: &Arc<dyn PhysicalExpr>) -> (HashSet<usize>, bool) {
     let mut eq_values: HashMap<usize, ScalarValue> = HashMap::new();
     let mut infeasible = false;
@@ -1660,6 +1815,65 @@ mod tests {
             StatisticsContext::new().compute(filter.as_ref(), &StatisticsArgs::new())?;
         assert_eq!(statistics.num_rows, Precision::Absent);
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn equality_and_in_lists_are_estimated_from_distinct_counts() -> Result<()> {
+        let schema = Schema::new(vec![
+            Field::new("brand", DataType::Utf8, false),
+            Field::new("size", DataType::Int32, false),
+        ]);
+        let input = Arc::new(StatisticsExec::new(
+            Statistics {
+                num_rows: Precision::Inexact(20_000_000),
+                total_byte_size: Precision::Absent,
+                column_statistics: vec![
+                    ColumnStatistics {
+                        distinct_count: Precision::Inexact(25),
+                        ..Default::default()
+                    },
+                    ColumnStatistics {
+                        distinct_count: Precision::Inexact(40),
+                        ..Default::default()
+                    },
+                ],
+            },
+            schema.clone(),
+        ));
+        // brand = 'Brand#23' AND size IN (1, 2)
+        let predicate = Arc::new(BinaryExpr::new(
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("brand", 0)),
+                Operator::Eq,
+                Arc::new(Literal::new(ScalarValue::from("Brand#23"))),
+            )),
+            Operator::And,
+            in_list(
+                Arc::new(Column::new("size", 1)),
+                vec![
+                    Arc::new(Literal::new(ScalarValue::Int32(Some(1)))),
+                    Arc::new(Literal::new(ScalarValue::Int32(Some(2)))),
+                ],
+                &false,
+                &schema,
+            )?,
+        ));
+        let filter: Arc<dyn ExecutionPlan> =
+            Arc::new(FilterExec::try_new(predicate, input)?);
+        let statistics =
+            StatisticsContext::new().compute(filter.as_ref(), &StatisticsArgs::new())?;
+        // 20M x 1/25 x 2/40 = 40K.
+        let rows = *statistics.num_rows.get_value().unwrap();
+        assert!((39_999..=40_001).contains(&rows), "{rows}");
+        assert_eq!(
+            statistics.column_statistics[0].distinct_count,
+            Precision::Exact(1)
+        );
+        assert_eq!(
+            statistics.column_statistics[1].distinct_count,
+            Precision::Inexact(2)
+        );
         Ok(())
     }
 
