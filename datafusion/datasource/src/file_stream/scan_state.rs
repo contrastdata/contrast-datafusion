@@ -2,7 +2,6 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use datafusion_common::internal_datafusion_err;
 use std::collections::VecDeque;
 use std::task::{Context, Poll};
 
@@ -16,18 +15,31 @@ use futures::{FutureExt as _, StreamExt as _};
 use super::work_source::WorkSource;
 use super::{FileStreamMetrics, OnError};
 
+/// The most files a stream plans ahead of the one it reads.
+const MAX_LOOKAHEAD: usize = 16;
+
 /// State [`FileStreamState::Scan`].
 ///
 /// There is one `ScanState` per `FileStream`, and thus per output partition.
 ///
 /// It groups together the lifecycle of scanning that partition's files:
-/// unopened files, CPU-ready planners, pending planner I/O, ready morsels,
-/// the active reader, and the metrics associated with processing that work.
+/// unopened files, the files being planned, the active reader, and the
+/// metrics associated with processing that work.
 ///
 /// # I/O
 ///
-/// To avoid challenges controlling buffering, the ScanState only ever has a
-/// single I/O outstanding at any time.
+/// Files are planned in order, ahead of the one being read, each with at most
+/// one planner I/O outstanding. Planning a file reads only what decides how to
+/// read it (for Parquet, its metadata, page index and bloom filters): small
+/// reads whose time is mostly round trips, and that a selective scan uses to
+/// prune most of its files. One file is planned ahead while files have data to
+/// read; while the files planned are pruned without reading any, the
+/// lookahead doubles, up to [`MAX_LOOKAHEAD`], so that such a scan does not
+/// wait for its files' round trips one after another. Planned files hold only
+/// what planning read until they are read, and a stream that shares its files
+/// with siblings takes no more of them ahead than its files' data requires.
+/// Under a row limit, which the file being read may meet, nothing is planned
+/// ahead.
 ///
 /// # State Transitions
 ///
@@ -35,11 +47,10 @@ use super::{FileStreamMetrics, OnError};
 /// work_source
 ///    |
 ///    v
-/// morselizer.plan_file(file)
-///    |
-///    v
-/// ready_planners ---> plan() ---> ready_morsels ---> into_stream() ---> reader ---> RecordBatches
-///       ^               |
+/// morselizer.plan_file(file) ---> files (in order, each with its own planning):
+///
+/// ready_planners ---> plan() ---> morsels ---> into_stream() ---> reader ---> RecordBatches
+///       ^               |         (of the first file)
 ///       |               v
 ///       |          pending_planner
 ///       |               |
@@ -57,22 +68,57 @@ pub(super) struct ScanState {
     morselizer: Box<dyn Morselizer>,
     /// Behavior if opening or scanning a file fails.
     on_error: OnError,
-    /// CPU-ready planners for the current file.
-    ready_planners: VecDeque<Box<dyn MorselPlanner>>,
-    /// Ready morsels for the current file.
-    ready_morsels: VecDeque<Box<dyn Morsel>>,
+    /// The files being planned, or planned and not read yet, in order.
+    files: VecDeque<FilePlanning>,
+    /// How many files are planned ahead of the one being read.
+    lookahead: usize,
     /// The active reader, if any.
     reader: Option<BoxStream<'static, Result<RecordBatch>>>,
-    /// The single planner currently blocked on I/O, if any.
-    ///
-    /// Once the I/O completes, yields the next planner and is pushed back
-    /// onto `ready_planners`.
-    pending_planner: Option<PendingMorselPlanner>,
-    /// An error from planning a file ahead (see [`Self::plan_ahead`]), reported once the active
-    /// reader is done, where planning that file would otherwise have failed.
-    ahead_error: Option<DataFusionError>,
     /// Metrics for the active scan queues.
     metrics: FileStreamMetrics,
+}
+
+/// The planning of one file.
+#[derive(Default)]
+struct FilePlanning {
+    /// Planners ready for CPU work.
+    ready_planners: VecDeque<Box<dyn MorselPlanner>>,
+    /// The planner blocked on I/O, if any. Once the I/O completes, it yields
+    /// the next planner, which is pushed onto `ready_planners`.
+    pending_planner: Option<PendingMorselPlanner>,
+    /// Morsels planned and not read yet.
+    morsels: VecDeque<Box<dyn Morsel>>,
+    /// Why planning the file failed, reported when the stream reaches it.
+    error: Option<DataFusionError>,
+    /// Whether planning found anything to read.
+    has_data: bool,
+}
+
+impl FilePlanning {
+    fn new(planner: Box<dyn MorselPlanner>) -> Self {
+        Self {
+            ready_planners: VecDeque::from([planner]),
+            ..Default::default()
+        }
+    }
+
+    fn failed(error: DataFusionError) -> Self {
+        Self {
+            error: Some(error),
+            ..Default::default()
+        }
+    }
+
+    /// Whether planning has finished: nothing is left but morsels to read.
+    fn planned(&self) -> bool {
+        self.ready_planners.is_empty() && self.pending_planner.is_none()
+    }
+
+    /// Whether nothing is left of the file: planned, read, and without an
+    /// error to report.
+    fn finished(&self) -> bool {
+        self.planned() && self.morsels.is_empty() && self.error.is_none()
+    }
 }
 
 impl ScanState {
@@ -88,61 +134,10 @@ impl ScanState {
             remain,
             morselizer,
             on_error,
-            ready_planners: Default::default(),
-            ready_morsels: Default::default(),
+            files: VecDeque::new(),
+            lookahead: 1,
             reader: None,
-            pending_planner: None,
-            ahead_error: None,
             metrics,
-        }
-    }
-
-    /// Plans the next file while the active reader decodes the current one, so that the next
-    /// file's I/O (its metadata, and any data its planner fetches) overlaps with decoding
-    /// instead of following it. Not done under a row limit, which the current file may meet.
-    fn plan_ahead(&mut self, cx: &mut Context<'_>) {
-        if self.remain.is_some()
-            || self.ahead_error.is_some()
-            || self.pending_planner.is_some()
-            || !self.ready_morsels.is_empty()
-        {
-            return;
-        }
-        let planner = match self.ready_planners.pop_front() {
-            Some(planner) => planner,
-            None => {
-                let Some(file) = self.work_source.pop_front() else {
-                    return;
-                };
-                match self.morselizer.plan_file(file) {
-                    Ok(planner) => {
-                        self.metrics.files_opened.add(1);
-                        planner
-                    }
-                    Err(err) => {
-                        self.ahead_error = Some(err);
-                        return;
-                    }
-                }
-            }
-        };
-        match planner.plan() {
-            Ok(Some(mut plan)) => {
-                self.ready_morsels.extend(plan.take_morsels());
-                self.ready_planners.extend(plan.take_ready_planners());
-                if let Some(mut pending_planner) = plan.take_pending_planner() {
-                    // Start the I/O now; `poll_scan` polls it from here on.
-                    match pending_planner.poll_unpin(cx) {
-                        Poll::Pending => self.pending_planner = Some(pending_planner),
-                        Poll::Ready(Ok(planner)) => {
-                            self.ready_planners.push_back(planner)
-                        }
-                        Poll::Ready(Err(err)) => self.ahead_error = Some(err),
-                    }
-                }
-            }
-            Ok(None) => self.metrics.files_processed.add(1),
-            Err(err) => self.ahead_error = Some(err),
         }
     }
 
@@ -151,48 +146,104 @@ impl ScanState {
         self.on_error = on_error;
     }
 
+    /// Opens files up to the lookahead and drives the planning of every file
+    /// being planned until each waits on I/O (with its waker registered) or
+    /// has finished. Finished files leave, so that pruned ones make room.
+    fn plan(&mut self, cx: &mut Context<'_>) {
+        loop {
+            let wanted = if self.remain.is_some() {
+                1
+            } else {
+                1 + self.lookahead
+            };
+            let mut progressed = false;
+            while self.files.len() + usize::from(self.reader.is_some()) < wanted {
+                let Some(file) = self.work_source.pop_front() else {
+                    break;
+                };
+                self.files.push_back(match self.morselizer.plan_file(file) {
+                    Ok(planner) => {
+                        self.metrics.files_opened.add(1);
+                        FilePlanning::new(planner)
+                    }
+                    Err(err) => FilePlanning::failed(err),
+                });
+                progressed = true;
+            }
+            for index in 0..self.files.len() {
+                progressed |= self.step(index, cx);
+            }
+            self.files.retain(|file| !file.finished());
+            if !progressed {
+                return;
+            }
+        }
+    }
+
+    /// Advances the planning of the file at `index` by its I/O, if it has
+    /// completed, and one planner's CPU work. Whether anything changed.
+    fn step(&mut self, index: usize, cx: &mut Context<'_>) -> bool {
+        let file = &mut self.files[index];
+        if file.error.is_some() {
+            return false;
+        }
+        let mut progressed = false;
+        if let Some(pending_planner) = file.pending_planner.as_mut() {
+            match pending_planner.poll_unpin(cx) {
+                Poll::Pending => return false,
+                Poll::Ready(Ok(planner)) => {
+                    file.ready_planners.push_back(planner);
+                    progressed = true;
+                }
+                Poll::Ready(Err(err)) => file.error = Some(err),
+            }
+            file.pending_planner = None;
+            if file.error.is_some() {
+                return true;
+            }
+        }
+        let Some(planner) = file.ready_planners.pop_front() else {
+            return progressed;
+        };
+        match planner.plan() {
+            Ok(Some(mut plan)) => {
+                let morsels = plan.take_morsels();
+                if !morsels.is_empty() {
+                    // Files have data to read: plan one ahead again.
+                    file.has_data = true;
+                    self.lookahead = 1;
+                }
+                file.morsels.extend(morsels);
+                file.ready_planners.extend(plan.take_ready_planners());
+                // Polled on the next pass, which starts its I/O.
+                file.pending_planner = plan.take_pending_planner();
+            }
+            Ok(None) => {
+                self.metrics.files_processed.add(1);
+                if !file.has_data && file.finished() {
+                    // Pruned without reading anything: plan further ahead.
+                    self.lookahead = (self.lookahead * 2).min(MAX_LOOKAHEAD);
+                }
+            }
+            Err(err) => file.error = Some(err),
+        }
+        true
+    }
+
     /// Drives one iteration of the active scan state.
     ///
     /// Work is attempted in this order:
-    /// 1. resolve any pending planner I/O
-    /// 2. poll the active reader
-    /// 3. turn a ready morsel into the active reader
-    /// 4. run CPU planning on a ready planner
-    /// 5. morselize the next unopened file
+    /// 1. poll the active reader, planning files ahead meanwhile
+    /// 2. report the first file's planning error, if any
+    /// 3. turn the first file's next morsel into the active reader
+    /// 4. move on from a first file that is read or pruned
+    /// 5. wait for the first file's planner I/O
     ///
     /// The return [`ScanAndReturn`] tells `poll_inner` how to update the
     /// outer `FileStreamState`.
     pub(super) fn poll_scan(&mut self, cx: &mut Context<'_>) -> ScanAndReturn {
         let time_processing = self.metrics.time_processing.clone();
         let _processing_timer: ScopedTimerGuard<'_> = time_processing.timer();
-
-        // Try and resolve outstanding IO first. If it is still pending, check
-        // the current reader or ready morsels before yielding. New planning
-        // work must still wait for this I/O to resolve.
-        if let Some(mut pending_planner) = self.pending_planner.take() {
-            match pending_planner.poll_unpin(cx) {
-                // IO is still pending
-                Poll::Pending => {
-                    self.pending_planner = Some(pending_planner);
-                }
-                // IO resolved, and the planner is ready for CPU work
-                Poll::Ready(Ok(planner)) => {
-                    self.ready_planners.push_back(planner);
-                }
-                // IO Error
-                Poll::Ready(Err(err)) => {
-                    self.metrics.file_open_errors.add(1);
-                    self.metrics.time_opening.stop();
-                    return match self.on_error {
-                        OnError::Skip => {
-                            self.metrics.files_processed.add(1);
-                            ScanAndReturn::Continue
-                        }
-                        OnError::Fail => ScanAndReturn::Error(err),
-                    };
-                }
-            }
-        }
 
         // Next try and get the next batch from the active reader, if any.
         if let Some(polled) = self
@@ -204,7 +255,7 @@ impl ScanState {
                 // Morsels should ideally only expose ready-to-decode streams,
                 // but tolerate pending readers here.
                 Poll::Pending => {
-                    self.plan_ahead(cx);
+                    self.plan(cx);
                     return ScanAndReturn::Return(Poll::Pending);
                 }
                 Poll::Ready(Some(Ok(batch))) => {
@@ -233,7 +284,7 @@ impl ScanState {
                     return if finished {
                         ScanAndReturn::Done(Some(Ok(batch)))
                     } else {
-                        self.plan_ahead(cx);
+                        self.plan(cx);
                         ScanAndReturn::Return(Poll::Ready(Some(Ok(batch))))
                     };
                 }
@@ -260,24 +311,13 @@ impl ScanState {
             }
         }
 
-        // No active reader, but a morsel is ready to become the reader.
-        if let Some(morsel) = self.ready_morsels.pop_front() {
-            self.metrics.time_opening.stop();
-            self.metrics.time_scanning_until_data.start();
-            self.metrics.time_scanning_total.start();
-            self.reader = Some(morsel.into_stream());
-            return ScanAndReturn::Continue;
-        }
-
-        // Do not start CPU planning or open another file while planner I/O is
-        // still outstanding because they may need additional IO and ScanState
-        // currently only permits a single outstanding IO
-        if self.pending_planner.is_some() {
-            return ScanAndReturn::Return(Poll::Pending);
-        }
-
-        // Planning a file ahead failed: report it now, as if planning it failed here.
-        if let Some(err) = self.ahead_error.take() {
+        // No active reader: what the first file being planned offers.
+        self.plan(cx);
+        let Some(file) = self.files.front_mut() else {
+            return ScanAndReturn::Done(None);
+        };
+        if let Some(err) = file.error.take() {
+            self.files.pop_front();
             self.metrics.file_open_errors.add(1);
             self.metrics.time_opening.stop();
             return match self.on_error {
@@ -288,66 +328,24 @@ impl ScanState {
                 OnError::Fail => ScanAndReturn::Error(err),
             };
         }
-
-        // No reader or morsel, so try to produce more work via CPU planning.
-        if let Some(planner) = self.ready_planners.pop_front() {
-            return match planner.plan() {
-                Ok(Some(mut plan)) => {
-                    // Queue any newly-ready morsels, planners, or planner I/O.
-                    self.ready_morsels.extend(plan.take_morsels());
-                    self.ready_planners.extend(plan.take_ready_planners());
-                    if let Some(pending_planner) = plan.take_pending_planner() {
-                        // should not have planned if we have outstanding I/O
-                        if self.pending_planner.is_some() {
-                            return ScanAndReturn::Error(internal_datafusion_err!(
-                                "Conflicting pending planner state in FileStream ScanState"
-                            ));
-                        }
-                        self.pending_planner = Some(pending_planner);
-                    }
-                    ScanAndReturn::Continue
-                }
-                Ok(None) => {
-                    self.metrics.files_processed.add(1);
-                    self.metrics.time_opening.stop();
-                    ScanAndReturn::Continue
-                }
-                Err(err) => {
-                    self.metrics.file_open_errors.add(1);
-                    self.metrics.time_opening.stop();
-                    match self.on_error {
-                        OnError::Skip => {
-                            self.metrics.files_processed.add(1);
-                            ScanAndReturn::Continue
-                        }
-                        OnError::Fail => ScanAndReturn::Error(err),
-                    }
-                }
-            };
+        if let Some(morsel) = file.morsels.pop_front() {
+            self.metrics.time_opening.stop();
+            self.metrics.time_scanning_until_data.start();
+            self.metrics.time_scanning_total.start();
+            self.reader = Some(morsel.into_stream());
+            return ScanAndReturn::Continue;
         }
-
-        // No outstanding work remains, so begin planning the next unopened file.
-        let Some(part_file) = self.work_source.pop_front() else {
-            return ScanAndReturn::Done(None);
-        };
-
-        self.metrics.time_opening.start();
-        match self.morselizer.plan_file(part_file) {
-            Ok(planner) => {
-                self.metrics.files_opened.add(1);
-                self.ready_planners.push_back(planner);
-                ScanAndReturn::Continue
-            }
-            Err(err) => match self.on_error {
-                OnError::Skip => {
-                    self.metrics.file_open_errors.add(1);
-                    self.metrics.time_opening.stop();
-                    self.metrics.files_processed.add(1);
-                    ScanAndReturn::Continue
-                }
-                OnError::Fail => ScanAndReturn::Error(err),
-            },
+        if file.planned() {
+            // Read, or pruned without anything to read (`plan` drops these).
+            self.files.pop_front();
+            self.metrics.time_opening.stop();
+            return ScanAndReturn::Continue;
         }
+        // The first file waits on I/O, whose waker `plan` registered.
+        if self.metrics.time_opening.start.is_none() {
+            self.metrics.time_opening.start();
+        }
+        ScanAndReturn::Return(Poll::Pending)
     }
 }
 
