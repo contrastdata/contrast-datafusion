@@ -11,6 +11,7 @@ use arrow::array::BooleanBufferBuilder;
 pub use asof_join::{AsOfJoinExec, AsOfMatchExpr};
 pub use cross_join::CrossJoinExec;
 use datafusion_physical_expr::PhysicalExprRef;
+pub use grace_hash_join::GraceHashJoinExec;
 /// The bloom filter a hash join publishes as its dynamic filter.
 ///
 /// This is not a public API and is for internal use only; see [API policy] for details.
@@ -37,6 +38,7 @@ pub use symmetric_hash_join::SymmetricHashJoinExec;
 mod asof_join;
 mod chain;
 mod cross_join;
+mod grace_hash_join;
 mod hash_join;
 mod logical_batch;
 mod nested_loop_join;
