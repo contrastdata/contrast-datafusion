@@ -291,6 +291,33 @@ pub fn can_project(schema: &SchemaRef, projection: Option<&[usize]>) -> Result<(
     }
 }
 
+/// Asks the core to load the cache line holding `value` without waiting for
+/// it, so that an access to it a little later does not stall.
+#[inline(always)]
+pub(crate) fn prefetch<T>(value: &T) {
+    let address = std::ptr::from_ref(value);
+    // SAFETY: a prefetch is a hint: it loads no register and cannot fault.
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        std::arch::asm!(
+            "prfm pldl1keep, [{0}]",
+            in(reg) address,
+            options(nostack, preserves_flags, readonly)
+        );
+    }
+    // SAFETY: as above.
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        std::arch::asm!(
+            "prefetcht0 [{0}]",
+            in(reg) address,
+            options(nostack, preserves_flags, readonly)
+        );
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    let _ = address;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

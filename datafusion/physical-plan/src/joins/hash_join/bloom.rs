@@ -125,7 +125,7 @@ impl JoinBloom {
         }
         BooleanBuffer::collect_bool(hashes.len(), |row| {
             if let Some(&ahead) = hashes.get(row + PREFETCH_ROWS) {
-                prefetch(&self.blocks[self.block(ahead)]);
+                crate::common::prefetch(&self.blocks[self.block(ahead)]);
             }
             self.contains(hashes[row])
         })
@@ -152,32 +152,6 @@ const PREFETCH_ABOVE_BYTES: usize = 1 << 20;
 /// How many rows ahead a check prefetches, enough to cover a memory access at a
 /// few nanoseconds a row.
 const PREFETCH_ROWS: usize = 32;
-
-/// Asks the core to load the cache line holding `value` without waiting for it.
-#[inline(always)]
-fn prefetch<T>(value: &T) {
-    let address = std::ptr::from_ref(value);
-    // SAFETY: a prefetch is a hint: it loads no register and cannot fault.
-    #[cfg(target_arch = "aarch64")]
-    unsafe {
-        std::arch::asm!(
-            "prfm pldl1keep, [{0}]",
-            in(reg) address,
-            options(nostack, preserves_flags, readonly)
-        );
-    }
-    // SAFETY: as above.
-    #[cfg(target_arch = "x86_64")]
-    unsafe {
-        std::arch::asm!(
-            "prefetcht0 [{0}]",
-            in(reg) address,
-            options(nostack, preserves_flags, readonly)
-        );
-    }
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-    let _ = address;
-}
 
 /// Physical expression that keeps the rows whose join keys may be in a hash
 /// join's build side, by a [`JoinBloom`] over the build's key hashes. A row with

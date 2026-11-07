@@ -16,7 +16,6 @@ use datafusion_common::utils::split_vec_min_alloc;
 use datafusion_execution::memory_pool::proxy::VecAllocExt;
 use datafusion_expr::{EmitTo, GroupSelection};
 use half::f16;
-use hashbrown::hash_table::HashTable;
 #[cfg(not(feature = "force_hash_collisions"))]
 use std::hash::BuildHasher;
 use std::sync::Arc;
@@ -87,30 +86,43 @@ hash_float!(f16, f32, f64);
 pub struct GroupValuesPrimitive<T: ArrowPrimitiveType> {
     /// The data type of the output array
     data_type: DataType,
-    /// Stores the `(group_index, hash)` based on the hash of its value
-    ///
-    /// We also store `hash` is for reducing cost of rehashing. Such cost
-    /// is obvious in high cardinality group by situation.
-    /// More details can see:
-    /// <https://github.com/apache/datafusion/issues/15961>
-    map: HashTable<(usize, u64)>,
+    /// The group index of each value
+    table: GroupTable<T::Native>,
     /// The group index of the null value if any
     null_group: Option<usize>,
     /// The values for each group index
     values: Vec<T::Native>,
     /// The random state used to generate hashes
     random_state: RandomState,
+    /// The hashes of the values being interned
+    hashes: Vec<u64>,
 }
 
-impl<T: ArrowPrimitiveType> GroupValuesPrimitive<T> {
+impl<T: ArrowPrimitiveType> GroupValuesPrimitive<T>
+where
+    T::Native: HashValue,
+{
     pub fn new(data_type: DataType) -> Self {
         assert!(PrimitiveArray::<T>::is_compatible(&data_type));
         Self {
             data_type,
-            map: HashTable::with_capacity(128),
+            table: GroupTable::with_capacity(64),
             values: Vec::with_capacity(128),
             null_group: None,
             random_state: crate::aggregates::AGGREGATION_HASH_SEED,
+            hashes: vec![],
+        }
+    }
+
+    /// Indexes the groups `values` holds, but the null group, afresh.
+    fn rebuild_table(&mut self) {
+        self.table.clear();
+        self.table.reserve(self.values.len(), &self.random_state);
+        for (group, &value) in self.values.iter().enumerate() {
+            if self.null_group != Some(group) {
+                let hash = value.hash(&self.random_state);
+                self.table.find_or_insert(value, hash, group);
+            }
         }
     }
 }
@@ -122,38 +134,44 @@ where
     fn intern(&mut self, cols: &[ArrayRef], groups: &mut Vec<usize>) -> Result<()> {
         assert_eq!(cols.len(), 1);
         groups.clear();
+        let array = cols[0].as_primitive::<T>();
 
-        for v in cols[0].as_primitive::<T>() {
-            let group_id = match v {
+        // Fold equivalence-class duplicates (e.g. `-0.0` → `+0.0`) so the
+        // bit-equal `is_eq` matches and the stored value is the canonical
+        // representative.
+        let state = &self.random_state;
+        self.hashes.clear();
+        self.hashes.extend(
+            array
+                .values()
+                .iter()
+                .map(|value| value.normalize_key().hash(state)),
+        );
+        // Room for every row to start a group, so that no slot moves while
+        // the rows ahead are prefetched.
+        self.table.reserve(array.len(), &self.random_state);
+        let prefetch = self.table.size() > PREFETCH_ABOVE_BYTES;
+
+        for (row, value) in array.iter().enumerate() {
+            if prefetch && let Some(&ahead) = self.hashes.get(row + PREFETCH_ROWS) {
+                self.table.prefetch(ahead);
+            }
+            let group_id = match value {
                 None => *self.null_group.get_or_insert_with(|| {
                     let group_id = self.values.len();
                     self.values.push(Default::default());
                     group_id
                 }),
-                Some(key) => {
-                    // Fold equivalence-class duplicates (e.g. `-0.0` → `+0.0`)
-                    // so the bit-equal `is_eq` matches and the stored value is
-                    // the canonical representative.
-                    let key = key.normalize_key();
-                    let state = &self.random_state;
-                    let hash = key.hash(state);
-                    let insert = self.map.entry(
-                        hash,
-                        |&(g, h)| unsafe {
-                            hash == h && self.values.get_unchecked(g).is_eq(key)
-                        },
-                        |&(_, h)| h,
-                    );
-
-                    match insert {
-                        hashbrown::hash_table::Entry::Occupied(o) => o.get().0,
-                        hashbrown::hash_table::Entry::Vacant(v) => {
-                            let g = self.values.len();
-                            v.insert((g, hash));
-                            self.values.push(key);
-                            g
-                        }
+                Some(value) => {
+                    let value = value.normalize_key();
+                    let next_group = self.values.len();
+                    let group_id =
+                        self.table
+                            .find_or_insert(value, self.hashes[row], next_group);
+                    if group_id == next_group {
+                        self.values.push(value);
                     }
+                    group_id
                 }
             };
             groups.push(group_id)
@@ -162,7 +180,10 @@ where
     }
 
     fn size(&self) -> usize {
-        size_of::<Self>() + self.map.allocation_size() + self.values.allocated_size()
+        size_of::<Self>()
+            + self.table.size()
+            + self.values.allocated_size()
+            + self.hashes.allocated_size()
     }
 
     fn is_empty(&self) -> bool {
@@ -191,23 +212,10 @@ where
 
         let array: PrimitiveArray<T> = match emit_to {
             EmitTo::All => {
-                self.map.clear();
+                self.table.clear();
                 build_primitive(std::mem::take(&mut self.values), self.null_group.take())
             }
             EmitTo::First(n) => {
-                self.map.retain(|entry| {
-                    // Decrement group index by n
-                    let group_idx = entry.0;
-                    match group_idx.checked_sub(n) {
-                        // Group index was >= n, shift value down
-                        Some(sub) => {
-                            entry.0 = sub;
-                            true
-                        }
-                        // Group index was < n, so remove from table
-                        None => false,
-                    }
-                });
                 let null_group = match &mut self.null_group {
                     Some(v) if *v >= n => {
                         *v -= n;
@@ -216,7 +224,10 @@ where
                     Some(_) => self.null_group.take(),
                     None => None,
                 };
-                build_primitive(split_vec_min_alloc(&mut self.values, n), null_group)
+                let emitted = split_vec_min_alloc(&mut self.values, n);
+                // The groups left are numbered from zero again.
+                self.rebuild_table();
+                build_primitive(emitted, null_group)
             }
         };
 
@@ -253,26 +264,134 @@ where
     }
 
     fn shrink_to_fit(&mut self) {
-        self.map.shrink_to_fit(|&(_, hash)| hash);
         self.values.shrink_to_fit();
+        self.hashes = Vec::new();
+        // The groups left are indexed afresh in a table sized for them.
+        self.table = GroupTable::with_capacity(self.values.len());
+        self.rebuild_table();
     }
 
     fn clear_shrink(&mut self, num_rows: usize) {
         self.values.clear();
         self.values.shrink_to(num_rows);
-        self.map.clear();
-        self.map.shrink_to(num_rows, |_| 0); // hasher does not matter since the map is cleared
+        self.hashes.clear();
+        self.hashes.shrink_to(num_rows);
+        self.table = GroupTable::with_capacity(num_rows);
 
         // Reset the null group index
         self.null_group = None;
     }
 }
 
+/// Tables larger than this are probed with the slots of rows ahead
+/// prefetched.
+const PREFETCH_ABOVE_BYTES: usize = 1 << 20;
+/// How many rows ahead a lookup prefetches its slot: enough to cover a memory
+/// access.
+const PREFETCH_ROWS: usize = 16;
+/// The group index of an empty slot.
+const EMPTY: usize = usize::MAX;
+
+/// An open-addressing table, probed linearly, from values to their group
+/// indices. Each slot holds the value beside its group index, so that finding
+/// a value takes one access to memory, which a batch prefetches for the rows
+/// ahead; at most half the slots are full.
+struct GroupTable<N> {
+    slots: Vec<Slot<N>>,
+    /// The top `64 - shift` bits of a value's hash pick its first slot.
+    shift: u32,
+    len: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Slot<N> {
+    value: N,
+    group: usize,
+}
+
+impl<N: ArrowNativeTypeOp> Slot<N> {
+    fn empty() -> Self {
+        Self {
+            value: N::default(),
+            group: EMPTY,
+        }
+    }
+}
+
+impl<N: ArrowNativeTypeOp + HashValue> GroupTable<N> {
+    /// A table with room for `groups` values.
+    fn with_capacity(groups: usize) -> Self {
+        // Two slots at least, so that a hash keeps a bit to pick one.
+        let capacity = groups.saturating_mul(2).next_power_of_two().max(2);
+        Self {
+            slots: vec![Slot::empty(); capacity],
+            shift: 64 - capacity.trailing_zeros(),
+            len: 0,
+        }
+    }
+
+    fn first_slot(&self, hash: u64) -> usize {
+        (hash >> self.shift) as usize
+    }
+
+    /// Makes room for `additional` more values, moving every slot if the
+    /// table grows.
+    fn reserve(&mut self, additional: usize, state: &RandomState) {
+        let needed = (self.len + additional).saturating_mul(2);
+        if needed <= self.slots.len() {
+            return;
+        }
+        let capacity = needed.next_power_of_two();
+        let old = std::mem::replace(&mut self.slots, vec![Slot::empty(); capacity]);
+        self.shift = 64 - capacity.trailing_zeros();
+        let mask = capacity - 1;
+        for slot in old.into_iter().filter(|slot| slot.group != EMPTY) {
+            let mut index = self.first_slot(slot.value.hash(state));
+            while self.slots[index].group != EMPTY {
+                index = (index + 1) & mask;
+            }
+            self.slots[index] = slot;
+        }
+    }
+
+    /// The group of `value`, which becomes `group` if the table did not hold
+    /// it. The table must have room for it.
+    fn find_or_insert(&mut self, value: N, hash: u64, group: usize) -> usize {
+        let mask = self.slots.len() - 1;
+        let mut index = self.first_slot(hash);
+        loop {
+            let slot = &mut self.slots[index];
+            if slot.group == EMPTY {
+                *slot = Slot { value, group };
+                self.len += 1;
+                return group;
+            }
+            if slot.value.is_eq(value) {
+                return slot.group;
+            }
+            index = (index + 1) & mask;
+        }
+    }
+
+    fn prefetch(&self, hash: u64) {
+        crate::common::prefetch(&self.slots[self.first_slot(hash)]);
+    }
+
+    fn clear(&mut self) {
+        self.slots.fill(Slot::empty());
+        self.len = 0;
+    }
+
+    fn size(&self) -> usize {
+        self.slots.capacity() * size_of::<Slot<N>>()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow::array::types::Int32Type;
-    use arrow::array::{ArrayRef, Int32Array};
+    use arrow::array::types::{Float64Type, Int32Type, Int64Type};
+    use arrow::array::{ArrayRef, Float64Array, Int32Array, Int64Array};
     use arrow::datatypes::DataType;
     use datafusion_expr::EmitTo;
     use std::mem::size_of;
@@ -320,17 +439,19 @@ mod tests {
     fn test_exact_hash_table_allocation_accounting() {
         let mut group_values = GroupValuesPrimitive::<Int32Type>::new(DataType::Int32);
         let self_size = size_of::<GroupValuesPrimitive<Int32Type>>();
+        let accounted = |gv: &GroupValuesPrimitive<Int32Type>| {
+            self_size
+                + gv.values.allocated_size()
+                + gv.hashes.allocated_size()
+                + gv.table.size()
+        };
 
-        // 1. Initial state: the constructor calls HashTable::with_capacity(128),
-        //    so the map already has a nonzero retained allocation. Capture it
-        //    and verify that size() accounts for it correctly.
-        let initial_map_bytes = group_values.map.allocation_size();
-        assert!(group_values.map.capacity() >= 128);
-        assert!(initial_map_bytes > 0);
-        assert_eq!(
-            group_values.size(),
-            self_size + group_values.values.allocated_size() + initial_map_bytes,
-        );
+        // 1. Initial state: the constructor makes room for 64 groups, so the
+        //    table already has a nonzero retained allocation.
+        let initial_table_bytes = group_values.table.size();
+        assert!(group_values.table.slots.len() >= 128);
+        assert!(initial_table_bytes > 0);
+        assert_eq!(group_values.size(), accounted(&group_values));
 
         // 2. Insert keys and observe table allocation growth
         let num_distinct = 500_i32;
@@ -339,19 +460,10 @@ mod tests {
         group_values.intern(&[arr], &mut groups).unwrap();
         assert_eq!(groups.len(), num_distinct as usize);
 
-        let table_bytes = group_values.map.allocation_size();
-        assert!(group_values.map.capacity() >= num_distinct as usize);
-        assert!(table_bytes > 0);
-
-        // Hashbrown's layout contains entry slots, control bytes, and trailing group bytes.
-        // It must strictly exceed the naive entry-only size
-        let entry_only_bytes = group_values.map.capacity() * size_of::<(usize, u64)>();
-        assert!(table_bytes > entry_only_bytes);
-
-        assert_eq!(
-            group_values.size(),
-            self_size + group_values.values.allocated_size() + table_bytes,
-        );
+        let table_bytes = group_values.table.size();
+        assert!(group_values.table.slots.len() >= 2 * num_distinct as usize);
+        assert!(table_bytes > initial_table_bytes);
+        assert_eq!(group_values.size(), accounted(&group_values));
 
         // 3. Partial emit (EmitTo::First)
         let emit_count = 200;
@@ -360,11 +472,8 @@ mod tests {
         assert_eq!(group_values.len(), (num_distinct as usize) - emit_count);
 
         // Retained capacity is still charged until the table releases it
-        assert_eq!(group_values.map.allocation_size(), table_bytes);
-        assert_eq!(
-            group_values.size(),
-            self_size + group_values.values.allocated_size() + table_bytes,
-        );
+        assert_eq!(group_values.table.size(), table_bytes);
+        assert_eq!(group_values.size(), accounted(&group_values));
 
         // 4. Emit all (EmitTo::All)
         let remaining_count = group_values.len();
@@ -373,16 +482,13 @@ mod tests {
         assert_eq!(group_values.len(), 0);
 
         // Clear preserves table capacity
-        assert_eq!(group_values.map.allocation_size(), table_bytes);
+        assert_eq!(group_values.table.size(), table_bytes);
 
-        // 5. clear_shrink: releases/shrinks map capacity
+        // 5. clear_shrink: releases/shrinks table capacity
         group_values.clear_shrink(16);
-        let shrunken_table_bytes = group_values.map.allocation_size();
+        let shrunken_table_bytes = group_values.table.size();
         assert!(shrunken_table_bytes < table_bytes);
-        assert_eq!(
-            group_values.size(),
-            self_size + group_values.values.allocated_size() + shrunken_table_bytes,
-        );
+        assert_eq!(group_values.size(), accounted(&group_values));
 
         // 6. Reinsert new distinct values into the shrunken table
         let new_arr: ArrayRef = Arc::new(Int32Array::from_iter_values(
@@ -390,13 +496,8 @@ mod tests {
         ));
         group_values.intern(&[new_arr], &mut groups).unwrap();
         assert_eq!(groups.len(), num_distinct as usize);
-        assert!(group_values.map.allocation_size() > shrunken_table_bytes);
-        assert_eq!(
-            group_values.size(),
-            self_size
-                + group_values.values.allocated_size()
-                + group_values.map.allocation_size(),
-        );
+        assert!(group_values.table.size() > shrunken_table_bytes);
+        assert_eq!(group_values.size(), accounted(&group_values));
     }
 
     #[test]
@@ -424,6 +525,53 @@ mod tests {
         let new_null_group = groups[0];
         assert_eq!(new_null_group, 0);
 
+        Ok(())
+    }
+
+    /// A value keeps the group it was first given while the table grows past
+    /// the size where lookups prefetch, and emitting the first groups numbers
+    /// the others from zero.
+    #[test]
+    fn values_keep_their_groups_as_the_table_grows_and_emits() -> Result<()> {
+        let mut gv = GroupValuesPrimitive::<Int64Type>::new(DataType::Int64);
+        // Distinct values, scattered: 1_000_003 is prime.
+        let values: Vec<i64> = (0..300_000).map(|i| i * 7919 % 1_000_003).collect();
+        let mut groups = vec![];
+        for _ in 0..2 {
+            for (chunk, start) in values.chunks(8192).zip((0..).step_by(8192)) {
+                let array: ArrayRef = Arc::new(Int64Array::from(chunk.to_vec()));
+                gv.intern(&[array], &mut groups)?;
+                assert!(groups.iter().enumerate().all(|(i, &g)| g == start + i));
+            }
+        }
+        assert!(gv.table.size() > PREFETCH_ABOVE_BYTES);
+        assert_eq!(gv.len(), values.len());
+
+        let n = 1000;
+        assert_eq!(gv.emit(EmitTo::First(n))?[0].len(), n);
+        let array: ArrayRef = Arc::new(Int64Array::from(values[..2 * n].to_vec()));
+        gv.intern(&[array], &mut groups)?;
+        let renumbered = values.len() - n;
+        let expected: Vec<usize> = (renumbered..renumbered + n).chain(0..n).collect();
+        assert_eq!(groups, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn nulls_share_a_group_and_signed_zeros_too() -> Result<()> {
+        let mut gv = GroupValuesPrimitive::<Float64Type>::new(DataType::Float64);
+        let array: ArrayRef = Arc::new(Float64Array::from(vec![
+            Some(0.0),
+            None,
+            Some(-0.0),
+            Some(1.5),
+            None,
+        ]));
+        let mut groups = vec![];
+        gv.intern(&[array], &mut groups)?;
+        assert_eq!(groups, vec![0, 1, 0, 2, 1]);
+        let emitted = gv.emit(EmitTo::All)?;
+        assert_eq!(emitted[0].null_count(), 1);
         Ok(())
     }
 }

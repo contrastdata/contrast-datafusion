@@ -5759,9 +5759,12 @@ mod tests {
             (0..num_groups).map(f64::from).collect(),
             num_input_batches,
         )?;
-        // Fits only the initial table, so every input batch triggers an early emit.
+        // Fits the initial table and one flushed state batch, but not a table
+        // of 256 groups, so every input batch triggers an early emit whose
+        // state batch can be held while it is sliced. (The single-column
+        // primitive table starts smaller than a state batch of 256 groups.)
         let runtime = RuntimeEnvBuilder::new()
-            .with_memory_limit(initial_reservation(&partial_reduce)?, 1.0)
+            .with_memory_limit(2 * initial_reservation(&partial_reduce)?, 1.0)
             .build_arc()?;
         // A batch size smaller than the number of flushed groups also covers
         // splitting one flush across several output batches.
