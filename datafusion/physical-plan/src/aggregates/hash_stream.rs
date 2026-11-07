@@ -160,6 +160,10 @@ pub(crate) struct PartialHashAggregateStream {
     /// Tracks whether partial aggregation should switch to direct state conversion.
     skip_aggregation_probe: Option<SkipAggregationProbe>,
 
+    /// Whether an empty input yields the grand-total rows of the empty grouping
+    /// sets.
+    empty_grouping_sets: bool,
+
     /// Optional soft limit on the number of groups to accumulate before output.
     ///
     /// Invariant: when this is `Some(..)`, the accumulators inside `hash_table` must
@@ -472,6 +476,12 @@ impl PartialHashAggregateStream {
             None
         };
 
+        let empty_grouping_sets = context
+            .session_config()
+            .options()
+            .execution
+            .empty_grouping_sets_on_empty_input;
+
         let reservation =
             MemoryConsumer::new(format!("PartialHashAggregateStream[{partition}]"))
                 .with_can_spill(true)
@@ -485,6 +495,7 @@ impl PartialHashAggregateStream {
             reservation,
             reduction_factor,
             skip_aggregation_probe,
+            empty_grouping_sets,
             group_values_soft_limit: agg.limit_options().map(|config| config.limit()),
             state: Some(PartialHashAggregateState::ReadingInput { hash_table }),
         })
@@ -541,7 +552,7 @@ impl PartialHashAggregateStream {
             let input_schema = self.input.schema();
             self.input = Box::pin(EmptyRecordBatchStream::new(input_schema));
         }
-        hash_table.start_output()
+        hash_table.start_output(self.empty_grouping_sets)
     }
 
     /// Handle ReadingInput state - aggregate input batches into the hash table.
