@@ -641,6 +641,16 @@ mod tests {
             .sum()
     }
 
+    /// Sets what checking every filter has cost so far to `nanos` per row
+    /// checked, so that a test decides on a known cost: measured, the cost of
+    /// a sample includes any time the test's thread was descheduled.
+    fn set_cost_per_row(filters: &AdaptiveRowFilters, nanos: u64) {
+        for counts in filters.counts.lock().unwrap().values() {
+            let checked = counts.checked.load(Ordering::Relaxed);
+            counts.nanos.store(checked * nanos, Ordering::Relaxed);
+        }
+    }
+
     fn true_count(value: ColumnarValue, rows: usize) -> usize {
         let array = value.into_array(rows).unwrap();
         array
@@ -718,6 +728,7 @@ mod tests {
             true_count(kept(&after, &batch), batch.num_rows()),
             batch.num_rows() / 4
         );
+        set_cost_per_row(&filters, 2);
         // It pays, in runs too short for the decoder to skip rows: it goes on
         // checking decoded batches.
         let file = filters.file_predicate(&filter, &[0, 1], sizes);
