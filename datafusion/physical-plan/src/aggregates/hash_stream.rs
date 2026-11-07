@@ -664,13 +664,13 @@ impl PartialHashAggregateStream {
                         let state_batch_result = hash_table.take_state_batch();
 
                         // Emitting clears the aggregate table and releases its
-                        // accumulated memory. Update the reservation accordingly.
-                        let resize_result =
-                            self.reservation.try_resize(hash_table.memory_size());
-
-                        if let Err(e) = resize_result {
-                            return Self::break_with_err(e);
-                        }
+                        // accumulated memory: give back what it no longer holds. The
+                        // emptied table may hold a little more than the reservation
+                        // that just failed to grow; asking for that would fail the
+                        // query for want of the very memory it is giving back.
+                        let held = self.reservation.size();
+                        self.reservation
+                            .shrink(held.saturating_sub(hash_table.memory_size()));
 
                         let materialized_group_states = match state_batch_result {
                             Ok(Some(batch)) => batch,
