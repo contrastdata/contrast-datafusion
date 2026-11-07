@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+mod decimal;
 mod kernels;
 
 use crate::PhysicalExpr;
@@ -606,6 +607,14 @@ impl PhysicalExpr for BinaryExpr {
 
         let schema = batch.schema();
         let input_schema = schema.as_ref();
+
+        if matches!(
+            self.op,
+            Operator::Plus | Operator::Minus | Operator::Multiply
+        ) && let Some(result) = decimal::evaluate(self.op, &lhs, &rhs)?
+        {
+            return Ok(result);
+        }
 
         match self.op {
             // `time ± interval` returns a wrapped `time` (PostgreSQL/DuckDB
