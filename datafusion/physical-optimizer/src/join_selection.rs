@@ -226,7 +226,7 @@ pub(crate) fn try_collect_left(
         (true, true) => {
             // Don't swap null-aware anti joins as they have specific side requirements
             if hash_join.join_type().supports_swap()
-                && !hash_join.null_aware
+                && swaps_keep_semantics(hash_join)
                 && should_swap_join_order(&**left, &**right, config, registry)?
             {
                 Ok(Some(hash_join.swap_inputs(PartitionMode::CollectLeft)?))
@@ -249,7 +249,7 @@ pub(crate) fn try_collect_left(
             // Don't swap null-aware anti joins as they have specific side requirements
             if optimizer_config.join_reordering
                 && hash_join.join_type().supports_swap()
-                && !hash_join.null_aware
+                && swaps_keep_semantics(hash_join)
             {
                 hash_join.swap_inputs(PartitionMode::CollectLeft).map(Some)
             } else {
@@ -258,6 +258,17 @@ pub(crate) fn try_collect_left(
         }
         (false, false) => Ok(None),
     }
+}
+
+/// Whether swapping the sides of a hash join keeps its semantics: not for a
+/// null-aware anti join, whose sides `NOT IN` fixes; a null-aware mark join
+/// becomes the mark join of the other side.
+fn swaps_keep_semantics(hash_join: &HashJoinExec) -> bool {
+    !hash_join.null_aware
+        || matches!(
+            hash_join.join_type(),
+            JoinType::LeftMark | JoinType::RightMark
+        )
 }
 
 /// Creates a partitioned hash join execution plan, swapping inputs if beneficial.
@@ -277,10 +288,16 @@ pub(crate) fn partitioned_hash_join(
     let right = hash_join.right();
     // Don't swap null-aware anti joins as they have specific side requirements
     if hash_join.join_type().supports_swap()
-        && !hash_join.null_aware
+        && swaps_keep_semantics(hash_join)
         && should_swap_join_order(&**left, &**right, config, registry)?
     {
-        hash_join.swap_inputs(PartitionMode::Partitioned)
+        // A null-aware join needs global knowledge of both sides.
+        let mode = if hash_join.null_aware {
+            PartitionMode::CollectLeft
+        } else {
+            PartitionMode::Partitioned
+        };
+        hash_join.swap_inputs(mode)
     } else {
         // Null-aware anti joins must use CollectLeft mode because they track probe-side state
         // (probe_side_non_empty, probe_side_has_null) per-partition, but need global knowledge

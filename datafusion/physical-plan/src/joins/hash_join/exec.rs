@@ -426,9 +426,12 @@ impl HashJoinExecBuilder {
         // Validate null_aware flag
         if exec.null_aware {
             let join_type = exec.join_type();
-            if !matches!(join_type, JoinType::LeftAnti) {
+            if !matches!(
+                join_type,
+                JoinType::LeftAnti | JoinType::LeftMark | JoinType::RightMark
+            ) {
                 return plan_err!(
-                    "null_aware can only be true for LeftAnti joins, got {join_type}"
+                    "null_aware can only be true for LeftAnti and mark joins, got {join_type}"
                 );
             }
             let on = exec.on();
@@ -472,8 +475,17 @@ impl HashJoinExecBuilder {
         }
 
         check_join_is_valid(&left_schema, &right_schema, &on)?;
-        let (join_schema, column_indices) =
+        let (mut join_schema, column_indices) =
             build_join_schema(&left_schema, &right_schema, &join_type);
+        // `x IN (subquery)` is unknown for some rows of a null-aware mark join.
+        if null_aware && matches!(join_type, JoinType::LeftMark | JoinType::RightMark) {
+            let mut fields = join_schema.fields().to_vec();
+            if let Some(mark) = fields.last_mut() {
+                *mark = Arc::new(mark.as_ref().clone().with_nullable(true));
+            }
+            join_schema =
+                Schema::new_with_metadata(fields, join_schema.metadata().clone());
+        }
 
         let join_schema = Arc::new(join_schema);
 
@@ -6987,7 +6999,7 @@ mod tests {
             result
                 .unwrap_err()
                 .to_string()
-                .contains("null_aware can only be true for LeftAnti joins")
+                .contains("null_aware can only be true for LeftAnti and mark joins")
         );
     }
 

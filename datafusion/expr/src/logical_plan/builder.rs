@@ -1154,8 +1154,12 @@ impl LogicalPlanBuilder {
             .zip(right_keys)
             .map(|(l, r)| (Expr::Column(l), Expr::Column(r)))
             .collect();
-        let join_schema =
-            build_join_schema(self.plan.schema(), right.schema(), &join_type)?;
+        let join_schema = build_null_aware_join_schema(
+            self.plan.schema(),
+            right.schema(),
+            &join_type,
+            null_aware,
+        )?;
 
         // Inner type without join condition is cross join
         if join_type != JoinType::Inner && on.is_empty() && filter.is_none() {
@@ -1668,6 +1672,37 @@ fn mark_field(schema: &DFSchema) -> (Option<TableReference>, Arc<Field>) {
         table_reference,
         Arc::new(Field::new("mark", DataType::Boolean, false)),
     )
+}
+
+/// Creates the schema of a join that may be null-aware. The mark of a
+/// null-aware mark join is nullable: `x IN (subquery)` is unknown, not false,
+/// for a row without a match when the subquery holds a NULL, or when `x` is
+/// NULL and the subquery holds any row.
+pub fn build_null_aware_join_schema(
+    left: &DFSchema,
+    right: &DFSchema,
+    join_type: &JoinType,
+    null_aware: bool,
+) -> Result<DFSchema> {
+    let schema = build_join_schema(left, right, join_type)?;
+    if !null_aware || !matches!(join_type, JoinType::LeftMark | JoinType::RightMark) {
+        return Ok(schema);
+    }
+    let mark = schema.fields().len() - 1;
+    let fields = schema
+        .iter()
+        .enumerate()
+        .map(|(index, (qualifier, field))| {
+            let field = if index == mark {
+                Arc::new(field.as_ref().clone().with_nullable(true))
+            } else {
+                Arc::clone(field)
+            };
+            (qualifier.cloned(), field)
+        })
+        .collect();
+    DFSchema::new_with_metadata(fields, schema.metadata().clone())?
+        .with_functional_dependencies(schema.functional_dependencies().clone())
 }
 
 /// Creates a schema for a join operation.

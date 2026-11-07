@@ -1,0 +1,112 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# IN and EXISTS subqueries computed as values: in a projection, in the
+# argument of an aggregate function and as a grouping key.
+
+statement ok
+CREATE TABLE ex_t1(id INT, v INT) AS VALUES (1, 10), (2, 20), (3, NULL), (NULL, 30);
+
+statement ok
+CREATE TABLE ex_t2(id INT, w INT) AS VALUES (1, 5), (1, 6), (3, 7), (NULL, 8);
+
+# NOT IN over a subquery holding NULL is NULL, not false, for a value it lacks.
+query IBBBB
+SELECT id,
+  EXISTS (SELECT 1 FROM ex_t2 WHERE ex_t2.id = ex_t1.id),
+  NOT EXISTS (SELECT 1 FROM ex_t2 WHERE ex_t2.id = ex_t1.id AND ex_t2.w > 5),
+  id IN (SELECT id FROM ex_t2),
+  id NOT IN (SELECT id FROM ex_t2)
+FROM ex_t1 ORDER BY id;
+----
+1 true false true false
+2 false true NULL NULL
+3 true false true false
+NULL false true NULL NULL
+
+query II
+SELECT CASE WHEN EXISTS (SELECT 1 FROM ex_t2 WHERE ex_t2.id = ex_t1.id) THEN v ELSE -1 END AS x, id
+FROM ex_t1 ORDER BY id;
+----
+10 1
+-1 2
+NULL 3
+-1 NULL
+
+query II
+SELECT SUM(CASE WHEN EXISTS (SELECT 1 FROM ex_t2 WHERE ex_t2.id = ex_t1.id) THEN 1 ELSE 0 END), COUNT(*)
+FROM ex_t1;
+----
+2 4
+
+query BI
+SELECT EXISTS (SELECT 1 FROM ex_t2 WHERE ex_t2.id = ex_t1.id) AS e, COUNT(*)
+FROM ex_t1 GROUP BY e ORDER BY e;
+----
+false 2
+true 2
+
+# Against an empty subquery IN is false, even for NULL; against one without
+# NULL, it is unknown only for NULL.
+query IBB
+SELECT id,
+  id IN (SELECT id FROM ex_t2 WHERE w > 100) AS against_empty,
+  id IN (SELECT id FROM ex_t2 WHERE id IS NOT NULL) AS against_non_null
+FROM ex_t1 ORDER BY id;
+----
+1 false true
+2 false false
+3 false true
+NULL false NULL
+
+# In a filter, IN under OR keeps its NULLs: unknown rows are not kept.
+query I
+SELECT id FROM ex_t1 WHERE id NOT IN (SELECT id FROM ex_t2) OR v > 100 ORDER BY id;
+----
+
+query I
+SELECT id FROM ex_t1 WHERE id IN (SELECT id FROM ex_t2) OR v = 20 ORDER BY id;
+----
+1
+2
+3
+
+# A larger outer side: the subquery builds the join.
+statement ok
+CREATE TABLE ex_big AS SELECT CAST(value AS INT) AS id FROM generate_series(1, 20) UNION ALL SELECT CAST(NULL AS INT);
+
+query BI
+SELECT id IN (SELECT id FROM ex_t2), COUNT(*) FROM ex_big GROUP BY 1 ORDER BY 1;
+----
+true 2
+NULL 19
+
+query BI
+SELECT id IN (SELECT id FROM ex_t2 WHERE id IS NOT NULL), COUNT(*) FROM ex_big GROUP BY 1 ORDER BY 1;
+----
+false 18
+true 2
+NULL 1
+
+statement ok
+DROP TABLE ex_big;
+
+statement ok
+DROP TABLE ex_t1;
+
+statement ok
+DROP TABLE ex_t2;

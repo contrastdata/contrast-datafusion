@@ -36,8 +36,8 @@ use datafusion_expr::expr_rewriter::create_col_from_scalar_expr;
 use datafusion_expr::logical_plan::{JoinType, Subquery};
 use datafusion_expr::utils::{conjunction, expr_to_columns, split_conjunction_owned};
 use datafusion_expr::{
-    BinaryExpr, Expr, Filter, LogicalPlan, LogicalPlanBuilder, Operator, exists,
-    in_subquery, lit, not, not_exists, not_in_subquery,
+    Aggregate, BinaryExpr, Expr, Filter, LogicalPlan, LogicalPlanBuilder, Operator,
+    Projection, exists, in_subquery, lit, not, not_exists, not_in_subquery,
 };
 
 use log::debug;
@@ -69,8 +69,27 @@ impl OptimizerRule for DecorrelatePredicateSubquery {
             })?
             .data;
 
-        let LogicalPlan::Filter(filter) = plan else {
-            return Ok(Transformed::no(plan));
+        let filter = match plan {
+            LogicalPlan::Filter(filter) => filter,
+            LogicalPlan::Projection(projection)
+                if projection.expr.iter().any(has_subquery) =>
+            {
+                return rewrite_projection(projection, config).map(Transformed::yes);
+            }
+            LogicalPlan::Aggregate(aggregate)
+                if aggregate
+                    .group_expr
+                    .iter()
+                    .chain(&aggregate.aggr_expr)
+                    .any(has_subquery)
+                    && !aggregate
+                        .group_expr
+                        .iter()
+                        .any(|e| matches!(e, Expr::GroupingSet(_))) =>
+            {
+                return rewrite_aggregate(aggregate, config).map(Transformed::yes);
+            }
+            plan => return Ok(Transformed::no(plan)),
         };
 
         if !has_subquery(&filter.predicate) {
@@ -133,6 +152,79 @@ impl OptimizerRule for DecorrelatePredicateSubquery {
     fn apply_order(&self) -> Option<ApplyOrder> {
         Some(ApplyOrder::TopDown)
     }
+}
+
+/// Rewrites the `IN` and `EXISTS` subqueries in the expressions a projection
+/// computes into mark joins below it. The projection keeps its output names.
+fn rewrite_projection(
+    projection: Projection,
+    config: &dyn OptimizerConfig,
+) -> Result<LogicalPlan> {
+    let Projection {
+        expr,
+        input,
+        schema,
+        ..
+    } = projection;
+    let (input, expr) =
+        rewrite_named_exprs(Arc::unwrap_or_clone(input), expr, &schema, 0, config)?;
+    Ok(LogicalPlan::Projection(Projection::try_new(
+        expr,
+        Arc::new(input),
+    )?))
+}
+
+/// Rewrites the `IN` and `EXISTS` subqueries in an aggregation's grouping and
+/// aggregate expressions into mark joins below it. The aggregation keeps its
+/// output names.
+fn rewrite_aggregate(
+    aggregate: Aggregate,
+    config: &dyn OptimizerConfig,
+) -> Result<LogicalPlan> {
+    let Aggregate {
+        input,
+        group_expr,
+        aggr_expr,
+        schema,
+        ..
+    } = aggregate;
+    let groups = group_expr.len();
+    let (input, group_expr) =
+        rewrite_named_exprs(Arc::unwrap_or_clone(input), group_expr, &schema, 0, config)?;
+    let (input, aggr_expr) =
+        rewrite_named_exprs(input, aggr_expr, &schema, groups, config)?;
+    Ok(LogicalPlan::Aggregate(Aggregate::try_new(
+        Arc::new(input),
+        group_expr,
+        aggr_expr,
+    )?))
+}
+
+/// Rewrites the subqueries in `exprs`, the output fields of `schema` from
+/// `offset` on, into mark joins over `input`; a rewritten expression is named
+/// as its field was.
+fn rewrite_named_exprs(
+    mut input: LogicalPlan,
+    exprs: Vec<Expr>,
+    schema: &DFSchemaRef,
+    offset: usize,
+    config: &dyn OptimizerConfig,
+) -> Result<(LogicalPlan, Vec<Expr>)> {
+    let mut rewritten = Vec::with_capacity(exprs.len());
+    for (index, expr) in exprs.into_iter().enumerate() {
+        if !has_subquery(&expr) {
+            rewritten.push(expr);
+            continue;
+        }
+        let (plan, expr) = rewrite_inner_subqueries(input, expr, config)?;
+        input = plan;
+        let (qualifier, field) = schema.qualified_field(offset + index);
+        rewritten.push(
+            expr.unalias()
+                .alias_qualified(qualifier.cloned(), field.name()),
+        );
+    }
+    Ok((input, rewritten))
 }
 
 fn rewrite_inner_subqueries(
@@ -369,6 +461,8 @@ fn build_join(
     if !pull_up.can_pull_up {
         return Ok(None);
     }
+    // No predicate of the subquery refers to the outer query.
+    let uncorrelated = pull_up.join_filters.is_empty();
 
     let sub_query_alias = LogicalPlanBuilder::from(new_plan)
         .alias(alias.to_string())?
@@ -448,10 +542,34 @@ fn build_join(
             sub_query_alias.clone()
         };
 
-        // Mark joins don't use null-aware semantics (they use three-valued logic with mark column)
-        let new_plan = LogicalPlanBuilder::from(left.clone())
-            .join_on(right_projected, join_type, Some(join_filter))?
-            .build()?;
+        // `x IN (subquery)` is three-valued: unknown for a row without a match
+        // when the subquery holds a NULL, or when `x` is NULL. An uncorrelated IN
+        // over keys that may be NULL is a null-aware mark join. A correlated one
+        // would need that knowledge per outer row, since its subquery differs
+        // from row to row, and EXISTS is two-valued.
+        let null_aware = in_predicate_opt.is_some()
+            && uncorrelated
+            && join_keys_may_be_null(
+                &join_filter,
+                left.schema(),
+                right_projected.schema(),
+            )?;
+        let new_plan = if null_aware {
+            LogicalPlanBuilder::from(left.clone())
+                .join_detailed_with_options(
+                    right_projected,
+                    join_type,
+                    (Vec::<Column>::new(), Vec::<Column>::new()),
+                    Some(join_filter),
+                    NullEquality::NullEqualsNothing,
+                    true,
+                )?
+                .build()?
+        } else {
+            LogicalPlanBuilder::from(left.clone())
+                .join_on(right_projected, join_type, Some(join_filter))?
+                .build()?
+        };
 
         debug!(
             "predicate subquery optimized:\n{}",
