@@ -76,6 +76,8 @@ const TABLE_BYTES_PER_ROW: usize = 40;
 pub struct GraceHashJoinExec {
     /// A partitioned [`HashJoinExec`] that is not a null-aware anti join.
     join: Arc<dyn ExecutionPlan>,
+    /// Whether every partition joins in buckets, whatever fits.
+    in_buckets: bool,
     metrics: ExecutionPlanMetricsSet,
 }
 
@@ -88,8 +90,18 @@ impl GraceHashJoinExec {
             && !hash_join.null_aware)
             .then(|| Self {
                 join,
+                in_buckets: false,
                 metrics: ExecutionPlanMetricsSet::new(),
             })
+    }
+
+    /// The join with every partition joining in buckets, whatever fits: for a
+    /// query that ran out of memory with joins that fit their share, while its
+    /// other operators held the rest. A partition then holds one bucket's
+    /// build side at a time.
+    pub fn with_buckets_always(mut self, in_buckets: bool) -> Self {
+        self.in_buckets = in_buckets;
+        self
     }
 
     /// The join this runs.
@@ -147,7 +159,7 @@ impl ExecutionPlan for GraceHashJoinExec {
         validate_child_count!(self, children);
         let join = Arc::clone(&self.join).replace_children(children, options)?;
         match Self::try_new(join) {
-            Some(exec) => Ok(Arc::new(exec)),
+            Some(exec) => Ok(Arc::new(exec.with_buckets_always(self.in_buckets))),
             None => internal_err!("the join is no longer a partitioned hash join"),
         }
     }
@@ -165,6 +177,7 @@ impl ExecutionPlan for GraceHashJoinExec {
     fn reset_state(self: Arc<Self>) -> Result<Arc<dyn ExecutionPlan>> {
         Ok(Arc::new(Self {
             join: Arc::clone(&self.join).reset_state()?,
+            in_buckets: self.in_buckets,
             metrics: ExecutionPlanMetricsSet::new(),
         }))
     }
@@ -191,6 +204,7 @@ impl ExecutionPlan for GraceHashJoinExec {
             probe_schema: hash_join.right().schema(),
             build_keys,
             probe_keys,
+            in_buckets: self.in_buckets,
             spill_metrics: SpillMetrics::new(&self.metrics, partition),
         };
         let stream = futures::stream::once(run.run(build, probe)).try_flatten();
@@ -216,6 +230,7 @@ struct Run {
     probe_schema: SchemaRef,
     build_keys: Vec<PhysicalExprRef>,
     probe_keys: Vec<PhysicalExprRef>,
+    in_buckets: bool,
     spill_metrics: SpillMetrics,
 }
 
@@ -225,6 +240,9 @@ impl Run {
         mut build: SendableRecordBatchStream,
         probe: SendableRecordBatchStream,
     ) -> Result<SendableRecordBatchStream> {
+        if self.in_buckets {
+            return self.in_buckets(vec![], build, probe).await;
+        }
         let pool = self.context.memory_pool();
         let share = match pool.memory_limit() {
             MemoryLimit::Finite(limit) => Some(limit / self.partitions),
@@ -621,6 +639,15 @@ mod tests {
             // No room: both sides go to bucket files.
             let (buckets, spilled) = rows(grace(), Some(64 << 10)).await;
             assert_eq!(buckets, expected, "{join_type} in buckets");
+            assert_eq!(spilled, 10_000, "{join_type}");
+            // Asked to: both sides go to bucket files whatever fits.
+            let always = Arc::new(
+                GraceHashJoinExec::try_new(join(join_type))
+                    .unwrap()
+                    .with_buckets_always(true),
+            );
+            let (buckets, spilled) = rows(always, None).await;
+            assert_eq!(buckets, expected, "{join_type} always in buckets");
             assert_eq!(spilled, 10_000, "{join_type}");
         }
     }
