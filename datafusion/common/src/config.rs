@@ -1141,6 +1141,12 @@ config_namespace! {
         /// aggregation ratio check and trying to switch to skipping aggregation mode
         pub skip_partial_aggregation_probe_rows_threshold: usize, default = 100_000
 
+        /// Whether an aggregation over grouping sets emits a grand-total row for
+        /// each empty grouping set (`GROUPING SETS (())`, and those that `ROLLUP`
+        /// and `CUBE` introduce) when its input has no rows, as the SQL standard
+        /// and PostgreSQL do. Spark emits no rows.
+        pub empty_grouping_sets_on_empty_input: bool, default = true
+
         /// Should DataFusion use row number estimates at the input to decide
         /// whether increasing parallelism is beneficial or not. By default,
         /// only exact row numbers (not estimates) are used for this decision.

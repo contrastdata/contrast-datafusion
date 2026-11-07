@@ -648,3 +648,28 @@ b 1970-01-01T00:00:00 2
 
 statement ok
 DROP TABLE grouping_coerced;
+
+# An aggregation over grouping sets emits the grand total of each empty grouping
+# set for an empty input; with empty_grouping_sets_on_empty_input off, as Spark,
+# it emits no rows.
+query II
+SELECT a, count(*) FROM (SELECT 1 AS a WHERE false) GROUP BY ROLLUP(a);
+----
+NULL 0
+
+statement ok
+set datafusion.execution.empty_grouping_sets_on_empty_input = false;
+
+query II
+SELECT a, count(*) FROM (SELECT 1 AS a WHERE false) GROUP BY ROLLUP(a);
+----
+
+query II
+SELECT a, count(*) FROM (VALUES (1), (2)) AS t(a) GROUP BY ROLLUP(a) ORDER BY a NULLS LAST;
+----
+1 1
+2 1
+NULL 2
+
+statement ok
+reset datafusion.execution.empty_grouping_sets_on_empty_input;
