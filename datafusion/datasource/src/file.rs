@@ -116,6 +116,13 @@ pub trait FileSource: Any + Send + Sync {
         None
     }
 
+    /// Whether the scan returns only the rows [`Self::filter`] keeps, as a
+    /// filter above it would, rather than using it only to skip files, row
+    /// groups or pages.
+    fn applies_filter(&self) -> bool {
+        false
+    }
+
     /// Return the projection that will be applied to the output stream on top
     /// of [`Self::table_schema`].
     ///

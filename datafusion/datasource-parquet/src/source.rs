@@ -34,7 +34,9 @@ use datafusion_datasource::TableSchema;
 use datafusion_datasource::file::FileSource;
 use datafusion_datasource::file_scan_config::FileScanConfig;
 use datafusion_functions::core::file_row_index::FileRowIndexFunc;
-use datafusion_physical_expr::expressions::{Column, DynamicFilterTracking};
+use datafusion_physical_expr::expressions::{
+    Column, DynamicFilterPhysicalExpr, DynamicFilterTracking,
+};
 use datafusion_physical_expr::projection::ProjectionExprs;
 use datafusion_physical_expr::utils::split_conjunction;
 use datafusion_physical_expr::{EquivalenceProperties, conjunction};
@@ -708,18 +710,28 @@ impl FileSource for ParquetSource {
     /// The predicate is applied to every row only when filter pushdown is
     /// enabled, and then only the conjuncts that can become a `RowFilter`.
     /// Otherwise the predicate is used only for pruning.
+    /// With adaptive row filters, a dynamic filter may be left to the operator
+    /// that made it, so it is not part of the exact filter.
     fn exact_filter(&self) -> Option<Arc<dyn PhysicalExpr>> {
-        if !self.pushdown_filters() {
+        if !self.pushdown_filters() && !self.adaptive_row_filters {
             return None;
         }
         let predicate = self.predicate.as_ref()?;
         let pushable_schema = self.table_schema.schema_without_virtual_columns();
         let exact = split_conjunction(predicate)
             .into_iter()
+            .filter(|expr| {
+                !(self.adaptive_row_filters
+                    && expr.downcast_ref::<DynamicFilterPhysicalExpr>().is_some())
+            })
             .filter(|expr| can_expr_be_pushed_down_with_schemas(expr, pushable_schema))
             .cloned()
             .collect::<Vec<_>>();
         (!exact.is_empty()).then(|| conjunction(exact))
+    }
+
+    fn applies_filter(&self) -> bool {
+        self.pushdown_filters() || self.adaptive_row_filters
     }
 
     fn with_batch_size(&self, batch_size: usize) -> Arc<dyn FileSource> {
