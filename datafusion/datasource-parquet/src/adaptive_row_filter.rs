@@ -27,9 +27,10 @@
 //!   sorted, however the rows it keeps lie. It rejects most probe rows when the
 //!   build side holds few of the probe side's keys and almost none when it
 //!   holds most of them, as a join on a foreign key does. It pays while it
-//!   keeps a small share of the rows it checks and is cheap to check, or keeps
+//!   costs less per row than the rows it rejects save after the scan, or keeps
 //!   almost none of them. One that does not pay is left out: the operator that
-//!   made it applies it too.
+//!   made it applies it too. One that pays but keeps rows here and there, or
+//!   that is not yet published when a file opens, checks the decoded batches.
 //! - A static filter saves the decoding of the other columns' rejected rows.
 //!   The Parquet reader skips rows only where a selection's runs are long;
 //!   otherwise it decodes every row and masks them. A static filter pays while
@@ -38,16 +39,19 @@
 //!   alone applies its static filters.
 //!
 //! Each conjunct counts the rows it checks and keeps, the runs its results
-//! form and the time it takes, across the files of a scan. Once one has
+//! form and the time it takes, across the files of a scan, wherever it is
+//! evaluated: measuring a filter does not take evaluating it while decoding.
+//! A static filter is evaluated while decoding before it is measured only if
+//! the file's column sizes promise it saves decoding. Once a filter has
 //! checked enough rows without paying, files opened after do without it while
-//! decoding, until it is sampled again in one file some files later: the data
-//! may change along the scan, as sorted data does, and a dynamic filter
-//! tightens as it learns. It also stops checking in the files being decoded:
-//! a static one is then checked on their decoded batches instead. The static conjuncts evaluated while decoding keep their
-//! order, and the dynamic ones follow, the cheapest per row they reject first,
-//! so that a costly filter checks only the rows cheaper ones kept; like a
-//! filter's conjunction, the order does not make one conjunct a guard for
-//! another.
+//! decoding, until it is measured again some files later: the data may change
+//! along the scan, as sorted data does, and a dynamic filter tightens as it
+//! learns. It also stops checking in the files being decoded: a static one is
+//! then checked on their decoded batches instead. The static conjuncts
+//! evaluated while decoding keep their order, and the dynamic ones follow, the
+//! cheapest per row they reject first, so that a costly filter checks only the
+//! rows cheaper ones kept; like a filter's conjunction, the order does not make
+//! one conjunct a guard for another.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -87,14 +91,10 @@ const MAX_STATIC_KEPT: f64 = 0.5;
 /// Files a scan opens after a filter proved not to pay before it is sampled
 /// again.
 const RESAMPLE_FILES: u64 = 16;
-/// Files a scan opens while one file samples a filter alone; after them, any
-/// file may help fill the sample, as a small file or an early end may not.
-const PROBE_FILES: u64 = 4;
-/// Before its static filters are measured, a scan evaluates them while
-/// decoding in the files it opens if the columns they would save decoding are
-/// this many times larger than their own, by the first file's column sizes;
-/// otherwise one file samples them while the others evaluate them after
-/// decoding.
+/// Before its static filters are measured, a file evaluates them while
+/// decoding if the columns they would save decoding are this many times larger
+/// than their own, by the file's column sizes; otherwise it measures them on
+/// its decoded batches.
 const PROMISING_RATIO: usize = 4;
 
 /// The conjuncts of a scan's predicate, as one file evaluates them.
@@ -149,15 +149,12 @@ struct Counts {
     /// The number of files opened after which a filter that did not pay is
     /// sampled again, set when it is found not to pay.
     resample_after: AtomicU64,
-    /// The file that samples a filter again, alone: the others do without it
-    /// until it has checked enough rows.
-    probe: Option<u64>,
     /// Whether the decision that it does not pay has been logged.
     logged: AtomicBool,
 }
 
 impl Counts {
-    fn new(dynamic: bool, probe: Option<u64>) -> Self {
+    fn new(dynamic: bool) -> Self {
         Self {
             dynamic,
             checked: AtomicU64::new(0),
@@ -165,7 +162,6 @@ impl Counts {
             runs: AtomicU64::new(0),
             nanos: AtomicU64::new(0),
             resample_after: AtomicU64::new(u64::MAX),
-            probe,
             logged: AtomicBool::new(false),
         }
     }
@@ -216,10 +212,11 @@ impl Counts {
 impl AdaptiveRowFilters {
     /// How the next file evaluates `predicate`, whose `projected` file columns
     /// the scan outputs and whose columns hold `column_bytes`. Every static
-    /// conjunct is evaluated, while decoding if the scan outputs a column that
+    /// conjunct is evaluated: while decoding if the scan outputs a column that
     /// none of them reads, which is all they can save the decoding of, and the
-    /// conjunct has not proved that it does not pay; the conjuncts evaluated
-    /// while decoding count the rows they check.
+    /// conjunct has proved that it pays or, not yet measured, promises to;
+    /// otherwise on the decoded batches. A conjunct counts the rows it checks
+    /// until it is measured.
     pub fn file_predicate(
         &self,
         predicate: &Arc<dyn PhysicalExpr>,
@@ -253,7 +250,7 @@ impl AdaptiveRowFilters {
             .filter(|index| !read.contains(index))
             .collect();
         // Whether decoding the static filters first promises to save, by the
-        // file's column sizes; needed only for a filter not yet seen.
+        // file's column sizes; needed only for a filter not yet measured.
         let mut promising = None;
         let mut promising = || {
             *promising.get_or_insert_with(|| {
@@ -265,21 +262,20 @@ impl AdaptiveRowFilters {
         for (conjunct, key) in fixed.into_iter().zip(keys) {
             // A filter whose columns the scan outputs can hand its rows to the
             // decoded batches when it stops paying; one whose columns it does
-            // not would have them decoded twice for that, so it is sampled in
-            // one file before others evaluate it while decoding, and checks
-            // to the end of the files that do.
+            // not would have them decoded twice for that, so it is measured on
+            // decoded batches before files evaluate it while decoding, and
+            // checks to the end of the files that do.
             let hands_off = collect_columns(conjunct)
                 .iter()
                 .all(|column| projected.contains(&column.index()));
             // A volatile filter is evaluated once, after decoding.
             let counts = (!saved.is_empty() && !is_volatile(conjunct))
-                .then(|| {
-                    sampled(&mut counts, key, false, files, || {
-                        !hands_off || !promising()
-                    })
-                })
+                .then(|| sampled(&mut counts, key, false, files))
                 .flatten();
             match counts {
+                Some(counts) if counts.sampling() && !(hands_off && promising()) => {
+                    file.after_decoding.push(counted(conjunct, counts));
+                }
                 Some(counts) => {
                     let stopped = hands_off.then(|| Arc::new(AtomicBool::new(false)));
                     file.static_row_filters.push(StaticRowFilter {
@@ -306,9 +302,10 @@ impl AdaptiveRowFilters {
             if state == DynamicState::Settled {
                 continue;
             }
-            let Some(counts) = conjunct.expression_id().and_then(|id| {
-                sampled(&mut counts, Key::Dynamic(id), true, files, || false)
-            }) else {
+            let Some(counts) = conjunct
+                .expression_id()
+                .and_then(|id| sampled(&mut counts, Key::Dynamic(id), true, files))
+            else {
                 continue;
             };
             if state == DynamicState::Checking && counts.keeps_runs() {
@@ -330,25 +327,16 @@ impl AdaptiveRowFilters {
 
 /// The counts of the filter `key` if it is to be evaluated in the next file:
 /// it has not proved that it does not pay, or it did long enough ago to be
-/// sampled again. A filter first seen when `probe` says so is sampled in this
-/// file alone, for the next [`PROBE_FILES`] files.
+/// measured again.
 fn sampled(
     counts: &mut HashMap<Key, Arc<Counts>>,
     key: Key,
     dynamic: bool,
     files: u64,
-    probe: impl FnOnce() -> bool,
 ) -> Option<Arc<Counts>> {
     let entry = counts
         .entry(key)
-        .or_insert_with(|| Arc::new(Counts::new(dynamic, probe().then_some(files))));
-    if entry
-        .probe
-        .is_some_and(|probe| probe != files && files < probe + PROBE_FILES)
-        && entry.sampling()
-    {
-        return None;
-    }
+        .or_insert_with(|| Arc::new(Counts::new(dynamic)));
     if !entry.pays() {
         if !entry.logged.swap(true, Ordering::Relaxed) {
             entry
@@ -367,7 +355,7 @@ fn sampled(
         }
         // Files still decoding keep the old counts, and with them the
         // decision not to check.
-        *entry = Arc::new(Counts::new(dynamic, Some(files)));
+        *entry = Arc::new(Counts::new(dynamic));
     }
     Some(Arc::clone(entry))
 }
@@ -786,46 +774,29 @@ mod tests {
     }
 
     #[test]
-    fn an_unpromising_static_filter_is_sampled_in_one_file() {
+    fn an_unpromising_static_filter_is_measured_on_decoded_batches_first() {
         let schema = schema();
-        let fixed = compare(&schema, Operator::Lt, 10);
+        let rows = SAMPLE_ROWS as i32;
+        // Keeps the first eighth of the rows: one long run.
+        let fixed = compare(&schema, Operator::Lt, rows / 8);
         let filters = AdaptiveRowFilters::default();
         // The column it would save decoding is no larger than its own.
         let even = |columns: &[usize]| columns.len();
-        assert_eq!(
-            filters
-                .file_predicate(&fixed, &[0, 1], even)
-                .static_row_filters
-                .len(),
-            1
-        );
-        let other = filters.file_predicate(&fixed, &[0, 1], even);
-        assert!(other.static_row_filters.is_empty());
-        assert_eq!(other.after_decoding.len(), 1);
-    }
-
-    #[test]
-    fn a_probe_that_does_not_fill_its_sample_is_helped_by_later_files() {
-        let schema = schema();
-        let fixed = compare(&schema, Operator::Lt, 10);
-        let filters = AdaptiveRowFilters::default();
-        let even = |columns: &[usize]| columns.len();
-        // The probe file opens, and checks no rows.
-        assert_eq!(
-            filters
-                .file_predicate(&fixed, &[0, 1], even)
-                .static_row_filters
-                .len(),
-            1
-        );
-        for _ in 1..PROBE_FILES {
-            assert!(
-                filters
-                    .file_predicate(&fixed, &[0, 1], even)
-                    .static_row_filters
-                    .is_empty()
-            );
+        let mut first = filters.file_predicate(&fixed, &[0, 1], even);
+        assert!(first.static_row_filters.is_empty());
+        // However many files open before it is measured.
+        for _ in 0..16 {
+            let file = filters.file_predicate(&fixed, &[0, 1], even);
+            assert!(file.static_row_filters.is_empty());
+            assert_eq!(file.after_decoding.len(), 1);
         }
+        let measured = first.after_decoding.remove(0);
+        let batch = batch(&schema, rows);
+        assert_eq!(
+            true_count(kept(&measured, &batch), batch.num_rows()),
+            rows as usize / 8
+        );
+        // It pays: the next file evaluates it while decoding.
         assert_eq!(
             filters
                 .file_predicate(&fixed, &[0, 1], even)
@@ -836,7 +807,8 @@ mod tests {
     }
 
     #[test]
-    fn a_filter_on_columns_the_scan_does_not_output_is_sampled_in_one_file() {
+    fn a_filter_on_columns_the_scan_does_not_output_is_measured_before_decoding_with_it()
+    {
         let schema = schema();
         // Reads `b`; the scan outputs only `a`.
         let other: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
@@ -846,12 +818,16 @@ mod tests {
         ));
         let filters = AdaptiveRowFilters::default();
         let wide = |columns: &[usize]| columns.len() * 100;
-        let first = filters.file_predicate(&other, &[0], wide);
-        assert_eq!(first.static_row_filters.len(), 1);
-        assert!(first.static_row_filters[0].after_decoding.is_none());
-        let second = filters.file_predicate(&other, &[0], wide);
-        assert!(second.static_row_filters.is_empty());
-        assert_eq!(second.after_decoding.len(), 1);
+        let mut first = filters.file_predicate(&other, &[0], wide);
+        assert!(first.static_row_filters.is_empty());
+        let measured = first.after_decoding.remove(0);
+        let batch = batch(&schema, SAMPLE_ROWS as i32);
+        assert_eq!(true_count(kept(&measured, &batch), batch.num_rows()), 10);
+        // It pays, and checks to the end of the files that evaluate it while
+        // decoding: it has no twin to hand its rows to.
+        let next = filters.file_predicate(&other, &[0], wide);
+        assert_eq!(next.static_row_filters.len(), 1);
+        assert!(next.static_row_filters[0].after_decoding.is_none());
     }
 
     #[test]
@@ -932,19 +908,16 @@ mod tests {
             })
             .count() as u64;
         assert_eq!(after, RESAMPLE_FILES);
-        assert_eq!(
-            filters
-                .file_predicate(&modulo, &projected, sizes)
-                .static_row_filters
-                .len(),
-            1
-        );
-        assert_eq!(
-            filters
-                .file_predicate(&modulo, &projected, sizes)
-                .after_decoding
-                .len(),
-            1
-        );
+        // Then, measured again, it promises to save decoding: files evaluate
+        // it while decoding until it has checked enough rows.
+        for _ in 0..2 {
+            assert_eq!(
+                filters
+                    .file_predicate(&modulo, &projected, sizes)
+                    .static_row_filters
+                    .len(),
+                1
+            );
+        }
     }
 }
