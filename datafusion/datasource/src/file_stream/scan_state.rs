@@ -151,7 +151,10 @@ impl ScanState {
     /// has finished. Finished files leave, so that pruned ones make room.
     fn plan(&mut self, cx: &mut Context<'_>) {
         loop {
-            let wanted = if self.remain.is_some() {
+            self.files.retain(|file| !file.finished());
+            let wanted = if self.remain.is_some()
+                || (self.reader.is_none() && self.lookahead == 1)
+            {
                 1
             } else {
                 1 + self.lookahead
@@ -173,7 +176,6 @@ impl ScanState {
             for index in 0..self.files.len() {
                 progressed |= self.step(index, cx);
             }
-            self.files.retain(|file| !file.finished());
             if !progressed {
                 return;
             }
