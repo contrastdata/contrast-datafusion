@@ -193,7 +193,7 @@ impl<'a> DFParquetMetadata<'a> {
         // │
         // ├─ CACHE HIT?
         // │   │
-        // │   ├─ has index OR policy=Skip?  → return cache
+        // │   ├─ has index, none to load, OR policy=Skip?  → return cache
         // │   │
         // │   └─ else (footer only, wants index)
         // │         → load_page_index (index bytes only)
@@ -218,9 +218,11 @@ impl<'a> DFParquetMetadata<'a> {
                 .downcast_ref::<CachedParquetMetaData>()
         {
             let cached_metadata = Arc::clone(cached_parquet.parquet_metadata());
-            // Reuse the cache when it already has page index, or when the caller
-            // asked to skip page index I/O (footer-only metadata is sufficient).
+            // Reuse the cache when it already has page index, when the file has
+            // none to load, or when the caller asked to skip page index I/O
+            // (footer-only metadata is sufficient).
             if Self::metadata_has_page_index(cached_metadata.as_ref())
+                || !Self::file_has_page_index(cached_metadata.as_ref())
                 || page_index_policy == PageIndexPolicy::Skip
             {
                 return Ok(cached_metadata);
@@ -264,6 +266,18 @@ impl<'a> DFParquetMetadata<'a> {
     /// Used to decide whether page index I/O can be skipped.
     fn metadata_has_page_index(metadata: &ParquetMetaData) -> bool {
         metadata.column_index().is_some() && metadata.offset_index().is_some()
+    }
+
+    /// Whether the file's footer points at any page index to load: a file
+    /// written without one keeps footer-only metadata however often it is
+    /// fetched, and loading would clone the metadata to find nothing.
+    fn file_has_page_index(metadata: &ParquetMetaData) -> bool {
+        metadata.row_groups().iter().any(|row_group| {
+            row_group.columns().iter().any(|column| {
+                column.column_index_offset().is_some()
+                    || column.offset_index_offset().is_some()
+            })
+        })
     }
 
     /// Store `metadata` in the configured [`FileMetadataCache`], keyed by
@@ -1088,6 +1102,64 @@ mod tests {
     use arrow::array::Int32Array;
     use arrow::compute::SortOptions;
     use arrow::datatypes::Field;
+
+    /// A file written without a page index is fetched from the cache as it
+    /// was stored, not cloned to look for an index it does not have.
+    #[tokio::test]
+    async fn cached_footers_of_files_without_page_index_are_reused() -> Result<()> {
+        use arrow::record_batch::RecordBatch;
+        use datafusion_execution::cache::default_cache::DefaultCache;
+        use object_store::memory::InMemory;
+        use object_store::{ObjectStoreExt, PutPayload};
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::properties::{EnabledStatistics, WriterProperties};
+
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int32Array::from_iter_values(0..1000))],
+        )?;
+        let store = InMemory::new();
+        let cache: Arc<FileMetadataCache> =
+            Arc::new(DefaultCache::<Path, CachedFileMetadataEntry>::new(1 << 20));
+        for (name, indexed) in [("plain.parquet", false), ("indexed.parquet", true)] {
+            let properties = if indexed {
+                WriterProperties::builder()
+                    .set_statistics_enabled(EnabledStatistics::Page)
+                    .build()
+            } else {
+                WriterProperties::builder()
+                    .set_statistics_enabled(EnabledStatistics::Chunk)
+                    .set_offset_index_disabled(true)
+                    .build()
+            };
+            let mut bytes = vec![];
+            let mut writer =
+                ArrowWriter::try_new(&mut bytes, Arc::clone(&schema), Some(properties))?;
+            writer.write(&batch)?;
+            writer.close()?;
+            let location = Path::from(name);
+            store
+                .put(&location, PutPayload::from(bytes))
+                .await
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            let object = store
+                .head(&location)
+                .await
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            let fetcher = DFParquetMetadata::new(&store, &object)
+                .with_file_metadata_cache(Some(Arc::clone(&cache)));
+            let first = fetcher.fetch_metadata().await?;
+            let second = fetcher.fetch_metadata().await?;
+            assert_eq!(
+                DFParquetMetadata::metadata_has_page_index(&first),
+                indexed,
+                "{name}"
+            );
+            assert!(Arc::ptr_eq(&first, &second), "{name} was fetched anew");
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_lex_ordering_to_sorting_columns_uses_writer_schema() -> Result<()> {
