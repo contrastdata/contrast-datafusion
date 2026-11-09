@@ -980,10 +980,9 @@ mod tests {
                 .return_none(),
         );
 
-        // File 1 is planned alone. It is pruned, so files 2 to 4 are planned
-        // together next, and once they are pruned the remaining three; file 7
-        // has data, which sets the lookahead back to one file.
-        insta::assert_snapshot!(test.run().await.unwrap(), @r"
+        // File 1 is planned alone. It is pruned, so the remaining six are planned
+        // together; file 7 has data, which sets the lookahead back to one file.
+        insta::assert_snapshot!(test.run().await.unwrap(), @"
         ----- Output Stream -----
         Batch: 42
         Done
@@ -1001,12 +1000,24 @@ mod tests {
         planner_created: file3.parquet
         morselize_file: file4.parquet
         planner_created: file4.parquet
+        morselize_file: file5.parquet
+        planner_created: file5.parquet
+        morselize_file: file6.parquet
+        planner_created: file6.parquet
+        morselize_file: file7.parquet
+        planner_created: file7.parquet
         planner_called: file2.parquet
         io_future_created: file2.parquet, IoFutureId(2)
         planner_called: file3.parquet
         io_future_created: file3.parquet, IoFutureId(3)
         planner_called: file4.parquet
         io_future_created: file4.parquet, IoFutureId(4)
+        planner_called: file5.parquet
+        io_future_created: file5.parquet, IoFutureId(5)
+        planner_called: file6.parquet
+        io_future_created: file6.parquet, IoFutureId(6)
+        planner_called: file7.parquet
+        morsel_produced: file7.parquet, MorselId(10)
         io_future_polled: file2.parquet, IoFutureId(2)
         io_future_resolved: file2.parquet, IoFutureId(2)
         planner_called: file2.parquet
@@ -1016,18 +1027,6 @@ mod tests {
         io_future_polled: file4.parquet, IoFutureId(4)
         io_future_resolved: file4.parquet, IoFutureId(4)
         planner_called: file4.parquet
-        morselize_file: file5.parquet
-        planner_created: file5.parquet
-        morselize_file: file6.parquet
-        planner_created: file6.parquet
-        morselize_file: file7.parquet
-        planner_created: file7.parquet
-        planner_called: file5.parquet
-        io_future_created: file5.parquet, IoFutureId(5)
-        planner_called: file6.parquet
-        io_future_created: file6.parquet, IoFutureId(6)
-        planner_called: file7.parquet
-        morsel_produced: file7.parquet, MorselId(10)
         io_future_polled: file5.parquet, IoFutureId(5)
         io_future_resolved: file5.parquet, IoFutureId(5)
         planner_called: file5.parquet

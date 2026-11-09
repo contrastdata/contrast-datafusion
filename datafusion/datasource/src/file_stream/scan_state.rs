@@ -33,9 +33,9 @@ const MAX_LOOKAHEAD: usize = 16;
 /// read it (for Parquet, its metadata, page index and bloom filters): small
 /// reads whose time is mostly round trips, and that a selective scan uses to
 /// prune most of its files. One file is planned ahead while files have data to
-/// read; while the files planned are pruned without reading any, the
-/// lookahead doubles, up to [`MAX_LOOKAHEAD`], so that such a scan does not
-/// wait for its files' round trips one after another. Planned files hold only
+/// read; once a file is pruned without reading any, the lookahead becomes
+/// [`MAX_LOOKAHEAD`], so that such a scan does not wait for its files' round
+/// trips one after another, nor for a ramp of them. Planned files hold only
 /// what planning read until they are read, and a stream that shares its files
 /// with siblings takes no more of them ahead than its files' data requires.
 /// Under a row limit, which the file being read may meet, nothing is planned
@@ -223,8 +223,9 @@ impl ScanState {
             Ok(None) => {
                 self.metrics.files_processed.add(1);
                 if !file.has_data && file.finished() {
-                    // Pruned without reading anything: plan further ahead.
-                    self.lookahead = (self.lookahead * 2).min(MAX_LOOKAHEAD);
+                    // Pruned without reading anything: the scan is selective, so plan
+                    // as far ahead as allowed.
+                    self.lookahead = MAX_LOOKAHEAD;
                 }
             }
             Err(err) => file.error = Some(err),
