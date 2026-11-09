@@ -10,11 +10,14 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use arrow::array::{ArrayRef, BooleanArray};
+use arrow::datatypes::Schema;
 use datafusion_common::pruning::PruningStatistics;
 use datafusion_common::{Column, ScalarValue};
 use datafusion_physical_expr::utils::{Guarantee, LiteralGuarantee};
+use datafusion_pruning::PruningPredicate;
 use log::debug;
 use parquet::arrow::async_reader::AsyncFileReader;
+use parquet::arrow::{PARQUET_FIELD_ID_META_KEY, parquet_column};
 use parquet::basic::Type;
 use parquet::bloom_filter::Sbbf;
 use parquet::file::metadata::ParquetMetaData;
@@ -164,21 +167,55 @@ impl BloomFilterStatistics {
         parquet_type: &Type,
         type_length: i32,
     ) -> Option<Vec<u8>> {
+        // A filter hashes values as the column stores them: a value of another physical type,
+        // such as a long looked up in a column written as int before the type was widened,
+        // hashes differently and would be wrongly ruled out.
+        let stored_as = |physical: Type| (*parquet_type == physical).then_some(());
         Some(match value {
             ScalarValue::Utf8(Some(v))
             | ScalarValue::Utf8View(Some(v))
-            | ScalarValue::LargeUtf8(Some(v)) => v.as_bytes().to_vec(),
+            | ScalarValue::LargeUtf8(Some(v)) => {
+                stored_as(Type::BYTE_ARRAY)?;
+                v.as_bytes().to_vec()
+            }
             ScalarValue::Binary(Some(v))
             | ScalarValue::BinaryView(Some(v))
-            | ScalarValue::LargeBinary(Some(v))
-            | ScalarValue::FixedSizeBinary(_, Some(v)) => v.clone(),
-            ScalarValue::Boolean(Some(v)) => vec![u8::from(*v)],
-            ScalarValue::Float64(Some(v)) => v.to_le_bytes().to_vec(),
-            ScalarValue::Float32(Some(v)) => v.to_le_bytes().to_vec(),
-            ScalarValue::Int64(Some(v)) => v.to_le_bytes().to_vec(),
-            ScalarValue::Int32(Some(v)) => v.to_le_bytes().to_vec(),
-            ScalarValue::UInt64(Some(v)) => v.to_le_bytes().to_vec(),
-            ScalarValue::UInt32(Some(v)) => v.to_le_bytes().to_vec(),
+            | ScalarValue::LargeBinary(Some(v)) => {
+                stored_as(Type::BYTE_ARRAY)?;
+                v.clone()
+            }
+            ScalarValue::FixedSizeBinary(_, Some(v)) => {
+                stored_as(Type::FIXED_LEN_BYTE_ARRAY)?;
+                v.clone()
+            }
+            ScalarValue::Boolean(Some(v)) => {
+                stored_as(Type::BOOLEAN)?;
+                vec![u8::from(*v)]
+            }
+            ScalarValue::Float64(Some(v)) => {
+                stored_as(Type::DOUBLE)?;
+                v.to_le_bytes().to_vec()
+            }
+            ScalarValue::Float32(Some(v)) => {
+                stored_as(Type::FLOAT)?;
+                v.to_le_bytes().to_vec()
+            }
+            ScalarValue::Int64(Some(v)) => {
+                stored_as(Type::INT64)?;
+                v.to_le_bytes().to_vec()
+            }
+            ScalarValue::Int32(Some(v)) => {
+                stored_as(Type::INT32)?;
+                v.to_le_bytes().to_vec()
+            }
+            ScalarValue::UInt64(Some(v)) => {
+                stored_as(Type::INT64)?;
+                v.to_le_bytes().to_vec()
+            }
+            ScalarValue::UInt32(Some(v)) => {
+                stored_as(Type::INT32)?;
+                v.to_le_bytes().to_vec()
+            }
             //https://github.com/apache/parquet-format/blob/eb4b31c1d64a01088d02a2f9aefc6c17c54cc6fc/Encodings.md?plain=1#L35-L42
             // DECIMAL annotates int32 for precision 1-9, int64 for 1-18, and fixed-length byte
             // arrays (big-endian) of the column's length.
@@ -220,13 +257,13 @@ const MAX_PROBED_VALUES: usize = 64;
 
 /// A column with a Bloom filter that a predicate's literals may be checked against: its name,
 /// leaf index, physical type and type length.
-pub(crate) type BloomFilterColumn = (String, usize, Type, i32);
+pub type BloomFilterColumn = (String, usize, Type, i32);
 
 /// Reads, for each of `row_groups` and `columns` whose filter is large, only the blocks that the
 /// values the predicate requires of the column map to, in one request for the whole file.
 /// Filters that are small, of unknown length, or not confirmed by their header are left out:
 /// the caller reads them whole.
-pub(crate) async fn probe_bloom_filters(
+pub async fn probe_bloom_filters(
     reader: &mut dyn AsyncFileReader,
     metadata: &ParquetMetaData,
     guarantees: &[LiteralGuarantee],
@@ -332,6 +369,69 @@ pub(crate) async fn probe_bloom_filters(
             )
         })
         .collect()
+}
+
+/// Whether the Bloom filters of a file rule out every row group for `predicate`, telling by
+/// probing large filters through `reader`: what a planner can learn before handing the file to a
+/// scan. False when any row group might match or its filters cannot tell.
+pub async fn bloom_filters_rule_out_file(
+    reader: &mut dyn AsyncFileReader,
+    metadata: &ParquetMetaData,
+    predicate: &PruningPredicate,
+    file_schema: &Schema,
+) -> bool {
+    let num_row_groups = metadata.num_row_groups();
+    if num_row_groups == 0 {
+        return false;
+    }
+    let parquet_schema = metadata.file_metadata().schema_descr();
+    let columns: Vec<BloomFilterColumn> = predicate
+        .literal_columns()
+        .into_iter()
+        .filter_map(|name| {
+            let (index, field) = parquet_column(parquet_schema, file_schema, &name)?;
+            let column = parquet_schema.column(index);
+            // Columns are matched by name; where the table records field ids, as Iceberg
+            // does, the file's column must carry the same one, or a renamed column could be
+            // taken for another.
+            if let Some(id) = field.metadata().get(PARQUET_FIELD_ID_META_KEY) {
+                let basic = column.self_type().get_basic_info();
+                if !basic.has_id() || basic.id().to_string() != *id {
+                    return None;
+                }
+            }
+            Some((name, index, column.physical_type(), column.type_length()))
+        })
+        .collect();
+    if columns.is_empty() {
+        return false;
+    }
+    let row_groups: Vec<usize> = (0..num_row_groups).collect();
+    let mut probed = probe_bloom_filters(
+        reader,
+        metadata,
+        predicate.literal_guarantees(),
+        &columns,
+        &row_groups,
+    )
+    .await;
+    row_groups.into_iter().all(|row_group| {
+        let mut statistics = BloomFilterStatistics::with_capacity(columns.len());
+        for (name, index, physical_type, type_length) in &columns {
+            if let Some(filter) = probed.remove(&(row_group, *index)) {
+                statistics.insert_probed(
+                    name.clone(),
+                    filter,
+                    *physical_type,
+                    *type_length,
+                );
+            }
+        }
+        !statistics.column_sbbf.is_empty()
+            && predicate
+                .prune(&statistics)
+                .is_ok_and(|keep| keep.first() == Some(&false))
+    })
 }
 
 /// The bitset size a Bloom filter header gives: its first field, `num_bytes`, a Thrift compact
@@ -548,6 +648,128 @@ mod tests {
         )
         .await;
         assert!(probed.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_planner_rules_out_files_whose_filters_hold_no_wanted_value() {
+        let data = file_with_bloom_filter((0..200_000).map(|i| i * 7).collect(), 200_000);
+        let metadata = parquet::file::metadata::ParquetMetaDataReader::new()
+            .parse_and_finish(&data)
+            .unwrap();
+        let chunk = metadata.row_group(0).column(0);
+        let whole = Sbbf::read_from_column_chunk(chunk, &data).unwrap().unwrap();
+        let schema = Schema::new(vec![Field::new("a", DataType::Int64, false)]);
+        let rules_out = |value: i64| {
+            let expr = logical2physical(&col("a").eq(lit(value)), &schema);
+            let predicate = build_test_pruning_predicate(expr, schema.clone());
+            let data = data.to_vec();
+            let metadata = &metadata;
+            async move {
+                bloom_filters_rule_out_file(
+                    &mut std::io::Cursor::new(data),
+                    metadata,
+                    &predicate,
+                    &Schema::new(vec![Field::new("a", DataType::Int64, false)]),
+                )
+                .await
+            }
+        };
+        assert!(!rules_out(7 * 1234).await);
+        let absent = (1..1000).find(|v| v % 7 != 0 && !whole.check(v)).unwrap();
+        assert!(rules_out(absent).await);
+        // Without a filter large enough to probe, nothing is ruled out.
+        let small = file_with_bloom_filter((0..1000).collect(), 1000);
+        let small_metadata = parquet::file::metadata::ParquetMetaDataReader::new()
+            .parse_and_finish(&small)
+            .unwrap();
+        let expr = logical2physical(&col("a").eq(lit(5000i64)), &schema);
+        let predicate = build_test_pruning_predicate(expr, schema.clone());
+        assert!(
+            !bloom_filters_rule_out_file(
+                &mut std::io::Cursor::new(small.to_vec()),
+                &small_metadata,
+                &predicate,
+                &schema,
+            )
+            .await
+        );
+    }
+
+    #[tokio::test]
+    async fn a_planner_does_not_rule_out_files_of_another_type_or_field() {
+        use arrow::array::Int32Array;
+        use std::collections::HashMap;
+        // A column written as int and later widened to long by the table, and one whose field id
+        // is not the table's.
+        let write = |field: Field, values: ArrayRef| {
+            let schema = Arc::new(Schema::new(vec![field]));
+            let batch = arrow::record_batch::RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![values],
+            )
+            .unwrap();
+            let properties = WriterProperties::builder()
+                .set_bloom_filter_enabled(true)
+                .set_bloom_filter_max_ndv(200_000)
+                .set_bloom_filter_fpp(0.01)
+                .build();
+            let mut out = vec![];
+            let mut writer =
+                ArrowWriter::try_new(&mut out, schema, Some(properties)).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+            bytes::Bytes::from(out)
+        };
+        let with_id = |id: &str| {
+            Field::new("a", DataType::Int64, false).with_metadata(HashMap::from([(
+                PARQUET_FIELD_ID_META_KEY.to_string(),
+                id.to_string(),
+            )]))
+        };
+        let rules_out = |data: bytes::Bytes, table: Schema, value: i64| async move {
+            let metadata = parquet::file::metadata::ParquetMetaDataReader::new()
+                .parse_and_finish(&data)
+                .unwrap();
+            let expr = logical2physical(&col("a").eq(lit(value)), &table);
+            let predicate = build_test_pruning_predicate(expr, table.clone());
+            bloom_filters_rule_out_file(
+                &mut std::io::Cursor::new(data.to_vec()),
+                &metadata,
+                &predicate,
+                &table,
+            )
+            .await
+        };
+        let long_table = Schema::new(vec![Field::new("a", DataType::Int64, false)]);
+        let ints = write(
+            Field::new("a", DataType::Int32, false),
+            Arc::new(Int32Array::from_iter_values(0..200_000)),
+        );
+        // Present, and absent: neither is ruled out, since the values hash as longs.
+        assert!(!rules_out(ints.clone(), long_table.clone(), 1234).await);
+        assert!(!rules_out(ints, long_table, 900_000).await);
+        assert_eq!(
+            BloomFilterStatistics::encoded(
+                &ScalarValue::Int64(Some(5)),
+                &Type::INT32,
+                -1
+            ),
+            None
+        );
+
+        let longs = write(
+            with_id("1"),
+            Arc::new(arrow::array::Int64Array::from_iter_values(0..200_000)),
+        );
+        let metadata = parquet::file::metadata::ParquetMetaDataReader::new()
+            .parse_and_finish(&longs)
+            .unwrap();
+        let whole = Sbbf::read_from_column_chunk(metadata.row_group(0).column(0), &longs)
+            .unwrap()
+            .unwrap();
+        let absent = (300_000..).find(|v: &i64| !whole.check(v)).unwrap();
+        assert!(rules_out(longs.clone(), Schema::new(vec![with_id("1")]), absent).await);
+        assert!(!rules_out(longs, Schema::new(vec![with_id("2")]), absent).await);
     }
 
     #[test]
@@ -957,7 +1179,7 @@ mod tests {
         let parquet_columns: Vec<_> = literal_columns
             .into_iter()
             .filter_map(|column_name| {
-                let (column_idx, _) = parquet::arrow::parquet_column(
+                let (column_idx, _) = parquet_column(
                     builder.parquet_schema(),
                     pruning_predicate.schema(),
                     &column_name,
