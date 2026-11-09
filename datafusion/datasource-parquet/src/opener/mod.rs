@@ -356,13 +356,13 @@ impl Morselizer for ParquetMorselizer {
 /// PruneWithStatistics
 ///        |
 ///        v
-///   LoadPageIndex?   (skipped when all surviving row groups are fully matched)
-///        |
-///        v
 ///  LoadBloomFilters
 ///        |
 ///        v
 /// PruneWithBloomFilters
+///        |
+///        v
+///   LoadPageIndex?   (skipped when no row group remains, or all are fully matched)
 ///        |
 ///        v
 ///   BuildStream
@@ -567,7 +567,20 @@ impl ParquetOpenState {
                 )))
             }
             ParquetOpenState::PruneWithStatistics(prepared) => {
+                // Bloom filters before the page index: a file they rule out never reads it.
                 let prepared_row_groups = (*prepared).prune_row_groups()?;
+                Ok(ParquetOpenState::LoadBloomFilters(
+                    prepared_row_groups.load_bloom_filters().boxed(),
+                ))
+            }
+            ParquetOpenState::LoadPageIndex(future) => {
+                Ok(ParquetOpenState::LoadPageIndex(future))
+            }
+            ParquetOpenState::LoadBloomFilters(future) => {
+                Ok(ParquetOpenState::LoadBloomFilters(future))
+            }
+            ParquetOpenState::PruneWithBloomFilters(loaded) => {
+                let prepared_row_groups = loaded.prune_bloom_filters();
                 if prepared_row_groups.should_load_page_index() {
                     Ok(ParquetOpenState::LoadPageIndex(
                         prepared_row_groups.load_page_index().boxed(),
@@ -587,20 +600,9 @@ impl ParquetOpenState {
                             1,
                         );
                     }
-                    Ok(ParquetOpenState::LoadBloomFilters(
-                        prepared_row_groups.load_bloom_filters().boxed(),
-                    ))
+                    Ok(ParquetOpenState::BuildStream(Box::new(prepared_row_groups)))
                 }
             }
-            ParquetOpenState::LoadPageIndex(future) => {
-                Ok(ParquetOpenState::LoadPageIndex(future))
-            }
-            ParquetOpenState::LoadBloomFilters(future) => {
-                Ok(ParquetOpenState::LoadBloomFilters(future))
-            }
-            ParquetOpenState::PruneWithBloomFilters(loaded) => Ok(
-                ParquetOpenState::BuildStream(Box::new(loaded.prune_bloom_filters())),
-            ),
             ParquetOpenState::BuildStream(prepared) => {
                 Ok(ParquetOpenState::Ready(prepared.build_stream()?))
             }
@@ -708,9 +710,7 @@ impl MorselPlanner for ParquetMorselPlanner {
             }
             ParquetOpenState::LoadPageIndex(future) => {
                 Ok(Some(Self::schedule_io(async move {
-                    Ok(ParquetOpenState::LoadBloomFilters(
-                        future.await?.load_bloom_filters().boxed(),
-                    ))
+                    Ok(ParquetOpenState::BuildStream(Box::new(future.await?)))
                 })))
             }
             ParquetOpenState::LoadBloomFilters(future) => {
@@ -1181,6 +1181,9 @@ impl RowGroupsPrunedParquetOpen {
     /// 2. There is a page index for at least one predicate column (some
     ///    parquet writers do not write the page index).
     fn should_load_page_index(&self) -> bool {
+        if self.row_groups.is_empty() {
+            return false;
+        }
         if self.row_groups.reads_in_part() {
             return true;
         }
