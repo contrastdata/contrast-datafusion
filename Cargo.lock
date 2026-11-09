@@ -2087,6 +2087,7 @@ dependencies = [
  "parquet",
  "tempfile",
  "tokio",
+ "twox-hash",
 ]
 
 [[package]]
