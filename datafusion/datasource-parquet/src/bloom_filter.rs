@@ -10,17 +10,18 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use arrow::array::{ArrayRef, BooleanArray};
-use arrow::datatypes::Schema;
+use arrow::datatypes::{Field, Schema};
 use datafusion_common::pruning::PruningStatistics;
 use datafusion_common::{Column, ScalarValue};
 use datafusion_physical_expr::utils::{Guarantee, LiteralGuarantee};
 use datafusion_pruning::PruningPredicate;
 use log::debug;
+use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use parquet::arrow::async_reader::AsyncFileReader;
-use parquet::arrow::{PARQUET_FIELD_ID_META_KEY, parquet_column};
 use parquet::basic::Type;
 use parquet::bloom_filter::Sbbf;
 use parquet::file::metadata::ParquetMetaData;
+use parquet::schema::types::SchemaDescriptor;
 
 /// In memory Parquet Split Block Bloom Filters (SBBF).
 ///
@@ -356,7 +357,13 @@ pub async fn probe_bloom_filters(
     };
     probes
         .into_iter()
-        .filter(|probe| header_num_bytes(&read[probe.header]) == Some(probe.num_bytes))
+        .filter(|probe| {
+            header_num_bytes(&read[probe.header]) == Some(probe.num_bytes)
+                && probe
+                    .blocks
+                    .iter()
+                    .all(|(_, range)| read[*range].len() == BLOOM_FILTER_BLOCK_BYTES)
+        })
         .map(|probe| {
             let num_blocks = (probe.num_bytes / BLOOM_FILTER_BLOCK_BYTES as u64) as usize;
             let blocks = probe
@@ -389,17 +396,9 @@ pub async fn bloom_filters_rule_out_file(
         .literal_columns()
         .into_iter()
         .filter_map(|name| {
-            let (index, field) = parquet_column(parquet_schema, file_schema, &name)?;
+            let field = file_schema.field_with_name(&name).ok()?;
+            let index = top_level_leaf(parquet_schema, field)?;
             let column = parquet_schema.column(index);
-            // Columns are matched by name; where the table records field ids, as Iceberg
-            // does, the file's column must carry the same one, or a renamed column could be
-            // taken for another.
-            if let Some(id) = field.metadata().get(PARQUET_FIELD_ID_META_KEY) {
-                let basic = column.self_type().get_basic_info();
-                if !basic.has_id() || basic.id().to_string() != *id {
-                    return None;
-                }
-            }
             Some((name, index, column.physical_type(), column.type_length()))
         })
         .collect();
@@ -434,9 +433,38 @@ pub async fn bloom_filters_rule_out_file(
     })
 }
 
-/// The bitset size a Bloom filter header gives: its first field, `num_bytes`, a Thrift compact
-/// i32 (field 1 in the short form, then a zigzag varint).
+/// The file's top-level primitive column that holds `field` of the table: the one with the
+/// field's id where the table records one, as Iceberg does (a renamed or reordered column keeps
+/// its id), else the one of the field's name.
+fn top_level_leaf(parquet_schema: &SchemaDescriptor, field: &Field) -> Option<usize> {
+    let id = field
+        .metadata()
+        .get(PARQUET_FIELD_ID_META_KEY)
+        .map(|id| id.parse::<i32>().ok());
+    (0..parquet_schema.num_columns()).find(|&index| {
+        let column = parquet_schema.column(index);
+        if column.path().parts().len() != 1 {
+            return false;
+        }
+        let info = column.self_type().get_basic_info();
+        match id {
+            Some(Some(id)) => info.has_id() && info.id() == id,
+            Some(None) => false,
+            None => column.name() == field.name(),
+        }
+    })
+}
+
+/// The bitset size a Bloom filter header gives, if the header is the whole of `header`: field 1,
+/// `num_bytes`, a Thrift compact i32 (short-form field header, zigzag varint), then the block
+/// algorithm, XXHASH and no compression, the only ones the format defines, and the end of the
+/// struct. A header of any other shape, or with bytes after it, is not trusted: the filter is then
+/// read whole.
 fn header_num_bytes(header: &[u8]) -> Option<u64> {
+    /// Fields 2 to 4, each a union holding its one empty variant, and the struct's end.
+    const DEFINED_FIELDS: [u8; 13] = [
+        0x1c, 0x1c, 0x00, 0x00, 0x1c, 0x1c, 0x00, 0x00, 0x1c, 0x1c, 0x00, 0x00, 0x00,
+    ];
     let (&first, rest) = header.split_first()?;
     if first != 0x15 {
         return None;
@@ -445,6 +473,9 @@ fn header_num_bytes(header: &[u8]) -> Option<u64> {
     for (i, &byte) in rest.iter().take(5).enumerate() {
         value |= u64::from(byte & 0x7f) << (7 * i);
         if byte & 0x80 == 0 {
+            if rest[i + 1..] != DEFINED_FIELDS {
+                return None;
+            }
             let decoded = ((value >> 1) as i64) ^ -((value & 1) as i64);
             return u64::try_from(decoded).ok();
         }
@@ -772,14 +803,85 @@ mod tests {
         assert!(!rules_out(longs, Schema::new(vec![with_id("2")]), absent).await);
     }
 
+    #[tokio::test]
+    async fn a_planner_finds_columns_by_field_id_or_name_whatever_the_order() {
+        use std::collections::HashMap;
+        let field = |name: &str, id: Option<&str>| {
+            let field = Field::new(name, DataType::Int64, false);
+            match id {
+                Some(id) => field.with_metadata(HashMap::from([(
+                    PARQUET_FIELD_ID_META_KEY.to_string(),
+                    id.to_string(),
+                )])),
+                None => field,
+            }
+        };
+        for ids in [false, true] {
+            let id = |n: &'static str| ids.then_some(n);
+            let file_schema =
+                Arc::new(Schema::new(vec![field("a", id("1")), field("b", id("2"))]));
+            let batch = arrow::record_batch::RecordBatch::try_new(
+                Arc::clone(&file_schema),
+                vec![
+                    Arc::new(arrow::array::Int64Array::from_iter_values(0..200_000)),
+                    Arc::new(arrow::array::Int64Array::from_iter_values(0..200_000)),
+                ],
+            )
+            .unwrap();
+            let properties = WriterProperties::builder()
+                .set_bloom_filter_enabled(true)
+                .set_bloom_filter_max_ndv(200_000)
+                .set_bloom_filter_fpp(0.01)
+                .build();
+            let mut out = vec![];
+            let mut writer =
+                ArrowWriter::try_new(&mut out, file_schema, Some(properties)).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+            let data = bytes::Bytes::from(out);
+            let metadata = parquet::file::metadata::ParquetMetaDataReader::new()
+                .parse_and_finish(&data)
+                .unwrap();
+            let whole =
+                Sbbf::read_from_column_chunk(metadata.row_group(0).column(1), &data)
+                    .unwrap()
+                    .unwrap();
+            let absent = (300_000..).find(|v: &i64| !whole.check(v)).unwrap();
+            // The table lists the columns in another order.
+            let table = Schema::new(vec![field("b", id("2")), field("a", id("1"))]);
+            let expr = logical2physical(&col("b").eq(lit(absent)), &table);
+            let predicate = build_test_pruning_predicate(expr, table.clone());
+            assert!(
+                bloom_filters_rule_out_file(
+                    &mut std::io::Cursor::new(data.to_vec()),
+                    &metadata,
+                    &predicate,
+                    &table,
+                )
+                .await,
+                "ids: {ids}"
+            );
+        }
+    }
+
     #[test]
     fn bloom_filter_headers_give_their_bitset_size() {
         // Field 1 (i32, short form), zigzag varint of 1024, then the other fields.
-        assert_eq!(header_num_bytes(&[0x15, 0x80, 0x10, 0x1c]), Some(1024));
-        assert_eq!(header_num_bytes(&[0x15, 0x40]), Some(32));
-        assert_eq!(header_num_bytes(&[0x16, 0x40]), None);
+        let fields = [
+            0x1c, 0x1c, 0x00, 0x00, 0x1c, 0x1c, 0x00, 0x00, 0x1c, 0x1c, 0x00, 0x00, 0x00,
+        ];
+        let header = |prefix: &[u8]| [prefix, &fields[..]].concat();
+        assert_eq!(header_num_bytes(&header(&[0x15, 0x80, 0x10])), Some(1024));
+        assert_eq!(header_num_bytes(&header(&[0x15, 0x40])), Some(32));
+        assert_eq!(header_num_bytes(&header(&[0x16, 0x40])), None);
         assert_eq!(header_num_bytes(&[0x15, 0x80]), None);
         assert_eq!(header_num_bytes(&[]), None);
+        // Only num_bytes, or bytes after the header: not trusted.
+        assert_eq!(header_num_bytes(&[0x15, 0x40]), None);
+        assert_eq!(
+            header_num_bytes(&[header(&[0x15, 0x40]), vec![0]].concat()),
+            None
+        );
     }
 
     #[tokio::test]
@@ -1179,7 +1281,7 @@ mod tests {
         let parquet_columns: Vec<_> = literal_columns
             .into_iter()
             .filter_map(|column_name| {
-                let (column_idx, _) = parquet_column(
+                let (column_idx, _) = parquet::arrow::parquet_column(
                     builder.parquet_schema(),
                     pruning_predicate.schema(),
                     &column_name,
