@@ -12,6 +12,7 @@ use self::early_stop::EarlyStoppingStream;
 #[cfg(feature = "parquet_encryption")]
 use self::encryption::EncryptionContext;
 use crate::access_plan::PreparedAccessPlan;
+use crate::bloom_filter::{BloomFilterColumn, probe_bloom_filters};
 use crate::decoder_projection::DecoderProjection;
 use crate::metrics::{ByteProgress, RowFilterSkippedFullyMatchedMetric};
 use crate::page_filter::PagePruningAccessPlanFilter;
@@ -80,7 +81,6 @@ use parquet::arrow::arrow_reader::{
 };
 use parquet::arrow::async_reader::AsyncFileReader;
 use parquet::arrow::parquet_column;
-use parquet::basic::Type;
 use parquet::bloom_filter::Sbbf;
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataReader, RowGroupMetaData};
 
@@ -1614,29 +1614,21 @@ impl RowGroupsPrunedParquetOpen {
                 .row_group_indexes()
                 .any(|idx| !self.row_groups.access_plan().is_fully_matched(idx))
         {
-            // Use the existing reader for bloom filter I/O;
-            // replace with a fresh reader for decoding below.
             let reader_metadata = self.prepared.loaded.reader_metadata.clone();
-            let replacement_reader = {
-                let prepared = &self.prepared.loaded.prepared;
-                prepared.parquet_file_reader_factory.create_reader(
-                    prepared.partition_index,
-                    prepared.partitioned_file.clone(),
-                    prepared.metadata_size_hint,
-                    &prepared.metrics,
-                )?
-            };
-
+            // Statistics have already proved that every row of a fully matched
+            // group matches the predicate, so its Bloom filters cannot prune it.
+            let row_groups: Vec<usize> = self
+                .row_groups
+                .row_group_indexes()
+                .filter(|&idx| !self.row_groups.access_plan().is_fully_matched(idx))
+                .collect();
             let prepared = &mut self.prepared.loaded.prepared;
-            let mut builder = ParquetRecordBatchStreamBuilder::new_with_metadata(
-                mem::replace(&mut prepared.async_file_reader, replacement_reader),
-                reader_metadata,
-            );
-            let parquet_columns: Vec<(String, usize, Type, i32)> = predicate
+            let parquet_schema =
+                reader_metadata.metadata().file_metadata().schema_descr();
+            let parquet_columns: Vec<BloomFilterColumn> = predicate
                 .literal_columns()
                 .into_iter()
                 .filter_map(|column_name| {
-                    let parquet_schema = builder.parquet_schema();
                     let (column_idx, _) = parquet_column(
                         parquet_schema,
                         &prepared.physical_file_schema,
@@ -1651,16 +1643,53 @@ impl RowGroupsPrunedParquetOpen {
                 })
                 .collect();
 
-            for idx in self.row_groups.row_group_indexes() {
-                // Statistics have already proved that every row in this group
-                // matches the predicate, so its Bloom filters cannot prune it.
-                if self.row_groups.access_plan().is_fully_matched(idx) {
-                    continue;
-                }
-                let mut row_group_filters =
-                    BloomFilterStatistics::with_capacity(parquet_columns.len());
+            // Large filters give only the blocks the predicate's values map to.
+            let mut probed = probe_bloom_filters(
+                prepared.async_file_reader.as_mut(),
+                reader_metadata.metadata(),
+                predicate.literal_guarantees(),
+                &parquet_columns,
+                &row_groups,
+            )
+            .await;
+            for &idx in &row_groups {
                 for (column_name, column_idx, physical_type, type_length) in
                     &parquet_columns
+                {
+                    if let Some(filter) = probed.remove(&(idx, *column_idx)) {
+                        row_group_bloom_filters[idx].insert_probed(
+                            column_name.clone(),
+                            filter,
+                            *physical_type,
+                            *type_length,
+                        );
+                    }
+                }
+            }
+            let unprobed: Vec<(usize, &BloomFilterColumn)> = row_groups
+                .iter()
+                .flat_map(|&idx| parquet_columns.iter().map(move |column| (idx, column)))
+                .filter(|(idx, (name, ..))| {
+                    !row_group_bloom_filters[*idx].has_column(name)
+                })
+                .collect();
+
+            if !unprobed.is_empty() {
+                // Use the existing reader for bloom filter I/O;
+                // replace with a fresh reader for decoding below.
+                let replacement_reader =
+                    prepared.parquet_file_reader_factory.create_reader(
+                        prepared.partition_index,
+                        prepared.partitioned_file.clone(),
+                        prepared.metadata_size_hint,
+                        &prepared.metrics,
+                    )?;
+                let mut builder = ParquetRecordBatchStreamBuilder::new_with_metadata(
+                    mem::replace(&mut prepared.async_file_reader, replacement_reader),
+                    reader_metadata,
+                );
+                for (idx, (column_name, column_idx, physical_type, type_length)) in
+                    unprobed
                 {
                     let bf: Sbbf = match builder
                         .get_row_group_column_bloom_filter(idx, *column_idx)
@@ -1674,14 +1703,13 @@ impl RowGroupsPrunedParquetOpen {
                             continue;
                         }
                     };
-                    row_group_filters.insert(
-                        column_name,
+                    row_group_bloom_filters[idx].insert(
+                        column_name.clone(),
                         bf,
                         *physical_type,
                         *type_length,
                     );
                 }
-                row_group_bloom_filters[idx] = row_group_filters;
             }
         }
 
