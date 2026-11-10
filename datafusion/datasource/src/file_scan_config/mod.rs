@@ -1023,7 +1023,7 @@ impl DataSource for FileScanConfig {
             )))
         } else {
             // Return aggregate statistics across all partitions
-            let statistics = self.statistics();
+            let statistics = self.output_statistics();
             let projection = self.file_source.projection();
             let output_schema = self.projected_schema()?;
             if let Some(projection) = &projection {
@@ -1365,23 +1365,35 @@ impl FileScanConfig {
         self.file_source.table_schema().table_partition_cols()
     }
 
-    /// Returns the unprojected table statistics, estimated after the source's
-    /// filter if it has one.
+    /// Returns the unprojected table statistics, marking them as inexact if filters are present.
     ///
-    /// A filter pushed into the source (as a predicate the reader applies, for
-    /// pruning or row by row) leaves the statistics inexact. When the source
-    /// applies it to the rows it returns, the rows it keeps are estimated as a
-    /// filter above the scan would estimate them, from its conjuncts known when
-    /// planning: a dynamic filter tells nothing until its operator runs.
+    /// When filters are pushed down (including pruning predicates and bloom filters),
+    /// we can't guarantee the statistics are exact because we don't know how many
+    /// rows will be filtered out.
     pub fn statistics(&self) -> Statistics {
-        let Some(filter) = self.file_source.filter() else {
-            return self.statistics.clone();
-        };
-        if self.statistics.num_rows == Precision::Exact(0) {
-            return self.statistics.clone();
+        let filter_may_change_row_count = self.file_source.filter().is_some()
+            && self.statistics.num_rows != Precision::Exact(0);
+        if filter_may_change_row_count {
+            self.statistics.clone().to_inexact()
+        } else {
+            self.statistics.clone()
         }
-        let statistics = self.statistics.clone().to_inexact();
-        if !self.file_source.applies_filter() {
+    }
+
+    /// Returns the unprojected statistics of the rows the scan returns.
+    ///
+    /// These are [`Self::statistics`], unless the source applies its filter to
+    /// the rows it returns: then the rows it keeps are estimated as a filter
+    /// above the scan would estimate them, from the conjuncts known when
+    /// planning, since a dynamic filter tells nothing until its operator runs.
+    fn output_statistics(&self) -> Statistics {
+        let statistics = self.statistics();
+        let Some(filter) = self.file_source.filter() else {
+            return statistics;
+        };
+        if !self.file_source.applies_filter()
+            || statistics.num_rows == Precision::Exact(0)
+        {
             return statistics;
         }
         let fixed: Vec<_> = split_conjunction(&filter)
@@ -3043,7 +3055,7 @@ mod tests {
                 ..Default::default()
             }],
         };
-        let rows = |filter: Arc<dyn PhysicalExpr>| {
+        let scan = |filter: Arc<dyn PhysicalExpr>| {
             FileScanConfigBuilder::new(
                 ObjectStoreUrl::parse("test:///").unwrap(),
                 Arc::new(
@@ -3058,21 +3070,23 @@ mod tests {
             )])])
             .with_statistics(stats.clone())
             .build()
-            .statistics()
-            .num_rows
         };
-        let equal = Arc::new(BinaryExpr::new(
+        let rows =
+            |config: &FileScanConfig| config.partition_statistics(None).unwrap().num_rows;
+        let equal = scan(Arc::new(BinaryExpr::new(
             Arc::new(Column::new("k", 0)),
             Operator::Eq,
             Arc::new(Literal::new(ScalarValue::Int32(Some(5)))),
-        ));
-        assert_eq!(rows(equal), Precision::Inexact(10));
+        )));
+        assert_eq!(rows(&equal), Precision::Inexact(10));
+        // The table statistics, which a serialized scan carries, stay unfiltered.
+        assert_eq!(equal.statistics().num_rows, Precision::Inexact(1000));
         // A dynamic filter tells nothing until its operator runs.
-        let dynamic = Arc::new(DynamicFilterPhysicalExpr::new(
+        let dynamic = scan(Arc::new(DynamicFilterPhysicalExpr::new(
             vec![Arc::new(Column::new("k", 0)) as Arc<dyn PhysicalExpr>],
             Arc::new(Literal::new(ScalarValue::Boolean(Some(true)))),
-        ));
-        assert_eq!(rows(dynamic), Precision::Inexact(1000));
+        )));
+        assert_eq!(rows(&dynamic), Precision::Inexact(1000));
     }
 
     /// Regression test for reusing a `DataSourceExec` after its execution-local
