@@ -7040,7 +7040,6 @@ mod tests {
         Ok(())
     }
 
-    /// Test that null_aware validation rejects non-LeftAnti join types
     /// `outer NOT IN (subquery)` as a null-aware RightAnti join, whose build
     /// side is the subquery: the outer values kept, sorted.
     async fn not_in_subquery_built(
@@ -7112,6 +7111,7 @@ mod tests {
         Ok(())
     }
 
+    /// Test that null_aware validation rejects join types other than anti and mark joins
     #[tokio::test]
     async fn test_null_aware_validation_wrong_join_type() {
         let left =

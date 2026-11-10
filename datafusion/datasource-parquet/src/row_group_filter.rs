@@ -542,8 +542,6 @@ impl RowGroupAccessPlanFilter {
     }
 }
 
-/// Wraps a slice of [`RowGroupMetaData`] in a way that implements [`PruningStatistics`].
-///
 /// Whether the statistics of `groups` prove that every one of their rows
 /// passes `conjunct`: neither its inversion nor a NULL in a nullable column it
 /// reads can match any of them. False when the statistics cannot tell.
@@ -595,6 +593,8 @@ pub(crate) fn proven_by_statistics(
         .is_ok_and(|may_match| may_match.iter().all(|may| !may))
 }
 
+/// Wraps a slice of [`RowGroupMetaData`] in a way that implements [`PruningStatistics`].
+///
 /// Visible to sibling modules so runtime row-group pruners (e.g. the dynamic
 /// TopK pruner in `push_decoder.rs`) can reuse this adapter without
 /// duplicating the statistics-to-`PruningStatistics` plumbing.
