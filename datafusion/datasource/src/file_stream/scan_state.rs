@@ -25,11 +25,9 @@ use super::{FileStreamMetrics, OnError};
 ///
 /// # I/O
 ///
-/// Files are planned in order, each with at most one planner I/O outstanding,
-/// and up to `lookahead` of them ahead of the file being read: one while files
-/// have data, and `max_lookahead` once planning prunes a file without reading
-/// it, so that a selective scan does not wait for its files' metadata one after
-/// another. Under a row limit, nothing is planned ahead.
+/// Files are planned in order, each with at most one planner I/O outstanding:
+/// one file ahead of the one being read, up to `max_lookahead` once planning
+/// prunes a file. Nothing is planned ahead under a row limit.
 ///
 /// # State Transitions
 ///
@@ -37,7 +35,7 @@ use super::{FileStreamMetrics, OnError};
 /// work_source
 ///    |
 ///    v
-/// morselizer.plan_file(file) ---> files (in order, each with its own planning):
+/// morselizer.plan_file(file) ---> files (each planned as below)
 ///
 /// ready_planners ---> plan() ---> morsels ---> into_stream() ---> reader ---> RecordBatches
 ///       ^               |         (of the first file)
@@ -102,14 +100,14 @@ impl FilePlanning {
     }
 
     /// Whether planning has finished: nothing is left but morsels to read.
-    fn planned(&self) -> bool {
+    fn is_planned(&self) -> bool {
         self.ready_planners.is_empty() && self.pending_planner.is_none()
     }
 
     /// Whether nothing is left of the file: planned, read, and without an
     /// error to report.
-    fn finished(&self) -> bool {
-        self.planned() && self.morsels.is_empty() && self.error.is_none()
+    fn is_finished(&self) -> bool {
+        self.is_planned() && self.morsels.is_empty() && self.error.is_none()
     }
 }
 
@@ -145,7 +143,7 @@ impl ScanState {
     /// has finished. Finished files leave, so that pruned ones make room.
     fn plan(&mut self, cx: &mut Context<'_>) {
         loop {
-            self.files.retain(|file| !file.finished());
+            self.files.retain(|file| !file.is_finished());
             let wanted = if self.remain.is_some()
                 || (self.reader.is_none() && self.lookahead == 1)
             {
@@ -177,7 +175,7 @@ impl ScanState {
     }
 
     /// Advances the planning of the file at `index` by its I/O, if it has
-    /// completed, and one planner's CPU work. Whether anything changed.
+    /// completed, and one planner's CPU work. Returns true if anything changed.
     fn step(&mut self, index: usize, cx: &mut Context<'_>) -> bool {
         let file = &mut self.files[index];
         if file.error.is_some() {
@@ -215,7 +213,7 @@ impl ScanState {
             }
             Ok(None) => {
                 self.metrics.files_processed.add(1);
-                if !file.has_data && file.finished() {
+                if !file.has_data && file.is_finished() {
                     self.lookahead = self.max_lookahead;
                 }
             }
@@ -240,12 +238,8 @@ impl ScanState {
         let _processing_timer: ScopedTimerGuard<'_> = time_processing.timer();
 
         // Next try and get the next batch from the active reader, if any.
-        if let Some(polled) = self
-            .reader
-            .as_mut()
-            .map(|reader| reader.poll_next_unpin(cx))
-        {
-            match polled {
+        if let Some(reader) = self.reader.as_mut() {
+            match reader.poll_next_unpin(cx) {
                 // Morsels should ideally only expose ready-to-decode streams,
                 // but tolerate pending readers here.
                 Poll::Pending => {
@@ -331,7 +325,7 @@ impl ScanState {
         }
         // `plan` drops files that are planned and read, so this one is not planned
         // yet: it waits on I/O, whose waker `plan` registered.
-        debug_assert!(!file.planned());
+        debug_assert!(!file.is_planned());
         if self.metrics.time_opening.start.is_none() {
             self.metrics.time_opening.start();
         }
