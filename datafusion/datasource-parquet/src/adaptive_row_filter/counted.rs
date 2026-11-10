@@ -30,7 +30,7 @@ use arrow::record_batch::RecordBatch;
 use datafusion_common::cast::as_boolean_array;
 use datafusion_common::{Result, ScalarValue};
 use datafusion_expr::ColumnarValue;
-use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
+use datafusion_physical_expr_common::physical_expr::{PhysicalExpr, snapshot_generation};
 
 /// Rows a filter checks before what it kept decides whether it pays.
 pub(super) const SAMPLE_ROWS: u64 = 1 << 16;
@@ -46,11 +46,16 @@ const MIN_MEAN_RUN: f64 = 32.0;
 /// A static filter that keeps more than this share of the rows saves less
 /// decoding than reading in two passes costs.
 const MAX_STATIC_KEPT: f64 = 0.5;
+/// About what decompressing and decoding a compressed byte of a column takes.
+const DECODE_NANOS_PER_BYTE: f64 = 2.0;
 
 /// What a filter checked and kept, and the time it took.
 #[derive(Debug)]
 pub(super) struct Counts {
     dynamic: bool,
+    /// The generation of a dynamic filter when it last checked rows: what it
+    /// has become since may pay where that did not.
+    pub(super) generation: AtomicU64,
     pub(super) checked: AtomicU64,
     pub(super) kept: AtomicU64,
     pub(super) runs: AtomicU64,
@@ -66,6 +71,7 @@ impl Counts {
     pub(super) fn new(dynamic: bool) -> Self {
         Self {
             dynamic,
+            generation: AtomicU64::new(0),
             checked: AtomicU64::new(0),
             kept: AtomicU64::new(0),
             runs: AtomicU64::new(0),
@@ -107,11 +113,18 @@ impl Counts {
         }
     }
 
-    /// The time the filter took per row it rejected, over a full sample.
-    pub(super) fn nanos_per_rejected_row(&self) -> f64 {
+    /// The time per row the filter rejected of checking the rows and decoding
+    /// its columns, of `column_bytes` compressed bytes a row; before a full
+    /// sample, as if it rejected every row and only decoding cost.
+    pub(super) fn nanos_per_rejected_row(&self, column_bytes: f64) -> f64 {
+        let decoding = column_bytes * DECODE_NANOS_PER_BYTE;
         let checked = self.checked.load(Ordering::Relaxed);
+        if checked < SAMPLE_ROWS {
+            return decoding;
+        }
         let rejected = checked - self.kept.load(Ordering::Relaxed).min(checked);
-        self.nanos.load(Ordering::Relaxed) as f64 / rejected.max(1) as f64
+        let nanos = self.nanos.load(Ordering::Relaxed) as f64 + checked as f64 * decoding;
+        nanos / rejected.max(1) as f64
     }
 }
 
@@ -210,6 +223,11 @@ impl PhysicalExpr for CountedExpr {
             ColumnarValue::Scalar(ScalarValue::Boolean(Some(true))) => (rows, 1),
             ColumnarValue::Scalar(_) => (0, 1),
         };
+        if self.counts.dynamic {
+            self.counts
+                .generation
+                .store(snapshot_generation(&self.filter), Ordering::Relaxed);
+        }
         self.counts.checked.fetch_add(rows, Ordering::Relaxed);
         self.counts.kept.fetch_add(kept, Ordering::Relaxed);
         self.counts.runs.fetch_add(runs, Ordering::Relaxed);
