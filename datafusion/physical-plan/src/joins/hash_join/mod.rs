@@ -24,5 +24,6 @@ mod bloom;
 mod exec;
 mod inlist_builder;
 mod partitioned_hash_eval;
+mod partitioned_lookup;
 mod shared_bounds;
 mod stream;
