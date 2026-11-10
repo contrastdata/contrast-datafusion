@@ -12,6 +12,7 @@ use self::early_stop::EarlyStoppingStream;
 #[cfg(feature = "parquet_encryption")]
 use self::encryption::EncryptionContext;
 use crate::access_plan::PreparedAccessPlan;
+use crate::adaptive_row_filter::{AdaptiveRowFilters, FileFilters, coalesce_batches};
 use crate::bloom_filter_probe::load_probed;
 use crate::decoder_projection::DecoderProjection;
 use crate::metrics::{ByteProgress, RowFilterSkippedFullyMatchedMetric};
@@ -40,7 +41,6 @@ use std::future::Future;
 use std::mem;
 use std::sync::Arc;
 
-use crate::adaptive_row_filter::{AdaptiveRowFilters, coalesce_batches};
 use arrow::datatypes::{FieldRef, Schema, SchemaRef, TimeUnit};
 #[cfg(feature = "parquet_encryption")]
 use datafusion_common::encryption::FileDecryptionProperties;
@@ -258,7 +258,8 @@ pub(super) struct ParquetMorselizer {
     /// [`DatafusionArrowPredicate`](crate::row_filter::DatafusionArrowPredicate)?
     pub pushdown_filters: bool,
     /// Should the filters be evaluated during the parquet scan only where
-    /// they pay? See `ParquetSource::adaptive_row_filters`.
+    /// they pay, in place of `pushdown_filters`? See
+    /// `ParquetSource::adaptive_row_filters`.
     pub adaptive_row_filters: Option<Arc<AdaptiveRowFilters>>,
     /// Should the filters be reordered to optimize the scan?
     pub reorder_filters: bool,
@@ -565,7 +566,10 @@ impl DecoderReadPlans {
         };
         // The filters evaluated while decoding, and with adaptive row filters
         // the one evaluated on the decoded batches.
-        let (row_filter_context, after_decoding) = match &prepared.adaptive_row_filters {
+        let FileFilters {
+            row_filter: row_filter_context,
+            after_decoding,
+        } = match &prepared.adaptive_row_filters {
             // The filters come in the order they are to be evaluated.
             Some(filters) => filters.file_filters(
                 prepared.predicate.as_ref(),
@@ -574,16 +578,16 @@ impl DecoderReadPlans {
                 &prepared.projection.column_indices(),
                 |predicate| row_filter_context(predicate, false),
             )?,
-            None => {
-                let context = if prepared.pushdown_filters {
-                    prepared.predicate.as_ref().and_then(|predicate| {
+            None => FileFilters {
+                row_filter: prepared
+                    .predicate
+                    .as_ref()
+                    .filter(|_| prepared.pushdown_filters)
+                    .and_then(|predicate| {
                         row_filter_context(predicate, prepared.reorder_predicates)
-                    })
-                } else {
-                    None
-                };
-                (context, None)
-            }
+                    }),
+                after_decoding: None,
+            },
         };
 
         // Build the decoder projection (mask + per-batch transform) in a
@@ -1027,7 +1031,8 @@ impl ParquetMorselizer {
             predicate,
             virtual_state: self.virtual_state.as_ref().map(Arc::clone),
             reorder_predicates: self.reorder_filters,
-            pushdown_filters: self.pushdown_filters,
+            pushdown_filters: self.pushdown_filters
+                && self.adaptive_row_filters.is_none(),
             adaptive_row_filters: self.adaptive_row_filters.clone(),
             force_filter_selections: self.force_filter_selections,
             enable_page_index: self.enable_page_index,
@@ -1790,13 +1795,8 @@ impl RowGroupsPrunedParquetOpen {
                 batch_size: prepared.batch_size,
                 arrow_reader_metrics: &arrow_reader_metrics,
                 force_filter_selections: prepared.force_filter_selections,
-                // The limit counts rows that every filter kept: with filters
-                // evaluated after decoding, the file stream applies it.
-                decoder_limit: if after_decoding.is_some() {
-                    None
-                } else {
-                    prepared.limit
-                },
+                // Rows that filters after decoding drop do not count toward the limit.
+                decoder_limit: prepared.limit.filter(|_| after_decoding.is_none()),
             };
 
             let prepared_access_plan = prepare_access_plan(access_plan)?;

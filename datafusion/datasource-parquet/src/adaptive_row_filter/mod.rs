@@ -59,6 +59,23 @@ const RESAMPLE_FILES: u64 = 16;
 /// they are measured.
 const PROMISING_RATIO: usize = 4;
 
+/// The filters one file evaluates.
+pub(crate) struct FileFilters<R> {
+    /// Evaluated while decoding.
+    pub(crate) row_filter: Option<R>,
+    /// Evaluated on each decoded batch.
+    pub(crate) after_decoding: Option<Arc<dyn PhysicalExpr>>,
+}
+
+impl<R> Default for FileFilters<R> {
+    fn default() -> Self {
+        Self {
+            row_filter: None,
+            after_decoding: None,
+        }
+    }
+}
+
 /// The conjuncts of a scan's predicate, placed where one file evaluates them.
 #[derive(Debug, Default)]
 struct PlacedConjuncts {
@@ -110,10 +127,10 @@ impl AdaptiveRowFilters {
         metadata: &ParquetMetaData,
         projected: &[usize],
         row_filter: impl FnOnce(&Arc<dyn PhysicalExpr>) -> Option<R>,
-    ) -> Result<(Option<R>, Option<Arc<dyn PhysicalExpr>>)> {
+    ) -> Result<FileFilters<R>> {
         let conjuncts = unproven_conjuncts(predicate, file_schema, metadata);
         if conjuncts.is_empty() {
-            return Ok((None, None));
+            return Ok(FileFilters::default());
         }
         let PlacedConjuncts {
             static_row_filters,
@@ -153,7 +170,10 @@ impl AdaptiveRowFilters {
         }));
         let after_decoding =
             (!after_decoding.is_empty()).then(|| conjunction(after_decoding));
-        Ok((row_filter, after_decoding))
+        Ok(FileFilters {
+            row_filter,
+            after_decoding,
+        })
     }
 
     /// Where the next file evaluates the conjuncts of `predicate`, of which the scan
