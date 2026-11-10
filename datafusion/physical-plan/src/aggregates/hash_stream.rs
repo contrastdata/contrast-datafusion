@@ -431,12 +431,7 @@ impl PartialHashAggregateStream {
         {
             Ok(()) => {}
             Err(DataFusionError::ResourcesExhausted(_)) => {
-                // Emitting cleared the aggregate table and released its
-                // accumulated memory. Update the reservation accordingly.
-                // Only shrink it: growing could fail at the memory limit.
-                let held = self.reservation.size();
-                self.reservation
-                    .shrink(held.saturating_sub(hash_table_mem_size));
+                self.reservation.try_resize(hash_table_mem_size)?;
                 self.reduction_factor.add_part(remaining_groups.num_rows());
                 emitter
                     .emit(remaining_groups.record_output(&self.baseline_metrics))

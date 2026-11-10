@@ -372,9 +372,8 @@ impl FilterExec {
             (0.0, Precision::Exact(0), cs)
         } else {
             let null_rejecting_columns = collect_null_rejecting_columns(predicate);
-            // Conjuncts that compare a column with literals for equality are
-            // estimated from its distinct count; interval analysis, or the
-            // default, estimates the others.
+            // IN lists of literals are estimated from the column's distinct
+            // count; interval analysis, or the default, estimates the others.
             let (equality, rest) =
                 EqualitySelectivity::new(predicate, &input_stats.column_statistics);
 
@@ -410,8 +409,7 @@ impl FilterExec {
                 // Without interval boundaries, attempt a heuristic fallback for selectivities.
                 // For instance, an equality filter against an unresolved scalar subquery will
                 // fail `check_support`, but we can still estimate selectivity as `1.0 / NDV`.
-                // The distinct counts already estimated the conjuncts that compare a
-                // column with literals for equality.
+                // The distinct counts already estimated the IN lists of literals.
                 let default_selectivity_f64 = default_selectivity as f64 / 100.0;
                 let rest_selectivity = match rest.as_ref() {
                     Some(rest) => string_selectivity(
@@ -1278,9 +1276,9 @@ pub fn filter_statistics(
     )
 }
 
-/// Selectivity of `col = v` and `col IN (v1, ..., vn)` conjuncts from the
-/// column's distinct count (`n / ndv`); each column counts once, by its most
-/// selective conjunct.
+/// Selectivity of `col IN (v1, ..., vn)` conjuncts from the column's distinct
+/// count (`n / ndv`); each column counts once, by its most selective conjunct.
+/// Interval analysis estimates `col = v` from the distinct count itself.
 struct EqualitySelectivity {
     selectivity: f64,
     /// The most values each column can keep.
@@ -1360,27 +1358,12 @@ impl EqualitySelectivity {
 }
 
 /// The column and the number of non-null literals that `conjunct` compares it
-/// with for equality, as `col = v` or `col IN (v1, ..., vn)`.
+/// with for equality, as `col IN (v1, ..., vn)`.
 fn compared_values(conjunct: &Arc<dyn PhysicalExpr>) -> Option<(usize, usize)> {
     let literal = |expr: &Arc<dyn PhysicalExpr>| {
         expr.downcast_ref::<Literal>()
             .is_some_and(|literal| !literal.value().is_null())
     };
-    if let Some(binary) = conjunct.downcast_ref::<BinaryExpr>()
-        && *binary.op() == Operator::Eq
-    {
-        let (left, right) = (binary.left(), binary.right());
-        if let Some(column) = left.downcast_ref::<Column>()
-            && literal(right)
-        {
-            return Some((column.index(), 1));
-        }
-        if let Some(column) = right.downcast_ref::<Column>()
-            && literal(left)
-        {
-            return Some((column.index(), 1));
-        }
-    }
     let in_list = conjunct.downcast_ref::<InListExpr>()?;
     let column = in_list.expr().downcast_ref::<Column>()?;
     (!in_list.negated()
