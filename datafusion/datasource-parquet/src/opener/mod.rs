@@ -24,8 +24,9 @@ use crate::push_decoder::{
 use crate::row_group_filter::{RowGroupAccessPlanFilter, row_group_in_range};
 use crate::schema_coercion::narrow_filtered_decimals;
 use crate::{
-    BloomFilterStatistics, Int96Coercer, ParquetAccessPlan, ParquetFileMetrics,
-    ParquetFileReaderFactory, ParquetRowSelection, ParquetVirtualColumn, RowGroupAccess,
+    BloomFilterStatistics, DeferredParquetRowSelection, Int96Coercer, ParquetAccessPlan,
+    ParquetFileMetrics, ParquetFileReaderFactory, ParquetRowSelection,
+    ParquetVirtualColumn, RowGroupAccess,
     schema_coercion::apply_file_schema_type_coercions_with_rle,
 };
 use arrow::array::RecordBatch;
@@ -72,7 +73,7 @@ use log::debug;
 use parquet::arrow::ParquetRecordBatchStreamBuilder;
 use parquet::arrow::arrow_reader::metrics::ArrowReaderMetrics;
 use parquet::arrow::arrow_reader::{
-    ArrowReaderMetadata, ArrowReaderOptions, MaskRunIter,
+    ArrowReaderMetadata, ArrowReaderOptions, MaskRunIter, RowSelection,
 };
 use parquet::arrow::async_reader::AsyncFileReader;
 use parquet::arrow::parquet_column;
@@ -513,6 +514,8 @@ struct MetadataLoadedParquetOpen {
     prepared: PreparedParquetOpen,
     reader_metadata: ArrowReaderMetadata,
     options: ArrowReaderOptions,
+    /// The rows chosen by the file's [`DeferredParquetRowSelection`], if any.
+    deferred_row_selection: Option<RowSelection>,
 }
 
 /// State of [`ParquetOpenState`]
@@ -1132,10 +1135,22 @@ impl PreparedParquetOpen {
         metadata_timer.stop();
         drop(metadata_timer);
 
+        let deferred_row_selection =
+            match self.extensions.get::<DeferredParquetRowSelection>() {
+                Some(deferred) => {
+                    deferred
+                        .selector()
+                        .row_selection(reader_metadata.metadata())
+                        .await?
+                }
+                None => None,
+            };
+
         Ok(MetadataLoadedParquetOpen {
             prepared: self,
             reader_metadata,
             options,
+            deferred_row_selection,
         })
     }
 }
@@ -1148,6 +1163,7 @@ impl MetadataLoadedParquetOpen {
             mut prepared,
             mut reader_metadata,
             mut options,
+            deferred_row_selection,
         } = self;
 
         // Note about schemas: we are actually dealing with **3 different schemas** here:
@@ -1315,6 +1331,7 @@ impl MetadataLoadedParquetOpen {
                 prepared,
                 reader_metadata,
                 options,
+                deferred_row_selection,
             },
             pruning_predicate,
             page_pruning_predicate,
@@ -1324,7 +1341,8 @@ impl MetadataLoadedParquetOpen {
 
 impl FiltersPreparedParquetOpen {
     /// Prune row groups using file ranges and parquet metadata.
-    fn prune_row_groups(self) -> Result<RowGroupsPrunedParquetOpen> {
+    fn prune_row_groups(mut self) -> Result<RowGroupsPrunedParquetOpen> {
+        let deferred_row_selection = self.loaded.deferred_row_selection.take();
         let loaded = &self.loaded;
         let prepared = &loaded.prepared;
         let file_metadata = Arc::clone(loaded.reader_metadata.metadata());
@@ -1332,11 +1350,12 @@ impl FiltersPreparedParquetOpen {
 
         // Determine which row groups to actually read. The idea is to skip
         // as many row groups as possible based on the metadata and query
-        let mut row_groups = RowGroupAccessPlanFilter::new(create_initial_plan(
-            &prepared.file_name,
-            &prepared.extensions,
-            rg_metadata,
-        )?);
+        let mut access_plan =
+            create_initial_plan(&prepared.file_name, &prepared.extensions, rg_metadata)?;
+        if let Some(selection) = deferred_row_selection {
+            access_plan.restrict_to_overall_row_selection(selection, rg_metadata)?;
+        }
+        let mut row_groups = RowGroupAccessPlanFilter::new(access_plan);
 
         // If there is a range restricting what parts of the file to read
         if let Some(range) = prepared.file_range.as_ref() {
@@ -1685,6 +1704,7 @@ impl RowGroupsPrunedParquetOpen {
             prepared,
             reader_metadata,
             options: _,
+            deferred_row_selection: _,
         } = loaded;
 
         let file_metadata = Arc::clone(reader_metadata.metadata());
@@ -2479,6 +2499,7 @@ mod test {
                     prepared,
                     reader_metadata,
                     options,
+                    deferred_row_selection: None,
                 },
                 pruning_predicate: None,
                 page_pruning_predicate,
@@ -3465,6 +3486,88 @@ mod test {
             make_dynamic_expr(Arc::new(Literal::new(ScalarValue::Boolean(Some(true)))));
         let num_rows = count_adaptive_scan_rows(&batch, &pending, &[0, 1], None).await;
         assert_eq!(num_rows, 8);
+    }
+
+    /// Skips the rows at the given positions of a file.
+    #[derive(Debug)]
+    struct SkipRows(Vec<usize>);
+
+    #[async_trait::async_trait]
+    impl crate::ParquetRowSelector for SkipRows {
+        async fn row_selection(
+            &self,
+            metadata: &ParquetMetaData,
+        ) -> Result<Option<RowSelection>> {
+            use parquet::arrow::arrow_reader::RowSelector;
+
+            let rows = usize::try_from(metadata.file_metadata().num_rows()).unwrap();
+            let selectors = (0..rows)
+                .map(|row| match self.0.contains(&row) {
+                    true => RowSelector::skip(1),
+                    false => RowSelector::select(1),
+                })
+                .collect::<Vec<_>>();
+            Ok(Some(RowSelection::from(selectors)))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_deferred_row_selection() {
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        // Three row groups of two rows.
+        let batches = vec![
+            record_batch!(("a", Int32, vec![Some(0), Some(1)])).unwrap(),
+            record_batch!(("a", Int32, vec![Some(2), Some(3)])).unwrap(),
+            record_batch!(("a", Int32, vec![Some(4), Some(5)])).unwrap(),
+        ];
+        let schema = batches[0].schema();
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(2))
+            .build();
+        let data_size = write_parquet_batches(
+            Arc::clone(&store),
+            "test.parquet",
+            batches,
+            Some(props),
+        )
+        .await;
+        let file = PartitionedFile::new(
+            "test.parquet".to_string(),
+            u64::try_from(data_size).unwrap(),
+        )
+        .with_extension(DeferredParquetRowSelection::new(Arc::new(SkipRows(vec![
+            1, 4,
+        ]))));
+        let make_opener = |predicate: Option<Arc<dyn PhysicalExpr>>| {
+            let mut builder = ParquetMorselizerBuilder::new()
+                .with_store(Arc::clone(&store))
+                .with_schema(Arc::clone(&schema))
+                .with_projection_indices(&[0])
+                .with_pushdown_filters(true);
+            if let Some(predicate) = predicate {
+                builder = builder.with_predicate(predicate);
+            }
+            builder.build()
+        };
+
+        let stream = open_file(&make_opener(None), file.clone()).await.unwrap();
+        assert_eq!(collect_int32_values(stream).await, vec![0, 2, 3, 5]);
+
+        // The selection applies in addition to the file's access plan.
+        let planned = file.clone().with_extension(ParquetAccessPlan::new(vec![
+            RowGroupAccess::Skip,
+            RowGroupAccess::Scan,
+            RowGroupAccess::Scan,
+        ]));
+        let stream = open_file(&make_opener(None), planned).await.unwrap();
+        assert_eq!(collect_int32_values(stream).await, vec![2, 3, 5]);
+
+        // Filters see only the selected rows.
+        let predicate = logical2physical(&col("a").gt_eq(lit(1)), &schema);
+        let stream = open_file(&make_opener(Some(predicate)), file)
+            .await
+            .unwrap();
+        assert_eq!(collect_int32_values(stream).await, vec![2, 3, 5]);
     }
 
     #[tokio::test]

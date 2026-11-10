@@ -41,7 +41,10 @@ mod test_util;
 mod virtual_column;
 mod writer;
 
-pub use access_plan::{ParquetAccessPlan, ParquetRowSelection, RowGroupAccess};
+pub use access_plan::{
+    DeferredParquetRowSelection, ParquetAccessPlan, ParquetRowSelection,
+    ParquetRowSelector, RowGroupAccess,
+};
 pub use bloom_filter::BloomFilterStatistics;
 pub use bloom_filter_probe::bloom_filters_rule_out_file;
 pub use file_format::*;
