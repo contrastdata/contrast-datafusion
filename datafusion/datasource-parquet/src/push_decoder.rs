@@ -48,7 +48,9 @@ use parquet::file::metadata::ParquetMetaData;
 use datafusion_common::{DataFusionError, Result, internal_err};
 use datafusion_physical_expr::expressions::DynamicFilterTracking;
 use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
-use datafusion_physical_plan::metrics::{BaselineMetrics, Count, Gauge};
+use datafusion_physical_plan::metrics::{
+    BaselineMetrics, Count, Gauge, ScopedTimerGuard,
+};
 use datafusion_pruning::{PruningPredicate, PruningPredicateBuilder};
 
 use crate::ParquetFileMetrics;
@@ -415,11 +417,9 @@ impl RowFilterContext {
 }
 
 impl PushDecoderStreamState {
-    /// Starts fetching the data the decoder needs first, so that it arrives while the stream
-    /// waits for its turn, as a file opened ahead of the one being decoded does.
-    ///
-    /// Not done with a runtime row-group pruner: it prunes at row-group boundaries, and
-    /// fetching the first row group now would take the decoder past the first one. Nor
+    /// Starts fetching the data the decoder needs first, so that it arrives while the
+    /// stream waits to be polled. Not with a runtime row-group pruner, which must see
+    /// the decoder at the first row group's boundary before its data is fetched, nor
     /// when the per-row filter installed for the first planned row group does not suit
     /// the row group the decoder will actually read first, which the boundary toggle
     /// in [`Self::transition`] has to fix before any data is pushed.
@@ -454,6 +454,26 @@ impl PushDecoderStreamState {
             }
             DecodeResult::Finished => self.finished = true,
         }
+        Ok(())
+    }
+
+    /// Pushes the data that [`Self::start_first_fetch`] fetched into the decoder.
+    /// `timer` is stopped while the fetch is awaited.
+    async fn push_first_fetch(
+        &mut self,
+        first_fetch: SpawnedTask<FirstFetch>,
+        timer: &mut ScopedTimerGuard<'_>,
+    ) -> Result<()> {
+        timer.stop();
+        let joined = first_fetch.join().await;
+        timer.restart();
+        let (reader, ranges, data) =
+            joined.map_err(|e| DataFusionError::ExecutionJoin(Box::new(e)))?;
+        self.reader = Some(reader);
+        self.decoder
+            .as_mut()
+            .expect("decoder present")
+            .push_ranges(ranges, data?)?;
         Ok(())
     }
 
@@ -556,28 +576,10 @@ impl PushDecoderStreamState {
             if self.finished {
                 return None;
             }
-            // The data fetched when the file was opened.
-            if let Some(task) = self.first_fetch.take() {
-                // I/O, not compute.
-                timer.stop();
-                let joined = task.join().await;
-                timer.restart();
-                let (reader, ranges, data) = match joined {
-                    Ok(fetched) => fetched,
-                    Err(e) => {
-                        let e = DataFusionError::ExecutionJoin(Box::new(e));
-                        return Some((Err(e), self));
-                    }
-                };
-                self.reader = Some(reader);
-                let pushed = data.and_then(|data| {
-                    self.decoder
-                        .as_mut()
-                        .expect("decoder present")
-                        .push_ranges(ranges, data)
-                });
-                if let Err(e) = pushed {
-                    return Some((Err(DataFusionError::from(e)), self));
+            if let Some(first_fetch) = self.first_fetch.take() {
+                // Waiting for the fetch is I/O, not compute.
+                if let Err(e) = self.push_first_fetch(first_fetch, &mut timer).await {
+                    return Some((Err(e), self));
                 }
                 continue;
             }
