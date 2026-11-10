@@ -45,7 +45,7 @@ const MAX_PROBED_VALUES: usize = 64;
 
 /// A column with a Bloom filter that a predicate's literals may be checked against:
 /// its name, leaf index, physical type and type length.
-pub(crate) type BloomFilterColumn = (String, usize, Type, i32);
+type BloomFilterColumn = (String, usize, Type, i32);
 
 /// The reads that probe one column chunk's Bloom filter.
 struct Probe {
@@ -81,7 +81,7 @@ impl Probe {
 /// Reads, of the large Bloom filters of `columns` in `row_groups`, only the blocks
 /// that the predicate's values map to, in one request. Filters that are small or not
 /// confirmed by their header are left out for the caller to read whole.
-pub(crate) async fn probe_bloom_filters(
+async fn probe_bloom_filters(
     reader: &mut dyn AsyncFileReader,
     metadata: &ParquetMetaData,
     guarantees: &[LiteralGuarantee],
@@ -173,29 +173,34 @@ fn plan_probe(
 }
 
 /// Adds the probed Bloom filters of `columns` in `row_groups` to `statistics`, which
-/// holds an entry for every row group of the file.
-pub(crate) async fn load_probed(
+/// holds an entry for every row group of the file, and returns the row group columns
+/// whose filters are left to read whole.
+pub(crate) async fn load_probed<'a>(
     reader: &mut dyn AsyncFileReader,
     metadata: &ParquetMetaData,
     guarantees: &[LiteralGuarantee],
-    columns: &[BloomFilterColumn],
+    columns: &'a [BloomFilterColumn],
     row_groups: &[usize],
     statistics: &mut [BloomFilterStatistics],
-) {
+) -> Vec<(usize, &'a BloomFilterColumn)> {
     let mut probed =
         probe_bloom_filters(reader, metadata, guarantees, columns, row_groups).await;
+    let mut unprobed = vec![];
     for &row_group in row_groups {
-        for (name, column, physical_type, type_length) in columns {
-            if let Some(filter) = probed.remove(&(row_group, *column)) {
-                statistics[row_group].insert_probed(
-                    name.clone(),
+        for column in columns {
+            let (name, index, physical_type, type_length) = column;
+            match probed.remove(&(row_group, *index)) {
+                Some(filter) => statistics[row_group].insert_probed(
+                    name,
                     filter,
                     *physical_type,
                     *type_length,
-                );
+                ),
+                None => unprobed.push((row_group, column)),
             }
         }
     }
+    unprobed
 }
 
 /// Return true if the probed Bloom filters of every row group rule out `predicate`.
