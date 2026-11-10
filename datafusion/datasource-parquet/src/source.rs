@@ -16,13 +16,13 @@
 // under the License.
 
 //! ParquetSource implementation for reading parquet files
-use crate::adaptive_row_filter::AdaptiveRowFilters;
 use std::fmt::Debug;
 use std::fmt::Formatter;
 use std::sync::Arc;
 
 use crate::DefaultParquetFileReaderFactory;
 use crate::ParquetFileReaderFactory;
+use crate::adaptive_row_filter::AdaptiveRowFilters;
 use crate::opener::ParquetMorselizer;
 use crate::opener::build_pruning_predicates;
 use crate::opener::build_virtual_columns_state;
@@ -315,10 +315,8 @@ pub struct ParquetSource {
     /// Sort order driving `PreparedAccessPlan::reorder_by_statistics`
     /// in the opener.
     sort_order_for_reorder: Option<LexOrdering>,
-    /// What the scan's filters checked and kept across its files, when it
-    /// evaluates them while decoding only where they pay; see
-    /// [`Self::adaptive_row_filters`].
-    adaptive_row_filters: Arc<AdaptiveRowFilters>,
+    /// Filter measurements shared by the scan's files.
+    adaptive_filter_counts: Arc<AdaptiveRowFilters>,
 }
 
 impl ParquetSource {
@@ -345,7 +343,7 @@ impl ParquetSource {
             encryption_factory: None,
             reverse_row_groups: false,
             sort_order_for_reorder: None,
-            adaptive_row_filters: Arc::default(),
+            adaptive_filter_counts: Arc::default(),
         }
     }
 
@@ -425,12 +423,8 @@ impl ParquetSource {
         self
     }
 
-    /// Whether the scan applies its static filters itself, as with
-    /// `pushdown_filters`, and evaluates each conjunct of the predicate while
-    /// decoding only where that pays, as measured across the scan's files; the
-    /// others on each decoded batch, except dynamic filters that do not pay,
-    /// which the operators that made them apply. `reorder_filters` does not
-    /// apply. Set by the `adaptive_row_filters` Parquet option.
+    /// Return true if the scan evaluates its filters while decoding only where
+    /// measured to pay; set by the `adaptive_row_filters` Parquet option.
     pub fn adaptive_row_filters(&self) -> bool {
         self.table_parquet_options.global.adaptive_row_filters
     }
@@ -661,7 +655,7 @@ impl FileSource for ParquetSource {
             pushdown_filters: self.pushdown_filters(),
             adaptive_row_filters: self
                 .adaptive_row_filters()
-                .then(|| Arc::clone(&self.adaptive_row_filters)),
+                .then(|| Arc::clone(&self.adaptive_filter_counts)),
             reorder_filters: self.reorder_filters(),
             force_filter_selections: self.force_filter_selections(),
             enable_page_index: self.enable_page_index(),

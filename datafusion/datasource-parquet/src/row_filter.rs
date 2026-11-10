@@ -250,7 +250,7 @@ pub(crate) fn root_column_bytes(roots: &[usize], metadata: &ParquetMetaData) -> 
 
 /// Whether the decoder can evaluate `expr` while reading this file, as a row
 /// filter does.
-pub(crate) fn decodes_with_filter(
+pub(crate) fn is_row_filter_candidate(
     expr: &Arc<dyn PhysicalExpr>,
     file_schema: &SchemaRef,
     metadata: &ParquetMetaData,
