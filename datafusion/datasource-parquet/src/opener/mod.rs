@@ -257,7 +257,7 @@ pub(super) struct ParquetMorselizer {
     /// [`DatafusionArrowPredicate`](crate::row_filter::DatafusionArrowPredicate)?
     pub pushdown_filters: bool,
     /// Should the filters be evaluated during the parquet scan only where
-    /// they pay? See `ParquetSource::with_adaptive_row_filters`.
+    /// they pay? See `ParquetSource::adaptive_row_filters`.
     pub adaptive_row_filters: Option<Arc<AdaptiveRowFilters>>,
     /// Should the filters be reordered to optimize the scan?
     pub reorder_filters: bool,

@@ -314,7 +314,7 @@ pub struct ParquetSource {
     sort_order_for_reorder: Option<LexOrdering>,
     /// What the scan's filters checked and kept across its files, when it
     /// evaluates them while decoding only where they pay; see
-    /// [`Self::with_adaptive_row_filters`].
+    /// [`Self::adaptive_row_filters`].
     adaptive_row_filters: Arc<AdaptiveRowFilters>,
 }
 
@@ -432,21 +432,12 @@ impl ParquetSource {
         self
     }
 
-    /// If true, the scan applies its static filters itself, as with
+    /// Whether the scan applies its static filters itself, as with
     /// `pushdown_filters`, and evaluates each conjunct of the predicate while
     /// decoding only where that pays, as measured across the scan's files; the
     /// others on each decoded batch, except dynamic filters that do not pay,
     /// which the operators that made them apply. `reorder_filters` does not
-    /// apply.
-    ///
-    /// Defaults to false.
-    pub fn with_adaptive_row_filters(mut self, adaptive_row_filters: bool) -> Self {
-        self.table_parquet_options.global.adaptive_row_filters = adaptive_row_filters;
-        self
-    }
-
-    /// Whether the scan evaluates its filters as [`Self::with_adaptive_row_filters`]
-    /// describes.
+    /// apply. Set by the `adaptive_row_filters` Parquet option.
     pub fn adaptive_row_filters(&self) -> bool {
         self.table_parquet_options.global.adaptive_row_filters
     }
@@ -915,9 +906,8 @@ impl FileSource for ParquetSource {
             None => conjunction(allowed_filters),
         };
         source.predicate = Some(predicate);
-        source = source
-            .with_pushdown_filters(pushdown_filters)
-            .with_adaptive_row_filters(adaptive_row_filters);
+        source.table_parquet_options.global.adaptive_row_filters = adaptive_row_filters;
+        source = source.with_pushdown_filters(pushdown_filters);
         let source = Arc::new(source);
         // If pushdown_filters is false we tell our parents that they still have to handle the filters,
         // even if we updated the predicate to include the filters (they will only be used for stats pruning).
