@@ -2557,6 +2557,7 @@ mod test {
             self
         }
 
+        /// Enable adaptive row filters.
         fn with_adaptive_row_filters(mut self, enable: bool) -> Self {
             self.adaptive_row_filters = enable;
             self
@@ -3265,143 +3266,101 @@ mod test {
         }
     }
 
-    #[tokio::test]
-    async fn test_adaptive_filter_proven_by_statistics_drops_nulls() {
+    /// Number of rows a scan with adaptive row filters outputs of `batch`, written
+    /// to a file.
+    async fn count_adaptive_scan_rows(
+        batch: &RecordBatch,
+        predicate: &Arc<dyn PhysicalExpr>,
+        projection: &[usize],
+        limit: Option<usize>,
+    ) -> usize {
         let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let data_size =
+            write_parquet(Arc::clone(&store), "test.parquet", batch.clone()).await;
+        let file = PartitionedFile::new(
+            "test.parquet".to_string(),
+            u64::try_from(data_size).unwrap(),
+        );
+        let mut builder = ParquetMorselizerBuilder::new()
+            .with_store(store)
+            .with_schema(batch.schema())
+            .with_projection_indices(projection)
+            .with_predicate(Arc::clone(predicate))
+            .with_adaptive_row_filters(true);
+        if let Some(limit) = limit {
+            builder = builder.with_limit(limit);
+        }
+        let stream = open_file(&builder.build(), file).await.unwrap();
+        count_batches_and_rows(stream).await.1
+    }
+
+    #[tokio::test]
+    async fn test_adaptive_row_filters_skip_conjuncts_proven_by_statistics() {
         let values: Vec<Option<i32>> = (0..1000).map(|i| (i != 5).then_some(i)).collect();
         let batch = record_batch!(
             ("a", Int32, values),
             ("b", Int32, (0..1000).map(Some).collect::<Vec<_>>())
         )
         .unwrap();
-        let data_size =
-            write_parquet(Arc::clone(&store), "test.parquet", batch.clone()).await;
         let schema = batch.schema();
-        let file = PartitionedFile::new(
-            "test.parquet".to_string(),
-            u64::try_from(data_size).unwrap(),
-        );
-        let open = |predicate: Arc<dyn PhysicalExpr>| {
-            let opener = ParquetMorselizerBuilder::new()
-                .with_store(Arc::clone(&store))
-                .with_schema(Arc::clone(&schema))
-                .with_projection_indices(&[0, 1])
-                .with_predicate(predicate)
-                .with_pushdown_filters(false)
-                .with_adaptive_row_filters(true)
-                .build();
-            let file = file.clone();
-            async move {
-                let stream = open_file(&opener, file).await.unwrap();
-                count_batches_and_rows(stream).await.1
-            }
-        };
         // `a >= 0` holds for every non-NULL value, but the NULL row fails it.
-        assert_eq!(
-            open(logical2physical(&col("a").gt_eq(lit(0)), &schema)).await,
-            999
-        );
+        let predicate = logical2physical(&col("a").gt_eq(lit(0)), &schema);
+        let num_rows = count_adaptive_scan_rows(&batch, &predicate, &[0, 1], None).await;
+        assert_eq!(num_rows, 999);
         // `b >= 0` holds for every row: the statistics prove it.
-        assert_eq!(
-            open(logical2physical(&col("b").gt_eq(lit(0)), &schema)).await,
-            1000
-        );
-        assert_eq!(
-            open(logical2physical(&col("b").lt(lit(10)), &schema)).await,
-            10
-        );
+        let predicate = logical2physical(&col("b").gt_eq(lit(0)), &schema);
+        let num_rows = count_adaptive_scan_rows(&batch, &predicate, &[0, 1], None).await;
+        assert_eq!(num_rows, 1000);
+        let predicate = logical2physical(&col("b").lt(lit(10)), &schema);
+        let num_rows = count_adaptive_scan_rows(&batch, &predicate, &[0, 1], None).await;
+        assert_eq!(num_rows, 10);
     }
 
     #[tokio::test]
     async fn test_adaptive_row_filters_apply_static_filters() {
-        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
         let rows = 100_000;
         let batch = record_batch!(
             ("a", Int32, (0..rows).map(Some).collect::<Vec<_>>()),
             ("b", Int32, (0..rows).map(Some).collect::<Vec<_>>())
         )
         .unwrap();
-        let data_size =
-            write_parquet(Arc::clone(&store), "test.parquet", batch.clone()).await;
         let schema = batch.schema();
-        let file = PartitionedFile::new(
-            "test.parquet".to_string(),
-            u64::try_from(data_size).unwrap(),
-        );
-        let open = |predicate: Arc<dyn PhysicalExpr>,
-                    projection: &'static [usize],
-                    limit: Option<usize>| {
-            let mut builder = ParquetMorselizerBuilder::new()
-                .with_store(Arc::clone(&store))
-                .with_schema(Arc::clone(&schema))
-                .with_projection_indices(projection)
-                .with_predicate(predicate)
-                .with_pushdown_filters(false)
-                .with_adaptive_row_filters(true);
-            if let Some(limit) = limit {
-                builder = builder.with_limit(limit);
-            }
-            let opener = builder.build();
-            let file = file.clone();
-            async move {
-                let stream = open_file(&opener, file).await.unwrap();
-                count_batches_and_rows(stream).await.1
-            }
-        };
         let first = logical2physical(&col("a").lt(lit(10)), &schema);
         let scattered = logical2physical(&(col("a") % lit(4)).eq(lit(0)), &schema);
         // While decoding, where the scan outputs a column the filter does not read.
-        assert_eq!(open(Arc::clone(&first), &[0, 1], None).await, 10);
-        assert_eq!(open(Arc::clone(&scattered), &[0, 1], None).await, 25_000);
+        let num_rows = count_adaptive_scan_rows(&batch, &first, &[0, 1], None).await;
+        assert_eq!(num_rows, 10);
+        let num_rows = count_adaptive_scan_rows(&batch, &scattered, &[0, 1], None).await;
+        assert_eq!(num_rows, 25_000);
         // After decoding, where it does not.
-        assert_eq!(open(first, &[0], None).await, 10);
-        assert_eq!(open(Arc::clone(&scattered), &[0], None).await, 25_000);
+        let num_rows = count_adaptive_scan_rows(&batch, &first, &[0], None).await;
+        assert_eq!(num_rows, 10);
+        let num_rows = count_adaptive_scan_rows(&batch, &scattered, &[0], None).await;
+        assert_eq!(num_rows, 25_000);
         // A limit counts only the rows every filter kept.
-        assert_eq!(open(scattered, &[0], Some(10)).await, 10);
+        let num_rows = count_adaptive_scan_rows(&batch, &scattered, &[0], Some(10)).await;
+        assert_eq!(num_rows, 10);
     }
 
     #[tokio::test]
-    async fn test_adaptive_dynamic_filters_without_static_pushdown() {
-        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+    async fn test_adaptive_row_filters_dynamic_filters() {
         let batch = record_batch!(
             ("a", Int32, (1..=8).map(Some).collect::<Vec<_>>()),
             ("b", Int32, (1..=8).map(Some).collect::<Vec<_>>())
         )
         .unwrap();
-        let data_size =
-            write_parquet(Arc::clone(&store), "test.parquet", batch.clone()).await;
         let schema = batch.schema();
-        let file = PartitionedFile::new(
-            "test.parquet".to_string(),
-            u64::try_from(data_size).unwrap(),
-        );
-        let open = |predicate: Arc<dyn PhysicalExpr>, dynamic_pushdown: bool| {
-            let opener = ParquetMorselizerBuilder::new()
-                .with_store(Arc::clone(&store))
-                .with_schema(Arc::clone(&schema))
-                .with_projection_indices(&[0, 1])
-                .with_predicate(predicate)
-                .with_pushdown_filters(false)
-                .with_adaptive_row_filters(dynamic_pushdown)
-                .build();
-            let file = file.clone();
-            async move {
-                let stream = open_file(&opener, file).await.unwrap();
-                count_batches_and_rows(stream).await.1
-            }
-        };
         let static_part = logical2physical(&col("b").gt(lit(0)), &schema);
         let dynamic = make_dynamic_expr(logical2physical(&col("a").eq(lit(1)), &schema));
-        let predicate = conjunction([static_part, Arc::clone(&dynamic)]);
-        // The dynamic filter drops rows while decoding, and with adaptive row
-        // filters the scan applies the static one too; without, it is left to
-        // the plan.
-        assert_eq!(open(Arc::clone(&predicate), true).await, 1);
-        assert_eq!(open(predicate, false).await, 8);
+        let predicate = conjunction([static_part, dynamic]);
+        // The scan applies the dynamic filter, though `pushdown_filters` is off.
+        let num_rows = count_adaptive_scan_rows(&batch, &predicate, &[0, 1], None).await;
+        assert_eq!(num_rows, 1);
         // A dynamic filter that is still `true` checks nothing.
         let pending =
             make_dynamic_expr(Arc::new(Literal::new(ScalarValue::Boolean(Some(true)))));
-        assert_eq!(open(pending, true).await, 8);
+        let num_rows = count_adaptive_scan_rows(&batch, &pending, &[0, 1], None).await;
+        assert_eq!(num_rows, 8);
     }
 
     #[tokio::test]

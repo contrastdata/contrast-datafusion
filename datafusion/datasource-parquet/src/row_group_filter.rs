@@ -502,10 +502,9 @@ impl RowGroupAccessPlanFilter {
     }
 }
 
-/// Whether the statistics of `metadata`'s row groups prove that every one of
-/// their rows passes `conjunct`: neither its inversion nor a NULL in a nullable
-/// column it reads can match any of them, as for fully matched row groups.
-/// False when the statistics cannot tell.
+/// Return true if the statistics of `metadata`'s row groups prove that every
+/// row passes `conjunct`: neither its inversion nor a NULL in a column it reads
+/// can match.
 pub(crate) fn proven_by_statistics(
     conjunct: &Arc<dyn PhysicalExpr>,
     arrow_schema: &SchemaRef,
