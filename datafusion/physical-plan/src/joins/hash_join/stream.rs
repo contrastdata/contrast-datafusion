@@ -805,13 +805,21 @@ impl HashJoinStream {
         let is_empty = !build_side.left_data.has_matchable_build_rows();
 
         if is_empty {
-            let result = build_batch_empty_build_side(
+            let mut result = build_batch_empty_build_side(
                 &self.schema,
                 build_side.left_data.batch(),
                 &state.batch,
                 &self.column_indices,
                 self.join_type,
             )?;
+            // A subquery whose keys are all NULL leaves the map empty, and makes
+            // `x IN (subquery)` NULL for every row.
+            if self.null_aware
+                && self.join_type == JoinType::RightMark
+                && subquery_has_null(&build_side.left_data)
+            {
+                result = mark_unknown(result, &self.column_indices, |_| true)?;
+            }
             timer.done();
             self.output_buffer.push_batch(result)?;
             self.state = HashJoinStreamState::FetchProbeBatch;
@@ -1120,9 +1128,9 @@ impl Stream for HashJoinStream {
     }
 }
 
-/// Whether the subquery of a null-aware RightAnti join, its build side,
-/// holds a NULL: then no outer row is `NOT IN` it. Kept out of line, as the
-/// probe loop of every other join runs beside it.
+/// Whether the subquery of a null-aware RightAnti or RightMark join, its build
+/// side, holds a NULL. Kept out of line, as the probe loop of every other join
+/// runs beside it.
 #[inline(never)]
 fn subquery_has_null(left_data: &JoinLeftData) -> bool {
     left_data.values()[0].null_count() > 0

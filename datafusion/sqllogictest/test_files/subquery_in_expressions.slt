@@ -102,6 +102,35 @@ false 18
 true 2
 NULL 1
 
+# Against a subquery whose keys are all NULL, IN and NOT IN are NULL for every
+# value, and a filter keeps no row.
+query BB
+SELECT id IN (SELECT id FROM ex_t2 WHERE id IS NULL), id NOT IN (SELECT id FROM ex_t2 WHERE id IS NULL)
+FROM ex_t1 ORDER BY id;
+----
+NULL NULL
+NULL NULL
+NULL NULL
+NULL NULL
+
+query BI
+SELECT id IN (SELECT id FROM ex_t2 WHERE id IS NULL), COUNT(*) FROM ex_big GROUP BY 1 ORDER BY 1;
+----
+NULL 21
+
+query BI
+SELECT id NOT IN (SELECT id FROM ex_t2 WHERE id IS NULL), COUNT(*) FROM ex_big GROUP BY 1 ORDER BY 1;
+----
+NULL 21
+
+query I
+SELECT id FROM ex_big WHERE id NOT IN (SELECT id FROM ex_t2 WHERE id IS NULL);
+----
+
+query I
+SELECT id FROM ex_big WHERE id IN (SELECT id FROM ex_t2 WHERE id IS NULL);
+----
+
 statement ok
 DROP TABLE ex_big;
 
