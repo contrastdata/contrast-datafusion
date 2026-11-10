@@ -629,7 +629,7 @@ impl PhysicalExpr for BinaryExpr {
         if matches!(
             self.op,
             Operator::Plus | Operator::Minus | Operator::Multiply
-        ) && let Some(result) = decimal::evaluate(self.op, &lhs, &rhs)?
+        ) && let Some(result) = decimal::try_evaluate(self.op, &lhs, &rhs)?
         {
             return Ok(result);
         }
