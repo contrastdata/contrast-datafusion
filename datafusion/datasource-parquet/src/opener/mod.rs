@@ -20,17 +20,13 @@ use crate::push_decoder::{
     DecoderBuilderConfig, InitialDecoderState, PushDecoderStreamState, RgPlanEntry,
     RowFilterContext, RowGroupPruner,
 };
-use crate::row_filter::{decodes_with_filter, root_column_bytes};
-use crate::row_group_filter::{
-    RowGroupAccessPlanFilter, proven_by_statistics, row_group_in_range,
-};
+use crate::row_group_filter::{RowGroupAccessPlanFilter, row_group_in_range};
 use crate::{
     BloomFilterStatistics, Int96Coercer, ParquetAccessPlan, ParquetFileMetrics,
     ParquetFileReaderFactory, ParquetReadPart, ParquetRowSelection, ParquetVirtualColumn,
     RowGroupAccess, schema_coercion::apply_file_schema_type_coercions_with_rle,
 };
 use arrow::array::RecordBatch;
-use arrow::compute::BatchCoalescer;
 use arrow::datatypes::DataType;
 use datafusion_datasource::morsel::{Morsel, MorselPlan, MorselPlanner, Morselizer};
 use datafusion_physical_expr::projection::ProjectionExprs;
@@ -44,7 +40,7 @@ use std::future::Future;
 use std::mem;
 use std::sync::Arc;
 
-use crate::adaptive_row_filter::{AdaptiveRowFilters, FilePredicate};
+use crate::adaptive_row_filter::{AdaptiveRowFilters, coalesce_batches};
 use arrow::datatypes::{FieldRef, Schema, SchemaRef, TimeUnit};
 #[cfg(feature = "parquet_encryption")]
 use datafusion_common::encryption::FileDecryptionProperties;
@@ -55,11 +51,9 @@ use datafusion_common::{
     ColumnStatistics, HashSet, Result, ScalarValue, Statistics, exec_err, internal_err,
 };
 use datafusion_datasource::{PartitionedFile, TableSchema};
-use datafusion_physical_expr::expressions::{
-    Column, DynamicFilterPhysicalExpr, DynamicFilterTracking, Literal,
-};
+use datafusion_physical_expr::expressions::{Column, DynamicFilterTracking, Literal};
 use datafusion_physical_expr::simplifier::PhysicalExprSimplifier;
-use datafusion_physical_expr::utils::{collect_columns, conjunction, split_conjunction};
+use datafusion_physical_expr::utils::collect_columns;
 use datafusion_physical_expr_adapter::PhysicalExprAdapterFactory;
 use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
 use datafusion_physical_expr_common::sort_expr::LexOrdering;
@@ -264,9 +258,7 @@ pub(super) struct ParquetMorselizer {
     pub pushdown_filters: bool,
     /// Should the filters be evaluated during the parquet scan only where
     /// they pay? See `ParquetSource::with_adaptive_row_filters`.
-    pub adaptive_row_filters: bool,
-    /// What the scan's filters checked and kept, across its files.
-    pub row_filter_stats: Arc<AdaptiveRowFilters>,
+    pub adaptive_row_filters: Option<Arc<AdaptiveRowFilters>>,
     /// Should the filters be reordered to optimize the scan?
     pub reorder_filters: bool,
     /// Should we force the reader to use RowSelections for filtering
@@ -469,8 +461,7 @@ struct PreparedParquetOpen {
     virtual_state: Option<Arc<VirtualColumnsState>>,
     reorder_predicates: bool,
     pushdown_filters: bool,
-    adaptive_row_filters: bool,
-    row_filter_stats: Arc<AdaptiveRowFilters>,
+    adaptive_row_filters: Option<Arc<AdaptiveRowFilters>>,
     force_filter_selections: bool,
     enable_page_index: bool,
     enable_bloom_filter: bool,
@@ -572,90 +563,27 @@ impl DecoderReadPlans {
             )
         };
         // The filters evaluated while decoding, and with adaptive row filters
-        // the static ones evaluated on the decoded batches instead.
-        let mut after_decoding = Vec::new();
-        let row_filter_context = if prepared.adaptive_row_filters {
-            // A static filter this file's statistics prove true for every row
-            // is not evaluated in it, as sorted data's range filters often are.
-            let predicate = prepared.predicate.as_ref().and_then(|predicate| {
-                let conjuncts: Vec<Arc<dyn PhysicalExpr>> = split_conjunction(predicate)
-                    .into_iter()
-                    .filter(|conjunct| {
-                        conjunct
-                            .downcast_ref::<DynamicFilterPhysicalExpr>()
-                            .is_some()
-                            || !proven_by_statistics(
-                                conjunct,
-                                &prepared.physical_file_schema,
-                                file_metadata,
-                            )
+        // the one evaluated on the decoded batches.
+        let (row_filter_context, after_decoding) = match &prepared.adaptive_row_filters {
+            // The filters come in the order they are to be evaluated.
+            Some(filters) => filters.file_filters(
+                prepared.predicate.as_ref(),
+                &prepared.physical_file_schema,
+                file_metadata,
+                &prepared.projection.column_indices(),
+                |predicate| row_filter_context(predicate, false),
+            )?,
+            None => {
+                let context = if prepared.pushdown_filters {
+                    prepared.predicate.as_ref().and_then(|predicate| {
+                        row_filter_context(predicate, prepared.reorder_predicates)
                     })
-                    .cloned()
-                    .collect();
-                (!conjuncts.is_empty()).then(|| conjunction(conjuncts))
-            });
-            match predicate.as_ref() {
-                Some(predicate) => {
-                    let FilePredicate {
-                        static_row_filters,
-                        dynamic_row_filters,
-                        after_decoding: after,
-                    } = prepared.row_filter_stats.file_predicate(
-                        predicate,
-                        &prepared.projection.column_indices(),
-                        |roots| root_column_bytes(roots, file_metadata.as_ref()),
-                    );
-                    after_decoding = after;
-                    // A static filter the decoder cannot evaluate in this file
-                    // is evaluated after it.
-                    let mut decoded = Vec::with_capacity(static_row_filters.len());
-                    for filter in static_row_filters {
-                        if decodes_with_filter(
-                            &filter.while_decoding,
-                            &prepared.physical_file_schema,
-                            file_metadata.as_ref(),
-                        )? {
-                            decoded.push(filter);
-                        } else {
-                            after_decoding.push(filter.conjunct);
-                        }
-                    }
-                    let row_predicate = (!decoded.is_empty()
-                        || !dynamic_row_filters.is_empty())
-                    .then(|| {
-                        conjunction(
-                            decoded
-                                .iter()
-                                .map(|filter| Arc::clone(&filter.while_decoding))
-                                .chain(dynamic_row_filters),
-                        )
-                    });
-                    // The filters come in the order they are to be evaluated.
-                    let context = row_predicate
-                        .as_ref()
-                        .and_then(|predicate| row_filter_context(predicate, false));
-                    // A static filter evaluated while decoding is checked after
-                    // decoding once it stops checking there.
-                    after_decoding.extend(decoded.into_iter().filter_map(|filter| {
-                        if context.is_some() {
-                            filter.after_decoding
-                        } else {
-                            Some(filter.conjunct)
-                        }
-                    }));
-                    context
-                }
-                None => None,
+                } else {
+                    None
+                };
+                (context, None)
             }
-        } else if prepared.pushdown_filters {
-            prepared.predicate.as_ref().and_then(|predicate| {
-                row_filter_context(predicate, prepared.reorder_predicates)
-            })
-        } else {
-            None
         };
-        let after_decoding =
-            (!after_decoding.is_empty()).then(|| conjunction(after_decoding));
 
         // Build the decoder projection (mask + per-batch transform) in a
         // single call. Encapsulating it behind `DecoderProjection` keeps the
@@ -1099,8 +1027,7 @@ impl ParquetMorselizer {
             virtual_state: self.virtual_state.as_ref().map(Arc::clone),
             reorder_predicates: self.reorder_filters,
             pushdown_filters: self.pushdown_filters,
-            adaptive_row_filters: self.adaptive_row_filters,
-            row_filter_stats: Arc::clone(&self.row_filter_stats),
+            adaptive_row_filters: self.adaptive_row_filters.clone(),
             force_filter_selections: self.force_filter_selections,
             enable_page_index: self.enable_page_index,
             enable_bloom_filter: self.enable_bloom_filter,
@@ -2067,12 +1994,7 @@ impl RowGroupsPrunedParquetOpen {
         stream.start_first_fetch()?;
         let mut stream = stream.into_stream();
         if after_decoding.is_some() {
-            // Filters that follow the decoder leave its batches short, and the
-            // decoder does not apply the limit.
-            stream = coalesce_batches(stream, prepared.batch_size);
-            if let Some(limit) = prepared.limit {
-                stream = limit_rows(stream, limit);
-            }
+            stream = coalesce_batches(stream, prepared.batch_size, prepared.limit);
         }
 
         // Wrap the stream so a dynamic filter can stop the file scan early, but
@@ -2098,74 +2020,6 @@ impl RowGroupsPrunedParquetOpen {
 /// [`ParquetFileMetrics`].
 fn row_group_bytes(rg_meta: &RowGroupMetaData) -> u64 {
     u64::try_from(rg_meta.compressed_size()).unwrap_or(0)
-}
-
-/// Merges the short batches of `stream` into batches of about `batch_size`
-/// rows; one at least half that size passes as it is.
-fn coalesce_batches(
-    stream: BoxStream<'static, Result<RecordBatch>>,
-    batch_size: usize,
-) -> BoxStream<'static, Result<RecordBatch>> {
-    let mut coalescer: Option<BatchCoalescer> = None;
-    let mut stream = stream;
-    let mut done = false;
-    futures::stream::poll_fn(move |cx| {
-        loop {
-            if let Some(batch) = coalescer.as_mut().and_then(|c| c.next_completed_batch())
-            {
-                return std::task::Poll::Ready(Some(Ok(batch)));
-            }
-            if done {
-                return std::task::Poll::Ready(None);
-            }
-            match futures::ready!(stream.poll_next_unpin(cx)) {
-                Some(Ok(batch)) => {
-                    if batch.num_rows() == 0 {
-                        continue;
-                    }
-                    let coalescer = coalescer.get_or_insert_with(|| {
-                        BatchCoalescer::new(batch.schema(), batch_size)
-                            .with_biggest_coalesce_batch_size(Some(batch_size / 2))
-                    });
-                    if let Err(e) = coalescer.push_batch(batch) {
-                        return std::task::Poll::Ready(Some(Err(e.into())));
-                    }
-                }
-                Some(Err(e)) => return std::task::Poll::Ready(Some(Err(e))),
-                None => {
-                    done = true;
-                    if let Some(Err(e)) =
-                        coalescer.as_mut().map(|c| c.finish_buffered_batch())
-                    {
-                        return std::task::Poll::Ready(Some(Err(e.into())));
-                    }
-                }
-            }
-        }
-    })
-    .boxed()
-}
-
-/// Ends `stream` once it has produced `limit` rows, cutting the batch that
-/// reaches the limit.
-fn limit_rows(
-    stream: BoxStream<'static, Result<RecordBatch>>,
-    limit: usize,
-) -> BoxStream<'static, Result<RecordBatch>> {
-    stream
-        .scan(limit, |remaining, batch| {
-            let batch = match batch {
-                Ok(_) if *remaining == 0 => return futures::future::ready(None),
-                Ok(batch) => {
-                    let rows = batch.num_rows().min(*remaining);
-                    *remaining -= rows;
-                    Ok(batch.slice(0, rows))
-                }
-                Err(e) => Err(e),
-            };
-            futures::future::ready(Some(batch))
-        })
-        .boxed()
 }
 
 type ConstantColumns = HashMap<String, ScalarValue>;
@@ -2872,8 +2726,9 @@ mod test {
                     }),
                 schema_provider: None,
                 pushdown_filters: self.pushdown_filters,
-                adaptive_row_filters: self.adaptive_row_filters,
-                row_filter_stats: Arc::default(),
+                adaptive_row_filters: self
+                    .adaptive_row_filters
+                    .then(|| Arc::new(AdaptiveRowFilters::default())),
                 reorder_filters: self.reorder_filters,
                 force_filter_selections: self.force_filter_selections,
                 enable_page_index: self.enable_page_index,

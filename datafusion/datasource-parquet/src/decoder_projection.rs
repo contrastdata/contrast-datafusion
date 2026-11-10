@@ -68,7 +68,7 @@ impl DecoderProjection {
     /// consumers of the scan stream expect.
     ///
     /// `filter`, over `physical_file_schema` too, is evaluated on each decoded
-    /// batch, whose rows it rejects are dropped before the projection; the
+    /// batch, and the rows it rejects are dropped from the projected batch; the
     /// decoder reads its columns as well.
     ///
     /// `virtual_state`, when present, describes virtual columns the reader
