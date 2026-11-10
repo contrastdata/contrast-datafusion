@@ -15,13 +15,15 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Decimal128 `+`, `-` and `*` without a per-value overflow check, used when the
+//! Decimal128 `+`, `-` and `*` without a per-value overflow check: on the low
+//! halves of operands whose values fit in 64 bits, or on whole values when the
 //! operands' largest magnitudes show no result can overflow; otherwise Arrow's
 //! checked kernels run.
 
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, AsArray, Decimal128Array};
+use arrow::array::{Array, ArrayRef, AsArray, Decimal128Array};
+use arrow::buffer::NullBuffer;
 use arrow::compute::{binary, unary};
 use arrow::datatypes::{
     DECIMAL128_MAX_PRECISION, DECIMAL128_MAX_SCALE, DataType, Decimal128Type,
@@ -45,6 +47,16 @@ impl<'a> Operand<'a> {
                 Some(Self::Scalar(*value))
             }
             ColumnarValue::Scalar(_) => None,
+        }
+    }
+
+    /// The nulls of the result of an operation of the operand and `other`.
+    fn union_nulls(&self, other: &Self) -> Option<NullBuffer> {
+        match (self, other) {
+            (Self::Array(l), Self::Array(r)) => NullBuffer::union(l.nulls(), r.nulls()),
+            (Self::Array(array), Self::Scalar(_))
+            | (Self::Scalar(_), Self::Array(array)) => array.nulls().cloned(),
+            (Self::Scalar(_), Self::Scalar(_)) => None,
         }
     }
 
@@ -100,26 +112,152 @@ pub(super) fn try_evaluate(
     else {
         return Ok(None);
     };
-    if !cannot_overflow(op, &l, &r, l_mul, r_mul) {
+    let result = if let Some(values) = narrow_values(op, &l, &r, l_mul, r_mul) {
+        Decimal128Array::new(values.into(), l.union_nulls(&r))
+    } else if cannot_overflow(op, &l, &r, l_mul, r_mul) {
+        wide_values(op, &l, &r, l_mul, r_mul)?
+    } else {
         return Ok(None);
-    }
-    let result = match op {
-        Operator::Multiply => apply_unchecked(&l, &r, |a, b| a.wrapping_mul(b))?,
-        Operator::Plus if l_mul == 1 && r_mul == 1 => {
-            apply_unchecked(&l, &r, |a, b| a.wrapping_add(b))?
-        }
-        Operator::Minus if l_mul == 1 && r_mul == 1 => {
-            apply_unchecked(&l, &r, |a, b| a.wrapping_sub(b))?
-        }
-        Operator::Plus => apply_unchecked(&l, &r, |a, b| {
-            a.wrapping_mul(l_mul).wrapping_add(b.wrapping_mul(r_mul))
-        })?,
-        _ => apply_unchecked(&l, &r, |a, b| {
-            a.wrapping_mul(l_mul).wrapping_sub(b.wrapping_mul(r_mul))
-        })?,
     };
     let result: ArrayRef = Arc::new(result.with_precision_and_scale(precision, scale)?);
     Ok(Some(ColumnarValue::Array(result)))
+}
+
+/// `l op r` on whole values, none of which overflows.
+fn wide_values(
+    op: Operator,
+    l: &Operand,
+    r: &Operand,
+    l_mul: i128,
+    r_mul: i128,
+) -> Result<Decimal128Array> {
+    Ok(match op {
+        Operator::Multiply => apply_unchecked(l, r, |a, b| a.wrapping_mul(b))?,
+        Operator::Plus if l_mul == 1 && r_mul == 1 => {
+            apply_unchecked(l, r, |a, b| a.wrapping_add(b))?
+        }
+        Operator::Minus if l_mul == 1 && r_mul == 1 => {
+            apply_unchecked(l, r, |a, b| a.wrapping_sub(b))?
+        }
+        Operator::Plus => apply_unchecked(l, r, |a, b| {
+            a.wrapping_mul(l_mul).wrapping_add(b.wrapping_mul(r_mul))
+        })?,
+        _ => apply_unchecked(l, r, |a, b| {
+            a.wrapping_mul(l_mul).wrapping_sub(b.wrapping_mul(r_mul))
+        })?,
+    })
+}
+
+/// The largest magnitude of a scalar operand's term of a narrow sum: with an
+/// array operand's term, below `2^126`, the sum fits `i128`.
+const MAX_NARROW_TERM: u128 = 1 << 125;
+
+/// The values of `l op r` computed from the low halves of the operands, if every
+/// value of an array operand fits in 64 bits and each factor does: no result can
+/// then overflow.
+fn narrow_values(
+    op: Operator,
+    l: &Operand,
+    r: &Operand,
+    l_mul: i128,
+    r_mul: i128,
+) -> Option<Vec<i128>> {
+    if op == Operator::Multiply {
+        return match (l, r) {
+            (Operand::Array(l), Operand::Array(r)) => {
+                narrow_binary(l.values(), r.values(), |l, r| {
+                    i128::from(l) * i128::from(r)
+                })
+            }
+            (Operand::Array(array), Operand::Scalar(scalar))
+            | (Operand::Scalar(scalar), Operand::Array(array)) => {
+                let scalar = i64::try_from(*scalar).ok()?;
+                narrow_unary(array.values(), |value| {
+                    i128::from(value) * i128::from(scalar)
+                })
+            }
+            (Operand::Scalar(_), Operand::Scalar(_)) => None,
+        };
+    }
+    let l_mul = i64::try_from(l_mul).ok()?;
+    let r_mul = i64::try_from(if op == Operator::Minus { -r_mul } else { r_mul }).ok()?;
+    let scalar_term = |scalar: i128, factor: i64| {
+        scalar
+            .checked_mul(factor.into())
+            .filter(|term| term.unsigned_abs() <= MAX_NARROW_TERM)
+    };
+    match (l, r) {
+        (Operand::Array(l), Operand::Array(r)) => {
+            narrow_binary(l.values(), r.values(), |l, r| {
+                array_term(l, l_mul) + array_term(r, r_mul)
+            })
+        }
+        (Operand::Array(l), Operand::Scalar(r)) => {
+            let r = scalar_term(*r, r_mul)?;
+            narrow_unary(l.values(), |l| array_term(l, l_mul) + r)
+        }
+        (Operand::Scalar(l), Operand::Array(r)) => {
+            let l = scalar_term(*l, l_mul)?;
+            narrow_unary(r.values(), |r| l + array_term(r, r_mul))
+        }
+        (Operand::Scalar(_), Operand::Scalar(_)) => None,
+    }
+}
+
+/// `value` times `factor`, without a multiplication for an operand at the
+/// result's scale.
+#[inline]
+fn array_term(value: i64, factor: i64) -> i128 {
+    match factor {
+        1 => value.into(),
+        -1 => -i128::from(value),
+        _ => i128::from(value) * i128::from(factor),
+    }
+}
+
+/// Values checked and computed at a time, few enough to stay in the first-level
+/// cache between the two passes.
+const NARROW_CHUNK: usize = 1024;
+
+/// Zero if `value` fits in 64 bits: its high half then only extends the sign of
+/// its low half.
+fn high_bits(value: i128) -> i64 {
+    (value >> 64) as i64 ^ ((value as i64) >> 63)
+}
+
+/// `op` of the low halves of each pair of `l` and `r`, if every value fits in 64
+/// bits.
+fn narrow_binary(
+    l: &[i128],
+    r: &[i128],
+    op: impl Fn(i64, i64) -> i128,
+) -> Option<Vec<i128>> {
+    if l.len() != r.len() {
+        return None;
+    }
+    let mut values = Vec::with_capacity(l.len());
+    let mut wide = 0;
+    for (l, r) in l.chunks(NARROW_CHUNK).zip(r.chunks(NARROW_CHUNK)) {
+        wide |= l
+            .iter()
+            .zip(r)
+            .fold(0, |wide, (&l, &r)| wide | high_bits(l) | high_bits(r));
+        values.extend(l.iter().zip(r).map(|(&l, &r)| op(l as i64, r as i64)));
+    }
+    (wide == 0).then_some(values)
+}
+
+/// `op` of the low half of each of `values`, if every value fits in 64 bits.
+fn narrow_unary(values: &[i128], op: impl Fn(i64) -> i128) -> Option<Vec<i128>> {
+    let mut results = Vec::with_capacity(values.len());
+    let mut wide = 0;
+    for values in values.chunks(NARROW_CHUNK) {
+        wide |= values
+            .iter()
+            .fold(0, |wide, &value| wide | high_bits(value));
+        results.extend(values.iter().map(|&value| op(value as i64)));
+    }
+    (wide == 0).then_some(results)
 }
 
 /// The precision and scale of the result of `op` by the rules of Arrow's kernels,
@@ -243,6 +381,115 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_decimal_at_the_edges_of_64_bits_matches_arrow_kernels() {
+        let narrow = [i64::MAX.into(), i64::MIN.into(), -1, 0, 1];
+        let wide = [i128::from(i64::MAX) + 1, i128::from(i64::MIN) - 1, 7];
+        let array = |values: &[i128], scale| {
+            let values: Vec<_> = values.iter().copied().map(Some).collect();
+            decimals(&values, 38, scale)
+        };
+        let operands = [
+            array(&narrow, 0),
+            array(&narrow[..3], 0),
+            array(&wide, 0),
+            array(&narrow, 18),
+            array(&narrow, 19),
+            scalar(i64::MIN.into(), 38, 0),
+            scalar(i128::from(i64::MAX) + 1, 38, 0),
+            scalar(10i128.pow(37), 38, 18),
+        ];
+        for op in [Operator::Plus, Operator::Minus, Operator::Multiply] {
+            for lhs in &operands {
+                for rhs in &operands {
+                    let (ColumnarValue::Array(l), ColumnarValue::Array(r)) = (lhs, rhs)
+                    else {
+                        continue;
+                    };
+                    if l.len() != r.len() {
+                        continue;
+                    }
+                    let Some(ours) = try_evaluate(op, lhs, rhs).unwrap() else {
+                        continue;
+                    };
+                    let ours = ours.into_array(1).unwrap();
+                    let theirs = arrow_result(op, lhs, rhs);
+                    assert_eq!(ours.as_ref(), theirs.as_ref(), "{op}");
+                }
+            }
+            for (array, scalar) in [(0, 5), (0, 6), (2, 5), (3, 7), (4, 7)] {
+                for (lhs, rhs) in [
+                    (&operands[array], &operands[scalar]),
+                    (&operands[scalar], &operands[array]),
+                ] {
+                    let Some(ours) = try_evaluate(op, lhs, rhs).unwrap() else {
+                        continue;
+                    };
+                    let ours = ours.into_array(1).unwrap();
+                    let theirs = arrow_result(op, lhs, rhs);
+                    assert_eq!(ours.as_ref(), theirs.as_ref(), "{op}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_narrow_values_needs_64_bit_operands_and_factors() {
+        let narrow = Decimal128Array::from(vec![i64::MAX as i128, i64::MIN as i128]);
+        let wide = Decimal128Array::from(vec![1, i64::MAX as i128 + 1]);
+        let (narrow, wide) = (Operand::Array(&narrow), Operand::Array(&wide));
+        let fits = Operand::Scalar(i64::MIN.into());
+        let too_wide = Operand::Scalar(i128::from(i64::MAX) + 1);
+
+        assert_eq!(
+            narrow_values(Operator::Multiply, &narrow, &narrow, 1, 1),
+            Some(vec![(i64::MAX as i128).pow(2), (i64::MIN as i128).pow(2)])
+        );
+        assert_eq!(
+            narrow_values(Operator::Multiply, &fits, &narrow, 1, 1),
+            Some(vec![
+                i64::MIN as i128 * i64::MAX as i128,
+                (i64::MIN as i128).pow(2)
+            ])
+        );
+        assert_eq!(
+            narrow_values(Operator::Multiply, &narrow, &wide, 1, 1),
+            None
+        );
+        assert_eq!(
+            narrow_values(Operator::Multiply, &narrow, &too_wide, 1, 1),
+            None
+        );
+
+        let factor = 10i128.pow(18);
+        assert_eq!(
+            narrow_values(Operator::Minus, &narrow, &narrow, factor, 1),
+            Some(vec![
+                i64::MAX as i128 * factor - i64::MAX as i128,
+                i64::MIN as i128 * factor - i64::MIN as i128
+            ])
+        );
+        assert_eq!(
+            narrow_values(Operator::Plus, &too_wide, &narrow, 1, 1),
+            Some(vec![i64::MAX as i128 * 2 + 1, 0])
+        );
+        assert_eq!(narrow_values(Operator::Plus, &wide, &narrow, 1, 1), None);
+        assert_eq!(
+            narrow_values(Operator::Plus, &narrow, &narrow, factor * 10, 1),
+            None
+        );
+        assert_eq!(
+            narrow_values(
+                Operator::Plus,
+                &narrow,
+                &Operand::Scalar(i128::MAX / 2),
+                1,
+                1
+            ),
+            None
+        );
     }
 
     #[test]
