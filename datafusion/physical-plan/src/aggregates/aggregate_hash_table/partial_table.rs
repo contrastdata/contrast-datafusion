@@ -105,16 +105,8 @@ impl AggregateHashTable<PartialMarker> {
         )
     }
 
-    /// Starts emitting the groups, with a grand-total row for each empty
-    /// grouping set if the input had no rows and `empty_grouping_sets` asks for
-    /// them.
-    pub(in crate::aggregates) fn start_output(
-        &mut self,
-        empty_grouping_sets: bool,
-    ) -> Result<()> {
-        if empty_grouping_sets {
-            self.init_empty_grouping_sets()?;
-        }
+    pub(in crate::aggregates) fn start_output(&mut self) -> Result<()> {
+        self.init_empty_grouping_sets()?;
         self.start_outputting();
         Ok(())
     }
