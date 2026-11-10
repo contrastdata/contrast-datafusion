@@ -1715,7 +1715,6 @@ impl ExecutionPlan for HashJoinExec {
                             self.null_equality,
                             not_in,
                             &context.session_config().options().optimizer,
-                            self.random_state.clone(),
                             bloom_max_size,
                             MemoryConsumer::new("HashJoinBloom")
                                 .register(context.memory_pool()),
