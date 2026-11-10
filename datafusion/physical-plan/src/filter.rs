@@ -69,7 +69,7 @@ use datafusion_physical_expr::intervals::utils::check_support;
 use datafusion_physical_expr::utils::{collect_columns, reassign_expr_columns};
 use datafusion_physical_expr::{
     AcrossPartitions, AnalysisContext, ConstExpr, ExprBoundaries, PhysicalExpr, analyze,
-    conjunction, split_conjunction,
+    conjunction, conjunction_opt, split_conjunction,
 };
 
 use datafusion_physical_expr_common::physical_expr::fmt_sql;
@@ -362,13 +362,7 @@ impl FilterExec {
             // estimated from its distinct count; interval analysis, or the
             // default, estimates the others.
             let (equality, rest) =
-                EqualitySelectivity::of(predicate, &input_stats.column_statistics);
-            // Without such conjuncts, the predicate is analyzed as it is written.
-            let rest = if equality.values.is_empty() {
-                Some(Arc::clone(predicate))
-            } else {
-                conjunction_opt(rest)
-            };
+                EqualitySelectivity::new(predicate, &input_stats.column_statistics);
 
             if let Some(rest) = rest.as_ref().filter(|rest| check_support(rest, schema)) {
                 let input_analysis_ctx = AnalysisContext::try_from_statistics(
@@ -974,8 +968,8 @@ impl EmbeddedProjection for FilterExec {
     }
 }
 
-/// Estimates `input` filtered by `predicate`, as a [`FilterExec`] with the
-/// default selectivity does: for a source that applies a filter itself.
+/// Statistics of `input` after `predicate`, estimated as [`FilterExec`] does with
+/// the default selectivity.
 pub fn filter_statistics(
     schema: &SchemaRef,
     input: Statistics,
@@ -989,11 +983,9 @@ pub fn filter_statistics(
     )
 }
 
-/// The selectivity of the conjuncts of a predicate that compare a column with
-/// literals for equality, `col = v` or `col IN (v1, ..., vn)`, where the
-/// column's distinct count is known: `1 / ndv` and `n / ndv`, taking values as
-/// equally frequent. A column several such conjuncts compare counts once, by
-/// the most selective.
+/// Selectivity of `col = v` and `col IN (v1, ..., vn)` conjuncts from the
+/// column's distinct count (`n / ndv`); each column counts once, by its most
+/// selective conjunct.
 struct EqualitySelectivity {
     selectivity: f64,
     /// The most values each column can keep.
@@ -1001,12 +993,12 @@ struct EqualitySelectivity {
 }
 
 impl EqualitySelectivity {
-    /// The selectivity of the conjuncts of `predicate` it estimates, and the
-    /// other conjuncts.
-    fn of(
+    /// Estimates the conjuncts of `predicate` it can and returns the others, or
+    /// `predicate` itself if it estimates none.
+    fn new(
         predicate: &Arc<dyn PhysicalExpr>,
         column_statistics: &[ColumnStatistics],
-    ) -> (Self, Vec<Arc<dyn PhysicalExpr>>) {
+    ) -> (Self, Option<Arc<dyn PhysicalExpr>>) {
         let mut values: HashMap<usize, usize> = HashMap::new();
         let mut rest = vec![];
         for conjunct in split_conjunction(predicate) {
@@ -1034,6 +1026,11 @@ impl EqualitySelectivity {
                 (count as f64 / ndv as f64).min(1.0)
             })
             .product();
+        let rest = if values.is_empty() {
+            Some(Arc::clone(predicate))
+        } else {
+            conjunction_opt(rest)
+        };
         (
             Self {
                 selectivity,
@@ -1095,12 +1092,6 @@ fn compared_values(conjunct: &Arc<dyn PhysicalExpr>) -> Option<(usize, usize)> {
         && !in_list.list().is_empty()
         && in_list.list().iter().all(literal))
     .then(|| (column.index(), in_list.list().len()))
-}
-
-fn conjunction_opt(
-    conjuncts: Vec<Arc<dyn PhysicalExpr>>,
-) -> Option<Arc<dyn PhysicalExpr>> {
-    (!conjuncts.is_empty()).then(|| conjunction(conjuncts))
 }
 
 /// Collects column equality information from `col = literal` predicates in a
@@ -1819,7 +1810,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn equality_and_in_lists_are_estimated_from_distinct_counts() -> Result<()> {
+    async fn test_filter_statistics_equality_and_in_list_distinct_counts() -> Result<()> {
         let schema = Schema::new(vec![
             Field::new("brand", DataType::Utf8, false),
             Field::new("size", DataType::Int32, false),
