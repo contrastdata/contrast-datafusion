@@ -46,6 +46,9 @@ use datafusion_functions_aggregate_common::aggregate::avg_distinct::{
     DecimalDistinctAvgAccumulator, Float64DistinctAvgAccumulator,
 };
 use datafusion_functions_aggregate_common::aggregate::groups_accumulator::accumulate::NullState;
+use datafusion_functions_aggregate_common::aggregate::groups_accumulator::lanes::{
+    LANES, update_lanes, use_lanes,
+};
 use datafusion_functions_aggregate_common::aggregate::groups_accumulator::nulls::{
     filtered_null_mask, set_nulls,
 };
@@ -933,21 +936,13 @@ where
     /// Function that computes the final average (value / count)
     avg_fn: F,
 
-    /// For batches over few groups, [`LANES`] partial sums and counts of each
-    /// group, side by side.
+    /// The [`LANES`] partial sums and counts of each group, for batches over
+    /// few groups
     sum_lanes: Vec<S::Native>,
     count_lanes: Vec<u64>,
 
     _phantom: PhantomData<I>,
 }
-
-/// How many partial sums and counts of each group a batch over few groups
-/// accumulates into, row after row in turn: rows of the same group follow each
-/// other in clustered data, and each row's update of a single sum would wait
-/// for the previous one to be stored.
-const LANES: usize = 4;
-/// Batches over at most this many groups accumulate into lanes.
-const MAX_LANED_GROUPS: usize = 256;
 
 impl<I, F, S> AvgGroupsAccumulator<I, F, S>
 where
@@ -975,8 +970,8 @@ where
         }
     }
 
-    /// Adds `data` to the sums and counts of `group_indices`, row `i` in lane
-    /// `i % LANES` of its group, then folds the lanes into the totals.
+    /// Adds `data` to the sums and counts of `group_indices` through lanes,
+    /// then folds the lanes into the totals.
     fn accumulate_in_lanes(&mut self, group_indices: &[usize], data: &[I::Native]) {
         let groups = self.sums.len();
         self.sum_lanes.clear();
@@ -987,21 +982,10 @@ where
             self.sum_lanes.as_mut_slice(),
             self.count_lanes.as_mut_slice(),
         );
-        let mut rows = group_indices
-            .chunks_exact(LANES)
-            .zip(data.chunks_exact(LANES));
-        for (groups, values) in rows.by_ref() {
-            for lane in 0..LANES {
-                let slot = groups[lane] * LANES + lane;
-                sums[slot] = sums[slot].add_wrapping(values[lane].into());
-                counts[slot] += 1;
-            }
-        }
-        let done = group_indices.len() / LANES * LANES;
-        for (&group, &value) in group_indices[done..].iter().zip(&data[done..]) {
-            sums[group * LANES] = sums[group * LANES].add_wrapping(value.into());
-            counts[group * LANES] += 1;
-        }
+        update_lanes(group_indices, data, |slot, value| {
+            sums[slot] = sums[slot].add_wrapping(value.into());
+            counts[slot] += 1;
+        });
         for (((sum, count), lane_sums), lane_counts) in self
             .sums
             .iter_mut()
@@ -1038,13 +1022,7 @@ where
         self.counts.resize(total_num_groups, 0);
         self.sums.resize(total_num_groups, S::default_value());
 
-        // Lanes reorder the additions: exact for integers and decimals, not
-        // for floating point sums.
-        if values.null_count() == 0
-            && opt_filter.is_none()
-            && total_num_groups <= MAX_LANED_GROUPS
-            && !S::DATA_TYPE.is_floating()
-        {
+        if use_lanes(values, opt_filter, total_num_groups, &S::DATA_TYPE) {
             // Without nulls, `NullState` tracks the groups that saw values
             // without calling back per row.
             self.null_state.accumulate(
@@ -1233,7 +1211,9 @@ mod tests {
     /// Sums and counts of decimals in lanes are those of the rows one by one,
     /// for few groups (in lanes) and many (not).
     #[test]
-    fn decimal_averages_in_lanes_count_every_row() {
+    fn test_avg_decimal_in_lanes() {
+        use datafusion_functions_aggregate_common::aggregate::groups_accumulator::lanes::MAX_LANED_GROUPS;
+
         for groups in [5, MAX_LANED_GROUPS + 9] {
             let data_type = DataType::Decimal128(38, 2);
             let mut accumulator = AvgGroupsAccumulator::<Decimal128Type, _>::new(

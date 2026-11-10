@@ -1,0 +1,67 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+//! Accumulation of a batch over few groups in lanes: several partial states of
+//! each group, which consecutive rows of a group update in turn, so that each
+//! update does not wait for the previous one to be stored.
+
+use arrow::array::{Array, BooleanArray};
+use arrow::datatypes::DataType;
+
+/// The partial states of each group.
+pub const LANES: usize = 4;
+
+/// The most groups a batch accumulates in lanes for: their lanes stay in the
+/// first-level cache, and are cheap to fold per batch.
+pub const MAX_LANED_GROUPS: usize = 256;
+
+/// Whether a batch of `values` over `total_num_groups` groups accumulates in
+/// lanes. Lanes reorder the updates, which is exact for integers and decimals
+/// but not for floating point state.
+pub fn use_lanes(
+    values: &dyn Array,
+    opt_filter: Option<&BooleanArray>,
+    total_num_groups: usize,
+    state_type: &DataType,
+) -> bool {
+    values.null_count() == 0
+        && opt_filter.is_none()
+        && total_num_groups <= MAX_LANED_GROUPS
+        && !state_type.is_floating()
+}
+
+/// Calls `update(slot, value)` for each row, where `slot` is the lane of the
+/// row's group that the row updates, `group * LANES + row % LANES`.
+#[inline]
+pub fn update_lanes<V: Copy>(
+    group_indices: &[usize],
+    values: &[V],
+    mut update: impl FnMut(usize, V),
+) {
+    let rows = group_indices
+        .chunks_exact(LANES)
+        .zip(values.chunks_exact(LANES));
+    for (groups, values) in rows {
+        for lane in 0..LANES {
+            update(groups[lane] * LANES + lane, values[lane]);
+        }
+    }
+    let done = group_indices.len() / LANES * LANES;
+    for (&group, &value) in group_indices[done..].iter().zip(&values[done..]) {
+        update(group * LANES, value);
+    }
+}
