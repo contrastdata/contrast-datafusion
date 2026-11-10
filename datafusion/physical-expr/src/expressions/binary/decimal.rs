@@ -15,21 +15,17 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Decimal addition, subtraction and multiplication without a check per value.
-//!
-//! Arrow's kernels check every decimal result for overflow, through a fallible
-//! closure per value and, for a 128-bit product, a call to a runtime routine,
-//! so nothing vectorizes. When the largest magnitudes of a batch's operands
-//! show that no result can overflow, the plain operations give the same
-//! results; this module computes them so, with the result type Arrow's kernels
-//! give. Otherwise it declines, and the caller uses Arrow's kernels and their
-//! errors.
+//! Decimal128 `+`, `-` and `*` without a per-value overflow check, used when the
+//! operands' largest magnitudes show no result can overflow; otherwise Arrow's
+//! checked kernels run.
 
 use std::sync::Arc;
 
 use arrow::array::{ArrayRef, AsArray, Decimal128Array};
 use arrow::compute::{binary, unary};
-use arrow::datatypes::{DECIMAL128_MAX_PRECISION, DECIMAL128_MAX_SCALE, DataType};
+use arrow::datatypes::{
+    DECIMAL128_MAX_PRECISION, DECIMAL128_MAX_SCALE, DataType, Decimal128Type,
+};
 use datafusion_common::{Result, ScalarValue};
 use datafusion_expr::{ColumnarValue, Operator};
 
@@ -40,11 +36,11 @@ enum Operand<'a> {
 }
 
 impl<'a> Operand<'a> {
-    fn of(value: &'a ColumnarValue) -> Option<Self> {
+    fn try_new(value: &'a ColumnarValue) -> Option<Self> {
         match value {
-            ColumnarValue::Array(array) => Some(Self::Array(
-                array.as_primitive_opt::<arrow::datatypes::Decimal128Type>()?,
-            )),
+            ColumnarValue::Array(array) => {
+                Some(Self::Array(array.as_primitive_opt::<Decimal128Type>()?))
+            }
             ColumnarValue::Scalar(ScalarValue::Decimal128(Some(value), _, _)) => {
                 Some(Self::Scalar(*value))
             }
@@ -84,7 +80,7 @@ fn max_magnitude(values: &[i128]) -> u128 {
 /// `lhs op rhs` for two `Decimal128` operands and `op` one of `+`, `-` and `*`,
 /// if no value of the result can overflow; `None` otherwise, or for other
 /// operands.
-pub(super) fn evaluate(
+pub(super) fn try_evaluate(
     op: Operator,
     lhs: &ColumnarValue,
     rhs: &ColumnarValue,
@@ -94,62 +90,31 @@ pub(super) fn evaluate(
     else {
         return Ok(None);
     };
-    let (Some(l), Some(r)) = (Operand::of(lhs), Operand::of(rhs)) else {
+    let (Some(l), Some(r)) = (Operand::try_new(lhs), Operand::try_new(rhs)) else {
         return Ok(None);
     };
     if matches!((&l, &r), (Operand::Scalar(_), Operand::Scalar(_))) {
         return Ok(None);
     }
-    // The result's precision and scale, and the factors that bring both
-    // operands to its scale, by the rules of Arrow's kernels.
-    let (precision, scale, l_mul, r_mul) = match op {
-        Operator::Plus | Operator::Minus => {
-            let scale = s1.max(s2);
-            let precision = (scale.saturating_add((p1 as i8 - s1).max(p2 as i8 - s2))
-                as u8)
-                .saturating_add(1)
-                .min(DECIMAL128_MAX_PRECISION);
-            let factor = |s: i8| 10i128.checked_pow(u32::try_from(scale - s).ok()?);
-            let (Some(l_mul), Some(r_mul)) = (factor(s1), factor(s2)) else {
-                return Ok(None);
-            };
-            (precision, scale, l_mul, r_mul)
-        }
-        Operator::Multiply => {
-            let scale = s1.saturating_add(s2);
-            if scale > DECIMAL128_MAX_SCALE {
-                return Ok(None);
-            }
-            let precision = p1.saturating_add(p2 + 1).min(DECIMAL128_MAX_PRECISION);
-            (precision, scale, 1, 1)
-        }
-        _ => return Ok(None),
+    let Some((precision, scale, l_mul, r_mul)) = result_type(op, (p1, s1), (p2, s2))
+    else {
+        return Ok(None);
     };
-    // The largest magnitude any result, or any scaled operand, can take.
-    let scaled = |operand: &Operand, factor: i128| {
-        operand.max_magnitude().checked_mul(factor as u128)
-    };
-    let bound = match op {
-        Operator::Multiply => l.max_magnitude().checked_mul(r.max_magnitude()),
-        _ => scaled(&l, l_mul)
-            .zip(scaled(&r, r_mul))
-            .and_then(|(l, r)| l.checked_add(r)),
-    };
-    if bound.is_none_or(|bound| bound > i128::MAX as u128) {
+    if !cannot_overflow(op, &l, &r, l_mul, r_mul) {
         return Ok(None);
     }
     let result = match op {
-        Operator::Multiply => compute(&l, &r, |a, b| a.wrapping_mul(b))?,
+        Operator::Multiply => apply_unchecked(&l, &r, |a, b| a.wrapping_mul(b))?,
         Operator::Plus if l_mul == 1 && r_mul == 1 => {
-            compute(&l, &r, |a, b| a.wrapping_add(b))?
+            apply_unchecked(&l, &r, |a, b| a.wrapping_add(b))?
         }
         Operator::Minus if l_mul == 1 && r_mul == 1 => {
-            compute(&l, &r, |a, b| a.wrapping_sub(b))?
+            apply_unchecked(&l, &r, |a, b| a.wrapping_sub(b))?
         }
-        Operator::Plus => compute(&l, &r, |a, b| {
+        Operator::Plus => apply_unchecked(&l, &r, |a, b| {
             a.wrapping_mul(l_mul).wrapping_add(b.wrapping_mul(r_mul))
         })?,
-        _ => compute(&l, &r, |a, b| {
+        _ => apply_unchecked(&l, &r, |a, b| {
             a.wrapping_mul(l_mul).wrapping_sub(b.wrapping_mul(r_mul))
         })?,
     };
@@ -157,7 +122,57 @@ pub(super) fn evaluate(
     Ok(Some(ColumnarValue::Array(result)))
 }
 
-fn compute(
+/// The precision and scale of the result of `op` by the rules of Arrow's kernels,
+/// and the factors that bring each operand to that scale.
+fn result_type(
+    op: Operator,
+    (p1, s1): (u8, i8),
+    (p2, s2): (u8, i8),
+) -> Option<(u8, i8, i128, i128)> {
+    match op {
+        Operator::Plus | Operator::Minus => {
+            let scale = s1.max(s2);
+            let precision = (scale.saturating_add((p1 as i8 - s1).max(p2 as i8 - s2))
+                as u8)
+                .saturating_add(1)
+                .min(DECIMAL128_MAX_PRECISION);
+            let factor = |s: i8| 10i128.checked_pow(u32::try_from(scale - s).ok()?);
+            Some((precision, scale, factor(s1)?, factor(s2)?))
+        }
+        Operator::Multiply => {
+            let scale = s1.saturating_add(s2);
+            if scale > DECIMAL128_MAX_SCALE {
+                return None;
+            }
+            let precision = p1.saturating_add(p2 + 1).min(DECIMAL128_MAX_PRECISION);
+            Some((precision, scale, 1, 1))
+        }
+        _ => None,
+    }
+}
+
+/// Returns true if neither the result of `op` nor an operand scaled by its factor
+/// can exceed `i128`.
+fn cannot_overflow(
+    op: Operator,
+    l: &Operand,
+    r: &Operand,
+    l_mul: i128,
+    r_mul: i128,
+) -> bool {
+    let scaled = |operand: &Operand, factor: i128| {
+        operand.max_magnitude().checked_mul(factor as u128)
+    };
+    let bound = match op {
+        Operator::Multiply => l.max_magnitude().checked_mul(r.max_magnitude()),
+        _ => scaled(l, l_mul)
+            .zip(scaled(r, r_mul))
+            .and_then(|(l, r)| l.checked_add(r)),
+    };
+    bound.is_some_and(|bound| bound <= i128::MAX as u128)
+}
+
+fn apply_unchecked(
     l: &Operand,
     r: &Operand,
     op: impl Fn(i128, i128) -> i128,
@@ -190,7 +205,7 @@ mod tests {
         ColumnarValue::Scalar(ScalarValue::Decimal128(Some(value), precision, scale))
     }
 
-    fn arrow(op: Operator, lhs: &ColumnarValue, rhs: &ColumnarValue) -> ArrayRef {
+    fn arrow_result(op: Operator, lhs: &ColumnarValue, rhs: &ColumnarValue) -> ArrayRef {
         let kernel = match op {
             Operator::Plus => numeric::add,
             Operator::Minus => numeric::sub,
@@ -200,7 +215,7 @@ mod tests {
     }
 
     #[test]
-    fn results_and_types_are_arrows() {
+    fn test_decimal_matches_arrow_kernels() {
         let values: Vec<Option<i128>> = (0..1000)
             .map(|i| (i % 7 != 0).then_some((i * 7919 % 2003) - 1000))
             .collect();
@@ -213,7 +228,7 @@ mod tests {
         for op in [Operator::Plus, Operator::Minus, Operator::Multiply] {
             for lhs in &operands {
                 for rhs in &operands {
-                    let ours = evaluate(op, lhs, rhs).unwrap();
+                    let ours = try_evaluate(op, lhs, rhs).unwrap();
                     if matches!(
                         (lhs, rhs),
                         (ColumnarValue::Scalar(_), ColumnarValue::Scalar(_))
@@ -222,7 +237,7 @@ mod tests {
                         continue;
                     }
                     let ours = ours.unwrap().into_array(1).unwrap();
-                    let theirs = arrow(op, lhs, rhs);
+                    let theirs = arrow_result(op, lhs, rhs);
                     assert_eq!(ours.data_type(), theirs.data_type(), "{op}");
                     assert_eq!(ours.as_ref(), theirs.as_ref(), "{op}");
                 }
@@ -231,7 +246,7 @@ mod tests {
     }
 
     #[test]
-    fn magnitudes_are_measured_beyond_64_bits_too() {
+    fn test_max_magnitude() {
         assert_eq!(max_magnitude(&[3, -7, 5]), 7);
         assert_eq!(max_magnitude(&[i64::MIN as i128, 1]), 1 << 63);
         assert_eq!(max_magnitude(&[1, -(1 << 70)]), 1 << 70);
@@ -240,21 +255,29 @@ mod tests {
     }
 
     #[test]
-    fn operands_that_could_overflow_are_left_to_arrow() {
+    fn test_decimal_overflow_falls_back() {
         let big = 10i128.pow(30);
         let lhs = decimals(&[Some(big), Some(1)], 38, 0);
         let rhs = decimals(&[Some(big), Some(2)], 38, 0);
-        assert!(evaluate(Operator::Multiply, &lhs, &rhs).unwrap().is_none());
+        assert!(
+            try_evaluate(Operator::Multiply, &lhs, &rhs)
+                .unwrap()
+                .is_none()
+        );
         // Small enough values of a wide type may still be multiplied.
         let small = decimals(&[Some(12), Some(-7)], 38, 0);
         assert!(
-            evaluate(Operator::Multiply, &small, &small)
+            try_evaluate(Operator::Multiply, &small, &small)
                 .unwrap()
                 .is_some()
         );
         // Rescaling to the larger scale counts too.
         let wide = decimals(&[Some(i128::MAX / 10)], 38, 0);
         let scaled = decimals(&[Some(1)], 38, 2);
-        assert!(evaluate(Operator::Plus, &wide, &scaled).unwrap().is_none());
+        assert!(
+            try_evaluate(Operator::Plus, &wide, &scaled)
+                .unwrap()
+                .is_none()
+        );
     }
 }
