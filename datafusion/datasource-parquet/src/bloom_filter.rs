@@ -14,8 +14,6 @@ use datafusion_common::{Column, ScalarValue};
 use parquet::basic::Type;
 use parquet::bloom_filter::Sbbf;
 
-pub(crate) use crate::bloom_filter_probe::{BloomFilterColumn, probe_bloom_filters};
-
 /// In memory Parquet Split Block Bloom Filters (SBBF).
 ///
 /// This structure implements [`PruningStatistics`] and is used to prune
@@ -128,11 +126,6 @@ impl BloomFilterStatistics {
                 type_length,
             },
         );
-    }
-
-    /// Return true if a filter for `column` was added.
-    pub(crate) fn has_column(&self, column: &str) -> bool {
-        self.column_sbbf.contains_key(column)
     }
 
     /// Add the probed blocks of a column's Bloom filter.

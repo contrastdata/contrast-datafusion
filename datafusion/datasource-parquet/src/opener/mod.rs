@@ -12,7 +12,7 @@ use self::early_stop::EarlyStoppingStream;
 #[cfg(feature = "parquet_encryption")]
 use self::encryption::EncryptionContext;
 use crate::access_plan::PreparedAccessPlan;
-use crate::bloom_filter::{BloomFilterColumn, probe_bloom_filters};
+use crate::bloom_filter_probe::load_probed;
 use crate::decoder_projection::DecoderProjection;
 use crate::metrics::{ByteProgress, RowFilterSkippedFullyMatchedMetric};
 use crate::page_filter::PagePruningAccessPlanFilter;
@@ -75,6 +75,7 @@ use parquet::arrow::arrow_reader::{
 };
 use parquet::arrow::async_reader::AsyncFileReader;
 use parquet::arrow::parquet_column;
+use parquet::basic::Type;
 use parquet::bloom_filter::Sbbf;
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataReader, RowGroupMetaData};
 
@@ -1538,12 +1539,11 @@ impl RowGroupsPrunedParquetOpen {
                 .filter(|&idx| !self.row_groups.access_plan().is_fully_matched(idx))
                 .collect();
             let prepared = &mut self.prepared.loaded.prepared;
-            let parquet_schema =
-                reader_metadata.metadata().file_metadata().schema_descr();
-            let parquet_columns: Vec<BloomFilterColumn> = predicate
+            let parquet_columns: Vec<(String, usize, Type, i32)> = predicate
                 .literal_columns()
                 .into_iter()
                 .filter_map(|column_name| {
+                    let parquet_schema = reader_metadata.parquet_schema();
                     let (column_idx, _) = parquet_column(
                         parquet_schema,
                         &prepared.physical_file_schema,
@@ -1558,37 +1558,17 @@ impl RowGroupsPrunedParquetOpen {
                 })
                 .collect();
 
-            // Large filters give only the blocks the predicate's values map to.
-            let mut probed = probe_bloom_filters(
+            // Probe large filters for the blocks the predicate's values map to;
+            // read the others whole.
+            let unprobed = load_probed(
                 prepared.async_file_reader.as_mut(),
                 reader_metadata.metadata(),
                 predicate.literal_guarantees(),
                 &parquet_columns,
                 &row_groups,
+                &mut row_group_bloom_filters,
             )
             .await;
-            for &idx in &row_groups {
-                for (column_name, column_idx, physical_type, type_length) in
-                    &parquet_columns
-                {
-                    if let Some(filter) = probed.remove(&(idx, *column_idx)) {
-                        row_group_bloom_filters[idx].insert_probed(
-                            column_name.clone(),
-                            filter,
-                            *physical_type,
-                            *type_length,
-                        );
-                    }
-                }
-            }
-            let unprobed: Vec<(usize, &BloomFilterColumn)> = row_groups
-                .iter()
-                .flat_map(|&idx| parquet_columns.iter().map(move |column| (idx, column)))
-                .filter(|(idx, (name, ..))| {
-                    !row_group_bloom_filters[*idx].has_column(name)
-                })
-                .collect();
-
             if !unprobed.is_empty() {
                 // Use the existing reader for bloom filter I/O;
                 // replace with a fresh reader for decoding below.
@@ -1619,7 +1599,7 @@ impl RowGroupsPrunedParquetOpen {
                         }
                     };
                     row_group_bloom_filters[idx].insert(
-                        column_name.clone(),
+                        column_name,
                         bf,
                         *physical_type,
                         *type_length,
