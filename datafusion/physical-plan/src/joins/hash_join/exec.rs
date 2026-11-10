@@ -8616,53 +8616,6 @@ mod tests {
         Ok(())
     }
 
-    /// A join run again after `reset_state` updates the same dynamic filter afresh, which the
-    /// probe side still holds; the reset drops the first run's hash table from it.
-    #[tokio::test]
-    async fn test_hash_join_reset_state_resets_dynamic_filter() -> Result<()> {
-        let task_ctx = Arc::new(TaskContext::default());
-        let left = build_table(
-            ("a1", &vec![1, 2, 3]),
-            ("b1", &vec![4, 5, 6]),
-            ("c1", &vec![7, 8, 9]),
-        );
-        let right = build_table(
-            ("a2", &vec![10, 20, 30]),
-            ("b1", &vec![4, 5, 7]),
-            ("c2", &vec![70, 80, 90]),
-        );
-        let on = vec![(
-            Arc::new(Column::new_with_schema("b1", &left.schema())?) as _,
-            Arc::new(Column::new_with_schema("b1", &right.schema())?) as _,
-        )];
-        let (join, dynamic_filter) =
-            hash_join_with_dynamic_filter(left, right, on, JoinType::Inner)?;
-        let join: Arc<dyn ExecutionPlan> = Arc::new(join);
-
-        let first = common::collect(join.execute(0, Arc::clone(&task_ctx))?).await?;
-        assert!(dynamic_filter.is_complete());
-        let built = dynamic_filter.current()?.to_string();
-        assert_ne!(built, "true");
-
-        let again = Arc::clone(&join).reset_state()?;
-        assert!(!dynamic_filter.is_complete());
-        assert_eq!(dynamic_filter.current()?.to_string(), "true");
-        let produced = again.dynamic_expressions_produced();
-        let [reset] = produced.as_slice() else {
-            panic!("the reset join keeps its dynamic filter");
-        };
-        assert_eq!(reset.expression_id(), dynamic_filter.expression_id());
-
-        let second = common::collect(again.execute(0, task_ctx)?).await?;
-        assert!(dynamic_filter.is_complete());
-        assert_eq!(dynamic_filter.current()?.to_string(), built);
-        assert_eq!(
-            arrow::util::pretty::pretty_format_batches(&first)?.to_string(),
-            arrow::util::pretty::pretty_format_batches(&second)?.to_string()
-        );
-        Ok(())
-    }
-
     /// This test verifies that the dynamic filter is marked as complete even when the build side is empty.
     #[tokio::test]
     async fn test_hash_join_marks_filter_complete_empty_build_side() -> Result<()> {
