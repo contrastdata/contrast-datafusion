@@ -26,7 +26,7 @@ use crate::ExecutionPlanProperties;
 use crate::Partitioning;
 use crate::joins::Map;
 use crate::joins::PartitionMode;
-use crate::joins::hash_join::bloom::{BloomLookupExpr, JoinBloom};
+use crate::joins::hash_join::bloom::{BloomLookupExpr, JoinBloomFilter};
 use crate::joins::hash_join::exec::HASH_JOIN_SEED;
 use crate::joins::hash_join::inlist_builder::build_struct_fields;
 use crate::joins::hash_join::partitioned_hash_eval::{
@@ -916,11 +916,11 @@ impl SharedBuildAccumulator {
                 Map::ArrayMap(_) => return None,
             }
         }
-        let size = JoinBloom::size_for(keys);
+        let size = JoinBloomFilter::size_for(keys);
         if size > self.bloom_max_size || self.bloom_reservation.try_grow(size).is_err() {
             return None;
         }
-        let mut filter = JoinBloom::with_keys(keys);
+        let mut filter = JoinBloomFilter::with_keys(keys);
         for map in maps {
             if let Map::HashMap(map) = map {
                 map.for_each_hash(&mut |hash| filter.insert(hash));
