@@ -304,8 +304,7 @@ pub fn can_project(schema: &SchemaRef, projection: Option<&[usize]>) -> Result<(
     }
 }
 
-/// Asks the core to load the cache line holding `value` without waiting for
-/// it, so that an access to it a little later does not stall.
+/// Hints the CPU to load the cache line holding `value`.
 #[inline(always)]
 pub(crate) fn prefetch<T>(value: &T) {
     let address = std::ptr::from_ref(value);
