@@ -225,6 +225,13 @@ use parquet::encryption::decrypt::FileDecryptionProperties;
 /// extension. DataFusion will use the parquet metadata to split the selection
 /// into row-group-level access.
 ///
+/// If the external index is read where the file is read rather than during
+/// planning, implement [`ParquetRowSelector`](crate::ParquetRowSelector) and
+/// provide it as a
+/// [`DeferredParquetRowSelection`](crate::DeferredParquetRowSelection)
+/// extension. DataFusion asks it for the selection when it opens the file and
+/// applies it in addition to any other access extension.
+///
 /// The `DataSourceExec` will try and reduce any provided `ParquetAccessPlan`
 /// further based on the contents of `ParquetMetadata` and other settings.
 ///

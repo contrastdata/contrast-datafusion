@@ -17,6 +17,7 @@
 
 use crate::sort::reverse_row_selection;
 use arrow::datatypes::Schema;
+use async_trait::async_trait;
 use datafusion_common::{Result, assert_eq_or_internal_err, exec_err};
 use datafusion_physical_expr::expressions::Column;
 use datafusion_physical_expr_common::sort_expr::LexOrdering;
@@ -24,6 +25,9 @@ use log::debug;
 use parquet::arrow::arrow_reader::statistics::StatisticsConverter;
 use parquet::arrow::arrow_reader::{RowSelection, RowSelector};
 use parquet::file::metadata::{ParquetMetaData, RowGroupMetaData};
+use std::any::Any;
+use std::fmt::Debug;
+use std::sync::Arc;
 
 /// A selection of rows and row groups within a ParquetFile to decode.
 ///
@@ -136,6 +140,47 @@ impl ParquetRowSelection {
 impl From<RowSelection> for ParquetRowSelection {
     fn from(selection: RowSelection) -> Self {
         Self::new(selection)
+    }
+}
+
+/// Chooses the rows to read of a parquet file when the file is opened.
+///
+/// Implement this when the rows come from an index that is read where the file
+/// is read rather than during planning, such as the deleted rows of a table
+/// format, and attach it to a
+/// [`PartitionedFile`](datafusion_datasource::PartitionedFile) as a
+/// [`DeferredParquetRowSelection`].
+#[async_trait]
+pub trait ParquetRowSelector: Any + Debug + Send + Sync {
+    /// Returns the rows to read across the entire file described by
+    /// `metadata`, or `None` to read all of them.
+    async fn row_selection(
+        &self,
+        metadata: &ParquetMetaData,
+    ) -> Result<Option<RowSelection>>;
+}
+
+/// A file-level row selection for a parquet scan that is computed when the
+/// file is opened.
+///
+/// Attach this type to a [`PartitionedFile`](datafusion_datasource::PartitionedFile)
+/// with [`PartitionedFile::with_extension`](datafusion_datasource::PartitionedFile::with_extension).
+/// The selection applies in addition to any [`ParquetAccessPlan`] or
+/// [`ParquetRowSelection`] of the file.
+#[derive(Debug, Clone)]
+pub struct DeferredParquetRowSelection {
+    selector: Arc<dyn ParquetRowSelector>,
+}
+
+impl DeferredParquetRowSelection {
+    /// Create a new deferred row selection from `selector`.
+    pub fn new(selector: Arc<dyn ParquetRowSelector>) -> Self {
+        Self { selector }
+    }
+
+    /// Return a reference to the underlying [`ParquetRowSelector`].
+    pub fn selector(&self) -> &Arc<dyn ParquetRowSelector> {
+        &self.selector
     }
 }
 
@@ -395,6 +440,40 @@ impl ParquetAccessPlan {
                 RowGroupAccess::Selection(existing_selection.intersection(&selection))
             }
         }
+    }
+
+    /// Restrict the plan to the rows of a file-level [`RowSelection`].
+    ///
+    /// The selection is interpreted as in
+    /// [`Self::try_new_from_overall_row_selection`], and each row group is
+    /// updated as in [`Self::scan_selection`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the selection does not specify exactly the same
+    /// number of rows as the file metadata.
+    pub fn restrict_to_overall_row_selection(
+        &mut self,
+        selection: RowSelection,
+        row_group_meta_data: &[RowGroupMetaData],
+    ) -> Result<()> {
+        let restriction =
+            Self::try_new_from_overall_row_selection(selection, row_group_meta_data)?;
+        assert_eq_or_internal_err!(
+            restriction.len(),
+            self.len(),
+            "row selection covers a different number of row groups than the access plan"
+        );
+        for (idx, access) in restriction.row_groups.into_iter().enumerate() {
+            match access {
+                RowGroupAccess::Skip => self.skip(idx),
+                RowGroupAccess::Scan => {}
+                RowGroupAccess::Selection(selection) => {
+                    self.scan_selection(idx, selection)
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Return an overall `RowSelection`, if needed
@@ -941,6 +1020,63 @@ mod test {
                 ),
                 RowGroupAccess::Scan,
             ])
+        );
+    }
+
+    #[test]
+    fn test_restrict_to_overall_row_selection() {
+        let mut access_plan = ParquetAccessPlan::new(vec![
+            RowGroupAccess::Scan,
+            RowGroupAccess::Selection(
+                vec![RowSelector::select(5), RowSelector::skip(15)].into(),
+            ),
+            RowGroupAccess::Scan,
+            RowGroupAccess::Skip,
+        ]);
+        let row_selection = RowSelection::from(vec![
+            RowSelector::skip(13),
+            RowSelector::select(47),
+            RowSelector::skip(10),
+            RowSelector::select(30),
+        ]);
+
+        access_plan
+            .restrict_to_overall_row_selection(row_selection, &ROW_GROUP_METADATA)
+            .unwrap();
+
+        assert_eq!(
+            access_plan,
+            ParquetAccessPlan::new(vec![
+                RowGroupAccess::Skip,
+                RowGroupAccess::Selection(
+                    vec![
+                        RowSelector::skip(3),
+                        RowSelector::select(2),
+                        RowSelector::skip(15),
+                    ]
+                    .into()
+                ),
+                RowGroupAccess::Scan,
+                RowGroupAccess::Skip,
+            ])
+        );
+    }
+
+    #[test]
+    fn test_restrict_to_overall_row_selection_invalid_row_count() {
+        let mut access_plan = ParquetAccessPlan::new_all(4);
+
+        let err = access_plan
+            .restrict_to_overall_row_selection(
+                RowSelection::from(vec![RowSelector::select(99)]),
+                &ROW_GROUP_METADATA,
+            )
+            .unwrap_err()
+            .to_string();
+
+        assert_contains!(
+            err,
+            "Invalid Parquet RowSelection. File has 100 rows, but selection specifies 99 rows"
         );
     }
 
