@@ -3343,6 +3343,42 @@ mod test {
     }
 
     #[tokio::test]
+    async fn test_filter_drops_rows_before_projection_expressions() {
+        let batch = record_batch!(
+            ("a", Int32, (0..1000).map(Some).collect::<Vec<_>>()),
+            ("b", Int32, (0..1000).map(Some).collect::<Vec<_>>())
+        )
+        .unwrap();
+        // The cast of `a` to the table's type fails for the rows the filter on
+        // `b` rejects. (A filter on `a` itself would cast every row: the
+        // narrowing cast is not unwrapped from the comparison.)
+        let table_schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int8, true),
+            Field::new("b", DataType::Int32, true),
+        ]));
+        let predicate = logical2physical(&col("b").lt(lit(100i32)), &table_schema);
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let data_size = write_parquet(Arc::clone(&store), "test.parquet", batch).await;
+        let file = PartitionedFile::new(
+            "test.parquet".to_string(),
+            u64::try_from(data_size).unwrap(),
+        );
+        let morselizer = ParquetMorselizerBuilder::new()
+            .with_store(store)
+            .with_schema(table_schema)
+            .with_projection_indices(&[0])
+            .with_predicate(predicate)
+            .with_adaptive_row_filters(true)
+            .build();
+        let mut stream = open_file(&morselizer, file).await.unwrap();
+        let mut num_rows = 0;
+        while let Some(batch) = stream.next().await {
+            num_rows += batch.unwrap().num_rows();
+        }
+        assert_eq!(num_rows, 100);
+    }
+
+    #[tokio::test]
     async fn test_adaptive_row_filters_dynamic_filters() {
         let batch = record_batch!(
             ("a", Int32, (1..=8).map(Some).collect::<Vec<_>>()),
