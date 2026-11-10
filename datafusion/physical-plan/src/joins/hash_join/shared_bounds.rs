@@ -18,8 +18,10 @@ use crate::joins::hash_join::exec::HASH_JOIN_SEED;
 use crate::joins::hash_join::inlist_builder::build_struct_fields;
 use crate::joins::hash_join::not_in::NotIn;
 use crate::joins::hash_join::partitioned_hash_eval::{
-    HashExpr, HashTableLookupExpr, PartitionMembership, PartitionRouter,
-    PartitionedLookupExpr, SeededRandomState,
+    HashExpr, HashTableLookupExpr, PartitionRouter, SeededRandomState,
+};
+use crate::joins::hash_join::partitioned_lookup::{
+    PartitionMembership, PartitionedLookupExpr,
 };
 use crate::joins::join_hash_map::{JoinHashMapType, JoinHashMapU32};
 use crate::joins::key_range_bitmap::{KeyRangeBitmap, KeyRangePart};
