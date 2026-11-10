@@ -61,9 +61,14 @@ const RESAMPLE_FILES: u64 = 16;
 /// they are measured.
 const PROMISING_RATIO: usize = 4;
 
-/// The filters a file evaluates: a [`RowFilter`] while decoding, and a
-/// predicate on each decoded batch.
-pub(crate) type FileFilters = (Option<RowFilter>, Option<Arc<dyn PhysicalExpr>>);
+/// The filters one file evaluates.
+#[derive(Default)]
+pub(crate) struct FileFilters {
+    /// Evaluated while decoding.
+    pub(crate) row_filter: Option<RowFilter>,
+    /// Evaluated on each decoded batch.
+    pub(crate) after_decoding: Option<Arc<dyn PhysicalExpr>>,
+}
 
 /// The conjuncts of a scan's predicate, placed where one file evaluates them.
 #[derive(Debug, Default)]
@@ -117,7 +122,7 @@ impl AdaptiveRowFilters {
     ) -> Result<FileFilters> {
         let conjuncts = unproven_conjuncts(predicate, file_schema, metadata);
         if conjuncts.is_empty() {
-            return Ok((None, None));
+            return Ok(FileFilters::default());
         }
         let PlacedConjuncts {
             static_row_filters,
@@ -165,7 +170,10 @@ impl AdaptiveRowFilters {
         }));
         let after_decoding =
             (!after_decoding.is_empty()).then(|| conjunction(after_decoding));
-        Ok((row_filter, after_decoding))
+        Ok(FileFilters {
+            row_filter,
+            after_decoding,
+        })
     }
 
     /// Where the next file evaluates the conjuncts of `predicate`, of which the scan
