@@ -318,7 +318,7 @@ pub struct ParquetSource {
     /// What the scan's filters checked and kept across its files, when it
     /// evaluates them while decoding only where they pay; see
     /// [`Self::with_adaptive_row_filters`].
-    adaptive_row_filters: Option<Arc<AdaptiveRowFilters>>,
+    adaptive_row_filters: Arc<AdaptiveRowFilters>,
 }
 
 impl ParquetSource {
@@ -345,7 +345,7 @@ impl ParquetSource {
             encryption_factory: None,
             reverse_row_groups: false,
             sort_order_for_reorder: None,
-            adaptive_row_filters: None,
+            adaptive_row_filters: Arc::default(),
         }
     }
 
@@ -432,21 +432,16 @@ impl ParquetSource {
     /// which the operators that made them apply. `reorder_filters` does not
     /// apply.
     ///
-    /// Defaults to false. Not carried by the Parquet table options, so it is
-    /// not serialized with a plan.
-    pub fn with_adaptive_row_filters(mut self, enable: bool) -> Self {
-        if !enable {
-            self.adaptive_row_filters = None;
-        } else if self.adaptive_row_filters.is_none() {
-            self.adaptive_row_filters = Some(Arc::default());
-        }
+    /// Defaults to false.
+    pub fn with_adaptive_row_filters(mut self, adaptive_row_filters: bool) -> Self {
+        self.table_parquet_options.global.adaptive_row_filters = adaptive_row_filters;
         self
     }
 
     /// Whether the scan evaluates its filters as [`Self::with_adaptive_row_filters`]
     /// describes.
     pub fn adaptive_row_filters(&self) -> bool {
-        self.adaptive_row_filters.is_some()
+        self.table_parquet_options.global.adaptive_row_filters
     }
 
     /// Return the value described in [`Self::with_pushdown_filters`]
@@ -673,7 +668,9 @@ impl FileSource for ParquetSource {
             metrics: self.metrics().clone(),
             parquet_file_reader_factory,
             pushdown_filters: self.pushdown_filters(),
-            adaptive_row_filters: self.adaptive_row_filters.clone(),
+            adaptive_row_filters: self
+                .adaptive_row_filters()
+                .then(|| Arc::clone(&self.adaptive_row_filters)),
             reorder_filters: self.reorder_filters(),
             force_filter_selections: self.force_filter_selections(),
             enable_page_index: self.enable_page_index(),
@@ -873,10 +870,11 @@ impl FileSource for ParquetSource {
         // because even if scan pushdown is disabled we can still use the filters for stats pruning.
         let config_pushdown_enabled = config.execution.parquet.pushdown_filters;
         let table_pushdown_enabled = self.pushdown_filters();
+        let adaptive_row_filters =
+            self.adaptive_row_filters() || config.execution.parquet.adaptive_row_filters;
         // A scan with adaptive row filters applies its static filters itself.
-        let pushdown_filters = table_pushdown_enabled
-            || config_pushdown_enabled
-            || self.adaptive_row_filters();
+        let pushdown_filters =
+            table_pushdown_enabled || config_pushdown_enabled || adaptive_row_filters;
 
         let mut source = self.clone();
         let filters: Vec<PushedDownPredicate> = filters
@@ -913,7 +911,9 @@ impl FileSource for ParquetSource {
             None => conjunction(allowed_filters),
         };
         source.predicate = Some(predicate);
-        source = source.with_pushdown_filters(pushdown_filters);
+        source = source
+            .with_pushdown_filters(pushdown_filters)
+            .with_adaptive_row_filters(adaptive_row_filters);
         let source = Arc::new(source);
         // If pushdown_filters is false we tell our parents that they still have to handle the filters,
         // even if we updated the predicate to include the filters (they will only be used for stats pruning).
@@ -2146,5 +2146,28 @@ mod tests {
             "file_row_index() rewrites to a virtual column and must not be \
              pushed down"
         );
+    }
+
+    #[test]
+    fn test_try_pushdown_filters_with_adaptive_row_filters_config() {
+        use arrow::datatypes::{DataType, Field};
+        use datafusion_common::config::ConfigOptions;
+        use datafusion_expr::{col, lit as logical_lit};
+        use datafusion_physical_expr::planner::logical2physical;
+        use datafusion_physical_plan::filter_pushdown::PushedDown;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+        let filter = logical2physical(&col("a").eq(logical_lit(1)), &schema);
+        let mut config = ConfigOptions::default();
+        config.execution.parquet.adaptive_row_filters = true;
+
+        let prop = ParquetSource::new(schema)
+            .try_pushdown_filters(vec![filter], &config)
+            .unwrap();
+
+        assert!(matches!(prop.filters[0], PushedDown::Yes));
+        let source = prop.updated_node.unwrap();
+        let source = source.downcast_ref::<ParquetSource>().unwrap();
+        assert!(source.adaptive_row_filters());
     }
 }

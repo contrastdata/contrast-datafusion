@@ -1063,6 +1063,7 @@ impl TryFrom<&protobuf::ParquetOptions> for ParquetOptions {
             pushdown_filters: value.pushdown_filters,
             reorder_filters: value.reorder_filters,
             force_filter_selections: value.force_filter_selections,
+            adaptive_row_filters: value.adaptive_row_filters,
             data_pagesize_limit: value.data_pagesize_limit as usize,
             write_batch_size: value.write_batch_size as usize,
             writer_version: value.writer_version.parse().map_err(|e| {
@@ -1376,6 +1377,15 @@ mod tests {
         let recovered = parquet_options_proto_round_trip(opts.clone());
         assert_eq!(recovered.coerce_int96, Some("us".to_string()));
         assert_eq!(recovered.coerce_int96_tz, Some("UTC".to_string()));
+    }
+
+    #[test]
+    fn test_parquet_options_adaptive_row_filters_round_trip() {
+        let recovered = parquet_options_proto_round_trip(ParquetOptions {
+            adaptive_row_filters: true,
+            ..ParquetOptions::default()
+        });
+        assert!(recovered.adaptive_row_filters);
     }
 
     #[test]
