@@ -1190,6 +1190,7 @@ impl TryFrom<&protobuf::ParquetOptions> for ParquetOptions {
             pushdown_filters: value.pushdown_filters,
             reorder_filters: value.reorder_filters,
             force_filter_selections: value.force_filter_selections,
+            adaptive_row_filters: value.adaptive_row_filters,
             data_pagesize_limit: to_usize(
                 value.data_pagesize_limit,
                 "data_pagesize_limit",
@@ -1833,6 +1834,15 @@ mod tests {
             ),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn test_parquet_options_adaptive_row_filters_round_trip() {
+        let recovered = parquet_options_proto_round_trip(ParquetOptions {
+            adaptive_row_filters: true,
+            ..ParquetOptions::default()
+        });
+        assert!(recovered.adaptive_row_filters);
     }
 
     #[test]
