@@ -156,22 +156,7 @@ impl<T: DecimalType> DecimalAverager<T> {
     #[inline(always)]
     pub fn avg(&self, sum: T::Native, count: T::Native) -> Result<T::Native> {
         if let Ok(value) = sum.mul_checked(self.target_mul.div_wrapping(self.sum_mul)) {
-            // Round half away from zero, as SQL, PostgreSQL and Spark (ROUND_HALF_UP) do,
-            // instead of truncating toward zero.
-            let quotient = value.div_wrapping(count);
-            let remainder = value.mod_wrapping(count);
-            let twice = remainder.add_wrapping(remainder);
-            let new_value = if value.is_ge(T::Native::ZERO) {
-                if twice.is_ge(count) {
-                    quotient.add_wrapping(T::Native::ONE)
-                } else {
-                    quotient
-                }
-            } else if twice.neg_wrapping().is_ge(count) {
-                quotient.sub_wrapping(T::Native::ONE)
-            } else {
-                quotient
-            };
+            let new_value = value.div_wrapping(count);
 
             let validate = T::validate_decimal_precision(
                 new_value,
@@ -277,30 +262,5 @@ impl<T: ArrowPrimitiveType> GenericDistinctBuffer<T> {
         let num_elements = self.values.len();
         let fixed_size = size_of_val(self) + size_of_val(&self.values);
         estimate_memory_size::<T::Native>(num_elements, fixed_size).unwrap()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use arrow::datatypes::Decimal128Type;
-
-    use super::*;
-
-    #[test]
-    fn decimal_average_rounds_half_away_from_zero() -> Result<()> {
-        // sum at scale 2, average at scale 6 (Spark: decimal(p, 2) -> decimal(p + 4, 6)).
-        let averager = DecimalAverager::<Decimal128Type>::try_new(2, 38, 6)?;
-        // 1.00 / 3 = 0.333333|3 -> 0.333333
-        assert_eq!(averager.avg(100, 3)?, 333_333);
-        // 2.00 / 3 = 0.666666|6 -> 0.666667
-        assert_eq!(averager.avg(200, 3)?, 666_667);
-        // 0.01 / 8 = 0.001250 exactly; 0.000001 / 2 at scale 6 rounds the half up.
-        assert_eq!(averager.avg(1, 8)?, 1_250);
-        let fine = DecimalAverager::<Decimal128Type>::try_new(6, 38, 6)?;
-        assert_eq!(fine.avg(1, 2)?, 1);
-        assert_eq!(fine.avg(-1, 2)?, -1);
-        // -2.00 / 3 = -0.666666|6 -> -0.666667
-        assert_eq!(averager.avg(-200, 3)?, -666_667);
-        Ok(())
     }
 }
