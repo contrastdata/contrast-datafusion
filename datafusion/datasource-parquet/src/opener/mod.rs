@@ -1695,7 +1695,6 @@ impl RowGroupsPrunedParquetOpen {
             rg_plan,
             reader: Some(prepared.async_file_reader),
             first_fetch: None,
-            finished: false,
             decoder_projection,
             arrow_reader_metrics,
             predicate_cache_inner_records,

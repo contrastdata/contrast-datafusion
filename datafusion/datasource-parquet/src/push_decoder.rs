@@ -265,8 +265,6 @@ pub(crate) struct PushDecoderStreamState {
     pub(crate) reader: Option<Box<dyn AsyncFileReader>>,
     /// The fetch of the decoder's first data, started when the file was opened.
     pub(crate) first_fetch: Option<SpawnedTask<FirstFetch>>,
-    /// The decoder finished before the stream was first polled.
-    pub(crate) finished: bool,
     /// Per-file projection: the mask installed on every decoder and the
     /// per-batch transform applied by [`Self::project_batch`].
     pub(crate) decoder_projection: DecoderProjection,
@@ -311,7 +309,8 @@ impl PushDecoderStreamState {
                 self.rg_plan.pop_front();
                 self.active_reader = Some(reader);
             }
-            DecodeResult::Finished => self.finished = true,
+            // The decoder reports it again when the stream drives it.
+            DecodeResult::Finished => {}
         }
         Ok(())
     }
@@ -448,9 +447,6 @@ impl PushDecoderStreamState {
                 }
             }
 
-            if self.finished {
-                return None;
-            }
             if let Some(first_fetch) = self.first_fetch.take() {
                 if let Err(e) = self.push_first_fetch(first_fetch).await {
                     return Some((Err(e), self));

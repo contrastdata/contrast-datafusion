@@ -342,13 +342,9 @@ impl ScanState {
             self.reader = Some(morsel.into_stream());
             return ScanAndReturn::Continue;
         }
-        if file.planned() {
-            // Read, or pruned without anything to read (`plan` drops these).
-            self.files.pop_front();
-            self.metrics.time_opening.stop();
-            return ScanAndReturn::Continue;
-        }
-        // The first file waits on I/O, whose waker `plan` registered.
+        // `plan` drops files that are planned and read, so this one is not planned
+        // yet: it waits on I/O, whose waker `plan` registered.
+        debug_assert!(!file.planned());
         if self.metrics.time_opening.start.is_none() {
             self.metrics.time_opening.start();
         }

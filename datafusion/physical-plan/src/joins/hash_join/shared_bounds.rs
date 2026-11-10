@@ -338,8 +338,6 @@ pub(crate) struct SharedBuildAccumulator {
     /// Null-aware anti join (`NOT IN`). A probe-side NULL must reach the join so its
     /// three-valued logic can collapse the result, so the pushed filter keeps NULL rows.
     null_aware: bool,
-    /// The random state the build side hashed its keys with.
-    lookup_random_state: SeededRandomState,
     /// The largest bloom filter to publish, 0 for none. A bloom over the build's
     /// hashes needs probe keys that hash as the build's keys do.
     bloom_max_size: usize,
@@ -456,7 +454,6 @@ impl SharedBuildAccumulator {
         repartition_random_state: SeededRandomState,
         null_equality: NullEquality,
         null_aware: bool,
-        lookup_random_state: SeededRandomState,
         bloom_max_size: usize,
         bloom_reservation: MemoryReservation,
     ) -> Self {
@@ -516,7 +513,6 @@ impl SharedBuildAccumulator {
             probe_range_partitioning,
             null_equality,
             null_aware,
-            lookup_random_state,
             bloom_max_size,
             bloom_reservation,
         }
@@ -524,8 +520,9 @@ impl SharedBuildAccumulator {
 
     /// A [`BloomLookupExpr`] over the keys of `maps`, if every one is a hash table
     /// and the filter fits both [`Self::bloom_max_size`] and the memory pool.
+    /// `maps` holds the map of at least one partition with rows.
     fn bloom_lookup(&self, maps: &[&Map]) -> Option<Arc<dyn PhysicalExpr>> {
-        if self.bloom_max_size == 0 || maps.is_empty() {
+        if self.bloom_max_size == 0 {
             return None;
         }
         let mut keys = 0;
@@ -547,7 +544,7 @@ impl SharedBuildAccumulator {
         }
         Some(Arc::new(BloomLookupExpr::new(
             self.on_right.clone(),
-            self.lookup_random_state.clone(),
+            HASH_JOIN_SEED,
             Arc::new(filter),
         )))
     }
@@ -896,7 +893,7 @@ impl SharedBuildAccumulator {
                         ),
                     )
                     .unwrap_or_else(|| lit(true))
-                } else if let Some(lookup) = self.partitioned_lookup(&partitions)? {
+                } else if let Some(lookup) = self.partitioned_lookup(&partitions) {
                     // Hash partitioning, every partition with a hash table: one
                     // lookup per row in the table of its partition, within the
                     // range of all build-side keys, which pruning can use.
@@ -960,16 +957,17 @@ impl SharedBuildAccumulator {
     }
 
     /// A [`PartitionedLookupExpr`] over the partitions' hash tables, if some
-    /// partition has one and none has an `IN` list.
+    /// partition has one and none has an `IN` list. No partition is pending:
+    /// [`Self::build_filter`] has rejected those.
     fn partitioned_lookup(
         &self,
         partitions: &[PartitionStatus],
-    ) -> Result<Option<Arc<dyn PhysicalExpr>>> {
+    ) -> Option<Arc<dyn PhysicalExpr>> {
         if !partitions.iter().any(|partition| {
             matches!(partition, PartitionStatus::Reported(data)
                 if matches!(data.pushdown, PushdownStrategy::Map(_)))
         }) {
-            return Ok(None);
+            return None;
         }
         let mut memberships = Vec::with_capacity(partitions.len());
         for partition in partitions {
@@ -979,22 +977,19 @@ impl SharedBuildAccumulator {
                         PartitionMembership::Map(Arc::clone(map))
                     }
                     PushdownStrategy::Empty => PartitionMembership::Empty,
-                    PushdownStrategy::InList(_) => return Ok(None),
+                    PushdownStrategy::InList(_) => return None,
                 },
-                PartitionStatus::CanceledUnknown => PartitionMembership::Unknown,
-                PartitionStatus::Pending => {
-                    return datafusion_common::internal_err!(
-                        "attempted to finalize dynamic filter with pending partition"
-                    );
+                PartitionStatus::CanceledUnknown | PartitionStatus::Pending => {
+                    PartitionMembership::Unknown
                 }
             });
         }
-        Ok(Some(Arc::new(PartitionedLookupExpr::new(
+        Some(Arc::new(PartitionedLookupExpr::new(
             self.on_right.clone(),
             self.repartition_random_state.clone(),
             HASH_JOIN_SEED,
             memberships.into(),
-        ))))
+        )))
     }
 
     /// Keeps probe rows with a NULL key when the join semantics need them.
@@ -1087,7 +1082,6 @@ pub(super) fn make_partitioned_accumulator_for_test(
         probe_range_partitioning: None,
         null_equality: NullEquality::NullEqualsNothing,
         null_aware: false,
-        lookup_random_state: HASH_JOIN_SEED,
         bloom_max_size: 0,
         bloom_reservation: test_bloom_reservation(),
     }
@@ -1155,7 +1149,6 @@ mod tests {
             probe_range_partitioning: None,
             null_equality: NullEquality::NullEqualsNothing,
             null_aware: false,
-            lookup_random_state: HASH_JOIN_SEED,
             bloom_max_size: 0,
             bloom_reservation: test_bloom_reservation(),
         }
@@ -1780,7 +1773,6 @@ mod tests {
             probe_range_partitioning: None,
             null_equality,
             null_aware,
-            lookup_random_state: HASH_JOIN_SEED,
             bloom_max_size: 0,
             bloom_reservation: test_bloom_reservation(),
         }

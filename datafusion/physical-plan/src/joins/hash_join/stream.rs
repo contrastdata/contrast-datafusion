@@ -952,23 +952,15 @@ impl HashJoinStream {
             self.join_type,
         )?;
         if self.null_aware && self.join_type == JoinType::RightAnti {
-            batch = without_unknown_rows(
-                batch,
-                &build_side.left_data,
-                &state.values[0],
-                &right_indices,
-            )?;
+            batch = without_unknown_rows(batch, &state.values[0], &right_indices)?;
         }
         if self.null_aware && self.join_type == JoinType::RightMark {
-            // The build side is the subquery, complete before probing.
-            let build_keys = &build_side.left_data.values()[0];
-            let build_has_null = build_keys.null_count() > 0;
-            let build_non_empty = !build_keys.is_empty();
+            // The build side is the subquery, complete before probing, and has
+            // keys to match.
+            let build_has_null = subquery_has_null(&build_side.left_data);
             let probe_keys = &state.values[0];
             batch = mark_unknown(batch, &self.column_indices, |row| {
-                build_has_null
-                    || (build_non_empty
-                        && probe_keys.is_null(left_indices.value(row) as usize))
+                build_has_null || probe_keys.is_null(left_indices.value(row) as usize)
             })?;
         }
 
@@ -1137,16 +1129,15 @@ fn subquery_has_null(left_data: &JoinLeftData) -> bool {
 }
 
 /// The rows of a null-aware RightAnti join's output whose key is known not
-/// to be in its subquery: all of them if the subquery is empty, otherwise
-/// those whose probe key is not NULL.
+/// to be in its subquery, which has keys to match: those whose probe key is
+/// not NULL.
 #[inline(never)]
 fn without_unknown_rows(
     batch: RecordBatch,
-    left_data: &JoinLeftData,
     probe_keys: &ArrayRef,
     right_indices: &UInt32Array,
 ) -> Result<RecordBatch> {
-    if left_data.values()[0].is_empty() || probe_keys.null_count() == 0 {
+    if probe_keys.null_count() == 0 {
         return Ok(batch);
     }
     let known = (0..right_indices.len())
