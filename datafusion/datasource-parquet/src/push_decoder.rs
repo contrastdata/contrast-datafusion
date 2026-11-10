@@ -291,11 +291,9 @@ pub(crate) struct PushDecoderStreamState {
 }
 
 impl PushDecoderStreamState {
-    /// Starts fetching the data the decoder needs first, so that it arrives while the stream
-    /// waits for its turn, as a file opened ahead of the one being decoded does.
-    ///
-    /// Not done with a runtime row-group pruner: it prunes at row-group boundaries, and
-    /// fetching the first row group now would take the decoder past the first one.
+    /// Starts fetching the data the decoder needs first, so that it arrives while the
+    /// stream waits to be polled. Not with a runtime row-group pruner, which must see
+    /// the decoder at the first row group's boundary before its data is fetched.
     pub(crate) fn start_first_fetch(&mut self) -> Result<()> {
         if self.row_group_pruner.is_some() {
             return Ok(());
@@ -315,6 +313,23 @@ impl PushDecoderStreamState {
             }
             DecodeResult::Finished => self.finished = true,
         }
+        Ok(())
+    }
+
+    /// Pushes the data that [`Self::start_first_fetch`] fetched into the decoder.
+    async fn push_first_fetch(
+        &mut self,
+        first_fetch: SpawnedTask<FirstFetch>,
+    ) -> Result<()> {
+        let (reader, ranges, data) = first_fetch
+            .join()
+            .await
+            .map_err(|e| DataFusionError::ExecutionJoin(Box::new(e)))?;
+        self.reader = Some(reader);
+        self.decoder
+            .as_mut()
+            .expect("decoder present")
+            .push_ranges(ranges, data?)?;
         Ok(())
     }
 
@@ -436,24 +451,9 @@ impl PushDecoderStreamState {
             if self.finished {
                 return None;
             }
-            // The data fetched when the file was opened.
-            if let Some(task) = self.first_fetch.take() {
-                let (reader, ranges, data) = match task.join().await {
-                    Ok(fetched) => fetched,
-                    Err(e) => {
-                        let e = DataFusionError::ExecutionJoin(Box::new(e));
-                        return Some((Err(e), self));
-                    }
-                };
-                self.reader = Some(reader);
-                let pushed = data.and_then(|data| {
-                    self.decoder
-                        .as_mut()
-                        .expect("decoder present")
-                        .push_ranges(ranges, data)
-                });
-                if let Err(e) = pushed {
-                    return Some((Err(DataFusionError::from(e)), self));
+            if let Some(first_fetch) = self.first_fetch.take() {
+                if let Err(e) = self.push_first_fetch(first_fetch).await {
+                    return Some((Err(e), self));
                 }
                 continue;
             }
