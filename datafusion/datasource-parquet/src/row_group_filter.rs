@@ -64,7 +64,7 @@ impl RowGroupAccessPlanFilter {
 
     /// Return true if the initial access plan reads only some rows of a row
     /// group, whose pages a reader locates with the page index.
-    pub fn selects_rows(&self) -> bool {
+    pub(crate) fn selects_rows(&self) -> bool {
         self.selects_rows
     }
 
@@ -471,9 +471,8 @@ impl RowGroupAccessPlanFilter {
     }
 }
 
-/// Whether the statistics of `groups` prove that every one of their rows
-/// passes `conjunct`: neither its inversion nor a NULL in a nullable column it
-/// reads can match any of them. False when the statistics cannot tell.
+/// Return true if the statistics of `groups` prove that every row passes
+/// `conjunct`: neither its inversion nor a NULL in a column it reads can match.
 pub(crate) fn proven_by_statistics(
     conjunct: &Arc<dyn PhysicalExpr>,
     arrow_schema: &SchemaRef,
