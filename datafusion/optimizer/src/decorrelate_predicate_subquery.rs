@@ -91,18 +91,6 @@ impl OptimizerRule for DecorrelatePredicateSubquery {
         }
 
         if let LogicalPlan::Aggregate(aggregate) = plan {
-            if !aggregate
-                .group_expr
-                .iter()
-                .chain(&aggregate.aggr_expr)
-                .any(has_subquery)
-                || aggregate
-                    .group_expr
-                    .iter()
-                    .any(|e| matches!(e, Expr::GroupingSet(_)))
-            {
-                return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate)));
-            }
             return rewrite_aggregate(aggregate, config);
         }
 
@@ -440,6 +428,18 @@ fn rewrite_aggregate(
     aggregate: Aggregate,
     config: &dyn OptimizerConfig,
 ) -> Result<Transformed<LogicalPlan>> {
+    if !aggregate
+        .group_expr
+        .iter()
+        .chain(&aggregate.aggr_expr)
+        .any(has_subquery)
+        || aggregate
+            .group_expr
+            .iter()
+            .any(|e| matches!(e, Expr::GroupingSet(_)))
+    {
+        return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate)));
+    }
     let original = aggregate.clone();
     let Aggregate {
         input,
@@ -3631,6 +3631,31 @@ mod tests {
                 SubqueryAlias: t [c:UInt32]
                   Projection: sq.c [c:UInt32]
                     TableScan: sq [a:UInt32, b:UInt32, c:UInt32]
+        "
+        )
+    }
+
+    /// Test for IN subquery in an aggregation's grouping expressions
+    #[test]
+    fn in_subquery_in_aggregate() -> Result<()> {
+        let table_scan = test_table_scan()?;
+        let plan = LogicalPlanBuilder::from(table_scan)
+            .aggregate(
+                vec![in_subquery(col("c"), test_subquery_with_name("sq")?)],
+                Vec::<Expr>::new(),
+            )?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Aggregate: groupBy=[[__correlated_sq_1.mark AS IN]], aggr=[[]] [IN:Boolean;N]
+          LeftMark Join:  Filter: test.c = __correlated_sq_1.c [a:UInt32, b:UInt32, c:UInt32, mark:Boolean;N]
+            TableScan: test [a:UInt32, b:UInt32, c:UInt32]
+            Projection: __correlated_sq_1.c [c:UInt32]
+              SubqueryAlias: __correlated_sq_1 [c:UInt32]
+                Projection: sq.c [c:UInt32]
+                  TableScan: sq [a:UInt32, b:UInt32, c:UInt32]
         "
         )
     }
