@@ -62,6 +62,7 @@ use datafusion_physical_expr_common::sort_expr::{LexOrdering, PhysicalSortExpr};
 use datafusion_physical_plan::SortOrderPushdownResult;
 use datafusion_physical_plan::coop::cooperative;
 use datafusion_physical_plan::execution_plan::SchedulingType;
+use datafusion_physical_plan::filter::filter_statistics;
 use datafusion_physical_plan::{
     DisplayAs, DisplayFormatType,
     display::{ProjectSchemaDisplay, display_orderings},
@@ -692,6 +693,17 @@ fn would_duplicate_costly_exprs(
     })
 }
 
+/// Returns true if `conjunct` is known when planning and can drop rows: a dynamic
+/// filter is unknown until its operator runs, and a `true` literal drops none.
+fn is_static_conjunct(conjunct: &Arc<dyn PhysicalExpr>) -> bool {
+    conjunct
+        .downcast_ref::<DynamicFilterPhysicalExpr>()
+        .is_none()
+        && !conjunct
+            .downcast_ref::<Literal>()
+            .is_some_and(|literal| literal.value() == &ScalarValue::Boolean(Some(true)))
+}
+
 impl DataSource for FileScanConfig {
     fn open(
         &self,
@@ -952,7 +964,7 @@ impl DataSource for FileScanConfig {
             )))
         } else {
             // Return aggregate statistics across all partitions
-            let statistics = self.output_statistics();
+            let statistics = self.filtered_statistics();
             let projection = self.file_source.projection();
             let output_schema = self.projected_schema()?;
             if let Some(projection) = &projection {
@@ -1284,13 +1296,9 @@ impl FileScanConfig {
         }
     }
 
-    /// Returns the unprojected statistics of the rows the scan returns.
-    ///
-    /// These are [`Self::statistics`], unless the source applies its filter to
-    /// the rows it returns: then the rows it keeps are estimated as a filter
-    /// above the scan would estimate them, from the conjuncts known when
-    /// planning, since a dynamic filter tells nothing until its operator runs.
-    fn output_statistics(&self) -> Statistics {
+    /// Returns the unprojected statistics of the rows the scan returns: if the
+    /// source applies its filter, of the rows its static conjuncts keep.
+    fn filtered_statistics(&self) -> Statistics {
         let statistics = self.statistics();
         let Some(filter) = self.file_source.filter() else {
             return statistics;
@@ -1300,28 +1308,17 @@ impl FileScanConfig {
         {
             return statistics;
         }
-        let fixed: Vec<_> = split_conjunction(&filter)
+        let conjuncts: Vec<_> = split_conjunction(&filter)
             .into_iter()
-            .filter(|conjunct| {
-                conjunct
-                    .downcast_ref::<DynamicFilterPhysicalExpr>()
-                    .is_none()
-                    && !conjunct.downcast_ref::<Literal>().is_some_and(|literal| {
-                        literal.value() == &ScalarValue::Boolean(Some(true))
-                    })
-            })
+            .filter(|conjunct| is_static_conjunct(conjunct))
             .cloned()
             .collect();
-        if fixed.is_empty() {
+        if conjuncts.is_empty() {
             return statistics;
         }
         let schema = self.file_source.table_schema().table_schema();
-        datafusion_physical_plan::filter::filter_statistics(
-            schema,
-            statistics.clone(),
-            &conjunction(fixed),
-        )
-        .unwrap_or(statistics)
+        filter_statistics(schema, statistics.clone(), &conjunction(conjuncts))
+            .unwrap_or(statistics)
     }
 
     pub fn projected_schema(&self) -> Result<Arc<Schema>> {
@@ -2747,7 +2744,7 @@ mod tests {
     }
 
     #[test]
-    fn a_scan_estimates_the_rows_its_static_filter_keeps() {
+    fn test_statistics_with_applied_filter() {
         let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, false)]));
         let stats = Statistics {
             num_rows: Precision::Exact(1000),
