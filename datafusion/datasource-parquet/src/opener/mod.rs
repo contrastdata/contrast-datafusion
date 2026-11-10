@@ -24,7 +24,9 @@ use self::early_stop::EarlyStoppingStream;
 #[cfg(feature = "parquet_encryption")]
 use self::encryption::EncryptionContext;
 use crate::access_plan::PreparedAccessPlan;
-use crate::adaptive_row_filter::{AdaptiveRowFilters, FileFilters, coalesce_batches};
+use crate::adaptive_row_filter::{
+    AdaptiveRowFilters, FileFilters, awaits_dynamic_filter, coalesce_batches,
+};
 use crate::bloom_filter_probe::load_probed;
 use crate::decoder_projection::DecoderProjection;
 use crate::page_filter::PagePruningAccessPlanFilter;
@@ -326,6 +328,12 @@ impl fmt::Debug for ParquetMorselizer {
 impl Morselizer for ParquetMorselizer {
     fn plan_file(&self, file: PartitionedFile) -> Result<Box<dyn MorselPlanner>> {
         Ok(Box::new(ParquetMorselPlanner::try_new(self, file)?))
+    }
+
+    fn plans_ahead(&self) -> bool {
+        // A file planned while a dynamic filter has yet to check anything is
+        // neither pruned by it nor evaluates it while decoding.
+        !self.predicate.as_ref().is_some_and(awaits_dynamic_filter)
     }
 }
 

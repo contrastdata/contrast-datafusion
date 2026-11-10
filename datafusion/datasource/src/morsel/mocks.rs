@@ -420,6 +420,8 @@ impl MockPlannerBuilder {
 pub(crate) struct MockMorselizer {
     observer: MorselObserver,
     files: HashMap<String, MockPlanner>,
+    /// Whether files are planned only once they are read.
+    plans_nothing_ahead: bool,
 }
 
 impl MockMorselizer {
@@ -431,6 +433,12 @@ impl MockMorselizer {
     /// Returns the shared event observer for this test harness.
     pub(crate) fn observer(&self) -> &MorselObserver {
         &self.observer
+    }
+
+    /// Plans files only once they are read.
+    pub(crate) fn with_nothing_planned_ahead(mut self) -> Self {
+        self.plans_nothing_ahead = true;
+        self
     }
 
     /// Specify the return planner for the specified file_path
@@ -459,6 +467,10 @@ impl Morselizer for MockMorselizer {
             self.observer.clone(),
             planner,
         )))
+    }
+
+    fn plans_ahead(&self) -> bool {
+        !self.plans_nothing_ahead
     }
 }
 
