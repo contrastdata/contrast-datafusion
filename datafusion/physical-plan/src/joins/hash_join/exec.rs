@@ -404,20 +404,9 @@ impl HashJoinExecBuilder {
     }
 
     /// Reset runtime state.
-    ///
-    /// A dynamic filter stays: the probe side was planned with it, and still holds it. It returns
-    /// to its initial state, which releases the hash table a previous run may have left in it,
-    /// and the next run updates it again.
     pub fn reset_state(mut self) -> Self {
         self.exec.left_fut = Default::default();
-        self.exec.dynamic_filter =
-            self.exec.dynamic_filter.take().map(|dynamic_filter| {
-                dynamic_filter.filter.reset(lit(true));
-                HashJoinExecDynamicFilter {
-                    filter: dynamic_filter.filter,
-                    build_accumulator: OnceLock::new(),
-                }
-            });
+        self.exec.dynamic_filter = None;
         self.exec.metrics = ExecutionPlanMetricsSet::new();
         self
     }
@@ -6381,54 +6370,6 @@ mod tests {
         // wait_complete() should return immediately
         dynamic_filter.wait_complete().await;
 
-        Ok(())
-    }
-
-    /// A join run again after `reset_state` updates the same dynamic filter afresh, which the
-    /// probe side still holds; the reset drops the first run's hash table from it.
-    #[tokio::test]
-    async fn test_hash_join_reset_state_resets_dynamic_filter() -> Result<()> {
-        let task_ctx = Arc::new(TaskContext::default());
-        let left = build_table(
-            ("a1", &vec![1, 2, 3]),
-            ("b1", &vec![4, 5, 6]),
-            ("c1", &vec![7, 8, 9]),
-        );
-        let right = build_table(
-            ("a2", &vec![10, 20, 30]),
-            ("b1", &vec![4, 5, 7]),
-            ("c2", &vec![70, 80, 90]),
-        );
-        let on = vec![(
-            Arc::new(Column::new_with_schema("b1", &left.schema())?) as _,
-            Arc::new(Column::new_with_schema("b1", &right.schema())?) as _,
-        )];
-        let (join, dynamic_filter) =
-            hash_join_with_dynamic_filter(left, right, on, JoinType::Inner)?;
-        let join: Arc<dyn ExecutionPlan> = Arc::new(join);
-
-        let first = common::collect(join.execute(0, Arc::clone(&task_ctx))?).await?;
-        assert!(dynamic_filter.is_complete());
-        let built = dynamic_filter.current()?.to_string();
-        assert_ne!(built, "true");
-
-        let again = Arc::clone(&join).reset_state()?;
-        assert!(!dynamic_filter.is_complete());
-        assert_eq!(dynamic_filter.current()?.to_string(), "true");
-        let produced = again.dynamic_expressions_produced();
-        let [reset] = produced.as_slice() else {
-            panic!("the reset join keeps its dynamic filter");
-        };
-        let expected: Arc<dyn PhysicalExpr> = Arc::clone(&dynamic_filter) as _;
-        assert!(Arc::ptr_eq(reset, &expected));
-
-        let second = common::collect(again.execute(0, task_ctx)?).await?;
-        assert!(dynamic_filter.is_complete());
-        assert_eq!(dynamic_filter.current()?.to_string(), built);
-        assert_eq!(
-            arrow::util::pretty::pretty_format_batches(&first)?.to_string(),
-            arrow::util::pretty::pretty_format_batches(&second)?.to_string()
-        );
         Ok(())
     }
 
