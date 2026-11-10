@@ -34,10 +34,8 @@ use datafusion_execution::{
 };
 use datafusion_expr::Operator;
 
-use crate::charged_store::ChargedObjectStore;
 use crate::source::OpenArgs;
 use datafusion_common::stats::{Precision, is_known_empty};
-use datafusion_execution::memory_pool::MemoryConsumer;
 use datafusion_physical_expr::expressions::{
     BinaryExpr, Column, DynamicFilterPhysicalExpr, Literal,
 };
@@ -60,7 +58,6 @@ use datafusion_physical_plan::{
     metrics::ExecutionPlanMetricsSet,
 };
 use log::{debug, warn};
-use object_store::ObjectStore;
 use std::any::Any;
 use std::{fmt::Debug, fmt::Formatter, fmt::Result as FmtResult, sync::Arc};
 
@@ -760,13 +757,7 @@ impl DataSource for FileScanConfig {
             context,
             sibling_state,
         } = args;
-        // What the scan reads counts against the query's memory while held.
-        let reservation = MemoryConsumer::new(format!("FileScan[{partition}]"))
-            .register(context.memory_pool());
-        let object_store: Arc<dyn ObjectStore> = Arc::new(ChargedObjectStore::new(
-            context.runtime_env().object_store(&self.object_store_url)?,
-            reservation,
-        ));
+        let object_store = context.runtime_env().object_store(&self.object_store_url)?;
         let batch_size = self
             .batch_size
             .unwrap_or_else(|| context.session_config().batch_size());
