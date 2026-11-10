@@ -597,6 +597,9 @@ impl ParquetOpenState {
                             1,
                         );
                     }
+                    // TODO: DataFusion 56 loads the page index for access plans
+                    // that select rows (apache/datafusion#25460); drop this
+                    // branch and `selects_rows` on upgrade.
                     if prepared_row_groups.row_groups.selects_rows() {
                         // The offset index locates the pages a row selection reads.
                         Ok(ParquetOpenState::LoadPageIndex(

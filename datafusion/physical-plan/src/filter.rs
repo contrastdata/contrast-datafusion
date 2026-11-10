@@ -983,6 +983,9 @@ pub fn filter_statistics(
     )
 }
 
+// TODO: DataFusion 56 estimates `col = v` from the distinct count
+// (apache/datafusion#25719); on upgrade keep only the IN-list part
+// (apache/datafusion#25621).
 /// Selectivity of `col = v` and `col IN (v1, ..., vn)` conjuncts from the
 /// column's distinct count (`n / ndv`); each column counts once, by its most
 /// selective conjunct.

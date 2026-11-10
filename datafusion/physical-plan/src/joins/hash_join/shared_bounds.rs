@@ -196,6 +196,8 @@ fn create_bounds_predicate(
     }
 }
 
+// TODO: DataFusion 56 merges the bounds of all partitions (apache/datafusion#26249);
+// use upstream's on upgrade.
 /// The range of each join key over the partitions that reported build-side
 /// rows; a key is left unbounded from the first one some partition has no
 /// comparable bounds for, and every key when a partition's build is unknown.

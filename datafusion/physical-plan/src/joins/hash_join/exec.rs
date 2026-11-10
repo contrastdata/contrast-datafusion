@@ -2341,6 +2341,8 @@ async fn collect_left_input(
         _ => None,
     };
 
+    // TODO: DataFusion 56 reserves the build-side copy (apache/datafusion#25496);
+    // drop this reservation on upgrade.
     // Either map indexes one concatenated copy of the batches, which exists beside them until
     // they are dropped. Reserve the copy before it is made, so that the pool sees the build
     // side's peak and a build side that does not fit fails here instead of exceeding the pool.

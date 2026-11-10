@@ -18,6 +18,9 @@
 //! Dynamic filter expression of a partitioned hash join that looks up each probe
 //! row in the build side of the partition the row is routed to.
 
+// TODO: DataFusion 56 routes each probe row to its partition in one pass
+// (apache/datafusion#26249); drop this module on upgrade.
+
 use std::fmt::Display;
 use std::hash::Hash;
 use std::sync::Arc;

@@ -652,6 +652,9 @@ impl PartialHashAggregateStream {
                         let _timer = elapsed_compute.timer();
                         let state_batch_result = hash_table.take_state_batch();
 
+                        // TODO: DataFusion 56 reserves the empty table up front,
+                        // so the resize only shrinks (apache/datafusion#25900);
+                        // use upstream's on upgrade.
                         // Emitting clears the aggregate table and releases its
                         // accumulated memory. Update the reservation accordingly.
                         // Only shrink it: growing could fail at the memory limit.

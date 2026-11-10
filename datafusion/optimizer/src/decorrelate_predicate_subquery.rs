@@ -142,6 +142,9 @@ impl OptimizerRule for DecorrelatePredicateSubquery {
     }
 }
 
+// TODO: DataFusion 56 rewrites subqueries in projections into null-aware mark
+// joins (apache/datafusion#24972, apache/datafusion#25338); keep only the
+// aggregate rewrite on upgrade.
 /// Rewrites the `IN` and `EXISTS` subqueries in the expressions a projection
 /// computes into mark joins below it. The projection keeps its output names.
 fn rewrite_projection(
