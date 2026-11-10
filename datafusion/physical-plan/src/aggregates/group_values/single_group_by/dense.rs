@@ -38,17 +38,28 @@ use half::f16;
 use std::mem::size_of;
 use std::sync::Arc;
 
+/// The most values a dense index spans, so that its 16 KiB of slots stay in the L1 cache.
+const MAX_DENSE_SPAN: u64 = 1 << 12;
+/// The group of an empty slot in a dense index.
+const DENSE_EMPTY: u32 = u32::MAX;
+/// Tables larger than this are probed with the slots of rows ahead prefetched.
+const PREFETCH_ABOVE_BYTES: usize = 1 << 20;
+/// How many rows ahead a lookup prefetches its slot: enough to cover a memory access.
+const PREFETCH_ROWS: usize = 16;
+/// The group of an empty slot in the hash table.
+const TABLE_EMPTY: usize = usize::MAX;
+
 /// An integer a dense index addresses by its distance above a base.
 pub(crate) trait DenseValue: HashValue + ArrowNativeTypeOp {
-    /// How far this value is above `base`: `None` if it is below.
-    fn above(self, base: Self) -> Option<u64>;
+    /// The distance of this value above `base`, or `None` if it is below.
+    fn offset_from(self, base: Self) -> Option<u64>;
 }
 
 macro_rules! dense_value {
     ($($t:ty),+) => {
         $(impl DenseValue for $t {
             #[inline]
-            fn above(self, base: Self) -> Option<u64> {
+            fn offset_from(self, base: Self) -> Option<u64> {
                 (self as i128)
                     .checked_sub(base as i128)
                     .and_then(|distance| u64::try_from(distance).ok())
@@ -268,7 +279,7 @@ where
             EmitTo::All => {
                 self.table.clear();
                 if let Some(dense) = &mut self.dense {
-                    dense.forget(&self.values, self.null_group);
+                    dense.clear_slots(&self.values, self.null_group);
                 }
                 build_primitive(std::mem::take(&mut self.values), self.null_group.take())
             }
@@ -283,7 +294,7 @@ where
                 };
                 let old_null_group = self.null_group.map(|g| g + n).or(null_group);
                 if let Some(dense) = &mut self.dense {
-                    dense.forget(&self.values, old_null_group);
+                    dense.clear_slots(&self.values, old_null_group);
                 }
                 let emitted = split_vec_min_alloc(&mut self.values, n);
                 // The groups left are numbered from zero again.
@@ -351,13 +362,6 @@ where
     }
 }
 
-/// The most values a dense index spans: its slots then take 16 KiB, which
-/// stay in the core first-level cache beside the accumulators of the groups.
-/// Small ids, years and dates over a decade fit; wider keys are hashed.
-const MAX_DENSE_SPAN: u64 = 1 << 12;
-/// The group of a value no row has had yet, in a dense index.
-const NO_GROUP: u32 = u32::MAX;
-
 /// The groups of integers within a small range, by their distance above its
 /// smallest: one slot per value of the range. It assigns groups in the order
 /// values first appear, as the hash table does.
@@ -377,23 +381,22 @@ impl<N: Default> Default for DenseIndex<N> {
 }
 
 impl<N: DenseValue> DenseIndex<N> {
-    /// Makes the index span `lo..=hi` as well, if that keeps it within
-    /// [`MAX_DENSE_SPAN`]; whether it does. Widening doubles the span at least,
-    /// so that values arriving in order widen it a few times only.
+    /// Widens the index to span `lo..=hi` too, at least doubling it; returns false
+    /// if that exceeds [`MAX_DENSE_SPAN`].
     fn widen(&mut self, lo: N, hi: N) -> bool {
         let span = self.slots.len() as u64;
         // The new base, and how far the old one is above it.
         let (base, shift) = if span == 0 {
             (lo, 0)
-        } else if lo.above(self.base).is_some() {
+        } else if lo.offset_from(self.base).is_some() {
             (self.base, 0)
         } else {
-            match self.base.above(lo) {
+            match self.base.offset_from(lo) {
                 Some(shift) => (lo, shift),
                 None => return false,
             }
         };
-        let Some(top) = hi.above(base) else {
+        let Some(top) = hi.offset_from(base) else {
             return false;
         };
         if span > 0 && shift == 0 && top < span {
@@ -404,7 +407,7 @@ impl<N: DenseValue> DenseIndex<N> {
             return false;
         }
         let len = needed.max((span * 2).clamp(64, MAX_DENSE_SPAN)) as usize;
-        let mut slots = vec![NO_GROUP; len];
+        let mut slots = vec![DENSE_EMPTY; len];
         let shift = shift as usize;
         slots[shift..shift + self.slots.len()].copy_from_slice(&self.slots);
         self.slots = slots;
@@ -413,12 +416,12 @@ impl<N: DenseValue> DenseIndex<N> {
     }
 
     /// Empties the slots of `values`, the values of the groups it indexes.
-    fn forget(&mut self, values: &[N], null_group: Option<usize>) {
+    fn clear_slots(&mut self, values: &[N], null_group: Option<usize>) {
         for (group, &value) in values.iter().enumerate() {
             if null_group != Some(group)
-                && let Some(index) = value.above(self.base)
+                && let Some(index) = value.offset_from(self.base)
             {
-                self.slots[index as usize] = NO_GROUP;
+                self.slots[index as usize] = DENSE_EMPTY;
             }
         }
     }
@@ -427,7 +430,7 @@ impl<N: DenseValue> DenseIndex<N> {
     fn renumber(&mut self, values: &[N], null_group: Option<usize>) {
         for (group, &value) in values.iter().enumerate() {
             if null_group != Some(group)
-                && let Some(index) = value.above(self.base)
+                && let Some(index) = value.offset_from(self.base)
             {
                 self.slots[index as usize] = group as u32;
             }
@@ -449,23 +452,14 @@ fn dense_group<N: DenseValue>(
     value: N,
     values: &mut Vec<N>,
 ) -> usize {
-    let index = value.above(base).unwrap_or(u64::MAX) as usize;
+    let index = value.offset_from(base).unwrap_or(u64::MAX) as usize;
     let slot = &mut slots[index];
-    if *slot == NO_GROUP {
+    if *slot == DENSE_EMPTY {
         *slot = values.len() as u32;
         values.push(value);
     }
     *slot as usize
 }
-
-/// Tables larger than this are probed with the slots of rows ahead
-/// prefetched.
-const PREFETCH_ABOVE_BYTES: usize = 1 << 20;
-/// How many rows ahead a lookup prefetches its slot: enough to cover a memory
-/// access.
-const PREFETCH_ROWS: usize = 16;
-/// The group index of an empty slot.
-const EMPTY: usize = usize::MAX;
 
 /// An open-addressing table, probed linearly, from values to their group
 /// indices. Each slot holds the value beside its group index, so that finding
@@ -488,7 +482,7 @@ impl<N: ArrowNativeTypeOp> Slot<N> {
     fn empty() -> Self {
         Self {
             value: N::default(),
-            group: EMPTY,
+            group: TABLE_EMPTY,
         }
     }
 }
@@ -520,9 +514,9 @@ impl<N: ArrowNativeTypeOp + HashValue> GroupTable<N> {
         let old = std::mem::replace(&mut self.slots, vec![Slot::empty(); capacity]);
         self.shift = 64 - capacity.trailing_zeros();
         let mask = capacity - 1;
-        for slot in old.into_iter().filter(|slot| slot.group != EMPTY) {
+        for slot in old.into_iter().filter(|slot| slot.group != TABLE_EMPTY) {
             let mut index = self.first_slot(slot.value.hash(state));
-            while self.slots[index].group != EMPTY {
+            while self.slots[index].group != TABLE_EMPTY {
                 index = (index + 1) & mask;
             }
             self.slots[index] = slot;
@@ -536,7 +530,7 @@ impl<N: ArrowNativeTypeOp + HashValue> GroupTable<N> {
         let mut index = self.first_slot(hash);
         loop {
             let slot = &mut self.slots[index];
-            if slot.group == EMPTY {
+            if slot.group == TABLE_EMPTY {
                 *slot = Slot { value, group };
                 self.len += 1;
                 return group;
@@ -650,7 +644,7 @@ mod tests {
     }
 
     #[test]
-    fn dense_groups_through_emits() {
+    fn dense_emit_first() {
         let gv =
             check::<Int64Type>(DataType::Int64, &batches(40, 997, -50, 101), 3, |v| {
                 v as i128
@@ -669,7 +663,7 @@ mod tests {
     }
 
     #[test]
-    fn wide_values_move_to_the_table() {
+    fn wide_span_switches_to_hash_table() {
         let mut all = batches(4, 500, 0, 100);
         all.push(vec![Some(5), Some(10_000_000), None, Some(7)]);
         all.extend(batches(4, 500, 0, 100));
@@ -678,7 +672,7 @@ mod tests {
     }
 
     #[test]
-    fn extreme_values_use_the_table() {
+    fn extreme_values() {
         let all = vec![
             vec![Some(1i64), Some(2)],
             vec![Some(i64::MIN), Some(i64::MAX), None, Some(1)],
@@ -698,7 +692,7 @@ mod tests {
     }
 
     #[test]
-    fn dense_groups_after_emit_all() {
+    fn dense_intern_after_emit_all() {
         let mut gv = GroupValuesDense::<Int32Type>::new(DataType::Int32);
         let mut groups = vec![];
         let array: ArrayRef =
@@ -718,7 +712,7 @@ mod tests {
     /// the size where lookups prefetch, and emitting the first groups numbers
     /// the others from zero.
     #[test]
-    fn table_groups_through_growth_and_emits() -> Result<()> {
+    fn hash_table_grow_and_emit_first() -> Result<()> {
         let mut gv = GroupValuesDense::<Int64Type>::new(DataType::Int64);
         // Distinct values, scattered: 1_000_003 is prime.
         let values: Vec<i64> = (0..300_000).map(|i| i * 7919 % 1_000_003).collect();
