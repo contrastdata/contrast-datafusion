@@ -43,6 +43,7 @@ use datafusion_common::{
     DataFusionError, NullEquality, Result, ScalarValue, SharedResult,
     assert_or_internal_err,
 };
+use datafusion_execution::memory_pool::MemoryReservation;
 use datafusion_expr::Operator;
 use datafusion_functions::core::r#struct as struct_func;
 use datafusion_physical_expr::expressions::{
@@ -52,7 +53,6 @@ use datafusion_physical_expr::{
     PhysicalExpr, PhysicalExprRef, RangePartitioning, ScalarFunctionExpr,
 };
 
-use datafusion_execution::memory_pool::MemoryReservation;
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 
@@ -229,29 +229,13 @@ fn merged_bounds(partitions: &[PartitionStatus]) -> PartitionBounds {
             if next.min.is_null() || next.max.is_null() {
                 continue;
             }
-            column = Some(match column {
-                None => next.clone(),
-                Some(current) => {
-                    let (Some(min_order), Some(max_order)) = (
-                        next.min.partial_cmp(&current.min),
-                        next.max.partial_cmp(&current.max),
-                    ) else {
-                        break 'columns;
-                    };
-                    ColumnBounds::new(
-                        if min_order.is_lt() {
-                            next.min.clone()
-                        } else {
-                            current.min
-                        },
-                        if max_order.is_gt() {
-                            next.max.clone()
-                        } else {
-                            current.max
-                        },
-                    )
-                }
-            });
+            column = match column {
+                None => Some(next.clone()),
+                Some(current) => widen_bounds(current, next),
+            };
+            if column.is_none() {
+                break 'columns;
+            }
         }
         match column {
             Some(column) => merged.push(column),
@@ -259,6 +243,24 @@ fn merged_bounds(partitions: &[PartitionStatus]) -> PartitionBounds {
         }
     }
     PartitionBounds::new(merged)
+}
+
+/// The range spanning `current` and `next`, or `None` if they do not compare.
+fn widen_bounds(current: ColumnBounds, next: &ColumnBounds) -> Option<ColumnBounds> {
+    let min_order = next.min.partial_cmp(&current.min)?;
+    let max_order = next.max.partial_cmp(&current.max)?;
+    Some(ColumnBounds::new(
+        if min_order.is_lt() {
+            next.min.clone()
+        } else {
+            current.min
+        },
+        if max_order.is_gt() {
+            next.max.clone()
+        } else {
+            current.max
+        },
+    ))
 }
 
 /// Combines a membership predicate and a bounds predicate with logical AND.
@@ -518,59 +520,6 @@ impl SharedBuildAccumulator {
             bloom_max_size,
             bloom_reservation,
         }
-    }
-
-    /// A [`BloomLookupExpr`] over the keys of `maps`, if every one is a hash table
-    /// and the filter fits both [`Self::bloom_max_size`] and the memory pool.
-    /// `maps` holds the map of at least one partition with rows.
-    fn bloom_lookup(&self, maps: &[&Map]) -> Option<Arc<dyn PhysicalExpr>> {
-        if self.bloom_max_size == 0 {
-            return None;
-        }
-        let mut keys = 0;
-        for map in maps {
-            match map {
-                Map::HashMap(map) => keys += map.len(),
-                Map::ArrayMap(_) => return None,
-            }
-        }
-        let size = JoinBloom::size_for(keys);
-        if size > self.bloom_max_size || self.bloom_reservation.try_grow(size).is_err() {
-            return None;
-        }
-        let mut filter = JoinBloom::with_keys(keys);
-        for map in maps {
-            if let Map::HashMap(map) = map {
-                map.for_each_hash(&mut |hash| filter.insert(hash));
-            }
-        }
-        Some(Arc::new(BloomLookupExpr::new(
-            self.on_right.clone(),
-            HASH_JOIN_SEED,
-            Arc::new(filter),
-        )))
-    }
-
-    /// A bloom over every partition's keys, when every partition with rows
-    /// reported a hash table and none was canceled.
-    fn partitioned_bloom(
-        &self,
-        partitions: &[PartitionStatus],
-    ) -> Option<Arc<dyn PhysicalExpr>> {
-        let mut maps = Vec::with_capacity(partitions.len());
-        for partition in partitions {
-            match partition {
-                PartitionStatus::Reported(data) => match &data.pushdown {
-                    PushdownStrategy::Map(map) => maps.push(map.as_ref()),
-                    PushdownStrategy::Empty => {}
-                    PushdownStrategy::InList(_) => return None,
-                },
-                PartitionStatus::CanceledUnknown | PartitionStatus::Pending => {
-                    return None;
-                }
-            }
-        }
-        self.bloom_lookup(&maps)
     }
 
     /// Report build-side data from a partition
@@ -883,30 +832,9 @@ impl SharedBuildAccumulator {
                         when_then_expr,
                         Some(else_expr),
                     )?) as Arc<dyn PhysicalExpr>
-                } else if let Some(bloom) = self.partitioned_bloom(&partitions) {
-                    // Hash partitioning, every partition with a hash table: one
-                    // check per row in a bloom over all of their keys, within
-                    // the range of all build-side keys.
-                    combine_membership_and_bounds(
-                        Some(bloom),
-                        create_bounds_predicate(
-                            &self.on_right,
-                            &merged_bounds(&partitions),
-                        ),
-                    )
-                    .unwrap_or_else(|| lit(true))
-                } else if let Some(lookup) = self.partitioned_lookup(&partitions) {
-                    // Hash partitioning, every partition with a hash table: one
-                    // lookup per row in the table of its partition, within the
-                    // range of all build-side keys, which pruning can use.
-                    combine_membership_and_bounds(
-                        Some(lookup),
-                        create_bounds_predicate(
-                            &self.on_right,
-                            &merged_bounds(&partitions),
-                        ),
-                    )
-                    .unwrap_or_else(|| lit(true))
+                } else if let Some(expr) = self.partitioned_membership(&partitions) {
+                    // Hash partitioning, with hash tables and no IN lists
+                    expr
                 } else {
                     // Hash partitioning
                     let routing_hash_expr = Arc::new(HashExpr::new(
@@ -958,9 +886,77 @@ impl SharedBuildAccumulator {
         Ok(())
     }
 
+    /// A check of each probe row against the partitions' hash tables, within the
+    /// range of all build-side keys: in a bloom filter over all of their keys if
+    /// one fits, otherwise in the table of the row's partition.
+    fn partitioned_membership(
+        &self,
+        partitions: &[PartitionStatus],
+    ) -> Option<Arc<dyn PhysicalExpr>> {
+        let membership = self
+            .partitioned_bloom(partitions)
+            .or_else(|| self.partitioned_lookup(partitions))?;
+        combine_membership_and_bounds(
+            Some(membership),
+            create_bounds_predicate(&self.on_right, &merged_bounds(partitions)),
+        )
+    }
+
+    /// A [`BloomLookupExpr`] over the keys of `maps`, if every one is a hash table
+    /// and the filter fits both [`Self::bloom_max_size`] and the memory pool.
+    /// `maps` holds the map of at least one partition with rows.
+    fn bloom_lookup(&self, maps: &[&Map]) -> Option<Arc<dyn PhysicalExpr>> {
+        if self.bloom_max_size == 0 {
+            return None;
+        }
+        let mut keys = 0;
+        for map in maps {
+            match map {
+                Map::HashMap(map) => keys += map.len(),
+                Map::ArrayMap(_) => return None,
+            }
+        }
+        let size = JoinBloom::size_for(keys);
+        if size > self.bloom_max_size || self.bloom_reservation.try_grow(size).is_err() {
+            return None;
+        }
+        let mut filter = JoinBloom::with_keys(keys);
+        for map in maps {
+            if let Map::HashMap(map) = map {
+                map.for_each_hash(&mut |hash| filter.insert(hash));
+            }
+        }
+        Some(Arc::new(BloomLookupExpr::new(
+            self.on_right.clone(),
+            HASH_JOIN_SEED,
+            Arc::new(filter),
+        )))
+    }
+
+    /// A bloom filter over every partition's keys, when every partition with rows
+    /// reported a hash table and none was canceled.
+    fn partitioned_bloom(
+        &self,
+        partitions: &[PartitionStatus],
+    ) -> Option<Arc<dyn PhysicalExpr>> {
+        let mut maps = Vec::with_capacity(partitions.len());
+        for partition in partitions {
+            match partition {
+                PartitionStatus::Reported(data) => match &data.pushdown {
+                    PushdownStrategy::Map(map) => maps.push(map.as_ref()),
+                    PushdownStrategy::Empty => {}
+                    PushdownStrategy::InList(_) => return None,
+                },
+                PartitionStatus::CanceledUnknown | PartitionStatus::Pending => {
+                    return None;
+                }
+            }
+        }
+        self.bloom_lookup(&maps)
+    }
+
     /// A [`PartitionedLookupExpr`] over the partitions' hash tables, if some
-    /// partition has one and none has an `IN` list. No partition is pending:
-    /// [`Self::build_filter`] has rejected those.
+    /// partition has one and none has an `IN` list.
     fn partitioned_lookup(
         &self,
         partitions: &[PartitionStatus],
