@@ -1009,7 +1009,9 @@ config_namespace! {
         /// runtime reassignment occurs.
         pub enable_file_stream_work_stealing: bool, default = true
 
-        /// Maximum number of files a file scan partition plans ahead of the one it reads, reached once planning prunes a file: one before that, none if 0.
+        /// Maximum number of files a file scan partition plans ahead of the file it
+        /// reads. It plans one file ahead until planning prunes a file. Set to 0 to
+        /// disable planning ahead.
         pub file_stream_max_lookahead: usize, default = 16
 
         /// Aggregation ratio (number of distinct groups / number of input rows)
@@ -1244,7 +1246,9 @@ config_namespace! {
         /// pattern of selected rows.
         pub force_filter_selections: bool, default = false
 
-        /// (reading) If true, the parquet reader applies filter expressions itself, during decoding only where that is measured to pay
+        /// (reading) If true, the parquet reader measures each filter expression and
+        /// evaluates it during decoding only where that reduces work, otherwise on the
+        /// decoded batches.
         pub adaptive_row_filters: bool, default = false
 
         /// (reading) If true, parquet reader will read columns of `Utf8/Utf8Large` with `Utf8View`,
@@ -1731,8 +1735,10 @@ config_namespace! {
         /// See: <https://trino.io/docs/current/admin/dynamic-filtering.html#dynamic-filter-collection-thresholds>
         pub hash_join_inlist_pushdown_max_distinct_values: usize, default = 150
 
-        /// Maximum size in bytes of a bloom filter over a hash join's build-side keys to push down for dynamic filtering, or 0 to use hash table lookups.
-        pub hash_join_bloom_max_size: usize, default = 8 * 1024 * 1024
+        /// Maximum size in bytes of a bloom filter over the build side's join keys to
+        /// push down for dynamic filtering instead of hash table lookups. Set to 0 to
+        /// always use hash table lookups.
+        pub hash_join_bloom_filter_pushdown_max_size: usize, default = 8 * 1024 * 1024
 
         /// The default filter selectivity used by Filter Statistics
         /// when an exact selectivity cannot be determined. Valid values are

@@ -1500,7 +1500,7 @@ impl ExecutionPlan for HashJoinExec {
                             .session_config()
                             .options()
                             .optimizer
-                            .hash_join_bloom_max_size
+                            .hash_join_bloom_filter_pushdown_max_size
                     } else {
                         0
                     };
