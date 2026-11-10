@@ -356,10 +356,6 @@ pub(crate) struct GroupedHashAggregateStream {
     /// current stream.
     skip_aggregation_probe: Option<SkipAggregationProbe>,
 
-    /// Whether an empty input yields the grand-total rows of the empty grouping
-    /// sets.
-    empty_grouping_sets: bool,
-
     // ========================================================================
     // EXECUTION RESOURCES:
     // Fields related to managing execution resources and monitoring performance.
@@ -608,11 +604,6 @@ impl GroupedHashAggregateStream {
             spill_state,
             group_values_soft_limit: agg.limit_options().map(|config| config.limit()),
             skip_aggregation_probe,
-            empty_grouping_sets: context
-                .session_config()
-                .options()
-                .execution
-                .empty_grouping_sets_on_empty_input,
             reduction_factor,
         })
     }
@@ -1273,9 +1264,7 @@ impl GroupedHashAggregateStream {
         let timer = elapsed_compute.timer();
         self.exec_state = if self.spill_state.spills.is_empty() {
             // Input has been entirely processed without spilling to disk.
-            if self.empty_grouping_sets {
-                self.init_empty_grouping_sets()?;
-            }
+            self.init_empty_grouping_sets()?;
 
             // Flush any remaining group values.
             let batch = self.emit(EmitTo::All, false)?;
