@@ -5,7 +5,7 @@
 use std::mem::size_of;
 use std::sync::Arc;
 
-use arrow::array::{Array, ArrayRef, AsArray, BooleanArray, PrimitiveArray};
+use arrow::array::{ArrayRef, AsArray, BooleanArray, PrimitiveArray};
 use arrow::buffer::NullBuffer;
 use arrow::compute;
 use arrow::datatypes::ArrowPrimitiveType;
@@ -16,6 +16,7 @@ use datafusion_expr_common::groups_accumulator::{
 };
 
 use super::accumulate::NullState;
+use super::lanes::{LANES, update_lanes, use_lanes};
 
 /// An accumulator that implements a single operation over
 /// [`ArrowPrimitiveType`] where the accumulated state is the same as
@@ -47,19 +48,9 @@ where
     /// Function that computes the primitive result
     prim_fn: F,
 
-    /// For batches over few groups, [`LANES`] partial values of each group,
-    /// side by side.
+    /// The [`LANES`] partial values of each group, for batches over few groups
     lanes: Vec<T::Native>,
 }
-
-/// How many partial values of each group a batch over few groups accumulates
-/// into, row after row in turn. Rows of the same group follow each other in
-/// clustered data, and each row's update of a single value would wait for the
-/// previous one to be stored; spread over lanes, the updates overlap.
-const LANES: usize = 4;
-/// Batches over at most this many groups accumulate into lanes: their lanes
-/// stay in the first-level cache, and are cheap to fold per batch.
-const MAX_LANED_GROUPS: usize = 256;
 
 impl<T, F> PrimitiveGroupsAccumulator<T, F>
 where
@@ -89,28 +80,19 @@ where
     T: ArrowPrimitiveType + Send,
     F: Fn(&mut T::Native, T::Native) + Send + Sync + 'static,
 {
-    /// Accumulates `data` into the values of `group_indices`, row `i` into
-    /// lane `i % LANES` of its group, then folds the lanes into the values.
-    /// Exact as `prim_fn` is associative and commutative, with the starting
-    /// value as its identity: sum, min, max and the bitwise aggregates.
+    /// Accumulates `data` into the values of `group_indices` through lanes,
+    /// then folds the lanes into the values. Exact as `prim_fn` is associative
+    /// and commutative, with the starting value as its identity: sum, min, max
+    /// and the bitwise aggregates.
     fn accumulate_in_lanes(&mut self, group_indices: &[usize], data: &[T::Native]) {
         let groups = self.values.len();
         self.lanes.clear();
         self.lanes.resize(groups * LANES, self.starting_value);
         let lanes = self.lanes.as_mut_slice();
         let prim_fn = &self.prim_fn;
-        let mut rows = group_indices
-            .chunks_exact(LANES)
-            .zip(data.chunks_exact(LANES));
-        for (groups, values) in rows.by_ref() {
-            for lane in 0..LANES {
-                prim_fn(&mut lanes[groups[lane] * LANES + lane], values[lane]);
-            }
-        }
-        let done = group_indices.len() / LANES * LANES;
-        for (&group, &value) in group_indices[done..].iter().zip(&data[done..]) {
-            prim_fn(&mut lanes[group * LANES], value);
-        }
+        update_lanes(group_indices, data, |slot, value| {
+            prim_fn(&mut lanes[slot], value)
+        });
         for (value, lanes) in self.values.iter_mut().zip(lanes.chunks_exact(LANES)) {
             for &partial in lanes {
                 prim_fn(value, partial);
@@ -137,13 +119,7 @@ where
         // update values
         self.values.resize(total_num_groups, self.starting_value);
 
-        // Lanes reorder the updates: exact for integers and decimals, not
-        // for floating point sums.
-        if values.null_count() == 0
-            && opt_filter.is_none()
-            && total_num_groups <= MAX_LANED_GROUPS
-            && !T::DATA_TYPE.is_floating()
-        {
+        if use_lanes(values, opt_filter, total_num_groups, &T::DATA_TYPE) {
             // The groups that saw values are those of the rows: without
             // nulls, `NullState` tracks them without calling back per row.
             self.null_state.accumulate(
@@ -284,6 +260,7 @@ mod tests {
     use arrow::datatypes::Int64Type;
 
     use super::*;
+    use crate::aggregate::groups_accumulator::lanes::MAX_LANED_GROUPS;
 
     /// Batches of rows whose groups come in runs, of lengths that are not
     /// multiples of the lanes. Every group has rows, as groups exist for rows.
@@ -339,7 +316,7 @@ mod tests {
     }
 
     #[test]
-    fn lanes_give_what_rows_one_by_one_give() {
+    fn test_update_batch_in_lanes() {
         // Few groups use lanes; many do not.
         for groups in [3, MAX_LANED_GROUPS, MAX_LANED_GROUPS + 40] {
             let sum = |a: &mut i64, b: i64| *a = a.wrapping_add(b);

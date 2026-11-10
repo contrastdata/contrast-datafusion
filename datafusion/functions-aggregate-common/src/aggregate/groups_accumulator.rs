@@ -7,6 +7,7 @@
 
 pub mod accumulate;
 pub mod bool_op;
+pub mod lanes;
 pub mod nulls;
 pub mod prim_op;
 
