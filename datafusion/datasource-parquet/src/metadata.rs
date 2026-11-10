@@ -268,9 +268,7 @@ impl<'a> DFParquetMetadata<'a> {
         metadata.column_index().is_some() && metadata.offset_index().is_some()
     }
 
-    /// Whether the file's footer points at any page index to load: a file
-    /// written without one keeps footer-only metadata however often it is
-    /// fetched, and loading would clone the metadata to find nothing.
+    /// Return true if the footer locates a column or offset index for any column chunk.
     fn file_has_page_index(metadata: &ParquetMetaData) -> bool {
         metadata.row_groups().iter().any(|row_group| {
             row_group.columns().iter().any(|column| {
@@ -1106,7 +1104,7 @@ mod tests {
     /// A file written without a page index is fetched from the cache as it
     /// was stored, not cloned to look for an index it does not have.
     #[tokio::test]
-    async fn cached_footers_of_files_without_page_index_are_reused() -> Result<()> {
+    async fn test_fetch_metadata_reuses_cache_without_page_index() -> Result<()> {
         use arrow::record_batch::RecordBatch;
         use datafusion_execution::cache::default_cache::DefaultCache;
         use object_store::memory::InMemory;

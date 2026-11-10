@@ -261,7 +261,7 @@ pub(crate) struct PushDecoderStreamState {
     pub(crate) decoder: Option<ParquetPushDecoder>,
     pub(crate) active_reader: Option<ParquetRecordBatchReader>,
     pub(crate) rg_plan: VecDeque<RgPlanEntry>,
-    /// The file reader; away in [`Self::first_fetch`] while it runs.
+    /// The file reader; `None` while [`Self::first_fetch`] holds it.
     pub(crate) reader: Option<Box<dyn AsyncFileReader>>,
     /// The fetch of the decoder's first data, started when the file was opened.
     pub(crate) first_fetch: Option<SpawnedTask<FirstFetch>>,
@@ -447,6 +447,8 @@ impl PushDecoderStreamState {
                 }
             }
 
+            // Before driving the decoder, push the data fetched when the file was
+            // opened.
             if let Some(first_fetch) = self.first_fetch.take() {
                 if let Err(e) = self.push_first_fetch(first_fetch).await {
                     return Some((Err(e), self));
