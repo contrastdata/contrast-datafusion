@@ -1495,7 +1495,8 @@ impl ExecutionPlan for HashJoinExec {
                         .iter()
                         .map(|(_, right_expr)| Arc::clone(right_expr))
                         .collect::<Vec<_>>();
-                    // Equal keys of the same type hash alike on both sides.
+                    // A bloom over the build's key hashes needs keys of the same
+                    // type on both sides, which hash alike.
                     let keys_hash_alike = self.on.iter().all(|(left, right)| {
                         matches!(
                             (
@@ -1505,6 +1506,15 @@ impl ExecutionPlan for HashJoinExec {
                             (Ok(left), Ok(right)) if left == right
                         )
                     });
+                    let bloom_max_size = if keys_hash_alike {
+                        context
+                            .session_config()
+                            .options()
+                            .optimizer
+                            .hash_join_bloom_max_size
+                    } else {
+                        0
+                    };
                     Some(Arc::clone(df.build_accumulator.get_or_init(|| {
                         Arc::new(SharedBuildAccumulator::new_from_partition_mode(
                             self.mode,
@@ -1516,7 +1526,7 @@ impl ExecutionPlan for HashJoinExec {
                             self.null_equality,
                             self.null_aware,
                             self.random_state.clone(),
-                            keys_hash_alike,
+                            bloom_max_size,
                             MemoryConsumer::new("HashJoinBloom")
                                 .register(context.memory_pool()),
                         ))
