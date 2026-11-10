@@ -1430,10 +1430,9 @@ fn update_properties(
     if !node.expr.children().is_empty() {
         // We have an intermediate (non-leaf) node, account for its children:
         let children_props = node.children.iter().map(|c| c.data.clone()).collect_vec();
-        // Properties that cannot be derived from the children, for example of a
-        // function whose input may be outside its domain, are unknown. The
-        // ordering of the node itself can still be known, so do not fail here,
-        // and keep the type of its range so that parents can derive from it.
+        // Properties that cannot be derived (e.g. an input outside a function's
+        // domain) are unknown; keep the type's range so a known ordering of the
+        // node still applies.
         node.data = node.expr.get_properties(&children_props).or_else(|_| {
             Interval::make_unbounded(&node.expr.data_type(eq_properties.schema())?)
                 .map(|range| ExprProperties::new_unknown().with_range(range))
