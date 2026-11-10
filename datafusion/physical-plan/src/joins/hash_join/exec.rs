@@ -440,7 +440,7 @@ impl HashJoinExecBuilder {
             let on = exec.on();
             if on.len() != 1 {
                 return plan_err!(
-                    "null_aware anti join only supports single column join key, got {} columns",
+                    "null_aware join only supports single column join key, got {} columns",
                     on.len()
                 );
             }
@@ -480,14 +480,8 @@ impl HashJoinExecBuilder {
         check_join_is_valid(&left_schema, &right_schema, &on)?;
         let (mut join_schema, column_indices) =
             build_join_schema(&left_schema, &right_schema, &join_type);
-        // `x IN (subquery)` is unknown for some rows of a null-aware mark join.
         if null_aware && matches!(join_type, JoinType::LeftMark | JoinType::RightMark) {
-            let mut fields = join_schema.fields().to_vec();
-            if let Some(mark) = fields.last_mut() {
-                *mark = Arc::new(mark.as_ref().clone().with_nullable(true));
-            }
-            join_schema =
-                Schema::new_with_metadata(fields, join_schema.metadata().clone());
+            join_schema = with_nullable_mark(&join_schema);
         }
 
         let join_schema = Arc::new(join_schema);
@@ -784,7 +778,7 @@ pub struct HashJoinExec {
     column_indices: Vec<ColumnIndex>,
     /// The equality null-handling behavior of the join algorithm.
     pub null_equality: NullEquality,
-    /// Flag to indicate if this is a null-aware anti join
+    /// Flag to indicate if this is a null-aware anti or mark join
     pub null_aware: bool,
     /// Cache holding plan properties like equivalences, output partitioning etc.
     cache: Arc<PlanProperties>,
@@ -1202,6 +1196,25 @@ impl HashJoinExec {
             reorder_output_after_swap(Arc::new(new_join), &left.schema(), &right.schema())
         }
     }
+
+    /// The largest bloom filter of build-side key hashes to push down, 0 for none.
+    /// The probe keys must hash as the build keys do, so both have the same types.
+    fn bloom_max_size(&self, options: &ConfigOptions) -> usize {
+        let keys_hash_alike = self.on.iter().all(|(left, right)| {
+            matches!(
+                (
+                    left.data_type(&self.left.schema()),
+                    right.data_type(&self.right.schema()),
+                ),
+                (Ok(left), Ok(right)) if left == right
+            )
+        });
+        if keys_hash_alike {
+            options.optimizer.hash_join_bloom_filter_pushdown_max_size
+        } else {
+            0
+        }
+    }
 }
 
 impl DisplayAs for HashJoinExec {
@@ -1484,26 +1497,6 @@ impl ExecutionPlan for HashJoinExec {
                         .iter()
                         .map(|(_, right_expr)| Arc::clone(right_expr))
                         .collect::<Vec<_>>();
-                    // A bloom over the build's key hashes needs keys of the same
-                    // type on both sides, which hash alike.
-                    let keys_hash_alike = self.on.iter().all(|(left, right)| {
-                        matches!(
-                            (
-                                left.data_type(&self.left.schema()),
-                                right.data_type(&self.right.schema()),
-                            ),
-                            (Ok(left), Ok(right)) if left == right
-                        )
-                    });
-                    let bloom_max_size = if keys_hash_alike {
-                        context
-                            .session_config()
-                            .options()
-                            .optimizer
-                            .hash_join_bloom_filter_pushdown_max_size
-                    } else {
-                        0
-                    };
                     Some(Arc::clone(df.build_accumulator.get_or_init(|| {
                         Arc::new(SharedBuildAccumulator::new_from_partition_mode(
                             self.mode,
@@ -1514,7 +1507,7 @@ impl ExecutionPlan for HashJoinExec {
                             repartition_random_state,
                             self.null_equality,
                             self.null_aware,
-                            bloom_max_size,
+                            self.bloom_max_size(context.session_config().options()),
                             MemoryConsumer::new("HashJoinBloom")
                                 .register(context.memory_pool()),
                         ))
@@ -2101,6 +2094,16 @@ fn lr_is_preserved(join_type: JoinType) -> (bool, bool) {
         JoinType::LeftAnti | JoinType::LeftMark => (true, false),
         JoinType::RightAnti | JoinType::RightMark => (false, true),
     }
+}
+
+/// `schema` with a nullable mark column: `x IN (subquery)` is unknown for some rows
+/// of a null-aware mark join.
+fn with_nullable_mark(schema: &Schema) -> Schema {
+    let mut fields = schema.fields().to_vec();
+    if let Some(mark) = fields.last_mut() {
+        *mark = Arc::new(mark.as_ref().clone().with_nullable(true));
+    }
+    Schema::new_with_metadata(fields, schema.metadata().clone())
 }
 
 /// Accumulator for collecting min/max bounds from build-side data during hash join.
@@ -6982,7 +6985,7 @@ mod tests {
 
     /// `outer NOT IN (subquery)` as a null-aware RightAnti join, whose build
     /// side is the subquery: the outer values kept, sorted.
-    async fn not_in_subquery_built(
+    async fn null_aware_right_anti_keys(
         subquery: Vec<Option<i32>>,
         outer: Vec<Option<i32>>,
         batch_size: usize,
@@ -7032,20 +7035,22 @@ mod tests {
     async fn test_null_aware_right_anti_join(batch_size: usize) -> Result<()> {
         let outer = vec![Some(1), Some(3), None, Some(4)];
         assert_eq!(
-            not_in_subquery_built(vec![Some(1), Some(2)], outer.clone(), batch_size)
+            null_aware_right_anti_keys(vec![Some(1), Some(2)], outer.clone(), batch_size)
                 .await?,
             vec![Some(3), Some(4)]
         );
         assert_eq!(
-            not_in_subquery_built(vec![Some(1), None], outer.clone(), batch_size).await?,
+            null_aware_right_anti_keys(vec![Some(1), None], outer.clone(), batch_size)
+                .await?,
             vec![]
         );
         assert_eq!(
-            not_in_subquery_built(vec![None, None], outer.clone(), batch_size).await?,
+            null_aware_right_anti_keys(vec![None, None], outer.clone(), batch_size)
+                .await?,
             vec![]
         );
         assert_eq!(
-            not_in_subquery_built(vec![], outer, batch_size).await?,
+            null_aware_right_anti_keys(vec![], outer, batch_size).await?,
             vec![None, Some(1), Some(3), Some(4)]
         );
         Ok(())
@@ -7122,7 +7127,7 @@ mod tests {
             result
                 .unwrap_err()
                 .to_string()
-                .contains("null_aware anti join only supports single column join key")
+                .contains("null_aware join only supports single column join key")
         );
     }
 
