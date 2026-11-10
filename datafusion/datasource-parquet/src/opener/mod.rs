@@ -2489,7 +2489,7 @@ mod test {
     }
 
     #[tokio::test]
-    async fn a_filter_proven_by_statistics_still_drops_nulls() {
+    async fn test_adaptive_filter_proven_by_statistics_drops_nulls() {
         let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
         let values: Vec<Option<i32>> = (0..1000).map(|i| (i != 5).then_some(i)).collect();
         let batch = record_batch!(
@@ -2628,7 +2628,7 @@ mod test {
     }
 
     #[tokio::test]
-    async fn adaptive_row_filters_apply_static_filters_exactly() {
+    async fn test_adaptive_row_filters_apply_static_filters() {
         let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
         let rows = 100_000;
         let batch = record_batch!(
@@ -2676,7 +2676,7 @@ mod test {
     }
 
     #[tokio::test]
-    async fn dynamic_filters_can_filter_rows_without_static_pushdown() {
+    async fn test_adaptive_dynamic_filters_without_static_pushdown() {
         let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
         let batch = record_batch!(
             ("a", Int32, (1..=8).map(Some).collect::<Vec<_>>()),
