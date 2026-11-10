@@ -10,9 +10,12 @@
 //! * the [`ProjectionMask`] installed on the parquet decoder (and on any
 //!   rebuild performed via `into_builder` at a row-group boundary), and
 //! * the per-batch transform ([`DecoderProjection::map`]) that applies the
-//!   scan's filters evaluated after decoding, then the projector and, when
-//!   needed, rebuilds the batch with the user's `output_schema` to recover
-//!   metadata / nullability the file schema does not carry.
+//!   projector and, when needed, rebuilds the batch with the user's
+//!   `output_schema` to recover metadata / nullability the file schema does
+//!   not carry.
+//!
+//! The transform also drops the rows that the filter the scan evaluates after
+//! decoding rejects.
 //!
 //! The opener constructs one [`DecoderProjection`] per file via
 //! [`DecoderProjection::try_new`] and hands it to the push-decoder stream,
