@@ -949,6 +949,48 @@ mod tests {
         morsel_produced: file1.parquet, MorselId(10)
         morsel_stream_started: MorselId(10)
         morsel_stream_batch_produced: MorselId(10), BatchId(41)
+        morsel_stream_finished: MorselId(10)
+        morselize_file: file2.parquet
+        planner_created: file2.parquet
+        planner_called: file2.parquet
+        morsel_produced: file2.parquet, MorselId(11)
+        morsel_stream_started: MorselId(11)
+        morsel_stream_batch_produced: MorselId(11), BatchId(42)
+        morsel_stream_finished: MorselId(11)
+        ");
+
+        Ok(())
+    }
+
+    /// Verifies that with a lookahead the next file is planned while the
+    /// current one is read.
+    #[tokio::test]
+    async fn morsel_next_file_planned_while_reading() -> Result<()> {
+        let test = FileStreamMorselTest::new()
+            .with_file(
+                MockPlanner::builder("file1.parquet")
+                    .add_plan(MockPlanBuilder::new().with_morsel(MorselId(10), 41))
+                    .return_none(),
+            )
+            .with_file(
+                MockPlanner::builder("file2.parquet")
+                    .add_plan(MockPlanBuilder::new().with_morsel(MorselId(11), 42))
+                    .return_none(),
+            )
+            .with_max_lookahead(1);
+
+        insta::assert_snapshot!(test.run().await.unwrap(), @r"
+        ----- Output Stream -----
+        Batch: 41
+        Batch: 42
+        Done
+        ----- File Stream Events -----
+        morselize_file: file1.parquet
+        planner_created: file1.parquet
+        planner_called: file1.parquet
+        morsel_produced: file1.parquet, MorselId(10)
+        morsel_stream_started: MorselId(10)
+        morsel_stream_batch_produced: MorselId(10), BatchId(41)
         morselize_file: file2.parquet
         planner_created: file2.parquet
         planner_called: file2.parquet
@@ -974,11 +1016,13 @@ mod tests {
                     .return_none(),
             );
         }
-        let test = test.with_file(
-            MockPlanner::builder("file7.parquet")
-                .add_plan(MockPlanBuilder::new().with_morsel(MorselId(10), 42))
-                .return_none(),
-        );
+        let test = test
+            .with_file(
+                MockPlanner::builder("file7.parquet")
+                    .add_plan(MockPlanBuilder::new().with_morsel(MorselId(10), 42))
+                    .return_none(),
+            )
+            .with_max_lookahead(16);
 
         // File 1 is planned alone. It is pruned, so the remaining six are planned
         // together; file 7 has data, which sets the lookahead back to one file.
@@ -1322,10 +1366,10 @@ mod tests {
         // partition 0 has populated the shared queue.
         insta::assert_snapshot!(test.run().await.unwrap(), @r"
         ----- Partition 0 -----
+        Batch: 102
         Done
         ----- Partition 1 -----
         Batch: 101
-        Batch: 102
         Done
         ----- File Stream Events -----
         (omitted due to with_file_stream_events(false))
@@ -1438,11 +1482,11 @@ mod tests {
         ----- Partition 0 -----
         Done
         ----- Partition 1 -----
+        Batch: 103
         Done
         ----- Partition 2 -----
         Batch: 101
         Batch: 102
-        Batch: 103
         Done
         ----- File Stream Events -----
         (omitted due to with_file_stream_events(false))
@@ -1459,6 +1503,7 @@ mod tests {
         preserve_order: bool,
         declared_output_partitioning: bool,
         enable_file_stream_work_stealing: bool,
+        max_lookahead: usize,
         file_stream_events: bool,
         build_streams_on_first_read: bool,
         reads: Vec<PartitionId>,
@@ -1474,6 +1519,7 @@ mod tests {
                 preserve_order: false,
                 declared_output_partitioning: false,
                 enable_file_stream_work_stealing: true,
+                max_lookahead: 0,
                 file_stream_events: true,
                 build_streams_on_first_read: false,
                 reads: vec![],
@@ -1524,6 +1570,12 @@ mod tests {
         /// work queue with its siblings.
         fn with_enable_file_stream_work_stealing(mut self, enable: bool) -> Self {
             self.enable_file_stream_work_stealing = enable;
+            self
+        }
+
+        /// Sets how many files each stream may plan ahead of the one it reads.
+        fn with_max_lookahead(mut self, max_lookahead: usize) -> Self {
+            self.max_lookahead = max_lookahead;
             self
         }
 
@@ -1616,6 +1668,7 @@ mod tests {
                     let stream = FileStreamBuilder::new(&config)
                         .with_partition(partition)
                         .with_shared_work_source(shared_work_source.clone())
+                        .with_max_lookahead(self.max_lookahead)
                         .with_morselizer(Box::new(self.morselizer.clone()))
                         .with_metrics(&metrics_set)
                         .build()?;
@@ -1643,6 +1696,7 @@ mod tests {
                     let stream = FileStreamBuilder::new(&config)
                         .with_partition(partition)
                         .with_shared_work_source(shared_work_source.clone())
+                        .with_max_lookahead(self.max_lookahead)
                         .with_morselizer(Box::new(self.morselizer.clone()))
                         .with_metrics(&metrics_set)
                         .build()?;
