@@ -86,9 +86,8 @@ impl<'a> FileStreamBuilder<'a> {
         self
     }
 
-    /// Configure how many files the stream may plan ahead of the one it reads,
-    /// once planning prunes a file without reading it; it plans one ahead
-    /// before that. Defaults to 0, planning no file ahead.
+    /// Configure how many files the stream may plan ahead of the one it reads
+    /// once planning prunes a file (one before that). Defaults to 0.
     pub fn with_max_lookahead(mut self, max_lookahead: usize) -> Self {
         self.max_lookahead = max_lookahead;
         self

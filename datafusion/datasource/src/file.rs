@@ -114,9 +114,8 @@ pub trait FileSource: Any + Send + Sync {
         None
     }
 
-    /// Whether the scan returns only the rows [`Self::filter`] keeps, as a
-    /// filter above it would, rather than using it only to skip files, row
-    /// groups or pages.
+    /// Returns true if the scan returns only the rows [`Self::filter`] keeps,
+    /// rather than only pruning with it.
     fn applies_filter(&self) -> bool {
         false
     }
