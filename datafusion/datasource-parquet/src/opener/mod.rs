@@ -33,6 +33,7 @@ use crate::push_decoder::{
 };
 use crate::row_filter::RowFilterGenerator;
 use crate::row_group_filter::RowGroupAccessPlanFilter;
+use crate::schema_coercion::narrow_filtered_decimals;
 use crate::{
     BloomFilterStatistics, Int96Coercer, ParquetAccessPlan, ParquetFileMetrics,
     ParquetFileReaderFactory, ParquetRowSelection, ParquetVirtualColumn,
@@ -990,6 +991,21 @@ impl MetadataLoadedParquetOpen {
             &physical_file_schema,
         ) {
             physical_file_schema = Arc::new(merged);
+            options = options.with_schema(Arc::clone(&physical_file_schema));
+            metadata_dirty = true;
+        }
+
+        // A filter evaluated in the scan reads the decimals it compares at their
+        // stored width; the expression adapter casts what the scan returns.
+        if (prepared.pushdown_filters || prepared.adaptive_row_filters.is_some())
+            && let Some(predicate) = prepared.predicate.as_ref()
+            && let Some(narrowed) = narrow_filtered_decimals(
+                &physical_file_schema,
+                reader_metadata.parquet_schema(),
+                predicate,
+            )
+        {
+            physical_file_schema = Arc::new(narrowed);
             options = options.with_schema(Arc::clone(&physical_file_schema));
             metadata_dirty = true;
         }
@@ -2582,6 +2598,58 @@ mod test {
             num_rows += batch.unwrap().num_rows();
         }
         assert_eq!(num_rows, 100);
+    }
+
+    #[tokio::test]
+    async fn test_filtered_decimals_return_the_table_type() {
+        use arrow::array::{AsArray, Decimal128Array, Int32Array};
+        use arrow::datatypes::Decimal128Type;
+
+        let values =
+            Decimal128Array::from_iter((0..1000i128).map(|i| (i != 3).then_some(i)))
+                .with_precision_and_scale(15, 2)
+                .unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("d", DataType::Decimal128(15, 2), true),
+            Field::new("a", DataType::Int32, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(values),
+                Arc::new(Int32Array::from_iter_values(0..1000)),
+            ],
+        )
+        .unwrap();
+        let predicate = logical2physical(
+            &col("d").lt(lit(ScalarValue::Decimal128(Some(6), 15, 2))),
+            &schema,
+        );
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let data_size = write_parquet(Arc::clone(&store), "test.parquet", batch).await;
+        // The filter while decoding, then on the decoded batches.
+        for projection in [vec![0, 1], vec![0]] {
+            let file = PartitionedFile::new(
+                "test.parquet".to_string(),
+                u64::try_from(data_size).unwrap(),
+            );
+            let morselizer = ParquetMorselizerBuilder::new()
+                .with_store(Arc::clone(&store))
+                .with_schema(Arc::clone(&schema))
+                .with_projection_indices(&projection)
+                .with_predicate(Arc::clone(&predicate))
+                .with_adaptive_row_filters(true)
+                .build();
+            let mut stream = open_file(&morselizer, file).await.unwrap();
+            let mut kept = vec![];
+            while let Some(batch) = stream.next().await {
+                let batch = batch.unwrap();
+                let decimals = batch.column(0);
+                assert_eq!(decimals.data_type(), &DataType::Decimal128(15, 2));
+                kept.extend(decimals.as_primitive::<Decimal128Type>().iter().flatten());
+            }
+            assert_eq!(kept, vec![0, 1, 2, 4, 5]);
+        }
     }
 
     #[tokio::test]
