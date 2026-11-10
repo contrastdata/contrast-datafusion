@@ -16,7 +16,7 @@ use datafusion_expr_common::groups_accumulator::{
 };
 
 use super::accumulate::NullState;
-use super::lanes::{LANES, update_lanes, use_lanes};
+use super::lanes::{LANES, can_use_lanes, update_lanes};
 
 /// An accumulator that implements a single operation over
 /// [`ArrowPrimitiveType`] where the accumulated state is the same as
@@ -73,24 +73,32 @@ where
         self.starting_value = starting_value;
         self
     }
-}
 
-impl<T, F> PrimitiveGroupsAccumulator<T, F>
-where
-    T: ArrowPrimitiveType + Send,
-    F: Fn(&mut T::Native, T::Native) + Send + Sync + 'static,
-{
-    /// Accumulates `data` into the values of `group_indices` through lanes,
+    /// Accumulates `values` into the values of `group_indices` through lanes,
     /// then folds the lanes into the values. Exact as `prim_fn` is associative
     /// and commutative, with the starting value as its identity: sum, min, max
     /// and the bitwise aggregates.
-    fn accumulate_in_lanes(&mut self, group_indices: &[usize], data: &[T::Native]) {
-        let groups = self.values.len();
+    fn update_batch_in_lanes(
+        &mut self,
+        values: &PrimitiveArray<T>,
+        group_indices: &[usize],
+        total_num_groups: usize,
+    ) {
+        // The groups that saw values are those of the rows: without nulls,
+        // `NullState` tracks them without calling back per row.
+        self.null_state.accumulate(
+            group_indices,
+            values,
+            None,
+            total_num_groups,
+            |_, _| {},
+        );
         self.lanes.clear();
-        self.lanes.resize(groups * LANES, self.starting_value);
+        self.lanes
+            .resize(total_num_groups * LANES, self.starting_value);
         let lanes = self.lanes.as_mut_slice();
         let prim_fn = &self.prim_fn;
-        update_lanes(group_indices, data, |slot, value| {
+        update_lanes(group_indices, values.values(), |slot, value| {
             prim_fn(&mut lanes[slot], value)
         });
         for (value, lanes) in self.values.iter_mut().zip(lanes.chunks_exact(LANES)) {
@@ -119,17 +127,8 @@ where
         // update values
         self.values.resize(total_num_groups, self.starting_value);
 
-        if use_lanes(values, opt_filter, total_num_groups, &T::DATA_TYPE) {
-            // The groups that saw values are those of the rows: without
-            // nulls, `NullState` tracks them without calling back per row.
-            self.null_state.accumulate(
-                group_indices,
-                values,
-                None,
-                total_num_groups,
-                |_, _| {},
-            );
-            self.accumulate_in_lanes(group_indices, values.values());
+        if can_use_lanes(values, opt_filter, total_num_groups, &T::DATA_TYPE) {
+            self.update_batch_in_lanes(values, group_indices, total_num_groups);
             return Ok(());
         }
 
