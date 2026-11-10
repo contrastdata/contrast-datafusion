@@ -43,6 +43,9 @@ use datafusion_expr::{
 };
 use datafusion_macros::user_doc;
 use regex::{CaptureLocations, Regex};
+use regex_automata::meta;
+use regex_automata::{Anchored, Input};
+use regex_syntax::hir::{Hir, HirKind, Look};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
@@ -202,6 +205,94 @@ struct ShortRegex {
     short_re: Regex,
     /// Reusable capture locations for `short_re` to avoid per-row allocation.
     locs: CaptureLocations,
+    /// The shortened regex split at its capture group, when it has that shape.
+    split: Option<SplitCapture>,
+}
+
+/// A pattern `^P(C)S` split at its only capture group into `P` and `CS`, to
+/// find the group with two anchored searches that track no captures.
+///
+/// A leftmost-first match takes the first way `P` matches whenever `CS`
+/// matches right after it, so the group then starts where `P` alone ends.
+/// Every match of `S` has the same length, so the group ends that many bytes
+/// before the end of `CS`.
+struct SplitCapture {
+    prefix: meta::Regex,
+    prefix_cache: meta::Cache,
+    rest: meta::Regex,
+    rest_cache: meta::Cache,
+    /// The length in bytes of every match of `S`.
+    suffix_len: usize,
+}
+
+/// What [`SplitCapture::search`] finds in a value.
+enum SplitMatch {
+    /// The pattern does not match.
+    NoMatch,
+    /// The pattern matches up to `end`, with its group at `group`.
+    Match { group: (usize, usize), end: usize },
+    /// `CS` does not match after the first way `P` matches: the pattern may
+    /// still match with another.
+    Unknown,
+}
+
+impl SplitCapture {
+    /// Splits `pattern` if it is a concatenation that starts with `^`, has
+    /// one capture group among its parts and none inside them, and ends in
+    /// parts of a fixed length.
+    fn try_new(pattern: &str) -> Option<Self> {
+        let hir = regex_syntax::Parser::new().parse(pattern).ok()?;
+        if hir.properties().explicit_captures_len() != 1 {
+            return None;
+        }
+        let HirKind::Concat(mut parts) = hir.into_kind() else {
+            return None;
+        };
+        if !matches!(parts.first()?.kind(), HirKind::Look(Look::Start)) {
+            return None;
+        }
+        let group = parts
+            .iter()
+            .position(|part| matches!(part.kind(), HirKind::Capture(_)))?;
+        let suffix = Hir::concat(parts.split_off(group + 1));
+        let suffix_len = suffix.properties().minimum_len()?;
+        if suffix.properties().maximum_len() != Some(suffix_len) {
+            return None;
+        }
+        let HirKind::Capture(capture) = parts.pop()?.into_kind() else {
+            return None;
+        };
+        let prefix = meta::Regex::builder()
+            .build_from_hir(&Hir::concat(parts))
+            .ok()?;
+        let rest = meta::Regex::builder()
+            .build_from_hir(&Hir::concat(vec![*capture.sub, suffix]))
+            .ok()?;
+        Some(Self {
+            prefix_cache: prefix.create_cache(),
+            prefix,
+            rest_cache: rest.create_cache(),
+            rest,
+            suffix_len,
+        })
+    }
+
+    fn search(&mut self, val: &str) -> SplitMatch {
+        let input = Input::new(val).anchored(Anchored::Yes);
+        let Some(prefix) = self.prefix.search_half_with(&mut self.prefix_cache, &input)
+        else {
+            return SplitMatch::NoMatch;
+        };
+        let start = prefix.offset();
+        let input = input.range(start..);
+        match self.rest.search_half_with(&mut self.rest_cache, &input) {
+            Some(rest) => SplitMatch::Match {
+                group: (start, rest.offset() - self.suffix_len),
+                end: rest.offset(),
+            },
+            None => SplitMatch::Unknown,
+        }
+    }
 }
 
 /// Holds the normal compiled regex together with the optional fast path used
@@ -227,7 +318,12 @@ impl OptimizedRegex {
 
         let short_re = short_re.map(|short_re| {
             let locs = short_re.capture_locations();
-            ShortRegex { short_re, locs }
+            let split = SplitCapture::try_new(short_re.as_str());
+            ShortRegex {
+                short_re,
+                locs,
+                split,
+            }
         });
 
         Self { re, short_re }
@@ -242,18 +338,28 @@ impl OptimizedRegex {
         replacement: &str,
     ) -> Cow<'a, str> {
         // If this pattern is not eligible for direct extraction, use the full regex.
-        let Some(ShortRegex { short_re, locs }) = self.short_re.as_mut() else {
+        let Some(ShortRegex {
+            short_re,
+            locs,
+            split,
+        }) = self.short_re.as_mut()
+        else {
             return self.re.replacen(val, limit, replacement);
         };
 
+        let found = match split.as_mut().map(|split| split.search(val)) {
+            Some(SplitMatch::Match { group, end }) => Some((Some(group), end)),
+            Some(SplitMatch::NoMatch) => None,
+            Some(SplitMatch::Unknown) | None => short_re
+                .captures_read(locs, val)
+                .map(|matched| (locs.get(1), matched.end())),
+        };
         // If the shortened regex does not match, the original anchored regex would
         // also leave the input unchanged.
-        if short_re.captures_read(locs, val).is_none() {
+        let Some((group, match_end)) = found else {
             return Cow::Borrowed(val);
         };
 
-        // `captures_read` succeeded, so the overall shortened match is present.
-        let match_end = locs.get(0).unwrap().1;
         if memchr(b'\n', &val.as_bytes()[match_end..]).is_some() {
             // If there is a newline after the match, we can't use the short
             // regex since it won't match across lines. Fall back to the full
@@ -262,7 +368,7 @@ impl OptimizedRegex {
         };
         // The fast path only applies to `${1}` replacements, so the result is
         // either capture group 1 or the empty string if that group did not match.
-        if let Some((start, end)) = locs.get(1) {
+        if let Some((start, end)) = group {
             Cow::Borrowed(&val[start..end])
         } else {
             Cow::Borrowed("")
@@ -870,6 +976,94 @@ mod tests {
         LargeStringArray,
         i64
     );
+
+    /// The replacement of the first match of `pattern` in `value` by its
+    /// first group, through the fast path and through the regex alone.
+    fn extract_both_ways(pattern: &str, value: &str) -> (String, String) {
+        let re = Regex::new(pattern).unwrap();
+        let expected = re.replacen(value, 1, "${1}").into_owned();
+        let mut optimized = OptimizedRegex::new(re, 1, pattern, "${1}");
+        (optimized.replacen(value, 1, "${1}").into_owned(), expected)
+    }
+
+    #[test]
+    fn test_split_capture_shapes() {
+        for pattern in [
+            r"^https?://(?:www\.)?([^/]+)/",
+            r"^(\d+)",
+            r"^a*?(a+)b",
+            r"^(?:a|ab)(?<name>c|bcd)x",
+        ] {
+            assert!(SplitCapture::try_new(pattern).is_some(), "{pattern}");
+        }
+        for pattern in [
+            // the part after the group has no fixed length
+            r"^x(\d+)y+",
+            r"^x(\d+).",
+            // the group is not one of the concatenated parts
+            r"^(?:(a)|b)c",
+            r"^a|(b)",
+            // not anchored at the start of the value
+            r"(?m)^a(b)",
+            r"a(b)",
+            // not exactly one group
+            r"^ab",
+            r"^(a)(b)",
+            r"^((a)b)",
+        ] {
+            assert!(SplitCapture::try_new(pattern).is_none(), "{pattern}");
+        }
+    }
+
+    #[test]
+    fn test_split_capture_search() {
+        let mut split = SplitCapture::try_new(r"^(?:a|ab)(c|bcd)x").unwrap();
+        assert!(matches!(
+            split.search("abcdxy"),
+            SplitMatch::Match {
+                group: (1, 4),
+                end: 5
+            }
+        ));
+        assert!(matches!(split.search("xabcdx"), SplitMatch::NoMatch));
+        // only `ab` then `c` matches, and `a` is the first way the prefix matches
+        assert!(matches!(split.search("abcx"), SplitMatch::Unknown));
+    }
+
+    #[test]
+    fn test_split_capture_matches_regex() {
+        let cases = [
+            (
+                r"^https?://(?:www\.)?([^/]+)/.*$",
+                vec![
+                    "http://www.example.com/a/b",
+                    "https://example.com/",
+                    "http://www./x",
+                    "http://wwwx.example.com/x",
+                    "http://пример.рф/путь?q=1",
+                    "http://example.com",
+                    "ftp://example.com/x",
+                    "http://example.com/a\nb",
+                    "http:///x",
+                    "",
+                ],
+            ),
+            // the rest matches only after another way the prefix matches
+            (
+                r"^(?:a|ab)(c|bcd)x.*$",
+                vec!["abcx", "abcdx", "acx", "abx", "ab"],
+            ),
+            (r"^a*?(a+)b.*$", vec!["aaab", "b", "ab", "aaa"]),
+            (r"^\w+\b(.*?)é.*$", vec!["ab cdé", "abé", "éé", "ab"]),
+            (r"^(\d*)\b.*$", vec!["123 abc", "abc", "", "1é"]),
+        ];
+        for (pattern, values) in cases {
+            for value in values {
+                let (actual, expected) = extract_both_ways(pattern, value);
+                assert_eq!(actual, expected, "{pattern} on {value:?}");
+            }
+        }
+    }
 
     #[test]
     fn test_static_pattern_regexp_replace_early_abort() {
