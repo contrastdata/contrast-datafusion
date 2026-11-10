@@ -48,6 +48,7 @@ pub use crate::stream::EmptyRecordBatchStream;
 pub use crate::topk::{TopK, TopKDynamicFilters};
 pub use crate::visitor::{ExecutionPlanVisitor, accept, visit_execution_plan};
 pub use crate::work_table::WorkTable;
+pub use spill::in_progress_spill_file::InProgressSpillFile;
 pub use spill::spill_manager::SpillManager;
 
 mod ordering;
