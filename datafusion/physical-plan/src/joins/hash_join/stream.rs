@@ -29,6 +29,7 @@ use crate::joins::Map;
 use crate::joins::MapOffset;
 use crate::joins::PartitionMode;
 use crate::joins::hash_join::exec::JoinLeftData;
+use crate::joins::hash_join::null_aware;
 use crate::joins::hash_join::shared_bounds::{
     PartitionBounds, PartitionBuildData, SharedBuildAccumulator,
 };
@@ -47,9 +48,8 @@ use crate::{
     },
 };
 
-use arrow::array::{Array, ArrayRef, BooleanArray, UInt32Array, UInt64Array};
-use arrow::buffer::{BooleanBuffer, NullBuffer};
-use arrow::compute::filter_record_batch;
+use arrow::array::{Array, ArrayRef, UInt32Array, UInt64Array};
+use arrow::buffer::NullBuffer;
 use arrow::datatypes::{Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use datafusion_common::{
@@ -776,30 +776,13 @@ impl HashJoinStream {
                     .store(true, Ordering::Relaxed);
             }
 
-            // If probe side has NULL (detected in this or any other partition), an
+            // If the subquery has NULL (detected in this or any other partition), an
             // anti join returns no rows. A mark join still marks the matches.
-            if self.join_type == JoinType::LeftAnti
-                && build_side
-                    .left_data
-                    .probe_side_has_null
-                    .load(Ordering::Relaxed)
-            {
+            if null_aware::anti_join_is_empty(self.join_type, &build_side.left_data) {
                 timer.done();
                 self.state = HashJoinStreamState::FetchProbeBatch;
                 return Ok(StatefulStreamResult::Continue);
             }
-        }
-
-        // For RightAnti: output RIGHT (probe) rows where RIGHT.key NOT IN LEFT.key.
-        // The build side is the subquery, complete before probing: if it contains
-        // NULL, no row is output.
-        if self.null_aware
-            && self.join_type == JoinType::RightAnti
-            && subquery_has_null(&build_side.left_data)
-        {
-            timer.done();
-            self.state = HashJoinStreamState::FetchProbeBatch;
-            return Ok(StatefulStreamResult::Continue);
         }
 
         let is_empty = !build_side.left_data.has_matchable_build_rows();
@@ -812,13 +795,13 @@ impl HashJoinStream {
                 &self.column_indices,
                 self.join_type,
             )?;
-            // A subquery whose keys are all NULL leaves the map empty, and makes
-            // `x IN (subquery)` NULL for every row.
-            if self.null_aware
-                && self.join_type == JoinType::RightMark
-                && subquery_has_null(&build_side.left_data)
-            {
-                result = mark_unknown(result, &self.column_indices, |_| true)?;
+            if self.null_aware {
+                result = null_aware::adjust_empty_build_batch(
+                    result,
+                    self.join_type,
+                    &self.column_indices,
+                    &build_side.left_data,
+                )?;
             }
             timer.done();
             self.output_buffer.push_batch(result)?;
@@ -951,17 +934,16 @@ impl HashJoinStream {
             join_side,
             self.join_type,
         )?;
-        if self.null_aware && self.join_type == JoinType::RightAnti {
-            batch = without_unknown_rows(batch, &state.values[0], &right_indices)?;
-        }
-        if self.null_aware && self.join_type == JoinType::RightMark {
-            // The build side is the subquery, complete before probing, and has
-            // keys to match.
-            let build_has_null = subquery_has_null(&build_side.left_data);
-            let probe_keys = &state.values[0];
-            batch = mark_unknown(batch, &self.column_indices, |row| {
-                build_has_null || probe_keys.is_null(left_indices.value(row) as usize)
-            })?;
+        if self.null_aware {
+            batch = null_aware::adjust_probe_batch(
+                batch,
+                self.join_type,
+                &self.column_indices,
+                &build_side.left_data,
+                &state.values[0],
+                &left_indices,
+                &right_indices,
+            )?;
         }
 
         let push_status = self.output_buffer.push_batch(batch)?;
@@ -1083,19 +1065,14 @@ impl HashJoinStream {
                 JoinSide::Left,
                 self.join_type,
             )?;
-            if self.null_aware && self.join_type == JoinType::LeftMark {
-                // The probe side is the subquery; every partition has seen its share.
-                let left_data = &build_side.left_data;
-                let probe_has_null =
-                    left_data.probe_side_has_null.load(Ordering::Relaxed);
-                let probe_non_empty =
-                    left_data.probe_side_non_empty.load(Ordering::Relaxed);
-                let build_keys = &left_data.values()[0];
-                batch = mark_unknown(batch, &self.column_indices, |row| {
-                    probe_has_null
-                        || (probe_non_empty
-                            && build_keys.is_null(left_side.value(row) as usize))
-                })?;
+            if self.null_aware {
+                batch = null_aware::adjust_unmatched_build_batch(
+                    batch,
+                    self.join_type,
+                    &self.column_indices,
+                    &build_side.left_data,
+                    &left_side,
+                )?;
             }
             let push_status = self.output_buffer.push_batch(batch)?;
 
@@ -1118,60 +1095,6 @@ impl Stream for HashJoinStream {
     ) -> Poll<Option<Self::Item>> {
         self.poll_next_impl(cx)
     }
-}
-
-/// Whether the subquery of a null-aware RightAnti or RightMark join, its build
-/// side, holds a NULL. Kept out of line, as the probe loop of every other join
-/// runs beside it.
-#[inline(never)]
-fn subquery_has_null(left_data: &JoinLeftData) -> bool {
-    left_data.values()[0].null_count() > 0
-}
-
-/// The rows of a null-aware RightAnti join's output whose key is known not
-/// to be in its subquery, which has keys to match: those whose probe key is
-/// not NULL.
-#[inline(never)]
-fn without_unknown_rows(
-    batch: RecordBatch,
-    probe_keys: &ArrayRef,
-    right_indices: &UInt32Array,
-) -> Result<RecordBatch> {
-    if probe_keys.null_count() == 0 {
-        return Ok(batch);
-    }
-    let known = (0..right_indices.len())
-        .map(|row| !probe_keys.is_null(right_indices.value(row) as usize))
-        .collect::<BooleanArray>();
-    Ok(filter_record_batch(&batch, &known)?)
-}
-
-/// Marks unknown, rather than false, the rows of a null-aware mark join that
-/// `unknown` selects: `x IN (subquery)` is NULL for a row without a match when
-/// the subquery holds a NULL, or when `x` is NULL and the subquery holds any
-/// row.
-fn mark_unknown(
-    batch: RecordBatch,
-    column_indices: &[ColumnIndex],
-    unknown: impl Fn(usize) -> bool,
-) -> Result<RecordBatch> {
-    let Some(position) = column_indices
-        .iter()
-        .position(|column| column.side == JoinSide::None)
-    else {
-        return Ok(batch);
-    };
-    let mark = datafusion_common::cast::as_boolean_array(batch.column(position))?;
-    let known: BooleanBuffer = (0..mark.len())
-        .map(|row| mark.value(row) || !unknown(row))
-        .collect();
-    if known.count_set_bits() == known.len() {
-        return Ok(batch);
-    }
-    let mark = BooleanArray::new(mark.values().clone(), Some(NullBuffer::new(known)));
-    let mut columns = batch.columns().to_vec();
-    columns[position] = Arc::new(mark);
-    Ok(RecordBatch::try_new(batch.schema(), columns)?)
 }
 
 #[cfg(test)]

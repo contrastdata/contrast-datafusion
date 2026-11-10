@@ -23,6 +23,7 @@ pub use partitioned_hash_eval::{HashExpr, HashTableLookupExpr, SeededRandomState
 mod bloom;
 mod exec;
 mod inlist_builder;
+mod null_aware;
 mod partitioned_hash_eval;
 mod partitioned_lookup;
 mod shared_bounds;

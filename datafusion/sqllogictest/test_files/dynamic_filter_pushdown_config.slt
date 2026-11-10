@@ -367,7 +367,7 @@ statement count 0
 RESET datafusion.execution.parquet.pushdown_filters;
 
 # LEFT ANTI JOIN: both self generated and parent filters can push to the
-# preserved (left/build) side.
+# preserved (left, probe) side.
 query TT
 EXPLAIN SELECT l.*
 FROM left_parquet l
