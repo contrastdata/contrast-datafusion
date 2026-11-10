@@ -14,6 +14,7 @@
 pub mod access_plan;
 mod adaptive_row_filter;
 mod bloom_filter;
+mod bloom_filter_probe;
 mod decoder_projection;
 pub mod file_format;
 mod leaf_resolver;
@@ -41,10 +42,8 @@ mod virtual_column;
 mod writer;
 
 pub use access_plan::{ParquetAccessPlan, ParquetRowSelection, RowGroupAccess};
-pub use bloom_filter::{
-    BloomFilterColumn, BloomFilterStatistics, ProbedBloomFilter,
-    bloom_filters_rule_out_file, probe_bloom_filters,
-};
+pub use bloom_filter::BloomFilterStatistics;
+pub use bloom_filter_probe::bloom_filters_rule_out_file;
 pub use file_format::*;
 pub use metrics::ParquetFileMetrics;
 pub use page_filter::PagePruningAccessPlanFilter;
