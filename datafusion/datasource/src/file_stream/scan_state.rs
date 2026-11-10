@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+use datafusion_common::internal_datafusion_err;
 use std::collections::VecDeque;
 use std::task::{Context, Poll};
 
@@ -325,7 +326,11 @@ impl ScanState {
         }
         // `plan` drops files that are planned and read, so this one is not planned
         // yet: it waits on I/O, whose waker `plan` registered.
-        debug_assert!(!file.is_planned());
+        if file.is_planned() {
+            return ScanAndReturn::Error(internal_datafusion_err!(
+                "Planned file without morsels in FileStream ScanState"
+            ));
+        }
         if self.metrics.time_opening.start.is_none() {
             self.metrics.time_opening.start();
         }
