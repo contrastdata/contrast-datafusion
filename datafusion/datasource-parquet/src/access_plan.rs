@@ -127,40 +127,6 @@ impl From<RowSelection> for ParquetRowSelection {
     }
 }
 
-/// One of several equal parts of what a file range reads, for spreading a
-/// range of a few large row groups over more readers.
-///
-/// Attach this type to copies of a [`PartitionedFile`](datafusion_datasource::PartitionedFile),
-/// one for each part, with [`PartitionedFile::with_extension`](datafusion_datasource::PartitionedFile::with_extension).
-/// Each copy reads, of the rows of the row groups its range reads, the
-/// `part`-th of `parts` slices. Slices are whole multiples of the rows in 8 MiB
-/// of the row groups, so that a slice spans several pages; parts that the
-/// rows do not reach read nothing. A file without an offset index on every
-/// column chunk, which a reader needs to read some rows of a row group
-/// cheaply, is read whole by part 0.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ParquetReadPart {
-    part: usize,
-    parts: usize,
-}
-
-impl ParquetReadPart {
-    /// Part `part` of `parts`, or `None` unless `part < parts`.
-    pub fn new(part: usize, parts: usize) -> Option<Self> {
-        (part < parts).then_some(Self { part, parts })
-    }
-
-    /// The index of this part.
-    pub fn part(&self) -> usize {
-        self.part
-    }
-
-    /// The number of parts.
-    pub fn parts(&self) -> usize {
-        self.parts
-    }
-}
-
 /// Describes how the parquet reader will access a row group
 #[derive(Debug, Clone, PartialEq)]
 pub enum RowGroupAccess {

@@ -23,7 +23,7 @@ use crate::push_decoder::{
 use crate::row_group_filter::{RowGroupAccessPlanFilter, row_group_in_range};
 use crate::{
     BloomFilterStatistics, Int96Coercer, ParquetAccessPlan, ParquetFileMetrics,
-    ParquetFileReaderFactory, ParquetReadPart, ParquetRowSelection, ParquetVirtualColumn,
+    ParquetFileReaderFactory, ParquetRowSelection, ParquetVirtualColumn,
     RowGroupAccess, schema_coercion::apply_file_schema_type_coercions_with_rle,
 };
 use arrow::array::RecordBatch;
@@ -1356,10 +1356,6 @@ impl FiltersPreparedParquetOpen {
                 decoder_read_plans: None,
             });
         }
-        // If the range is read in parts, this part's rows
-        if let Some(part) = prepared.extensions.get::<ParquetReadPart>() {
-            row_groups.prune_to_part(rg_metadata, part);
-        }
 
         // If there is a predicate that can be evaluated against the metadata
         if let Some(predicate) = self.pruning_predicate.as_ref().map(|p| p.as_ref()) {
@@ -1400,10 +1396,6 @@ impl RowGroupsPrunedParquetOpen {
     /// Returns true if the reader would benefit from a page index load, given
     /// the current pruning predicate and row group access plan.
     ///
-    /// The page index locates the pages of the rows a [`ParquetReadPart`]
-    /// reads of a row group, which needs it, whether or not the page index is
-    /// enabled.
-    ///
     /// Offset indexes also allow an existing row selection to skip data pages,
     /// even without a predicate or when row-group statistics fully match it.
     /// Otherwise, the page index is useful for predicate-based pruning when:
@@ -1414,12 +1406,6 @@ impl RowGroupsPrunedParquetOpen {
     /// 2. There is a page index for at least one predicate column (some
     ///    parquet writers do not write the page index).
     fn should_load_page_index(&mut self) -> Result<bool> {
-        if self.row_groups.is_empty() {
-            return Ok(false);
-        }
-        if self.row_groups.reads_in_part() {
-            return Ok(true);
-        }
         if !self.prepared.loaded.prepared.enable_page_index {
             return Ok(false);
         }
@@ -3344,98 +3330,6 @@ mod test {
             open(logical2physical(&col("b").lt(lit(10)), &schema)).await,
             10
         );
-    }
-
-    #[tokio::test]
-    async fn parts_of_a_file_read_each_row_once() {
-        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
-        // One row group of many pages, several times the smallest slice.
-        let rows = 3_000_000;
-        let batch = record_batch!(
-            ("a", Int32, (0..rows).map(Some).collect::<Vec<_>>()),
-            (
-                "b",
-                Int32,
-                (0..rows).map(|v| Some(v % 7)).collect::<Vec<_>>()
-            )
-        )
-        .unwrap();
-        let schema = batch.schema();
-        let props = |indexed: bool| {
-            let props = WriterProperties::builder()
-                .set_max_row_group_row_count(Some(rows as usize))
-                .set_dictionary_enabled(false)
-                .set_data_page_row_count_limit(20_000);
-            if indexed {
-                props.build()
-            } else {
-                props
-                    .set_statistics_enabled(EnabledStatistics::Chunk)
-                    .set_offset_index_disabled(true)
-                    .build()
-            }
-        };
-        let read = |name: &'static str, parts: usize, predicate: Option<Expr>| {
-            let (store, schema) = (Arc::clone(&store), Arc::clone(&schema));
-            async move {
-                let size = store.head(&Path::from(name)).await.unwrap().size;
-                let mut values = vec![];
-                let mut parts_with_rows = 0;
-                for part in 0..parts {
-                    let mut builder = ParquetMorselizerBuilder::new()
-                        .with_store(Arc::clone(&store))
-                        .with_schema(Arc::clone(&schema))
-                        .with_projection_indices(&[0, 1])
-                        .with_enable_page_index(true);
-                    if let Some(predicate) = &predicate {
-                        builder = builder
-                            .with_predicate(logical2physical(predicate, &schema))
-                            .with_pushdown_filters(true);
-                    }
-                    let file = PartitionedFile::new(name.to_string(), size)
-                        .with_extension(ParquetReadPart::new(part, parts).unwrap());
-                    let stream = open_file(&builder.build(), file).await.unwrap();
-                    let read = collect_int32_values(stream).await;
-                    parts_with_rows += usize::from(!read.is_empty());
-                    values.extend(read);
-                }
-                values.sort_unstable();
-                (values, parts_with_rows)
-            }
-        };
-        write_parquet_batches(
-            Arc::clone(&store),
-            "indexed.parquet",
-            vec![batch.clone()],
-            Some(props(true)),
-        )
-        .await;
-        write_parquet_batches(
-            Arc::clone(&store),
-            "plain.parquet",
-            vec![batch],
-            Some(props(false)),
-        )
-        .await;
-        let all: Vec<i32> = (0..rows).collect();
-        let (values, parts_with_rows) = read("indexed.parquet", 4, None).await;
-        assert_eq!(values, all);
-        assert!(parts_with_rows > 1, "{parts_with_rows}");
-        let (values, _) =
-            read("indexed.parquet", 3, Some(col("a").gt_eq(lit(1_012_345)))).await;
-        assert_eq!(values, (1_012_345..rows).collect::<Vec<_>>());
-        let (values, _) = read("indexed.parquet", 5, Some(col("b").eq(lit(3)))).await;
-        assert_eq!(
-            values,
-            all.iter()
-                .copied()
-                .filter(|v| v % 7 == 3)
-                .collect::<Vec<_>>()
-        );
-        // Without an offset index, part 0 reads the file whole.
-        let (values, parts_with_rows) = read("plain.parquet", 4, None).await;
-        assert_eq!(values, all);
-        assert_eq!(parts_with_rows, 1);
     }
 
     #[tokio::test]
@@ -5733,6 +5627,61 @@ mod test {
             count_batches_and_rows(open_file(&morselizer, file).await.unwrap()).await;
         assert_eq!(rows, 10);
         assert_eq!(counter_metric_value(&metrics, "page_index_load_skipped"), 0);
+    }
+
+    #[tokio::test]
+    async fn test_page_index_loaded_for_row_selection() {
+        use parquet::arrow::arrow_reader::{RowSelection, RowSelector};
+        use parquet::file::properties::WriterProperties;
+
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let batch =
+            record_batch!(("a", Int32, (0..100_000).map(Some).collect::<Vec<_>>()))
+                .unwrap();
+        let props = WriterProperties::builder()
+            .set_dictionary_enabled(false)
+            .set_data_page_row_count_limit(1_000)
+            .build();
+        let schema = batch.schema();
+        let data_len = write_parquet_batches(
+            Arc::clone(&store),
+            "test.parquet",
+            vec![batch],
+            Some(props),
+        )
+        .await;
+        let read = |access: RowGroupAccess| {
+            let metrics = ExecutionPlanMetricsSet::new();
+            let morselizer = ParquetMorselizerBuilder::new()
+                .with_store(Arc::clone(&store))
+                .with_schema(Arc::clone(&schema))
+                .with_projection_indices(&[0])
+                .with_enable_page_index(true)
+                .with_metrics(metrics.clone())
+                .build();
+            let file = PartitionedFile::new(
+                "test.parquet".to_string(),
+                u64::try_from(data_len).unwrap(),
+            )
+            .with_extension(ParquetAccessPlan::new(vec![access]));
+            async move {
+                let stream = open_file(&morselizer, file).await.unwrap();
+                let values = collect_int32_values(stream).await;
+                (values, counter_metric_value(&metrics, "bytes_scanned"))
+            }
+        };
+
+        let (values, whole) = read(RowGroupAccess::Scan).await;
+        assert_eq!(values.len(), 100_000);
+        // A few of the row group's pages, which the page index locates.
+        let selection = RowSelection::from(vec![
+            RowSelector::skip(50_000),
+            RowSelector::select(2_000),
+            RowSelector::skip(48_000),
+        ]);
+        let (values, selected) = read(RowGroupAccess::Selection(selection)).await;
+        assert_eq!(values, (50_000..52_000).collect::<Vec<_>>());
+        assert!(selected * 10 < whole, "read {selected} of {whole} bytes");
     }
 
     async fn fully_matched_split_test_file(

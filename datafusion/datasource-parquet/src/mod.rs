@@ -40,9 +40,7 @@ mod test_util;
 mod virtual_column;
 mod writer;
 
-pub use access_plan::{
-    ParquetAccessPlan, ParquetReadPart, ParquetRowSelection, RowGroupAccess,
-};
+pub use access_plan::{ParquetAccessPlan, ParquetRowSelection, RowGroupAccess};
 pub use bloom_filter::{
     BloomFilterColumn, BloomFilterStatistics, ProbedBloomFilter,
     bloom_filters_rule_out_file, probe_bloom_filters,

@@ -5,7 +5,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use super::{ParquetAccessPlan, ParquetFileMetrics, ParquetReadPart, RowGroupAccess};
+use super::{ParquetAccessPlan, ParquetFileMetrics, RowGroupAccess};
 use crate::bloom_filter::BloomFilterStatistics;
 use crate::metadata::{has_untrusted_byte_array_stats, has_untrusted_min_max_order};
 use crate::pruning::build_inverted_predicate;
@@ -19,7 +19,6 @@ use datafusion_datasource::FileRange;
 use datafusion_physical_expr::PhysicalExpr;
 use datafusion_pruning::{PruningPredicate, PruningPredicateBuilder};
 use parquet::arrow::arrow_reader::statistics::StatisticsConverter;
-use parquet::arrow::arrow_reader::{RowSelection, RowSelector};
 use parquet::basic::ColumnOrder;
 use parquet::file::metadata::{ParquetMetaData, RowGroupMetaData};
 use parquet::schema::types::SchemaDescriptor;
@@ -34,9 +33,6 @@ use parquet::schema::types::SchemaDescriptor;
 pub struct RowGroupAccessPlanFilter {
     /// which row groups should be accessed
     access_plan: ParquetAccessPlan,
-    /// whether a part reads only some rows of a row group, see
-    /// [`Self::prune_to_part`]
-    reads_in_part: bool,
 }
 
 /// Returns true if `assignment` assigns this row group to `range`.
@@ -68,93 +64,11 @@ pub(crate) fn row_group_in_range(
     range.contains(offset)
 }
 
-/// The fewest bytes of row groups in a slice of a [`ParquetReadPart`]: enough
-/// for several pages of each column, since the pages at the edges of a slice
-/// are decoded by the parts on both sides.
-const MIN_PART_BYTES: u128 = 8 << 20;
-
 impl RowGroupAccessPlanFilter {
     /// Create a new `RowGroupPlanBuilder` for pruning out the groups to scan
     /// based on metadata and statistics
     pub fn new(access_plan: ParquetAccessPlan) -> Self {
-        Self {
-            access_plan,
-            reads_in_part: false,
-        }
-    }
-
-    /// Return true if a [`ParquetReadPart`] reads only some rows of a row
-    /// group, which a reader reads cheaply with the page index.
-    pub fn reads_in_part(&self) -> bool {
-        self.reads_in_part
-    }
-
-    /// Prune the remaining row groups to the rows of `part`: of the rows of
-    /// the row groups to scan, in order, the `part.part()`-th of `part.parts()`
-    /// slices, see [`ParquetReadPart`]. Every part of a range computes the same
-    /// slices from the same row groups, so each row is read by one part.
-    ///
-    /// Call it after [`Self::prune_by_range`] and before pruning by
-    /// statistics, so that all parts slice the same row groups.
-    ///
-    /// # Panics
-    /// if `groups.len() != self.len()`
-    pub fn prune_to_part(&mut self, groups: &[RowGroupMetaData], part: &ParquetReadPart) {
-        assert_eq!(groups.len(), self.access_plan.len());
-        let scanned: Vec<usize> = self.access_plan.row_group_indexes();
-        let indexed = scanned.iter().all(|&idx| {
-            groups[idx]
-                .columns()
-                .iter()
-                .all(|column| column.offset_index_offset().is_some())
-        });
-        let rows: u128 = scanned
-            .iter()
-            .map(|&idx| groups[idx].num_rows().max(0) as u128)
-            .sum();
-        if !indexed || rows == 0 {
-            if part.part() != 0 {
-                scanned.iter().for_each(|&idx| self.access_plan.skip(idx));
-            }
-            return;
-        }
-        let bytes: u128 = scanned
-            .iter()
-            .map(|&idx| groups[idx].compressed_size().max(0) as u128)
-            .sum();
-        let grid = (rows * MIN_PART_BYTES).div_ceil(bytes.max(1)).max(1);
-        let parts = part.parts() as u128;
-        // The first row of a part's slice, of all the rows in order.
-        let first = |part: u128| -> u128 {
-            if part >= parts {
-                rows
-            } else {
-                rows * part / parts / grid * grid
-            }
-        };
-        let (from, to) = (first(part.part() as u128), first(part.part() as u128 + 1));
-        let mut start = 0u128;
-        for idx in scanned {
-            let count = groups[idx].num_rows().max(0) as u128;
-            let (lo, hi) = (from.max(start), to.min(start + count));
-            if lo >= hi {
-                self.access_plan.skip(idx);
-            } else if hi - lo < count {
-                let (skip, read) = ((lo - start) as usize, (hi - lo) as usize);
-                let mut selectors = Vec::with_capacity(3);
-                if skip > 0 {
-                    selectors.push(RowSelector::skip(skip));
-                }
-                selectors.push(RowSelector::select(read));
-                if skip + read < count as usize {
-                    selectors.push(RowSelector::skip(count as usize - skip - read));
-                }
-                self.access_plan
-                    .scan_selection(idx, RowSelection::from(selectors));
-                self.reads_in_part = true;
-            }
-            start += count;
-        }
+        Self { access_plan }
     }
 
     /// Skip every remaining row group: used when the predicate has been
@@ -1823,88 +1737,6 @@ mod tests {
         assert_eq!(metrics.predicate_evaluation_errors.value(), 1);
         assert_eq!(metrics.row_groups_pruned_bloom_filter.pruned(), 0);
         assert_eq!(metrics.row_groups_pruned_bloom_filter.matched(), 0);
-    }
-
-    #[test]
-    fn parts_read_slices_of_the_rows_of_a_range() {
-        let schema_descr = get_test_schema_descr(vec![
-            PrimitiveTypeField::new("c1", PhysicalType::INT32),
-            PrimitiveTypeField::new("c2", PhysicalType::INT32),
-        ]);
-        // 1M rows in 512 MiB from `offset`.
-        let group = |offset: i64, indexed: bool| {
-            let chunk = |i: usize, offset: i64| {
-                ColumnChunkMetaData::builder(schema_descr.column(i))
-                    .set_data_page_offset(offset)
-                    .set_total_compressed_size(256 << 20)
-                    .set_num_values(1_000_000)
-                    .set_offset_index_offset(indexed.then_some(8 << 30))
-                    .set_offset_index_length(indexed.then_some(100))
-                    .build()
-                    .unwrap()
-            };
-            RowGroupMetaData::builder(schema_descr.clone())
-                .set_num_rows(1_000_000)
-                .set_total_byte_size(512 << 20)
-                .set_column_metadata(vec![
-                    chunk(0, offset),
-                    chunk(1, offset + (256 << 20)),
-                ])
-                .build()
-                .unwrap()
-        };
-        let groups = |indexed: bool| {
-            (0..3)
-                .map(|i| group(4 + i * (512 << 20), indexed))
-                .collect::<Vec<_>>()
-        };
-        // The rows of each row group that `part` of `parts` reads of `range`.
-        let read = |groups: &[RowGroupMetaData], range: (i64, i64), part, parts| {
-            let mut filter =
-                RowGroupAccessPlanFilter::new(ParquetAccessPlan::new_all(groups.len()));
-            filter.prune_by_range(
-                groups,
-                &FileRange {
-                    start: range.0,
-                    end: range.1,
-                },
-                RowGroupRangeAssignment::StartOffset,
-            );
-            filter.prune_to_part(groups, &ParquetReadPart::new(part, parts).unwrap());
-            filter
-                .access_plan
-                .inner()
-                .iter()
-                .map(|access| match access {
-                    RowGroupAccess::Skip => 0,
-                    RowGroupAccess::Scan => 1_000_000,
-                    RowGroupAccess::Selection(selection) => selection.row_count(),
-                })
-                .collect::<Vec<usize>>()
-        };
-        let indexed = groups(true);
-        let whole = (0, 2 << 30);
-        // Five parts tile the 3M rows on a grid of the rows in 8 MiB (15625).
-        let parts: Vec<Vec<usize>> =
-            (0..5).map(|part| read(&indexed, whole, part, 5)).collect();
-        let totals: Vec<usize> = parts.iter().map(|rows| rows.iter().sum()).collect();
-        assert_eq!(totals.iter().sum::<usize>(), 3_000_000);
-        assert!(
-            totals[..4].iter().all(|rows| rows % 15625 == 0),
-            "{totals:?}"
-        );
-        assert_eq!(parts[0], vec![593_750, 0, 0]);
-        assert_eq!(parts[1], vec![406_250, 187_500, 0]);
-        // Only the row groups of the range are sliced: the first two.
-        let first_two: Vec<usize> = (0..2)
-            .map(|part| read(&indexed, (0, 600 << 20), part, 2).iter().sum())
-            .collect();
-        assert_eq!(first_two.iter().sum::<usize>(), 2_000_000);
-        assert_eq!(read(&indexed, (0, 600 << 20), 1, 2)[2], 0);
-        // Without offset indexes, part 0 reads the range whole.
-        assert_eq!(read(&groups(false), whole, 0, 3), vec![1_000_000; 3]);
-        assert_eq!(read(&groups(false), whole, 2, 3), vec![0; 3]);
-        assert!(ParquetReadPart::new(3, 3).is_none());
     }
 
     fn get_row_group_meta_data(
