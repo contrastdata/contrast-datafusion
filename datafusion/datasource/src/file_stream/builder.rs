@@ -74,7 +74,9 @@ impl<'a> FileStreamBuilder<'a> {
     }
 
     /// Configure how many files the stream may plan ahead of the one it reads
-    /// once planning prunes a file (one before that). Defaults to 0.
+    /// once planning prunes a file (one before that). Defaults to 0, planning
+    /// no file ahead; scans of a [`FileScanConfig`] take
+    /// `datafusion.execution.file_stream_max_lookahead`.
     pub fn with_max_lookahead(mut self, max_lookahead: usize) -> Self {
         self.max_lookahead = max_lookahead;
         self
