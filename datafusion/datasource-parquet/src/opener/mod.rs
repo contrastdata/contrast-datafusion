@@ -578,7 +578,9 @@ impl ParquetOpenState {
                 let prepared_row_groups = loaded.prune_bloom_filters();
                 if prepared_row_groups.should_load_page_index() {
                     Ok(ParquetOpenState::LoadPageIndex(
-                        prepared_row_groups.load_page_index().boxed(),
+                        prepared_row_groups
+                            .load_page_index(PageIndexPolicy::Optional)
+                            .boxed(),
                     ))
                 } else {
                     if prepared_row_groups
@@ -595,7 +597,16 @@ impl ParquetOpenState {
                             1,
                         );
                     }
-                    Ok(ParquetOpenState::BuildStream(Box::new(prepared_row_groups)))
+                    if prepared_row_groups.row_groups.selects_rows() {
+                        // The offset index locates the pages a row selection reads.
+                        Ok(ParquetOpenState::LoadPageIndex(
+                            prepared_row_groups
+                                .load_page_index(PageIndexPolicy::Skip)
+                                .boxed(),
+                        ))
+                    } else {
+                        Ok(ParquetOpenState::BuildStream(Box::new(prepared_row_groups)))
+                    }
                 }
             }
             ParquetOpenState::BuildStream(prepared) => {
@@ -1170,12 +1181,7 @@ impl RowGroupsPrunedParquetOpen {
     ///
     /// 2. There is a page index for at least one predicate column (some
     ///    parquet writers do not write the page index).
-    ///
-    /// An access plan that selects rows within a row group always needs it.
     fn should_load_page_index(&self) -> bool {
-        if self.row_groups.selects_rows() {
-            return true;
-        }
         let Some(page_pruning_predicate) = self.prepared.page_pruning_predicate.as_ref()
         else {
             return false;
@@ -1209,7 +1215,10 @@ impl RowGroupsPrunedParquetOpen {
     }
 
     /// Load the page index if pruning requires it and metadata did not include it.
-    async fn load_page_index(mut self) -> Result<Self> {
+    ///
+    /// `column_index` decides whether its column index is loaded, which only
+    /// page pruning reads.
+    async fn load_page_index(mut self, column_index: PageIndexPolicy) -> Result<Self> {
         self.prepared.loaded.reader_metadata = load_page_index(
             self.prepared.loaded.reader_metadata.clone(),
             &mut self.prepared.loaded.prepared.async_file_reader,
@@ -1218,6 +1227,7 @@ impl RowGroupsPrunedParquetOpen {
                 .options
                 .clone()
                 .with_page_index_policy(PageIndexPolicy::Optional),
+            column_index,
         )
         .await?;
 
@@ -1761,9 +1771,11 @@ async fn load_page_index<T: AsyncFileReader>(
     reader_metadata: ArrowReaderMetadata,
     input: &mut T,
     options: ArrowReaderOptions,
+    column_index: PageIndexPolicy,
 ) -> Result<ArrowReaderMetadata> {
     let parquet_metadata = reader_metadata.metadata();
-    let missing_column_index = parquet_metadata.column_index().is_none();
+    let missing_column_index = column_index != PageIndexPolicy::Skip
+        && parquet_metadata.column_index().is_none();
     let missing_offset_index = parquet_metadata.offset_index().is_none();
     // You may ask yourself: why are we even checking if the page index is already loaded here?
     // Didn't we explicitly *not* load it above?
@@ -1774,7 +1786,8 @@ async fn load_page_index<T: AsyncFileReader>(
         let m = Arc::try_unwrap(Arc::clone(parquet_metadata))
             .unwrap_or_else(|e| e.as_ref().clone());
         let mut reader = ParquetMetaDataReader::new_with_metadata(m)
-            .with_page_index_policy(PageIndexPolicy::Optional);
+            .with_page_index_policy(PageIndexPolicy::Optional)
+            .with_column_index_policy(column_index);
         reader.load_page_index(input).await?;
         let new_parquet_metadata = reader.finish()?;
         let new_arrow_reader =
@@ -3574,6 +3587,76 @@ mod test {
         let (values, selected) = read(RowGroupAccess::Selection(selection)).await;
         assert_eq!(values, (50_000..52_000).collect::<Vec<_>>());
         assert!(selected * 10 < whole, "read {selected} of {whole} bytes");
+    }
+
+    #[tokio::test]
+    async fn test_row_selection_reads_only_the_offset_index() {
+        use parquet::arrow::arrow_reader::{RowSelection, RowSelector};
+        use parquet::file::properties::WriterProperties;
+
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let batch =
+            record_batch!(("a", Int32, (0..100_000).map(Some).collect::<Vec<_>>()))
+                .unwrap();
+        let props = WriterProperties::builder()
+            .set_dictionary_enabled(false)
+            .set_data_page_row_count_limit(1_000)
+            .build();
+        let schema = batch.schema();
+        let data_len = write_parquet_batches(
+            Arc::clone(&store),
+            "test.parquet",
+            vec![batch],
+            Some(props),
+        )
+        .await;
+        let bytes_scanned = |access: RowGroupAccess, predicate: Option<Expr>| {
+            let metrics = ExecutionPlanMetricsSet::new();
+            let mut builder = ParquetMorselizerBuilder::new()
+                .with_store(Arc::clone(&store))
+                .with_schema(Arc::clone(&schema))
+                .with_projection_indices(&[0])
+                .with_enable_page_index(true)
+                .with_row_group_stats_pruning(true)
+                .with_metrics(metrics.clone());
+            if let Some(predicate) = predicate {
+                builder = builder.with_predicate(logical2physical(&predicate, &schema));
+            }
+            let morselizer = builder.build();
+            let file = PartitionedFile::new(
+                "test.parquet".to_string(),
+                u64::try_from(data_len).unwrap(),
+            )
+            .with_extension(ParquetAccessPlan::new(vec![access]));
+            async move {
+                let stream = open_file(&morselizer, file).await.unwrap();
+                collect_int32_values(stream).await;
+                counter_metric_value(&metrics, "bytes_scanned")
+            }
+        };
+        let selection = || {
+            RowGroupAccess::Selection(RowSelection::from(vec![
+                RowSelector::skip(50_000),
+                RowSelector::select(2_000),
+                RowSelector::skip(48_000),
+            ]))
+        };
+
+        // The pages of a selection are located by the offset index; only page
+        // pruning reads the column index.
+        let selected = bytes_scanned(selection(), None).await;
+        let pruned_pages =
+            bytes_scanned(selection(), Some(col("a").gt_eq(lit(40_000)))).await;
+        assert!(
+            selected < pruned_pages,
+            "read {selected} and {pruned_pages} bytes"
+        );
+        // Nothing of the page index once statistics prune the row group.
+        let pruned = col("a").gt(lit(200_000));
+        assert_eq!(
+            bytes_scanned(selection(), Some(pruned.clone())).await,
+            bytes_scanned(RowGroupAccess::Scan, Some(pruned)).await
+        );
     }
 
     async fn fully_matched_split_test_file(

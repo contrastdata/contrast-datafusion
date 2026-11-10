@@ -44,28 +44,22 @@ use parquet::schema::types::SchemaDescriptor;
 pub struct RowGroupAccessPlanFilter {
     /// which row groups should be accessed
     access_plan: ParquetAccessPlan,
-    /// whether the initial access plan reads only some rows of a row group
-    selects_rows: bool,
 }
 
 impl RowGroupAccessPlanFilter {
     /// Create a new `RowGroupPlanBuilder` for pruning out the groups to scan
     /// based on metadata and statistics
     pub fn new(access_plan: ParquetAccessPlan) -> Self {
-        let selects_rows = access_plan
-            .inner()
-            .iter()
-            .any(|access| matches!(access, RowGroupAccess::Selection(_)));
-        Self {
-            access_plan,
-            selects_rows,
-        }
+        Self { access_plan }
     }
 
-    /// Return true if the initial access plan reads only some rows of a row
-    /// group, whose pages a reader locates with the page index.
+    /// Return true if a row group still to be scanned reads only some of its
+    /// rows, whose pages a reader locates with the offset index.
     pub(crate) fn selects_rows(&self) -> bool {
-        self.selects_rows
+        self.access_plan
+            .inner()
+            .iter()
+            .any(|access| matches!(access, RowGroupAccess::Selection(_)))
     }
 
     /// Return true if there are no row groups
