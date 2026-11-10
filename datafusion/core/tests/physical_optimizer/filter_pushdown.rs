@@ -3924,7 +3924,7 @@ async fn test_hashjoin_hash_table_pushdown_partitioned() {
     // Apply the optimization with config setting that forces HashTable strategy
     let mut config = ConfigOptions::default();
     config.optimizer.hash_join_inlist_pushdown_max_size = 1;
-    config.optimizer.hash_join_bloom_max_size = 0;
+    config.optimizer.hash_join_bloom_filter_pushdown_max_size = 0;
     config.execution.parquet.pushdown_filters = true;
     config.optimizer.enable_dynamic_filter_pushdown = true;
     let (plan, batches) = optimize_and_collect_pushdown_plan(plan, config).await;
@@ -4026,7 +4026,7 @@ async fn test_hashjoin_hash_table_pushdown_collect_left() {
     // Apply the optimization with config setting that forces HashTable strategy
     let mut config = ConfigOptions::default();
     config.optimizer.hash_join_inlist_pushdown_max_size = 1;
-    config.optimizer.hash_join_bloom_max_size = 0;
+    config.optimizer.hash_join_bloom_filter_pushdown_max_size = 0;
     config.execution.parquet.pushdown_filters = true;
     config.optimizer.enable_dynamic_filter_pushdown = true;
     let (plan, batches) = optimize_and_collect_pushdown_plan(plan, config).await;
