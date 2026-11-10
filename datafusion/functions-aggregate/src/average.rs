@@ -47,7 +47,7 @@ use datafusion_functions_aggregate_common::aggregate::avg_distinct::{
 };
 use datafusion_functions_aggregate_common::aggregate::groups_accumulator::accumulate::NullState;
 use datafusion_functions_aggregate_common::aggregate::groups_accumulator::lanes::{
-    LANES, update_lanes, use_lanes,
+    LANES, can_use_lanes, update_lanes,
 };
 use datafusion_functions_aggregate_common::aggregate::groups_accumulator::nulls::{
     filtered_null_mask, set_nulls,
@@ -936,9 +936,10 @@ where
     /// Function that computes the final average (value / count)
     avg_fn: F,
 
-    /// The [`LANES`] partial sums and counts of each group, for batches over
-    /// few groups
+    /// The [`LANES`] partial sums of each group, for batches over few groups
     sum_lanes: Vec<S::Native>,
+
+    /// The [`LANES`] partial counts of each group, for batches over few groups
     count_lanes: Vec<u64>,
 
     _phantom: PhantomData<I>,
@@ -970,19 +971,33 @@ where
         }
     }
 
-    /// Adds `data` to the sums and counts of `group_indices` through lanes,
+    /// Adds `values` to the sums and counts of `group_indices` through lanes,
     /// then folds the lanes into the totals.
-    fn accumulate_in_lanes(&mut self, group_indices: &[usize], data: &[I::Native]) {
-        let groups = self.sums.len();
+    fn update_batch_in_lanes(
+        &mut self,
+        values: &PrimitiveArray<I>,
+        group_indices: &[usize],
+        total_num_groups: usize,
+    ) {
+        // Without nulls, `NullState` tracks the groups that saw values without
+        // calling back per row.
+        self.null_state.accumulate(
+            group_indices,
+            values,
+            None,
+            total_num_groups,
+            |_, _| {},
+        );
         self.sum_lanes.clear();
-        self.sum_lanes.resize(groups * LANES, S::default_value());
+        self.sum_lanes
+            .resize(total_num_groups * LANES, S::default_value());
         self.count_lanes.clear();
-        self.count_lanes.resize(groups * LANES, 0);
+        self.count_lanes.resize(total_num_groups * LANES, 0);
         let (sums, counts) = (
             self.sum_lanes.as_mut_slice(),
             self.count_lanes.as_mut_slice(),
         );
-        update_lanes(group_indices, data, |slot, value| {
+        update_lanes(group_indices, values.values(), |slot, value| {
             sums[slot] = sums[slot].add_wrapping(value.into());
             counts[slot] += 1;
         });
@@ -1022,17 +1037,8 @@ where
         self.counts.resize(total_num_groups, 0);
         self.sums.resize(total_num_groups, S::default_value());
 
-        if use_lanes(values, opt_filter, total_num_groups, &S::DATA_TYPE) {
-            // Without nulls, `NullState` tracks the groups that saw values
-            // without calling back per row.
-            self.null_state.accumulate(
-                group_indices,
-                values,
-                None,
-                total_num_groups,
-                |_, _| {},
-            );
-            self.accumulate_in_lanes(group_indices, values.values());
+        if can_use_lanes(values, opt_filter, total_num_groups, &S::DATA_TYPE) {
+            self.update_batch_in_lanes(values, group_indices, total_num_groups);
             return Ok(());
         }
 
@@ -1207,52 +1213,7 @@ mod tests {
         DurationSecondArray, Float64Array,
     };
     use arrow::datatypes::{Schema, i256};
-
-    /// Sums and counts of decimals in lanes are those of the rows one by one,
-    /// for few groups (in lanes) and many (not).
-    #[test]
-    fn test_avg_decimal_in_lanes() {
-        use datafusion_functions_aggregate_common::aggregate::groups_accumulator::lanes::MAX_LANED_GROUPS;
-
-        for groups in [5, MAX_LANED_GROUPS + 9] {
-            let data_type = DataType::Decimal128(38, 2);
-            let mut accumulator = AvgGroupsAccumulator::<Decimal128Type, _>::new(
-                &data_type,
-                &data_type,
-                |sum: i128, count: u64| Ok(sum / count as i128),
-            );
-            let mut expected = vec![(0_i128, 0_u64); groups];
-            for batch in 0..4_usize {
-                let rows = 1001 + batch;
-                let indices: Vec<usize> =
-                    (0..rows).map(|i| (i / 3 + batch) % groups).collect();
-                let values: Vec<i128> =
-                    (0..rows).map(|i| (i * 37 % 1000) as i128 - 300).collect();
-                let array: ArrayRef = Arc::new(
-                    Decimal128Array::from(values.clone())
-                        .with_data_type(data_type.clone()),
-                );
-                accumulator
-                    .update_batch(&[array], &indices, None, groups)
-                    .unwrap();
-                for (&group, &value) in indices.iter().zip(&values) {
-                    expected[group].0 += value;
-                    expected[group].1 += 1;
-                }
-            }
-            let state = accumulator.state(EmitTo::All).unwrap();
-            let counts = state[0].as_primitive::<UInt64Type>();
-            let sums = state[1].as_primitive::<Decimal128Type>();
-            for (group, &(sum, count)) in expected.iter().enumerate() {
-                assert_eq!(sums.value(group), sum, "sum of group {group} of {groups}");
-                assert_eq!(
-                    counts.value(group),
-                    count,
-                    "count of group {group} of {groups}"
-                );
-            }
-        }
-    }
+    use datafusion_functions_aggregate_common::aggregate::groups_accumulator::lanes::MAX_LANED_GROUPS;
 
     struct AvgCase {
         name: &'static str,
@@ -1493,5 +1454,49 @@ mod tests {
         assert!(acc.evaluate().is_err());
 
         Ok(())
+    }
+
+    /// Sums and counts of decimals in lanes are those of the rows one by one,
+    /// for few groups (in lanes) and many (not).
+    #[test]
+    fn test_avg_decimal_in_lanes() {
+        for groups in [5, MAX_LANED_GROUPS + 9] {
+            let data_type = DataType::Decimal128(38, 2);
+            let mut accumulator = AvgGroupsAccumulator::<Decimal128Type, _>::new(
+                &data_type,
+                &data_type,
+                |sum: i128, count: u64| Ok(sum / count as i128),
+            );
+            let mut expected = vec![(0_i128, 0_u64); groups];
+            for batch in 0..4_usize {
+                let rows = 1001 + batch;
+                let indices: Vec<usize> =
+                    (0..rows).map(|i| (i / 3 + batch) % groups).collect();
+                let values: Vec<i128> =
+                    (0..rows).map(|i| (i * 37 % 1000) as i128 - 300).collect();
+                let array: ArrayRef = Arc::new(
+                    Decimal128Array::from(values.clone())
+                        .with_data_type(data_type.clone()),
+                );
+                accumulator
+                    .update_batch(&[array], &indices, None, groups)
+                    .unwrap();
+                for (&group, &value) in indices.iter().zip(&values) {
+                    expected[group].0 += value;
+                    expected[group].1 += 1;
+                }
+            }
+            let state = accumulator.state(EmitTo::All).unwrap();
+            let counts = state[0].as_primitive::<UInt64Type>();
+            let sums = state[1].as_primitive::<Decimal128Type>();
+            for (group, &(sum, count)) in expected.iter().enumerate() {
+                assert_eq!(sums.value(group), sum, "sum of group {group} of {groups}");
+                assert_eq!(
+                    counts.value(group),
+                    count,
+                    "count of group {group} of {groups}"
+                );
+            }
+        }
     }
 }

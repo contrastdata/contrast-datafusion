@@ -15,24 +15,23 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Accumulation of a batch over few groups in lanes: several partial states of
-//! each group, which consecutive rows of a group update in turn, so that each
-//! update does not wait for the previous one to be stored.
+//! Accumulation of a batch over few groups in lanes, partial states per group that
+//! consecutive rows update in turn so that no update waits on the previous one.
 
 use arrow::array::{Array, BooleanArray};
 use arrow::datatypes::DataType;
 
-/// The partial states of each group.
+/// Number of partial states kept per group.
 pub const LANES: usize = 4;
 
 /// The most groups a batch accumulates in lanes for: their lanes stay in the
 /// first-level cache, and are cheap to fold per batch.
 pub const MAX_LANED_GROUPS: usize = 256;
 
-/// Whether a batch of `values` over `total_num_groups` groups accumulates in
-/// lanes. Lanes reorder the updates, which is exact for integers and decimals
-/// but not for floating point state.
-pub fn use_lanes(
+/// Returns true if a batch of `values` over `total_num_groups` groups can accumulate
+/// in lanes. Lanes reorder the updates, which is exact for integers and decimals but
+/// not for floating point state.
+pub fn can_use_lanes(
     values: &dyn Array,
     opt_filter: Option<&BooleanArray>,
     total_num_groups: usize,
