@@ -4,7 +4,7 @@
 
 //! [`GroupValues`] trait for storing and interning group keys
 
-use arrow::array::{ArrayRef, downcast_primitive};
+use arrow::array::{ArrayRef, ArrowPrimitiveType, downcast_primitive};
 use arrow::datatypes::{DataType, SchemaRef};
 use datafusion_common::{Result, not_impl_err};
 
@@ -18,12 +18,12 @@ mod single_group_by;
 use datafusion_physical_expr::binary_map::OutputType;
 use multi_group_by::{GroupValuesClustered, GroupValuesColumn};
 
-pub(crate) use single_group_by::primitive::{GroupValuesPrimitive, HashValue};
+pub(crate) use single_group_by::primitive::HashValue;
 
 use crate::aggregates::{
     group_values::single_group_by::{
         boolean::GroupValuesBoolean, bytes::GroupValuesBytes,
-        bytes_view::GroupValuesBytesView,
+        bytes_view::GroupValuesBytesView, dense::PrimitiveGroupKey,
     },
     order::GroupClustering,
 };
@@ -165,7 +165,9 @@ pub fn new_group_values(
 
         macro_rules! downcast_helper {
             ($t:ty, $d:ident) => {
-                return Ok(Box::new(GroupValuesPrimitive::<$t>::new($d.clone())))
+                return Ok(<$t as ArrowPrimitiveType>::Native::group_values::<$t>(
+                    $d.clone(),
+                ))
             };
         }
 

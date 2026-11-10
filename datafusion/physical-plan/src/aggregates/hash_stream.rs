@@ -1229,7 +1229,8 @@ mod tests {
             Field::new("value_col", DataType::Int64, false),
         ]));
 
-        let group_ids: Vec<i32> = (0..num_groups as i32).collect();
+        // Spread wider than a dense index spans, so the groups are hashed.
+        let group_ids: Vec<i32> = (0..num_groups as i32).map(|g| g * 4099).collect();
         let values: Vec<i64> = vec![1; num_groups];
 
         let batch = RecordBatch::try_new(
