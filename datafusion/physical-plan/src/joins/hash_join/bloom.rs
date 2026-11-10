@@ -35,6 +35,7 @@ use datafusion_common::hash_utils::with_hashes;
 use datafusion_expr::ColumnarValue;
 use datafusion_expr_common::dyn_eq::DynHash;
 use datafusion_physical_expr_common::physical_expr::{PhysicalExpr, PhysicalExprRef};
+use datafusion_physical_expr_common::utils::evaluate_expressions_to_arrays;
 
 use crate::joins::hash_join::partitioned_hash_eval::SeededRandomState;
 use crate::joins::key_range_bitmap::KeyRangeBitmap;
@@ -60,11 +61,11 @@ const SALT: [u32; 8] = [
 struct Block([u32; 8]);
 
 /// A split-block bloom filter over 64-bit key hashes.
-pub(crate) struct JoinBloom {
+pub(crate) struct JoinBloomFilter {
     blocks: Vec<Block>,
 }
 
-impl JoinBloom {
+impl JoinBloomFilter {
     /// The bytes a filter for `keys` distinct keys takes.
     pub(crate) fn size_for(keys: usize) -> usize {
         Self::blocks_for(keys) * size_of::<Block>()
@@ -146,14 +147,14 @@ impl JoinBloom {
 }
 
 /// Physical expression that keeps the rows whose join keys may be in a hash
-/// join's build side, by a [`JoinBloom`] over the build's key hashes. A row with
-/// a NULL key does not match.
+/// join's build side, by a [`JoinBloomFilter`] over the build's key hashes. A row
+/// with a NULL key does not match.
 pub struct BloomLookupExpr {
     /// Columns in the ON clause used to compute the join key
     on_columns: Vec<PhysicalExprRef>,
     /// Random state the build side hashed its keys with
     random_state: SeededRandomState,
-    bloom: Arc<JoinBloom>,
+    bloom: Arc<JoinBloomFilter>,
     /// Shared pruning-only view of the build side's key range, as
     /// [`HashTableLookupExpr::pruning_bitmap`](crate::joins::HashTableLookupExpr::pruning_bitmap).
     pruning_bitmap: Option<Arc<KeyRangeBitmap>>,
@@ -163,7 +164,7 @@ impl BloomLookupExpr {
     pub(crate) fn new(
         on_columns: Vec<PhysicalExprRef>,
         random_state: SeededRandomState,
-        bloom: Arc<JoinBloom>,
+        bloom: Arc<JoinBloomFilter>,
         pruning_bitmap: Option<Arc<KeyRangeBitmap>>,
     ) -> Self {
         Self {
@@ -182,7 +183,13 @@ impl BloomLookupExpr {
 
 impl std::fmt::Debug for BloomLookupExpr {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{self}")
+        let columns = self
+            .on_columns
+            .iter()
+            .map(|e| e.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        write!(f, "{self}({columns}; {} bytes)", self.bloom.size())
     }
 }
 
@@ -207,13 +214,7 @@ impl Eq for BloomLookupExpr {}
 
 impl Display for BloomLookupExpr {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let columns = self
-            .on_columns
-            .iter()
-            .map(|e| e.to_string())
-            .collect::<Vec<_>>()
-            .join(", ");
-        write!(f, "bloom_lookup({columns}; {} bytes)", self.bloom.size())
+        write!(f, "bloom_lookup")
     }
 }
 
@@ -243,12 +244,7 @@ impl PhysicalExpr for BloomLookupExpr {
     }
 
     fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
-        let rows = batch.num_rows();
-        let keys = self
-            .on_columns
-            .iter()
-            .map(|c| c.evaluate(batch)?.into_array(rows))
-            .collect::<Result<Vec<_>>>()?;
+        let keys = evaluate_expressions_to_arrays(&self.on_columns, batch)?;
         let mut matched =
             with_hashes(&keys, self.random_state.random_state(), |hashes| {
                 Ok(self.bloom.contains_each(hashes))
@@ -312,7 +308,7 @@ mod tests {
             Arc::new(Int64Array::from_iter_values((0..110_000).map(|i| i % 7))),
         ];
         for hashes in [join_hashes(&[single]), join_hashes(&pairs)] {
-            let mut bloom = JoinBloom::with_keys(10_000);
+            let mut bloom = JoinBloomFilter::with_keys(10_000);
             hashes[..10_000].iter().for_each(|&hash| bloom.insert(hash));
             assert!(hashes[..10_000].iter().all(|&hash| bloom.contains(hash)));
             let false_positives = hashes[10_000..]
@@ -321,14 +317,14 @@ mod tests {
                 .count();
             // 16 bits per key while in cache: well under 1%.
             assert!(false_positives < 500, "{false_positives} of 100000");
-            assert_eq!(bloom.size(), JoinBloom::size_for(10_000));
+            assert_eq!(bloom.size(), JoinBloomFilter::size_for(10_000));
         }
     }
 
     #[test]
     fn test_bloom_contains_each_with_prefetch() {
         let keys = 1_000_000;
-        let mut bloom = JoinBloom::with_keys(keys);
+        let mut bloom = JoinBloomFilter::with_keys(keys);
         assert!(bloom.size() > IN_CACHE_BYTES);
         let hashes =
             join_hashes(&[Arc::new(Int64Array::from_iter_values(0..3 * keys as i64))]);
@@ -342,7 +338,9 @@ mod tests {
 
     #[test]
     fn test_bloom_bits_per_key() {
-        assert!(JoinBloom::size_for(10_000) <= IN_CACHE_BYTES);
-        assert!(JoinBloom::size_for(5_000_000) * 8 / 5_000_000 < BITS_PER_KEY_IN_CACHE);
+        assert!(JoinBloomFilter::size_for(10_000) <= IN_CACHE_BYTES);
+        assert!(
+            JoinBloomFilter::size_for(5_000_000) * 8 / 5_000_000 < BITS_PER_KEY_IN_CACHE
+        );
     }
 }

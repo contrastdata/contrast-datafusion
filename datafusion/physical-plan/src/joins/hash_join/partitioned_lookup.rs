@@ -132,7 +132,13 @@ impl PartitionedLookupExpr {
 
 impl std::fmt::Debug for PartitionedLookupExpr {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{self}")
+        let columns = self
+            .on_columns
+            .iter()
+            .map(|e| e.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        write!(f, "{self}({columns}; {} partitions)", self.partitions.len())
     }
 }
 
@@ -159,17 +165,7 @@ impl Eq for PartitionedLookupExpr {}
 
 impl Display for PartitionedLookupExpr {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let columns = self
-            .on_columns
-            .iter()
-            .map(|e| e.to_string())
-            .collect::<Vec<_>>()
-            .join(", ");
-        write!(
-            f,
-            "partitioned_hash_lookup({columns}; {} partitions)",
-            self.partitions.len()
-        )
+        write!(f, "partitioned_hash_lookup")
     }
 }
 

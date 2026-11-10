@@ -321,6 +321,9 @@ CREATE TABLE dim AS VALUES (1000), (1050), (3050);
 statement ok
 set datafusion.optimizer.hash_join_inlist_pushdown_max_distinct_values = 0;
 
+statement ok
+set datafusion.optimizer.hash_join_bloom_filter_pushdown_max_size = 0;
+
 query TT
 explain analyze select rgsel.b from dim join rgsel on dim.column1 = rgsel.b;
 ----
@@ -331,6 +334,9 @@ Plan with Metrics
 
 statement ok
 RESET datafusion.optimizer.hash_join_inlist_pushdown_max_distinct_values;
+
+statement ok
+RESET datafusion.optimizer.hash_join_bloom_filter_pushdown_max_size;
 
 statement ok
 drop table dim;
