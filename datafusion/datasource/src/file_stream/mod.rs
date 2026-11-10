@@ -1004,6 +1004,49 @@ mod tests {
         Ok(())
     }
 
+    /// Verifies that a morselizer that would plan a file differently later
+    /// has the next file planned once the current one is read.
+    #[tokio::test]
+    async fn morsel_next_file_not_planned_ahead_of_its_morselizer() -> Result<()> {
+        let mut test = FileStreamMorselTest::new()
+            .with_file(
+                MockPlanner::builder("file1.parquet")
+                    .add_plan(MockPlanBuilder::new().with_morsel(MorselId(10), 41))
+                    .return_none(),
+            )
+            .with_file(
+                MockPlanner::builder("file2.parquet")
+                    .add_plan(MockPlanBuilder::new().with_morsel(MorselId(11), 42))
+                    .return_none(),
+            )
+            .with_max_lookahead(1);
+        test.morselizer = test.morselizer.with_nothing_planned_ahead();
+
+        insta::assert_snapshot!(test.run().await.unwrap(), @r"
+        ----- Output Stream -----
+        Batch: 41
+        Batch: 42
+        Done
+        ----- File Stream Events -----
+        morselize_file: file1.parquet
+        planner_created: file1.parquet
+        planner_called: file1.parquet
+        morsel_produced: file1.parquet, MorselId(10)
+        morsel_stream_started: MorselId(10)
+        morsel_stream_batch_produced: MorselId(10), BatchId(41)
+        morsel_stream_finished: MorselId(10)
+        morselize_file: file2.parquet
+        planner_created: file2.parquet
+        planner_called: file2.parquet
+        morsel_produced: file2.parquet, MorselId(11)
+        morsel_stream_started: MorselId(11)
+        morsel_stream_batch_produced: MorselId(11), BatchId(42)
+        morsel_stream_finished: MorselId(11)
+        ");
+
+        Ok(())
+    }
+
     /// Verifies that files pruned in planning are planned further ahead: their
     /// planner I/O overlaps, up to one file ahead again once a file has data.
     #[tokio::test]

@@ -53,6 +53,13 @@ pub trait Morselizer: Send + Sync + Debug {
     /// work, such as reading from the file. Any needed I/O should be done using
     /// [`MorselPlan::with_pending_planner`].
     fn plan_file(&self, file: PartitionedFile) -> Result<Box<dyn MorselPlanner>>;
+
+    /// Whether a file planned now, ahead of the one being read, is planned as
+    /// it would be once read: not while what the scan knows of its rows may
+    /// still grow, as a filter that has yet to check anything.
+    fn plans_ahead(&self) -> bool {
+        true
+    }
 }
 
 /// A Morsel Planner is responsible for creating morsels for a given scan.

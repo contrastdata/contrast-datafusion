@@ -28,7 +28,8 @@ use super::{FileStreamMetrics, OnError};
 ///
 /// Files are planned in order, each with at most one planner I/O outstanding:
 /// one file ahead of the one being read, up to `max_lookahead` once planning
-/// prunes a file. Nothing is planned ahead under a row limit.
+/// prunes a file. Nothing is planned ahead under a row limit, or while the
+/// morselizer would plan a file differently later.
 ///
 /// # State Transitions
 ///
@@ -147,6 +148,7 @@ impl ScanState {
             self.files.retain(|file| !file.is_finished());
             let wanted = if self.remain.is_some()
                 || (self.reader.is_none() && self.lookahead == 1)
+                || !self.morselizer.plans_ahead()
             {
                 1
             } else {

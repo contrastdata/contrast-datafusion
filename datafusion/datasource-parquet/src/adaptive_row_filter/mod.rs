@@ -480,6 +480,16 @@ fn hash(expr: &Arc<dyn PhysicalExpr>) -> u64 {
     hasher.finish()
 }
 
+/// Whether a conjunct of `predicate` is a dynamic filter that checks nothing
+/// yet and may come to.
+pub(crate) fn awaits_dynamic_filter(predicate: &Arc<dyn PhysicalExpr>) -> bool {
+    split_conjunction(predicate).into_iter().any(|conjunct| {
+        conjunct
+            .downcast_ref::<DynamicFilterPhysicalExpr>()
+            .is_some_and(|filter| DynamicState::of(filter) == DynamicState::Pending)
+    })
+}
+
 /// What a dynamic filter checks when a file opens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DynamicState {
@@ -882,6 +892,27 @@ mod tests {
             placed("a", "b"),
             ["a@0 < 8192", "DynamicFilter [ b@1 < 10 ]"]
         );
+    }
+
+    #[test]
+    fn predicate_awaits_its_pending_dynamic_filters() {
+        let schema = schema();
+        let filter: Arc<dyn PhysicalExpr> = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![col("a", &schema).unwrap()],
+            lit(true),
+        ));
+        let predicate =
+            conjunction([compare(&schema, Operator::Gt, 5), Arc::clone(&filter)]);
+        assert!(awaits_dynamic_filter(&predicate));
+        let dynamic = filter.downcast_ref::<DynamicFilterPhysicalExpr>().unwrap();
+        dynamic.update(compare(&schema, Operator::Lt, 10)).unwrap();
+        assert!(!awaits_dynamic_filter(&predicate));
+        // Back to `true`, it may come to check something until it settles.
+        dynamic.update(lit(true)).unwrap();
+        assert!(awaits_dynamic_filter(&predicate));
+        dynamic.mark_complete();
+        assert!(!awaits_dynamic_filter(&predicate));
+        assert!(!awaits_dynamic_filter(&compare(&schema, Operator::Gt, 5)));
     }
 
     #[test]
