@@ -2739,6 +2739,17 @@ SELECT x, sum(x + (SELECT max(v) FROM sq_values)) OVER () AS win_sum FROM sq_mai
 10 36
 20 36
 
+# Window partitioned by a comparison with an uncorrelated scalar subquery. The
+# subquery's value range is unknown, so the comparison's range cannot be
+# derived; the sort below the window is still on the comparison and satisfies
+# the window's requirement.
+query II rowsort
+SELECT x, sum(x) OVER (PARTITION BY x > (SELECT avg(x) FROM sq_main)) AS part_sum
+FROM sq_main;
+----
+10 10
+20 20
+
 # Duplicate uncorrelated scalar subqueries only appear in the query plan once
 statement ok
 set datafusion.explain.logical_plan_only = false;
