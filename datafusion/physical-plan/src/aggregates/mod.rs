@@ -3862,46 +3862,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn partial_aggregation_emits_early_under_any_memory_limit() -> Result<()> {
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("a", DataType::UInt32, false),
-            Field::new("b", DataType::Float64, false),
-        ]));
-        let batches = (0..4u32)
-            .map(|i| {
-                RecordBatch::try_new(
-                    Arc::clone(&schema),
-                    vec![
-                        Arc::new(UInt32Array::from_iter_values(i * 1000..(i + 1) * 1000)),
-                        Arc::new(Float64Array::from(vec![1.0; 1000])),
-                    ],
-                )
-            })
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        let input = TestMemoryExec::try_new_exec(&[batches], Arc::clone(&schema), None)?;
-        let groups =
-            PhysicalGroupBy::new_single(vec![(col("a", &schema)?, "a".to_string())]);
-        let sum = AggregateExprBuilder::new(sum_udaf(), vec![col("b", &schema)?])
-            .schema(Arc::clone(&schema))
-            .alias("SUM(b)")
-            .build()?;
-        let partial = Arc::new(AggregateExec::try_new(
-            AggregateMode::Partial,
-            groups,
-            vec![Arc::new(sum)],
-            vec![None],
-            input,
-            Arc::clone(&schema),
-        )?);
-        // No group fits: every batch is emitted as it is aggregated.
-        let ctx = new_finite_memory_migrated_hash_ctx(1024, 1)?;
-        let output = collect(partial.execute(0, ctx)?).await?;
-        let rows: usize = output.iter().map(|batch| batch.num_rows()).sum();
-        assert_eq!(rows, 4000);
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn test_oom() -> Result<()> {
         let input: Arc<dyn ExecutionPlan> = Arc::new(TestYieldingExec::new(true));
         let input_schema = input.schema();
@@ -6036,6 +5996,46 @@ mod tests {
             Err(e) => assert!(matches!(e, DataFusionError::ResourcesExhausted(_))),
         }
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_partial_aggregate_emit_early_under_tiny_memory_limit() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::UInt32, false),
+            Field::new("b", DataType::Float64, false),
+        ]));
+        let batches = (0..4u32)
+            .map(|i| {
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(UInt32Array::from_iter_values(i * 1000..(i + 1) * 1000)),
+                        Arc::new(Float64Array::from(vec![1.0; 1000])),
+                    ],
+                )
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let input = TestMemoryExec::try_new_exec(&[batches], Arc::clone(&schema), None)?;
+        let groups =
+            PhysicalGroupBy::new_single(vec![(col("a", &schema)?, "a".to_string())]);
+        let sum = AggregateExprBuilder::new(sum_udaf(), vec![col("b", &schema)?])
+            .schema(Arc::clone(&schema))
+            .alias("SUM(b)")
+            .build()?;
+        let partial = Arc::new(AggregateExec::try_new(
+            AggregateMode::Partial,
+            groups,
+            vec![Arc::new(sum)],
+            vec![None],
+            input,
+            Arc::clone(&schema),
+        )?);
+        // No group fits: every batch is emitted as it is aggregated.
+        let ctx = new_finite_memory_migrated_hash_ctx(1024, 1)?;
+        let output = collect(partial.execute(0, ctx)?).await?;
+        let rows: usize = output.iter().map(|batch| batch.num_rows()).sum();
+        assert_eq!(rows, 4000);
         Ok(())
     }
 
