@@ -71,23 +71,11 @@ impl OptimizerRule for DecorrelatePredicateSubquery {
 
         let filter = match plan {
             LogicalPlan::Filter(filter) => filter,
-            LogicalPlan::Projection(projection)
-                if projection.expr.iter().any(has_subquery) =>
-            {
-                return rewrite_projection(projection, config).map(Transformed::yes);
+            LogicalPlan::Projection(projection) => {
+                return rewrite_projection(projection, config);
             }
-            LogicalPlan::Aggregate(aggregate)
-                if aggregate
-                    .group_expr
-                    .iter()
-                    .chain(&aggregate.aggr_expr)
-                    .any(has_subquery)
-                    && !aggregate
-                        .group_expr
-                        .iter()
-                        .any(|e| matches!(e, Expr::GroupingSet(_))) =>
-            {
-                return rewrite_aggregate(aggregate, config).map(Transformed::yes);
+            LogicalPlan::Aggregate(aggregate) => {
+                return rewrite_aggregate(aggregate, config);
             }
             plan => return Ok(Transformed::no(plan)),
         };
@@ -159,7 +147,10 @@ impl OptimizerRule for DecorrelatePredicateSubquery {
 fn rewrite_projection(
     projection: Projection,
     config: &dyn OptimizerConfig,
-) -> Result<LogicalPlan> {
+) -> Result<Transformed<LogicalPlan>> {
+    if !projection.expr.iter().any(has_subquery) {
+        return Ok(Transformed::no(LogicalPlan::Projection(projection)));
+    }
     let Projection {
         expr,
         input,
@@ -168,10 +159,9 @@ fn rewrite_projection(
     } = projection;
     let (input, expr) =
         rewrite_named_exprs(Arc::unwrap_or_clone(input), expr, &schema, 0, config)?;
-    Ok(LogicalPlan::Projection(Projection::try_new(
-        expr,
-        Arc::new(input),
-    )?))
+    Ok(Transformed::yes(LogicalPlan::Projection(
+        Projection::try_new(expr, Arc::new(input))?,
+    )))
 }
 
 /// Rewrites the `IN` and `EXISTS` subqueries in an aggregation's grouping and
@@ -180,7 +170,17 @@ fn rewrite_projection(
 fn rewrite_aggregate(
     aggregate: Aggregate,
     config: &dyn OptimizerConfig,
-) -> Result<LogicalPlan> {
+) -> Result<Transformed<LogicalPlan>> {
+    let Aggregate {
+        group_expr,
+        aggr_expr,
+        ..
+    } = &aggregate;
+    if !group_expr.iter().chain(aggr_expr).any(has_subquery)
+        || group_expr.iter().any(|e| matches!(e, Expr::GroupingSet(_)))
+    {
+        return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate)));
+    }
     let Aggregate {
         input,
         group_expr,
@@ -193,11 +193,9 @@ fn rewrite_aggregate(
         rewrite_named_exprs(Arc::unwrap_or_clone(input), group_expr, &schema, 0, config)?;
     let (input, aggr_expr) =
         rewrite_named_exprs(input, aggr_expr, &schema, groups, config)?;
-    Ok(LogicalPlan::Aggregate(Aggregate::try_new(
-        Arc::new(input),
-        group_expr,
-        aggr_expr,
-    )?))
+    Ok(Transformed::yes(LogicalPlan::Aggregate(
+        Aggregate::try_new(Arc::new(input), group_expr, aggr_expr)?,
+    )))
 }
 
 /// Rewrites the subqueries in `exprs`, the output fields of `schema` from
@@ -542,11 +540,8 @@ fn build_join(
             sub_query_alias.clone()
         };
 
-        // `x IN (subquery)` is three-valued: unknown for a row without a match
-        // when the subquery holds a NULL, or when `x` is NULL. An uncorrelated IN
-        // over keys that may be NULL is a null-aware mark join. A correlated one
-        // would need that knowledge per outer row, since its subquery differs
-        // from row to row, and EXISTS is two-valued.
+        // An uncorrelated IN whose keys may be NULL is three-valued: a null-aware
+        // mark join. EXISTS is two-valued.
         let null_aware = in_predicate_opt.is_some()
             && uncorrelated
             && join_keys_may_be_null(
@@ -2238,6 +2233,56 @@ mod tests {
             SubqueryAlias: __correlated_sq_1 [Int32(1):Int32, A:UInt32]
               Projection: Int32(1), TEST_B.A [Int32(1):Int32, A:UInt32]
                 TableScan: TEST_B [A:UInt32, B:UInt32]
+        "
+        )
+    }
+
+    /// Test for IN subquery in a projection's expressions
+    #[test]
+    fn in_subquery_in_projection() -> Result<()> {
+        let table_scan = test_table_scan()?;
+        let plan = LogicalPlanBuilder::from(table_scan)
+            .project(vec![
+                col("test.b"),
+                in_subquery(col("c"), test_subquery_with_name("sq")?).alias("in_sq"),
+            ])?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Projection: test.b, __correlated_sq_1.mark AS in_sq [b:UInt32, in_sq:Boolean]
+          LeftMark Join:  Filter: test.c = __correlated_sq_1.c [a:UInt32, b:UInt32, c:UInt32, mark:Boolean]
+            TableScan: test [a:UInt32, b:UInt32, c:UInt32]
+            Projection: __correlated_sq_1.c [c:UInt32]
+              SubqueryAlias: __correlated_sq_1 [c:UInt32]
+                Projection: sq.c [c:UInt32]
+                  TableScan: sq [a:UInt32, b:UInt32, c:UInt32]
+        "
+        )
+    }
+
+    /// Test for IN subquery in an aggregation's grouping expressions
+    #[test]
+    fn in_subquery_in_aggregate() -> Result<()> {
+        let table_scan = test_table_scan()?;
+        let plan = LogicalPlanBuilder::from(table_scan)
+            .aggregate(
+                vec![in_subquery(col("c"), test_subquery_with_name("sq")?)],
+                Vec::<Expr>::new(),
+            )?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Aggregate: groupBy=[[__correlated_sq_1.mark AS IN]], aggr=[[]] [IN:Boolean]
+          LeftMark Join:  Filter: test.c = __correlated_sq_1.c [a:UInt32, b:UInt32, c:UInt32, mark:Boolean]
+            TableScan: test [a:UInt32, b:UInt32, c:UInt32]
+            Projection: __correlated_sq_1.c [c:UInt32]
+              SubqueryAlias: __correlated_sq_1 [c:UInt32]
+                Projection: sq.c [c:UInt32]
+                  TableScan: sq [a:UInt32, b:UInt32, c:UInt32]
         "
         )
     }

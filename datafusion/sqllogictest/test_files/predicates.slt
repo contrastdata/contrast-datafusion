@@ -1004,8 +1004,8 @@ physical_plan EmptyExec
 query BB
 WITH empty AS (SELECT 10 WHERE false)
 SELECT
-    NULL IN (SELECT * FROM empty), -- false, as the right side is empty relation
-    NULL NOT IN (SELECT * FROM empty) -- true, as the right side is empty relation
+    NULL IN (SELECT * FROM empty), -- should be false, as the right side is empty relation
+    NULL NOT IN (SELECT * FROM empty) -- should be true, as the right side is empty relation
 FROM (SELECT 1) t;
 ----
 false true

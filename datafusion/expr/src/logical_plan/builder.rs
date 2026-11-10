@@ -1674,10 +1674,8 @@ fn mark_field(schema: &DFSchema) -> (Option<TableReference>, Arc<Field>) {
     )
 }
 
-/// Creates the schema of a join that may be null-aware. The mark of a
-/// null-aware mark join is nullable: `x IN (subquery)` is unknown, not false,
-/// for a row without a match when the subquery holds a NULL, or when `x` is
-/// NULL and the subquery holds any row.
+/// Like [`build_join_schema`], but the mark column of a null-aware mark join is
+/// nullable: `x IN (subquery)` can be unknown.
 pub fn build_null_aware_join_schema(
     left: &DFSchema,
     right: &DFSchema,
