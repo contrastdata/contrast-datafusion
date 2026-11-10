@@ -15,7 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! The filter expressions that measure a conjunct wherever it is evaluated.
+//! The filter expressions that measure a conjunct wherever it is evaluated, and
+//! whether the measurements show that it pays.
 
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -31,10 +32,25 @@ use datafusion_common::{Result, ScalarValue};
 use datafusion_expr::ColumnarValue;
 use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
 
+/// Rows a filter checks before what it kept decides whether it pays.
+pub(super) const SAMPLE_ROWS: u64 = 1 << 16;
+/// The work after the scan that a row a dynamic filter rejects saves: at least
+/// a repartition and the check of the operator that made the filter.
+const SAVED_NANOS_PER_REJECTED_ROW: f64 = 40.0;
+/// A dynamic filter that keeps at most this share of the rows pays at any cost.
+const MAX_COSTLY_DYNAMIC_KEPT: f64 = 0.01;
+/// The mean run of kept or rejected rows below which the Parquet reader decodes
+/// and masks the rejected rows instead of skipping them (its default
+/// `RowSelectionPolicy`).
+const MIN_MEAN_RUN: f64 = 32.0;
+/// A static filter that keeps more than this share of the rows saves less
+/// decoding than reading in two passes costs.
+const MAX_STATIC_KEPT: f64 = 0.5;
+
 /// What a filter checked and kept, and the time it took.
 #[derive(Debug)]
 pub(super) struct Counts {
-    pub(super) dynamic: bool,
+    dynamic: bool,
     pub(super) checked: AtomicU64,
     pub(super) kept: AtomicU64,
     pub(super) runs: AtomicU64,
@@ -58,19 +74,58 @@ impl Counts {
             logged: AtomicBool::new(false),
         }
     }
+
+    /// Whether the filter has yet to check a full sample.
+    pub(super) fn sampling(&self) -> bool {
+        self.checked.load(Ordering::Relaxed) < SAMPLE_ROWS
+    }
+
+    /// Whether a full sample showed the rows the filter keeps and rejects in
+    /// runs long enough for the decoder to skip the rejected ones.
+    pub(super) fn keeps_runs(&self) -> bool {
+        let checked = self.checked.load(Ordering::Relaxed);
+        checked >= SAMPLE_ROWS
+            && checked as f64 / self.runs.load(Ordering::Relaxed).max(1) as f64
+                >= MIN_MEAN_RUN
+    }
+
+    /// Whether the filter has yet to prove that it does not pay.
+    pub(super) fn pays(&self) -> bool {
+        let checked = self.checked.load(Ordering::Relaxed);
+        if checked < SAMPLE_ROWS {
+            return true;
+        }
+        let checked = checked as f64;
+        let kept = self.kept.load(Ordering::Relaxed) as f64 / checked;
+        if self.dynamic {
+            let nanos = self.nanos.load(Ordering::Relaxed) as f64 / checked;
+            kept <= MAX_COSTLY_DYNAMIC_KEPT
+                || nanos <= (1.0 - kept) * SAVED_NANOS_PER_REJECTED_ROW
+        } else {
+            let runs = self.runs.load(Ordering::Relaxed).max(1) as f64;
+            kept <= MAX_STATIC_KEPT && checked / runs >= MIN_MEAN_RUN
+        }
+    }
+
+    /// The time the filter took per row it rejected, over a full sample.
+    pub(super) fn nanos_per_rejected_row(&self) -> f64 {
+        let checked = self.checked.load(Ordering::Relaxed);
+        let rejected = checked - self.kept.load(Ordering::Relaxed).min(checked);
+        self.nanos.load(Ordering::Relaxed) as f64 / rejected.max(1) as f64
+    }
 }
 
 /// A filter that counts the rows it checks and keeps.
 #[derive(Debug)]
-pub(super) struct Counted {
+pub(super) struct CountedExpr {
     filter: Arc<dyn PhysicalExpr>,
     counts: Arc<Counts>,
     /// For a static filter, set before it first keeps rows unchecked, so that
-    /// its [`Deferred`] twin checks them after decoding.
+    /// its [`DeferredExpr`] twin checks them after decoding.
     stopped: Option<Arc<AtomicBool>>,
 }
 
-impl Counted {
+impl CountedExpr {
     pub(super) fn new(
         filter: Arc<dyn PhysicalExpr>,
         counts: Arc<Counts>,
@@ -84,27 +139,27 @@ impl Counted {
     }
 }
 
-impl PartialEq for Counted {
+impl PartialEq for CountedExpr {
     fn eq(&self, other: &Self) -> bool {
         self.filter.eq(&other.filter)
     }
 }
 
-impl Eq for Counted {}
+impl Eq for CountedExpr {}
 
-impl Hash for Counted {
+impl Hash for CountedExpr {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.filter.hash(state);
     }
 }
 
-impl fmt::Display for Counted {
+impl fmt::Display for CountedExpr {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "{}", self.filter)
     }
 }
 
-impl PhysicalExpr for Counted {
+impl PhysicalExpr for CountedExpr {
     fn data_type(&self, input_schema: &Schema) -> Result<DataType> {
         self.filter.data_type(input_schema)
     }
@@ -173,7 +228,7 @@ impl PhysicalExpr for Counted {
         self: Arc<Self>,
         children: Vec<Arc<dyn PhysicalExpr>>,
     ) -> Result<Arc<dyn PhysicalExpr>> {
-        Ok(Arc::new(Counted {
+        Ok(Arc::new(CountedExpr {
             filter: Arc::clone(&children[0]),
             counts: Arc::clone(&self.counts),
             stopped: self.stopped.clone(),
@@ -188,38 +243,38 @@ impl PhysicalExpr for Counted {
 /// A static filter checked after decoding once its twin evaluated while
 /// decoding has stopped checking.
 #[derive(Debug)]
-pub(super) struct Deferred {
+pub(super) struct DeferredExpr {
     filter: Arc<dyn PhysicalExpr>,
     stopped: Arc<AtomicBool>,
 }
 
-impl Deferred {
+impl DeferredExpr {
     pub(super) fn new(filter: Arc<dyn PhysicalExpr>, stopped: Arc<AtomicBool>) -> Self {
         Self { filter, stopped }
     }
 }
 
-impl PartialEq for Deferred {
+impl PartialEq for DeferredExpr {
     fn eq(&self, other: &Self) -> bool {
         self.filter.eq(&other.filter) && Arc::ptr_eq(&self.stopped, &other.stopped)
     }
 }
 
-impl Eq for Deferred {}
+impl Eq for DeferredExpr {}
 
-impl Hash for Deferred {
+impl Hash for DeferredExpr {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.filter.hash(state);
     }
 }
 
-impl fmt::Display for Deferred {
+impl fmt::Display for DeferredExpr {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "{}", self.filter)
     }
 }
 
-impl PhysicalExpr for Deferred {
+impl PhysicalExpr for DeferredExpr {
     fn data_type(&self, input_schema: &Schema) -> Result<DataType> {
         self.filter.data_type(input_schema)
     }
@@ -248,7 +303,7 @@ impl PhysicalExpr for Deferred {
         self: Arc<Self>,
         children: Vec<Arc<dyn PhysicalExpr>>,
     ) -> Result<Arc<dyn PhysicalExpr>> {
-        Ok(Arc::new(Deferred {
+        Ok(Arc::new(DeferredExpr {
             filter: Arc::clone(&children[0]),
             stopped: Arc::clone(&self.stopped),
         }))
@@ -280,7 +335,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn runs_of_set_bits_are_counted_across_words_and_offsets() {
+    fn test_set_runs() {
         let patterns: Vec<Vec<bool>> = vec![
             vec![],
             vec![true; 200],
