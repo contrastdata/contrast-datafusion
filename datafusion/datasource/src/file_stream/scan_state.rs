@@ -28,9 +28,6 @@ use futures::{FutureExt as _, StreamExt as _};
 use super::work_source::WorkSource;
 use super::{FileStreamMetrics, OnError};
 
-/// The most files a stream plans ahead of the one it reads.
-const MAX_LOOKAHEAD: usize = 16;
-
 /// State [`FileStreamState::Scan`].
 ///
 /// There is one `ScanState` per `FileStream`, and thus per output partition.
@@ -41,18 +38,11 @@ const MAX_LOOKAHEAD: usize = 16;
 ///
 /// # I/O
 ///
-/// Files are planned in order, ahead of the one being read, each with at most
-/// one planner I/O outstanding. Planning a file reads only what decides how to
-/// read it (for Parquet, its metadata, page index and bloom filters): small
-/// reads whose time is mostly round trips, and that a selective scan uses to
-/// prune most of its files. One file is planned ahead while files have data to
-/// read; once a file is pruned without reading any, the lookahead becomes
-/// [`MAX_LOOKAHEAD`], so that such a scan does not wait for its files' round
-/// trips one after another, nor for a ramp of them. Planned files hold only
-/// what planning read until they are read, and a stream that shares its files
-/// with siblings takes no more of them ahead than its files' data requires.
-/// Under a row limit, which the file being read may meet, nothing is planned
-/// ahead.
+/// Files are planned in order, each with at most one planner I/O outstanding,
+/// and up to `lookahead` of them ahead of the file being read: one while files
+/// have data, and `max_lookahead` once planning prunes a file without reading
+/// it, so that a selective scan does not wait for its files' metadata one after
+/// another. Under a row limit, nothing is planned ahead.
 ///
 /// # State Transitions
 ///
@@ -85,6 +75,8 @@ pub(super) struct ScanState {
     files: VecDeque<FilePlanning>,
     /// How many files are planned ahead of the one being read.
     lookahead: usize,
+    /// The most files planned ahead, once planning prunes a file.
+    max_lookahead: usize,
     /// The active reader, if any.
     reader: Option<BoxStream<'static, Result<RecordBatch>>>,
     /// Metrics for the active scan queues.
@@ -140,6 +132,7 @@ impl ScanState {
         remain: Option<usize>,
         morselizer: Box<dyn Morselizer>,
         on_error: OnError,
+        max_lookahead: usize,
         metrics: FileStreamMetrics,
     ) -> Self {
         Self {
@@ -148,7 +141,8 @@ impl ScanState {
             morselizer,
             on_error,
             files: VecDeque::new(),
-            lookahead: 1,
+            lookahead: max_lookahead.min(1),
+            max_lookahead,
             reader: None,
             metrics,
         }
@@ -224,9 +218,8 @@ impl ScanState {
             Ok(Some(mut plan)) => {
                 let morsels = plan.take_morsels();
                 if !morsels.is_empty() {
-                    // Files have data to read: plan one ahead again.
                     file.has_data = true;
-                    self.lookahead = 1;
+                    self.lookahead = self.max_lookahead.min(1);
                 }
                 file.morsels.extend(morsels);
                 file.ready_planners.extend(plan.take_ready_planners());
@@ -236,9 +229,7 @@ impl ScanState {
             Ok(None) => {
                 self.metrics.files_processed.add(1);
                 if !file.has_data && file.finished() {
-                    // Pruned without reading anything: the scan is selective, so plan
-                    // as far ahead as allowed.
-                    self.lookahead = MAX_LOOKAHEAD;
+                    self.lookahead = self.max_lookahead;
                 }
             }
             Err(err) => file.error = Some(err),

@@ -1009,6 +1009,9 @@ config_namespace! {
         /// runtime reassignment occurs.
         pub enable_file_stream_work_stealing: bool, default = true
 
+        /// Maximum number of files a file scan partition plans ahead of the one it reads, reached once planning prunes a file: one before that, none if 0.
+        pub file_stream_max_lookahead: usize, default = 16
+
         /// Aggregation ratio (number of distinct groups / number of input rows)
         /// threshold for skipping partial aggregation. If the value is greater
         /// then partial aggregation will skip aggregation for further input

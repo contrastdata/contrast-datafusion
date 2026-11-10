@@ -733,8 +733,14 @@ impl DataSource for FileScanConfig {
             .and_then(|state| state.downcast_ref::<SharedWorkSource>())
             .cloned();
 
+        let max_lookahead = context
+            .session_config()
+            .options()
+            .execution
+            .file_stream_max_lookahead;
         let stream = FileStreamBuilder::new(self)
             .with_partition(partition)
+            .with_max_lookahead(max_lookahead)
             .with_shared_work_source(shared_work_source)
             .with_morselizer(morselizer)
             .with_metrics(source.metrics())

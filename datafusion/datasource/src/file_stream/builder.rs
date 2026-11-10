@@ -34,6 +34,7 @@ pub struct FileStreamBuilder<'a> {
     morselizer: Option<Box<dyn Morselizer>>,
     metrics: Option<&'a ExecutionPlanMetricsSet>,
     on_error: OnError,
+    max_lookahead: usize,
     shared_work_source: Option<SharedWorkSource>,
 }
 
@@ -46,6 +47,7 @@ impl<'a> FileStreamBuilder<'a> {
             morselizer: None,
             metrics: None,
             on_error: OnError::Fail,
+            max_lookahead: 0,
             shared_work_source: None,
         }
     }
@@ -84,6 +86,14 @@ impl<'a> FileStreamBuilder<'a> {
         self
     }
 
+    /// Configure how many files the stream may plan ahead of the one it reads,
+    /// once planning prunes a file without reading it; it plans one ahead
+    /// before that. Defaults to 0, planning no file ahead.
+    pub fn with_max_lookahead(mut self, max_lookahead: usize) -> Self {
+        self.max_lookahead = max_lookahead;
+        self
+    }
+
     /// Configure the [`SharedWorkSource`] for sibling work stealing.
     pub(crate) fn with_shared_work_source(
         mut self,
@@ -101,6 +111,7 @@ impl<'a> FileStreamBuilder<'a> {
             morselizer,
             metrics,
             on_error,
+            max_lookahead,
             shared_work_source,
         } = self;
 
@@ -130,6 +141,7 @@ impl<'a> FileStreamBuilder<'a> {
             config.limit,
             morselizer,
             on_error,
+            max_lookahead,
             file_stream_metrics,
         ));
 
