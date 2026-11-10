@@ -1015,23 +1015,15 @@ fn estimate_inner_join_cardinality(
         }
     }
 
-    // The keys together hold at least as many distinct values as their most selective one, and
-    // on each side at most the product of their distinct counts, or the side's rows. Where one
-    // side holds a key as unique, as a primary key, its bound is exact, and the join keeps about
-    // one row per row of the other side; the smaller of the two bounds, never below the most
-    // selective key, is taken.
-    if left_column_statistics.len() > 1
-        && let (Some(left), Some(right)) = (
-            composite_distinct_bound(&left_num_rows, &left_column_statistics),
-            composite_distinct_bound(&right_num_rows, &right_column_statistics),
-        )
-    {
-        let composite = Precision::Inexact(left.min(right));
-        join_selectivity = if join_selectivity.get_value().is_some() {
-            join_selectivity.max(&composite)
-        } else {
-            composite
-        };
+    // Several keys together hold at least as many distinct values as the most selective one,
+    // and at most as many as their combinations on the side with fewer.
+    if let Some(composite) = max_composite_distinct_count(
+        &left_num_rows,
+        &left_column_statistics,
+        &right_num_rows,
+        &right_column_statistics,
+    ) {
+        join_selectivity = join_selectivity.max(&Precision::Inexact(composite));
     }
 
     // With the assumption that the smaller input's domain is generally represented in the bigger
@@ -1061,19 +1053,29 @@ fn estimate_inner_join_cardinality(
     }
 }
 
-/// The most distinct values a side's join keys can hold together: the product of their distinct
-/// counts, or the side's rows if fewer. `None` unless every key's distinct count is known.
-fn composite_distinct_bound(
-    num_rows: &Precision<usize>,
-    keys: &[ColumnStatistics],
+/// The most distinct values several join keys can hold together: the smaller of the two sides'
+/// products of their distinct counts, each capped at the side's rows, since a side whose keys
+/// are unique keeps about one row per row of the other. `None` unless all are known.
+fn max_composite_distinct_count(
+    left_num_rows: &Precision<usize>,
+    left_keys: &[ColumnStatistics],
+    right_num_rows: &Precision<usize>,
+    right_keys: &[ColumnStatistics],
 ) -> Option<usize> {
-    let product = keys.iter().try_fold(1usize, |product, key| {
-        Some(product.saturating_mul((*key.distinct_count.get_value()?).max(1)))
-    })?;
-    Some(match num_rows.get_value() {
-        Some(&rows) => product.min(rows),
-        None => product,
-    })
+    if left_keys.len() < 2 {
+        return None;
+    }
+    let side = |num_rows: &Precision<usize>, keys: &[ColumnStatistics]| {
+        let product = keys.iter().try_fold(1usize, |product, key| {
+            Some(product.saturating_mul((*key.distinct_count.get_value()?).max(1)))
+        })?;
+        Some(
+            num_rows
+                .get_value()
+                .map_or(product, |&rows| product.min(rows)),
+        )
+    };
+    Some(side(left_num_rows, left_keys)?.min(side(right_num_rows, right_keys)?))
 }
 
 /// Estimates if inputs are non-overlapping, using input statistics.
