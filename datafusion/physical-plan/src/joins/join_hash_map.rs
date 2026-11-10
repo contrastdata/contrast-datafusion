@@ -158,27 +158,19 @@ pub trait JoinHashMapType: Send + Sync {
 }
 
 pub struct JoinHashMapU32 {
-    // Stores hash value to last row index
-    map: HashTable<(u64, u32)>,
-    // Stores indices in chained list data structure
-    next: Vec<u32>,
-    // Whether any hash value maps to more than one row
-    chained: bool,
+    table: JoinHashTable<u32>,
 }
 
 impl JoinHashMapU32 {
-    #[cfg(test)]
-    pub(crate) fn new(map: HashTable<(u64, u32)>, next: Vec<u32>) -> Self {
-        let chained = map.len() != next.len();
-        Self { map, next, chained }
-    }
-
     pub fn with_capacity(cap: usize) -> Self {
         Self {
-            map: HashTable::with_capacity(cap),
-            next: vec![0; cap],
-            chained: false,
+            table: JoinHashTable::with_capacity(cap),
         }
+    }
+
+    /// The bytes a map for `cap` rows takes.
+    pub fn size_for(cap: usize) -> usize {
+        size_of::<Self>() + JoinHashTable::<u32>::size_for(cap)
     }
 }
 
@@ -196,8 +188,7 @@ impl JoinHashMapType for JoinHashMapU32 {
         iter: Box<dyn Iterator<Item = (usize, &'a u64)> + Send + 'a>,
         deleted_offset: usize,
     ) {
-        self.chained |=
-            update_from_iter::<u32>(&mut self.map, &mut self.next, iter, deleted_offset);
+        self.table.extend(iter, deleted_offset);
     }
 
     fn get_matched_indices<'a>(
@@ -205,7 +196,7 @@ impl JoinHashMapType for JoinHashMapU32 {
         iter: Box<dyn Iterator<Item = (usize, &'a u64)> + 'a>,
         deleted_offset: Option<usize>,
     ) -> (Vec<u32>, Vec<u64>) {
-        get_matched_indices::<u32>(&self.map, &self.next, iter, deleted_offset)
+        self.table.matched_indices(iter, deleted_offset)
     }
 
     fn get_matched_indices_with_limit_offset(
@@ -217,10 +208,7 @@ impl JoinHashMapType for JoinHashMapU32 {
         input_indices: &mut Vec<u32>,
         match_indices: &mut Vec<u64>,
     ) -> Option<ProbeOffset> {
-        get_matched_indices_with_limit_offset::<u32>(
-            &self.map,
-            &self.next,
-            !self.chained,
+        self.table.matched_indices_with_limit_offset(
             hash_values,
             valid_keys,
             limit,
@@ -231,44 +219,36 @@ impl JoinHashMapType for JoinHashMapU32 {
     }
 
     fn contain_hashes(&self, hash_values: &[u64]) -> BooleanArray {
-        contain_hashes(&self.map, hash_values)
+        self.table.contain_hashes(hash_values)
     }
 
     fn for_each_hash(&self, f: &mut dyn FnMut(u64)) {
-        self.map.iter().for_each(|(hash, _)| f(*hash));
+        self.table.for_each_hash(f);
     }
 
     fn is_empty(&self) -> bool {
-        self.map.is_empty()
+        self.table.len() == 0
     }
 
     fn len(&self) -> usize {
-        self.map.len()
+        self.table.len()
     }
 }
 
 pub struct JoinHashMapU64 {
-    // Stores hash value to last row index
-    map: HashTable<(u64, u64)>,
-    // Stores indices in chained list data structure
-    next: Vec<u64>,
-    // Whether any hash value maps to more than one row
-    chained: bool,
+    table: JoinHashTable<u64>,
 }
 
 impl JoinHashMapU64 {
-    #[cfg(test)]
-    pub(crate) fn new(map: HashTable<(u64, u64)>, next: Vec<u64>) -> Self {
-        let chained = map.len() != next.len();
-        Self { map, next, chained }
-    }
-
     pub fn with_capacity(cap: usize) -> Self {
         Self {
-            map: HashTable::with_capacity(cap),
-            next: vec![0; cap],
-            chained: false,
+            table: JoinHashTable::with_capacity(cap),
         }
+    }
+
+    /// The bytes a map for `cap` rows takes.
+    pub fn size_for(cap: usize) -> usize {
+        size_of::<Self>() + JoinHashTable::<u64>::size_for(cap)
     }
 }
 
@@ -286,8 +266,7 @@ impl JoinHashMapType for JoinHashMapU64 {
         iter: Box<dyn Iterator<Item = (usize, &'a u64)> + Send + 'a>,
         deleted_offset: usize,
     ) {
-        self.chained |=
-            update_from_iter::<u64>(&mut self.map, &mut self.next, iter, deleted_offset);
+        self.table.extend(iter, deleted_offset);
     }
 
     fn get_matched_indices<'a>(
@@ -295,7 +274,7 @@ impl JoinHashMapType for JoinHashMapU64 {
         iter: Box<dyn Iterator<Item = (usize, &'a u64)> + 'a>,
         deleted_offset: Option<usize>,
     ) -> (Vec<u32>, Vec<u64>) {
-        get_matched_indices::<u64>(&self.map, &self.next, iter, deleted_offset)
+        self.table.matched_indices(iter, deleted_offset)
     }
 
     fn get_matched_indices_with_limit_offset(
@@ -307,10 +286,7 @@ impl JoinHashMapType for JoinHashMapU64 {
         input_indices: &mut Vec<u32>,
         match_indices: &mut Vec<u64>,
     ) -> Option<ProbeOffset> {
-        get_matched_indices_with_limit_offset::<u64>(
-            &self.map,
-            &self.next,
-            !self.chained,
+        self.table.matched_indices_with_limit_offset(
             hash_values,
             valid_keys,
             limit,
@@ -321,24 +297,25 @@ impl JoinHashMapType for JoinHashMapU64 {
     }
 
     fn contain_hashes(&self, hash_values: &[u64]) -> BooleanArray {
-        contain_hashes(&self.map, hash_values)
+        self.table.contain_hashes(hash_values)
     }
 
     fn for_each_hash(&self, f: &mut dyn FnMut(u64)) {
-        self.map.iter().for_each(|(hash, _)| f(*hash));
+        self.table.for_each_hash(f);
     }
 
     fn is_empty(&self) -> bool {
-        self.map.is_empty()
+        self.table.len() == 0
     }
 
     fn len(&self) -> usize {
-        self.map.len()
+        self.table.len()
     }
 }
 
 use crate::joins::chain::traverse_chain;
 use crate::joins::join_hash_map::ProbeOffset::{AtRow, MidChain};
+use crate::joins::join_hash_table::JoinHashTable;
 
 /// Inserts the rows of `iter` into `map` and `next`. Returns `true` if any row
 /// was chained onto an existing hash value.
@@ -623,10 +600,10 @@ mod tests {
     }
 
     #[test]
-    fn test_unique_fast_path_with_uninserted_row() {
+    fn test_unique_keys_with_uninserted_row() {
         // Row 1 is left out, as `update_hash` does for a NULL key under
         // `NullEquality::NullEqualsNothing`. Every hash value still maps to a
-        // single row, so the probe takes the unique-key fast path.
+        // single row.
         let build_hashes = [10u64, 99, 20, 30];
         let mut hash_map = JoinHashMapU32::with_capacity(build_hashes.len());
         hash_map.update_from_iter(
@@ -646,24 +623,23 @@ mod tests {
             &mut input_indices,
             &mut match_indices,
         );
-        // The fast path limits by probe rows and resumes at probe row 2 after a
-        // single match; the chain walk limits by matches and would also emit
-        // probe row 2's match, resuming at probe row 3.
-        assert_eq!(next_offset, Some(AtRow { row: 2 }));
-        assert_eq!(input_indices, vec![0]);
-        assert_eq!(match_indices, vec![0]);
+        // The limit counts matches, not probe rows: the first lookup emits the
+        // matches of probe rows 0 and 2 and resumes at probe row 3.
+        assert_eq!(next_offset, Some(AtRow { row: 3 }));
+        assert_eq!(input_indices, vec![0, 2]);
+        assert_eq!(match_indices, vec![0, 2]);
 
         let next_offset = hash_map.get_matched_indices_with_limit_offset(
             &probe_hashes,
             None,
             2,
-            AtRow { row: 2 },
+            AtRow { row: 3 },
             &mut input_indices,
             &mut match_indices,
         );
         assert_eq!(next_offset, None);
-        assert_eq!(input_indices, vec![2, 3]);
-        assert_eq!(match_indices, vec![2, 3]);
+        assert_eq!(input_indices, vec![3]);
+        assert_eq!(match_indices, vec![3]);
     }
 
     #[test]

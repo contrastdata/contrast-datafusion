@@ -69,7 +69,7 @@ use datafusion_common::float_semantics::normalize_floats;
 use datafusion_common::stats::Precision;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::utils::memory::{
-    RecordBatchMemoryCounter, estimate_memory_size, get_record_batch_memory_size,
+    RecordBatchMemoryCounter, get_record_batch_memory_size,
 };
 use datafusion_common::{
     JoinSide, JoinType, NullEquality, Result, assert_or_internal_err, internal_err,
@@ -2947,34 +2947,15 @@ pub(super) fn new_join_hashmap(
     reservation: &mut MemoryReservation,
     metrics: &BuildProbeJoinMetrics,
 ) -> Result<Box<dyn JoinHashMapType>> {
-    let fixed_size_u32 = size_of::<JoinHashMapU32>();
-    let fixed_size_u64 = size_of::<JoinHashMapU64>();
-
     if num_rows > u32::MAX as usize {
-        let estimated_hashtable_size =
-            estimate_memory_size::<(u64, u64)>(num_rows, fixed_size_u64)?
-                // Each build row also owns an index in the duplicate-key chain.
-                .checked_add(num_rows * size_of::<u64>())
-                .ok_or_else(|| {
-                    datafusion_common::exec_datafusion_err!(
-                        "Hash join table size overflow"
-                    )
-                })?;
-        reservation.try_grow(estimated_hashtable_size)?;
-        metrics.build_mem_used.add(estimated_hashtable_size);
+        let hashtable_size = JoinHashMapU64::size_for(num_rows);
+        reservation.try_grow(hashtable_size)?;
+        metrics.build_mem_used.add(hashtable_size);
         Ok(Box::new(JoinHashMapU64::with_capacity(num_rows)))
     } else {
-        let estimated_hashtable_size =
-            estimate_memory_size::<(u32, u64)>(num_rows, fixed_size_u32)?
-                // Each build row also owns an index in the duplicate-key chain.
-                .checked_add(num_rows * size_of::<u32>())
-                .ok_or_else(|| {
-                    datafusion_common::exec_datafusion_err!(
-                        "Hash join table size overflow"
-                    )
-                })?;
-        reservation.try_grow(estimated_hashtable_size)?;
-        metrics.build_mem_used.add(estimated_hashtable_size);
+        let hashtable_size = JoinHashMapU32::size_for(num_rows);
+        reservation.try_grow(hashtable_size)?;
+        metrics.build_mem_used.add(hashtable_size);
         Ok(Box::new(JoinHashMapU32::with_capacity(num_rows)))
     }
 }
@@ -3521,7 +3502,6 @@ mod tests {
     };
     use arrow::buffer::NullBuffer;
     use arrow::datatypes::{DataType, Field, Float32Type, Float64Type, Int32Type};
-    use datafusion_common::hash_utils::create_hashes;
     use datafusion_common::stats::Precision;
     use datafusion_common::test_util::{batches_to_sort_string, batches_to_string};
     use datafusion_common::{
@@ -3540,7 +3520,6 @@ mod tests {
     };
     use datafusion_physical_expr_common::metrics::MetricValue;
     use futures::StreamExt;
-    use hashbrown::HashTable;
     use insta::{allow_duplicates, assert_snapshot};
     use rstest::*;
     use rstest_reuse::*;
@@ -3550,9 +3529,7 @@ mod tests {
         use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 
         let rows = 1024;
-        let buckets =
-            estimate_memory_size::<(u32, u64)>(rows, size_of::<JoinHashMapU32>())?;
-        let bytes = buckets + rows * size_of::<u32>();
+        let bytes = JoinHashMapU32::size_for(rows);
         for (limit, succeeds) in [(bytes - 1, false), (bytes, true)] {
             let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
             let mut reservation = MemoryConsumer::new("row indices").register(&pool);
@@ -6946,28 +6923,18 @@ mod tests {
 
     #[test]
     fn join_with_hash_collisions_64() -> Result<()> {
-        let mut hashmap_left = HashTable::with_capacity(4);
         let left = build_table_i32(
             ("a", &vec![10, 20]),
             ("x", &vec![100, 200]),
             ("y", &vec![200, 300]),
         );
 
-        let random_state = RandomState::with_seed(0);
-        let hashes_buff = &mut vec![0; left.num_rows()];
-        let hashes = create_hashes([&left.columns()[0]], &random_state, hashes_buff)?;
-
-        // Maps both values to both indices (1 and 2, representing input 0 and 1)
-        // 0 -> (0, 1)
-        // 1 -> (0, 2)
-        // The equality check will make sure only hashes[0] maps to 0 and hashes[1] maps to 1
-        hashmap_left.insert_unique(hashes[0], (hashes[0], 1), |(h, _)| *h);
-        hashmap_left.insert_unique(hashes[0], (hashes[0], 2), |(h, _)| *h);
-
-        hashmap_left.insert_unique(hashes[1], (hashes[1], 1), |(h, _)| *h);
-        hashmap_left.insert_unique(hashes[1], (hashes[1], 2), |(h, _)| *h);
-
-        let next = vec![2, 0];
+        // Both build rows share one hash, as do both probe rows: the equality
+        // check keeps only the build row of each probe row's key.
+        let hash = 1;
+        let mut join_hash_map = JoinHashMapU64::with_capacity(left.num_rows());
+        join_hash_map
+            .update_from_iter(Box::new([hash, hash].iter().enumerate().rev()), 0);
 
         let right = build_table_i32(
             ("a", &vec![10, 20]),
@@ -6978,13 +6945,10 @@ mod tests {
         // Join key column for both join sides
         let key_column: PhysicalExprRef = Arc::new(Column::new("a", 0)) as _;
 
-        let join_hash_map = JoinHashMapU64::new(hashmap_left, next);
-
         let left_keys_values = key_column.evaluate(&left)?.into_array(left.num_rows())?;
         let right_keys_values =
             key_column.evaluate(&right)?.into_array(right.num_rows())?;
-        let mut hashes_buffer = vec![0; right.num_rows()];
-        create_hashes([&right_keys_values], &random_state, &mut hashes_buffer)?;
+        let hashes_buffer = vec![hash; right.num_rows()];
 
         let mut probe_indices_buffer = Vec::new();
         let mut build_indices_buffer = Vec::new();
@@ -7015,23 +6979,18 @@ mod tests {
 
     #[test]
     fn join_with_hash_collisions_u32() -> Result<()> {
-        let mut hashmap_left = HashTable::with_capacity(4);
         let left = build_table_i32(
             ("a", &vec![10, 20]),
             ("x", &vec![100, 200]),
             ("y", &vec![200, 300]),
         );
 
-        let random_state = RandomState::with_seed(0);
-        let hashes_buff = &mut vec![0; left.num_rows()];
-        let hashes = create_hashes([&left.columns()[0]], &random_state, hashes_buff)?;
-
-        hashmap_left.insert_unique(hashes[0], (hashes[0], 1u32), |(h, _)| *h);
-        hashmap_left.insert_unique(hashes[0], (hashes[0], 2u32), |(h, _)| *h);
-        hashmap_left.insert_unique(hashes[1], (hashes[1], 1u32), |(h, _)| *h);
-        hashmap_left.insert_unique(hashes[1], (hashes[1], 2u32), |(h, _)| *h);
-
-        let next: Vec<u32> = vec![2, 0];
+        // Both build rows share one hash, as do both probe rows: the equality
+        // check keeps only the build row of each probe row's key.
+        let hash = 1;
+        let mut join_hash_map = JoinHashMapU32::with_capacity(left.num_rows());
+        join_hash_map
+            .update_from_iter(Box::new([hash, hash].iter().enumerate().rev()), 0);
 
         let right = build_table_i32(
             ("a", &vec![10, 20]),
@@ -7041,13 +7000,10 @@ mod tests {
 
         let key_column: PhysicalExprRef = Arc::new(Column::new("a", 0)) as _;
 
-        let join_hash_map = JoinHashMapU32::new(hashmap_left, next);
-
         let left_keys_values = key_column.evaluate(&left)?.into_array(left.num_rows())?;
         let right_keys_values =
             key_column.evaluate(&right)?.into_array(right.num_rows())?;
-        let mut hashes_buffer = vec![0; right.num_rows()];
-        create_hashes([&right_keys_values], &random_state, &mut hashes_buffer)?;
+        let hashes_buffer = vec![hash; right.num_rows()];
 
         let mut probe_indices_buffer = Vec::new();
         let mut build_indices_buffer = Vec::new();
@@ -8313,8 +8269,7 @@ mod tests {
         let map = if use_perfect_hash_join_as_possible {
             ArrayMap::estimate_memory_size(0, num_rows as u64 - 1, build_rows)
         } else {
-            estimate_memory_size::<(u32, u64)>(build_rows, size_of::<JoinHashMapU32>())?
-                + build_rows * size_of::<u32>()
+            JoinHashMapU32::size_for(build_rows)
         };
 
         for (limit, fits) in [(map + inputs * 3 / 2, false), (map + inputs * 3, true)] {
@@ -8381,10 +8336,7 @@ mod tests {
         let map = if use_perfect_hash_join_as_possible {
             ArrayMap::estimate_memory_size(1, num_rows as u64, num_rows as usize)
         } else {
-            estimate_memory_size::<(u32, u64)>(
-                num_rows as usize,
-                size_of::<JoinHashMapU32>(),
-            )? + num_rows as usize * size_of::<u32>()
+            JoinHashMapU32::size_for(num_rows as usize)
         };
 
         for (computed_key, limit, fits) in [

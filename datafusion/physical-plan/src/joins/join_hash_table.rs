@@ -1,0 +1,638 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+//! An open-addressing table from the hashes of build-side join keys to the
+//! chains of their rows.
+
+use std::fmt::Debug;
+use std::ops::Sub;
+
+use arrow::array::{BooleanArray, BooleanBufferBuilder};
+use arrow::buffer::{BooleanBuffer, NullBuffer};
+use arrow::datatypes::ArrowNativeType;
+
+use crate::common::prefetch;
+use crate::joins::chain::traverse_chain;
+use crate::joins::join_hash_map::ProbeOffset;
+use crate::joins::join_hash_map::ProbeOffset::{AtRow, MidChain};
+
+/// Slots in a group, whose tags fill one word.
+const GROUP_SLOTS: usize = 8;
+/// Arrays larger than this are read with the memory of rows ahead prefetched.
+const PREFETCH_ABOVE_BYTES: usize = 1 << 20;
+/// How many rows ahead a read prefetches the tags of a row: enough to cover a
+/// memory access.
+const PREFETCH_ROWS: usize = 32;
+/// The probe rows looked up together: their tags first, then the slots of the
+/// rows whose tags matched, which load meanwhile.
+const PROBE_ROWS: usize = 64;
+
+/// The lowest bit of every byte.
+const LOW_BITS: u64 = 0x0101_0101_0101_0101;
+/// The highest bit of every byte.
+const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+
+/// The highest bit of each byte of `word` that is zero.
+#[inline]
+fn zero_bytes(word: u64) -> u64 {
+    !(((word & !HIGH_BITS) + !HIGH_BITS) | word) & HIGH_BITS
+}
+
+/// The slot in its group of the lowest bit of `bytes`, a result of
+/// [`zero_bytes`].
+#[inline]
+fn first_slot(bytes: u64) -> usize {
+    (bytes.trailing_zeros() / 8) as usize % GROUP_SLOTS
+}
+
+/// The byte of `hash` kept in its slot's tag: never zero, which marks an
+/// empty slot.
+#[inline]
+fn tag(hash: u64) -> u8 {
+    (hash as u8).max(1)
+}
+
+/// The highest bit of each byte of `tags` that equals `tag`.
+#[inline]
+fn matching_tags(tags: u64, tag: u8) -> u64 {
+    zero_bytes(tags ^ (LOW_BITS * u64::from(tag)))
+}
+
+/// The rows of one hash.
+#[derive(Clone, Copy, Default)]
+#[repr(C, align(16))]
+struct Slot<T> {
+    hash: u64,
+    /// The index of the first row plus one: zero in an empty slot.
+    first: T,
+    /// Whether the hash has more rows, chained from the first.
+    chained: bool,
+}
+
+/// An open-addressing table from hashes to their rows.
+///
+/// A hash picks a group of slots and takes the first free slot from there. A
+/// byte of each hash is kept apart, in the tags, where a lookup finds the
+/// slots that can hold its hash: a hash the table lacks is ruled out by its
+/// group's tags alone. In a table that does not stay in cache, a batch of
+/// lookups reads the tags of all its rows before their slots, which load
+/// meanwhile. At most two of every three slots are full. A slot holds the
+/// last row added with its hash, and `next` chains each row to the one added
+/// before it, as its index plus one: zero ends a chain.
+pub(crate) struct JoinHashTable<T> {
+    /// The tags of each group's slots, lowest byte first.
+    tags: Vec<u64>,
+    groups: Vec<[Slot<T>; GROUP_SLOTS]>,
+    next: Vec<T>,
+    /// The number of distinct hashes.
+    len: usize,
+}
+
+impl<T> JoinHashTable<T>
+where
+    T: ArrowNativeType + TryFrom<usize> + Into<u64> + Sub<Output = T>,
+    <T as TryFrom<usize>>::Error: Debug,
+{
+    /// A table for the rows `0..capacity`.
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
+        let groups = Self::groups_for(capacity);
+        Self {
+            tags: vec![0; groups],
+            groups: vec![[Slot::default(); GROUP_SLOTS]; groups],
+            next: vec![T::default(); capacity],
+            len: 0,
+        }
+    }
+
+    /// The bytes a table for `capacity` rows takes.
+    pub(crate) fn size_for(capacity: usize) -> usize {
+        Self::groups_for(capacity)
+            * (size_of::<u64>() + GROUP_SLOTS * size_of::<Slot<T>>())
+            + capacity * size_of::<T>()
+    }
+
+    /// Groups with three slots for every two rows, and one more so that a slot
+    /// is always free.
+    fn groups_for(capacity: usize) -> usize {
+        (capacity + capacity / 2) / GROUP_SLOTS + 1
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    /// The group a lookup of `hash` starts at: its top bits scaled to the
+    /// groups.
+    #[inline]
+    fn first_group(&self, hash: u64) -> usize {
+        ((u128::from(hash) * self.tags.len() as u128) >> 64) as usize
+    }
+
+    #[inline]
+    fn next_group(&self, group: usize) -> usize {
+        if group + 1 == self.tags.len() {
+            0
+        } else {
+            group + 1
+        }
+    }
+
+    /// Whether lookups read the tags of rows ahead of their slots, which do
+    /// not stay in cache.
+    fn reads_ahead(&self) -> bool {
+        size_of_val(self.groups.as_slice()) > PREFETCH_ABOVE_BYTES
+    }
+
+    fn prefetches_tags(&self) -> bool {
+        size_of_val(self.tags.as_slice()) > PREFETCH_ABOVE_BYTES
+    }
+
+    #[inline]
+    fn find(&self, hash: u64) -> Option<&Slot<T>> {
+        // Slices of one length, so that one bounds check covers both.
+        let tags = self.tags.as_slice();
+        let groups = &self.groups[..tags.len()];
+        let tag = tag(hash);
+        let mut group = self.first_group(hash);
+        loop {
+            let mut matching = matching_tags(tags[group], tag);
+            while matching != 0 {
+                let slot = &groups[group][first_slot(matching)];
+                if slot.hash == hash {
+                    return Some(slot);
+                }
+                matching &= matching - 1;
+            }
+            if zero_bytes(tags[group]) != 0 {
+                return None;
+            }
+            group = self.next_group(group);
+        }
+    }
+
+    /// Whether a lookup of `hash` has to read slots, the first of which this
+    /// prefetches: `false` when the tags of its first group rule the hash out.
+    #[inline]
+    fn reads_slots(&self, hash: u64) -> bool {
+        let group = self.first_group(hash);
+        let tags = self.tags[group];
+        let matching = matching_tags(tags, tag(hash));
+        if matching != 0 {
+            prefetch(&self.groups[group][first_slot(matching)]);
+            true
+        } else {
+            zero_bytes(tags) == 0
+        }
+    }
+
+    /// Fills `rows` with the rows of `from..to` whose lookups have to read
+    /// slots, and returns how many there are.
+    #[inline]
+    fn rows_reading_slots(
+        &self,
+        hash_values: &[u64],
+        valid_keys: Option<&NullBuffer>,
+        from: usize,
+        rows: &mut [u32; PROBE_ROWS],
+    ) -> usize {
+        let to = (from + PROBE_ROWS).min(hash_values.len());
+        let prefetch_tags = self.prefetches_tags();
+        let mut len = 0;
+        for row in from..to {
+            if prefetch_tags && let Some(&ahead) = hash_values.get(row + PREFETCH_ROWS) {
+                prefetch(&self.tags[self.first_group(ahead)]);
+            }
+            if valid_keys.is_some_and(|valid| valid.is_null(row)) {
+                continue;
+            }
+            if self.reads_slots(hash_values[row]) {
+                rows[len] = row as u32;
+                len += 1;
+            }
+        }
+        len
+    }
+
+    /// Adds `row` as the first row of `hash`. `next` starts at row
+    /// `deleted_offset`.
+    fn insert(&mut self, row: usize, hash: u64, deleted_offset: usize) {
+        let first = T::usize_as(row + 1);
+        let tag = tag(hash);
+        let mut group = self.first_group(hash);
+        loop {
+            let tags = self.tags[group];
+            let mut matching = matching_tags(tags, tag);
+            while matching != 0 {
+                let slot = &mut self.groups[group][first_slot(matching)];
+                if slot.hash == hash {
+                    self.next[row - deleted_offset] = slot.first;
+                    slot.first = first;
+                    slot.chained = true;
+                    return;
+                }
+                matching &= matching - 1;
+            }
+            let empty = zero_bytes(tags);
+            if empty != 0 {
+                let slot = first_slot(empty);
+                self.tags[group] = tags | (u64::from(tag) << (8 * slot));
+                self.groups[group][slot] = Slot {
+                    hash,
+                    first,
+                    chained: false,
+                };
+                self.len += 1;
+                return;
+            }
+            group = self.next_group(group);
+        }
+    }
+
+    /// Adds each row of `rows` as the first row of its hash.
+    pub(crate) fn extend<'a>(
+        &mut self,
+        rows: impl Iterator<Item = (usize, &'a u64)>,
+        deleted_offset: usize,
+    ) {
+        if !self.reads_ahead() {
+            for (row, &hash) in rows {
+                self.insert(row, hash, deleted_offset);
+            }
+            return;
+        }
+        // Rows wait here, in the order they came, while their groups load.
+        let mut ahead = [(0, 0); PREFETCH_ROWS];
+        let mut seen = 0;
+        for (row, &hash) in rows {
+            let group = self.first_group(hash);
+            prefetch(&self.tags[group]);
+            prefetch(&self.groups[group][0]);
+            prefetch(&self.groups[group][GROUP_SLOTS - 1]);
+            let waiting = &mut ahead[seen % PREFETCH_ROWS];
+            if seen >= PREFETCH_ROWS {
+                let (row, hash) = *waiting;
+                self.insert(row, hash, deleted_offset);
+            }
+            *waiting = (row, hash);
+            seen += 1;
+        }
+        for waiting in seen.saturating_sub(PREFETCH_ROWS)..seen {
+            let (row, hash) = ahead[waiting % PREFETCH_ROWS];
+            self.insert(row, hash, deleted_offset);
+        }
+    }
+
+    /// The probe rows of `rows` and the build rows with their hashes, pair by
+    /// pair. Build rows below `deleted_offset` have been pruned.
+    pub(crate) fn matched_indices<'a>(
+        &self,
+        rows: impl Iterator<Item = (usize, &'a u64)>,
+        deleted_offset: Option<usize>,
+    ) -> (Vec<u32>, Vec<u64>) {
+        let mut input_indices = vec![];
+        let mut match_indices = vec![];
+        let one = T::usize_as(1);
+        let offset = T::usize_as(deleted_offset.unwrap_or(0));
+        for (row, &hash) in rows {
+            let Some(slot) = self.find(hash) else {
+                continue;
+            };
+            let mut first = slot.first;
+            // A chain ends at zero, or at the first pruned row.
+            while first != T::default() && first - one >= offset {
+                let matched = first - one - offset;
+                match_indices.push(matched.into());
+                input_indices.push(row as u32);
+                first = self.next[matched.as_usize()];
+            }
+        }
+        (input_indices, match_indices)
+    }
+
+    /// Fills `input_indices` and `match_indices` with at most `limit` pairs of
+    /// a probe row of `hash_values` and a build row with its hash, starting at
+    /// `offset`, and returns where to continue if pairs remain. Probe rows
+    /// that `valid_keys` marks NULL match nothing.
+    pub(crate) fn matched_indices_with_limit_offset(
+        &self,
+        hash_values: &[u64],
+        valid_keys: Option<&NullBuffer>,
+        limit: usize,
+        offset: ProbeOffset,
+        input_indices: &mut Vec<u32>,
+        match_indices: &mut Vec<u64>,
+    ) -> Option<ProbeOffset> {
+        input_indices.clear();
+        match_indices.clear();
+        let mut remaining = limit;
+        let rows = hash_values.len();
+
+        let mut from = match offset {
+            AtRow { row } => row,
+            MidChain { row, next } => {
+                if let Some(offset) = traverse_chain(
+                    &self.next,
+                    row,
+                    T::usize_as(next as usize),
+                    &mut remaining,
+                    input_indices,
+                    match_indices,
+                    row + 1 == rows,
+                ) {
+                    return Some(offset);
+                }
+                row + 1
+            }
+        };
+
+        let one = T::usize_as(1);
+        if !self.reads_ahead() {
+            for (row, &hash) in (from..rows).zip(&hash_values[from..]) {
+                if valid_keys.is_some_and(|valid| valid.is_null(row)) {
+                    continue;
+                }
+                let Some(slot) = self.find(hash) else {
+                    continue;
+                };
+                let is_last = row + 1 == rows;
+                if slot.chained {
+                    if let Some(offset) = traverse_chain(
+                        &self.next,
+                        row,
+                        slot.first,
+                        &mut remaining,
+                        input_indices,
+                        match_indices,
+                        is_last,
+                    ) {
+                        return Some(offset);
+                    }
+                } else {
+                    input_indices.push(row as u32);
+                    match_indices.push((slot.first - one).into());
+                    remaining -= 1;
+                    if remaining == 0 {
+                        return (!is_last).then_some(AtRow { row: row + 1 });
+                    }
+                }
+            }
+            return None;
+        }
+
+        let mut reading = [0; PROBE_ROWS];
+        let mut found = [(0, T::default(), false); PROBE_ROWS];
+        while from < rows {
+            let reading_len =
+                self.rows_reading_slots(hash_values, valid_keys, from, &mut reading);
+            let mut found_len = 0;
+            for &row in &reading[..reading_len] {
+                if let Some(slot) = self.find(hash_values[row as usize]) {
+                    if slot.chained {
+                        prefetch(&self.next[(slot.first - one).as_usize()]);
+                    }
+                    found[found_len] = (row, slot.first, slot.chained);
+                    found_len += 1;
+                }
+            }
+            for &(row, first, chained) in &found[..found_len] {
+                let row = row as usize;
+                let is_last = row + 1 == rows;
+                if chained {
+                    if let Some(offset) = traverse_chain(
+                        &self.next,
+                        row,
+                        first,
+                        &mut remaining,
+                        input_indices,
+                        match_indices,
+                        is_last,
+                    ) {
+                        return Some(offset);
+                    }
+                } else {
+                    input_indices.push(row as u32);
+                    match_indices.push((first - one).into());
+                    remaining -= 1;
+                    if remaining == 0 {
+                        return (!is_last).then_some(AtRow { row: row + 1 });
+                    }
+                }
+            }
+            from += PROBE_ROWS;
+        }
+        None
+    }
+
+    /// Whether the table holds each of `hash_values`.
+    pub(crate) fn contain_hashes(&self, hash_values: &[u64]) -> BooleanArray {
+        if !self.reads_ahead() {
+            let contained = BooleanBuffer::collect_bool(hash_values.len(), |row| {
+                self.find(hash_values[row]).is_some()
+            });
+            return BooleanArray::new(contained, None);
+        }
+        let mut contained = BooleanBufferBuilder::new(hash_values.len());
+        contained.append_n(hash_values.len(), false);
+        let mut reading = [0; PROBE_ROWS];
+        for from in (0..hash_values.len()).step_by(PROBE_ROWS) {
+            let reading_len =
+                self.rows_reading_slots(hash_values, None, from, &mut reading);
+            for &row in &reading[..reading_len] {
+                let row = row as usize;
+                if self.find(hash_values[row]).is_some() {
+                    contained.set_bit(row, true);
+                }
+            }
+        }
+        BooleanArray::new(contained.finish(), None)
+    }
+
+    /// Calls `f` with each distinct hash.
+    pub(crate) fn for_each_hash(&self, f: &mut dyn FnMut(u64)) {
+        self.groups
+            .iter()
+            .flatten()
+            .filter(|slot| slot.first != T::default())
+            .for_each(|slot| f(slot.hash));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+
+    /// A table of `hashes`, added as the hash join adds them: last row first.
+    fn table(hashes: &[u64]) -> JoinHashTable<u32> {
+        let mut table = JoinHashTable::with_capacity(hashes.len());
+        table.extend(hashes.iter().enumerate().rev(), 0);
+        table
+    }
+
+    /// Every pair of a probe row of `probe` and a build row, read `limit` at a
+    /// time.
+    fn matches(
+        table: &JoinHashTable<u32>,
+        probe: &[u64],
+        valid_keys: Option<&NullBuffer>,
+        limit: usize,
+    ) -> Vec<(u32, u64)> {
+        let (mut input, mut matched) = (vec![], vec![]);
+        let mut pairs = vec![];
+        let mut offset = Some(AtRow { row: 0 });
+        while let Some(from) = offset {
+            offset = table.matched_indices_with_limit_offset(
+                probe,
+                valid_keys,
+                limit,
+                from,
+                &mut input,
+                &mut matched,
+            );
+            assert!(input.len() <= limit);
+            pairs.extend(input.iter().copied().zip(matched.iter().copied()));
+        }
+        pairs
+    }
+
+    #[test]
+    fn test_zero_bytes() {
+        assert_eq!(zero_bytes(u64::MAX), 0);
+        assert_eq!(zero_bytes(0), HIGH_BITS);
+        assert_eq!(zero_bytes(0x0100_8000_ff00_7f01), 0x0080_0080_0080_0000);
+        assert_eq!(first_slot(zero_bytes(0x0100_8000_ff00_7f01)), 2);
+        assert_eq!(
+            matching_tags(0x0180_0080_0101_8000, 0x80),
+            0x0080_0080_0000_8000
+        );
+    }
+
+    #[test]
+    fn test_matches_follow_build_order() {
+        let table = table(&[7, 9, 7, 7, 11]);
+        assert_eq!(table.len(), 3);
+
+        let expected = vec![
+            (0, 1),
+            (1, 0),
+            (1, 2),
+            (1, 3),
+            (3, 4),
+            (4, 0),
+            (4, 2),
+            (4, 3),
+        ];
+        let probe = [9, 7, 8, 11, 7];
+        for limit in 1..=9 {
+            assert_eq!(
+                matches(&table, &probe, None, limit),
+                expected,
+                "limit {limit}"
+            );
+        }
+        let (input, matched) = table.matched_indices(probe.iter().enumerate(), None);
+        let pairs: Vec<_> = input.into_iter().zip(matched).collect();
+        assert_eq!(pairs, expected);
+    }
+
+    #[test]
+    fn test_null_probe_keys_match_nothing() {
+        let table = table(&[7, 9, 7]);
+        let valid_keys = NullBuffer::from(vec![false, true, true]);
+        assert_eq!(
+            matches(&table, &[7, 9, 7], Some(&valid_keys), 8192),
+            vec![(1, 1), (2, 0), (2, 2)]
+        );
+    }
+
+    #[test]
+    fn test_chains_start_at_the_deleted_offset() {
+        // Rows 2..6 of a stream whose rows before 2 were pruned.
+        let hashes = [7, 9, 7, 7];
+        let mut table = JoinHashTable::<u32>::with_capacity(hashes.len());
+        let rows = hashes.iter().enumerate().map(|(row, hash)| (row + 2, hash));
+        table.extend(rows, 2);
+
+        let (input, matched) = table.matched_indices([7].iter().enumerate(), Some(2));
+        assert_eq!((input, matched), (vec![0, 0, 0], vec![3, 2, 0]));
+    }
+
+    #[test]
+    fn test_hashes_of_one_group_spill_into_the_next() {
+        // The top bits of these hashes pick the first group of a table of
+        // several, and they share a tag.
+        let hashes: Vec<u64> = (0..3 * GROUP_SLOTS as u64).map(|i| i << 8 | 7).collect();
+        let mut table = JoinHashTable::<u32>::with_capacity(4 * hashes.len());
+        assert!(table.tags.len() > 3);
+        table.extend(hashes.iter().enumerate(), 0);
+        assert!(hashes.iter().all(|&hash| table.first_group(hash) == 0));
+        assert_eq!(table.len(), hashes.len());
+
+        let probe: Vec<u64> = (0..4 * GROUP_SLOTS as u64).map(|i| i << 8 | 7).collect();
+        let found = table.contain_hashes(&probe);
+        for (row, hash) in probe.iter().enumerate() {
+            assert_eq!(found.value(row), hashes.contains(hash), "hash {hash}");
+        }
+        let expected: Vec<_> = (0..hashes.len() as u32)
+            .map(|row| (row, u64::from(row)))
+            .collect();
+        assert_eq!(matches(&table, &probe, None, 8192), expected);
+    }
+
+    #[test]
+    fn test_hashes_wrap_past_the_last_group() {
+        // The top bits of these hashes pick the last group.
+        let hashes: Vec<u64> =
+            (0..2 * GROUP_SLOTS as u64).map(|i| u64::MAX - i).collect();
+        let table = table(&hashes);
+        let last = table.tags.len() - 1;
+        assert!(hashes.iter().all(|&hash| table.first_group(hash) == last));
+
+        let found = table.contain_hashes(&hashes);
+        assert_eq!(found.true_count(), hashes.len());
+        assert!(!table.contain_hashes(&[u64::MAX - 100]).value(0));
+    }
+
+    #[test]
+    fn test_a_large_table_prefetches() {
+        let hashes: Vec<u64> = (0..800_000u64)
+            .map(|row| (row % 500_000).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+            .collect();
+        let table = table(&hashes);
+        assert!(table.prefetches_tags() && table.reads_ahead());
+        assert_eq!(table.len(), 500_000);
+
+        let mut distinct = vec![];
+        table.for_each_hash(&mut |hash| distinct.push(hash));
+        distinct.sort_unstable();
+        let mut expected = hashes[..500_000].to_vec();
+        expected.sort_unstable();
+        assert_eq!(distinct, expected);
+
+        // 300,000 hashes have two rows each, and 200,000 have one.
+        let pairs = matches(&table, &hashes, None, 1000);
+        assert_eq!(pairs.len(), 200_000 + 4 * 300_000);
+        assert!(pairs.is_sorted());
+        for &(probe, build) in &pairs {
+            assert_eq!(hashes[probe as usize], hashes[build as usize]);
+        }
+
+        // Every other probe row has a NULL key.
+        let valid_keys = NullBuffer::from_iter((0..hashes.len()).map(|row| row % 2 == 0));
+        let valid_pairs = matches(&table, &hashes, Some(&valid_keys), 1000);
+        let expected: Vec<_> = pairs
+            .into_iter()
+            .filter(|(probe, _)| probe % 2 == 0)
+            .collect();
+        assert_eq!(valid_pairs, expected);
+
+        let held: HashSet<u64> = hashes.iter().copied().collect();
+        let probe: Vec<u64> = (0..100_000u64).map(|row| row.wrapping_mul(31)).collect();
+        let found = table.contain_hashes(&probe);
+        for (row, hash) in probe.iter().enumerate() {
+            assert_eq!(found.value(row), held.contains(hash));
+        }
+    }
+}
