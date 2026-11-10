@@ -25,7 +25,11 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema, TimeUnit};
+use arrow::datatypes::{
+    DECIMAL64_MAX_PRECISION, DataType, Field, FieldRef, Fields, Schema, TimeUnit,
+};
+use datafusion_physical_expr::utils::collect_columns;
+use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
 use parquet::basic::Type;
 use parquet::schema::types::SchemaDescriptor;
 
@@ -711,6 +715,49 @@ fn coerce_int96_to_resolution_impl(
     };
 
     Some(transformed_schema)
+}
+
+/// Narrows the decimal columns that `predicate` filters to the width their file
+/// stores them in.
+///
+/// Returns `file_schema` with each top-level `Decimal128` column that `predicate`
+/// refers to and the file stores as `INT32` or `INT64` read as a `Decimal64`, or
+/// `None` when the file has no such column. The filter then compares 64-bit
+/// values, and only the rows it keeps are cast to the table's type.
+pub(crate) fn narrow_filtered_decimals(
+    file_schema: &Schema,
+    parquet_schema: &SchemaDescriptor,
+    predicate: &Arc<dyn PhysicalExpr>,
+) -> Option<Schema> {
+    let filtered = collect_columns(predicate);
+    let stored_as_integer = |name: &str| {
+        parquet_schema
+            .root_schema()
+            .get_fields()
+            .iter()
+            .find(|field| field.name() == name)
+            .is_some_and(|field| {
+                field.is_primitive()
+                    && matches!(field.get_physical_type(), Type::INT32 | Type::INT64)
+            })
+    };
+    let mut narrowed = false;
+    let fields: Vec<FieldRef> = file_schema
+        .fields()
+        .iter()
+        .map(|field| match field.data_type() {
+            DataType::Decimal128(precision, scale)
+                if *precision <= DECIMAL64_MAX_PRECISION
+                    && filtered.iter().any(|column| column.name() == field.name())
+                    && stored_as_integer(field.name()) =>
+            {
+                narrowed = true;
+                field_with_new_type(field, DataType::Decimal64(*precision, *scale))
+            }
+            _ => Arc::clone(field),
+        })
+        .collect();
+    narrowed.then(|| Schema::new_with_metadata(fields, file_schema.metadata.clone()))
 }
 
 /// Create a new field with the specified data type, copying the other
@@ -2187,5 +2234,54 @@ mod tests {
         );
         // Plain Binary is converted as before
         assert_eq!(result.field(4).data_type(), &DataType::Utf8);
+    }
+
+    #[test]
+    fn narrow_filtered_decimals_follows_the_predicate_and_the_storage() {
+        use datafusion_physical_expr::expressions::{Column, IsNotNullExpr};
+        use datafusion_physical_expr::utils::conjunction;
+
+        let spark_schema = "
+        message spark_schema {
+          optional int64 amount (DECIMAL(15,2));
+          optional int32 fee (DECIMAL(7,2));
+          optional int64 unfiltered (DECIMAL(15,2));
+          optional fixed_len_byte_array(8) fixed (DECIMAL(15,2));
+          optional fixed_len_byte_array(16) wide (DECIMAL(30,2));
+          optional int64 id;
+        }
+        ";
+        let schema = parse_message_type(spark_schema).expect("should parse schema");
+        let descr = SchemaDescriptor::new(Arc::new(schema));
+        let arrow_schema = parquet_to_arrow_schema(&descr, None).unwrap();
+        let filter_on = |names: &[&str]| -> Arc<dyn PhysicalExpr> {
+            conjunction(names.iter().map(|name| {
+                let column = Column::new_with_schema(name, &arrow_schema).unwrap();
+                Arc::new(IsNotNullExpr::new(Arc::new(column))) as Arc<dyn PhysicalExpr>
+            }))
+        };
+
+        let predicate = filter_on(&["amount", "fee", "fixed", "wide", "id"]);
+        let narrowed =
+            narrow_filtered_decimals(&arrow_schema, &descr, &predicate).unwrap();
+        let types: Vec<_> = narrowed
+            .fields()
+            .iter()
+            .map(|field| field.data_type().clone())
+            .collect();
+        assert_eq!(
+            types,
+            vec![
+                DataType::Decimal64(15, 2),
+                DataType::Decimal64(7, 2),
+                DataType::Decimal128(15, 2),
+                DataType::Decimal128(15, 2),
+                DataType::Decimal128(30, 2),
+                DataType::Int64,
+            ]
+        );
+
+        let predicate = filter_on(&["id", "wide"]);
+        assert!(narrow_filtered_decimals(&arrow_schema, &descr, &predicate).is_none());
     }
 }

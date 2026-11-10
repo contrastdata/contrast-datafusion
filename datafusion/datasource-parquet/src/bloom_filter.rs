@@ -217,6 +217,11 @@ impl BloomFilterStatistics {
                 }
                 _ => return None,
             },
+            ScalarValue::Decimal64(Some(v), _, _) => match parquet_type {
+                Type::INT32 => i32::try_from(*v).ok()?.to_le_bytes().to_vec(),
+                Type::INT64 => v.to_le_bytes().to_vec(),
+                _ => return None,
+            },
             ScalarValue::Dictionary(_, inner) => {
                 return Self::plain_encode(inner, parquet_type, type_length);
             }
@@ -535,6 +540,27 @@ mod tests {
                 "precision {precision}"
             );
         }
+    }
+
+    #[test]
+    fn test_plain_encode_decimal64() {
+        let encode = |value: i64, parquet_type: Type| {
+            BloomFilterStatistics::plain_encode(
+                &ScalarValue::Decimal64(Some(value), 15, 2),
+                &parquet_type,
+                0,
+            )
+        };
+        assert_eq!(
+            encode(-500, Type::INT64),
+            Some((-500i64).to_le_bytes().to_vec())
+        );
+        assert_eq!(
+            encode(-500, Type::INT32),
+            Some((-500i32).to_le_bytes().to_vec())
+        );
+        assert_eq!(encode(i64::from(i32::MAX) + 1, Type::INT32), None);
+        assert_eq!(encode(500, Type::FIXED_LEN_BYTE_ARRAY), None);
     }
 
     #[tokio::test]
