@@ -5623,6 +5623,76 @@ mod test {
         assert!(selected * 10 < whole, "read {selected} of {whole} bytes");
     }
 
+    #[tokio::test]
+    async fn test_row_selection_reads_only_the_offset_index() {
+        use parquet::arrow::arrow_reader::{RowSelection, RowSelector};
+        use parquet::file::properties::WriterProperties;
+
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let batch =
+            record_batch!(("a", Int32, (0..100_000).map(Some).collect::<Vec<_>>()))
+                .unwrap();
+        let props = WriterProperties::builder()
+            .set_dictionary_enabled(false)
+            .set_data_page_row_count_limit(1_000)
+            .build();
+        let schema = batch.schema();
+        let data_len = write_parquet_batches(
+            Arc::clone(&store),
+            "test.parquet",
+            vec![batch],
+            Some(props),
+        )
+        .await;
+        let bytes_scanned = |access: RowGroupAccess, predicate: Option<Expr>| {
+            let metrics = ExecutionPlanMetricsSet::new();
+            let mut builder = ParquetMorselizerBuilder::new()
+                .with_store(Arc::clone(&store))
+                .with_schema(Arc::clone(&schema))
+                .with_projection_indices(&[0])
+                .with_enable_page_index(true)
+                .with_row_group_stats_pruning(true)
+                .with_metrics(metrics.clone());
+            if let Some(predicate) = predicate {
+                builder = builder.with_predicate(logical2physical(&predicate, &schema));
+            }
+            let morselizer = builder.build();
+            let file = PartitionedFile::new(
+                "test.parquet".to_string(),
+                u64::try_from(data_len).unwrap(),
+            )
+            .with_extension(ParquetAccessPlan::new(vec![access]));
+            async move {
+                let stream = open_file(&morselizer, file).await.unwrap();
+                collect_int32_values(stream).await;
+                counter_metric_value(&metrics, "bytes_scanned")
+            }
+        };
+        let selection = || {
+            RowGroupAccess::Selection(RowSelection::from(vec![
+                RowSelector::skip(50_000),
+                RowSelector::select(2_000),
+                RowSelector::skip(48_000),
+            ]))
+        };
+
+        // The pages of a selection are located by the offset index; only page
+        // pruning reads the column index.
+        let selected = bytes_scanned(selection(), None).await;
+        let pruned_pages =
+            bytes_scanned(selection(), Some(col("a").gt_eq(lit(40_000)))).await;
+        assert!(
+            selected < pruned_pages,
+            "read {selected} and {pruned_pages} bytes"
+        );
+        // Nothing of the page index once statistics prune the row group.
+        let pruned = col("a").gt(lit(200_000));
+        assert_eq!(
+            bytes_scanned(selection(), Some(pruned.clone())).await,
+            bytes_scanned(RowGroupAccess::Scan, Some(pruned)).await
+        );
+    }
+
     async fn fully_matched_split_test_file(
         store: Arc<dyn ObjectStore>,
     ) -> (SchemaRef, PartitionedFile) {
