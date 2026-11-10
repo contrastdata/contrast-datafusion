@@ -29,7 +29,6 @@
 //! to get the list of files to process.
 
 pub mod boundary_stream;
-pub mod charged_store;
 pub mod decoder;
 pub mod display;
 pub mod file;
