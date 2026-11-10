@@ -1388,6 +1388,25 @@ impl HashJoinExec {
             reorder_output_after_swap(Arc::new(new_join), &left.schema(), &right.schema())
         }
     }
+
+    /// The largest bloom filter of build-side key hashes to push down, 0 for none.
+    /// The probe keys must hash as the build keys do, so both have the same types.
+    fn bloom_max_size(&self, options: &ConfigOptions) -> usize {
+        let keys_hash_alike = self.on.iter().all(|(left, right)| {
+            matches!(
+                (
+                    left.data_type(&self.left.schema()),
+                    right.data_type(&self.right.schema()),
+                ),
+                (Ok(left), Ok(right)) if left == right
+            )
+        });
+        if keys_hash_alike {
+            options.optimizer.hash_join_bloom_filter_pushdown_max_size
+        } else {
+            0
+        }
+    }
 }
 
 impl DisplayAs for HashJoinExec {
@@ -1684,26 +1703,6 @@ impl ExecutionPlan for HashJoinExec {
                         .iter()
                         .map(|(_, right_expr)| Arc::clone(right_expr))
                         .collect::<Vec<_>>();
-                    // A bloom over the build's key hashes needs keys of the same
-                    // type on both sides, which hash alike.
-                    let keys_hash_alike = self.on.iter().all(|(left, right)| {
-                        matches!(
-                            (
-                                left.data_type(&self.left.schema()),
-                                right.data_type(&self.right.schema()),
-                            ),
-                            (Ok(left), Ok(right)) if left == right
-                        )
-                    });
-                    let bloom_max_size = if keys_hash_alike {
-                        context
-                            .session_config()
-                            .options()
-                            .optimizer
-                            .hash_join_bloom_filter_pushdown_max_size
-                    } else {
-                        0
-                    };
                     Some(Arc::clone(df.build_accumulator.get_or_init(|| {
                         Arc::new(SharedBuildAccumulator::new_from_partition_mode(
                             self.mode,
@@ -1715,7 +1714,7 @@ impl ExecutionPlan for HashJoinExec {
                             self.null_equality,
                             not_in,
                             &context.session_config().options().optimizer,
-                            bloom_max_size,
+                            self.bloom_max_size(context.session_config().options()),
                             MemoryConsumer::new("HashJoinBloom")
                                 .register(context.memory_pool()),
                         ))
