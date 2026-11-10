@@ -821,8 +821,10 @@ pub struct ParquetOptions {
     /// default = false
     #[prost(bool, tag = "34")]
     pub force_filter_selections: bool,
+    /// Fields of this fork are numbered from 1001, apart from upstream's.
+    ///
     /// default = false
-    #[prost(bool, tag = "39")]
+    #[prost(bool, tag = "1001")]
     pub adaptive_row_filters: bool,
     /// default = 1024 * 1024
     #[prost(uint64, tag = "7")]
