@@ -7965,7 +7965,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn build_side_copy_is_reserved() -> Result<()> {
+    async fn test_hash_join_reserves_build_side_copy() -> Result<()> {
         // The build side is concatenated into one batch beside the collected batches: a pool
         // that holds the batches and the hash table but not the copy must refuse the build.
         // A single batch is concatenated without a copy, so the build side has two.
