@@ -642,15 +642,13 @@ pub(crate) enum PartitionMembership {
 }
 
 /// Physical expression that checks whether each row's join keys are in the
-/// build side of the partition that the row is routed to, as a partitioned
-/// hash join routes its probe rows.
+/// build side of the partition that a partitioned hash join routes the row to.
 ///
-/// It hashes each row once for routing and once for the lookup, and checks
-/// each partition's rows together, rather than evaluating one branch per
-/// partition. A row with a NULL key does not match. Like
-/// [`HashTableLookupExpr`], it may keep a row whose keys only share a hash
-/// with a build-side key.
-pub struct PartitionedLookupExpr {
+/// It checks the rows of each partition together, hashing each row once to
+/// route it and once to look it up. A row with a NULL key does not match; as
+/// with [`HashTableLookupExpr`], a row whose keys only share a hash with a
+/// build-side key may pass.
+pub(crate) struct PartitionedLookupExpr {
     /// Columns in the ON clause used to compute the join key for lookups
     on_columns: Vec<PhysicalExprRef>,
     /// Random state of the repartitioning that routes probe rows
@@ -748,27 +746,9 @@ impl PhysicalExpr for PartitionedLookupExpr {
     fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
         let rows = batch.num_rows();
         let keys = evaluate_columns(&self.on_columns, batch)?;
-        let count = self.partitions.len();
-
-        // The rows of each partition, in order: partition `p`'s are
-        // `order[starts[p]..starts[p + 1]]`.
         let mut routing = vec![0; rows];
         create_hashes(&keys, self.routing.random_state(), &mut routing)?;
-        let partition_of = |hash: u64| (hash % count as u64) as usize;
-        let mut starts = vec![0usize; count + 1];
-        for &hash in &routing {
-            starts[partition_of(hash) + 1] += 1;
-        }
-        for p in 0..count {
-            starts[p + 1] += starts[p];
-        }
-        let mut next = starts.clone();
-        let mut order = vec![0u32; rows];
-        for (row, &hash) in routing.iter().enumerate() {
-            let p = partition_of(hash);
-            order[next[p]] = row as u32;
-            next[p] += 1;
-        }
+        let (starts, order) = rows_by_partition(&routing, self.partitions.len());
 
         let hashes = if self.partitions.iter().any(|p| {
             matches!(p, PartitionMembership::Map(map) if matches!(**map, Map::HashMap(_)))
@@ -854,6 +834,27 @@ impl PhysicalExpr for PartitionedLookupExpr {
     fn fmt_sql(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "partitioned_hash_lookup")
     }
+}
+
+/// The rows routed to each of `partitions` partitions by their `hashes`, in
+/// order: the rows of partition `p` are `order[starts[p]..starts[p + 1]]`.
+fn rows_by_partition(hashes: &[u64], partitions: usize) -> (Vec<usize>, Vec<u32>) {
+    let partition_of = |hash: u64| (hash % partitions as u64) as usize;
+    let mut starts = vec![0usize; partitions + 1];
+    for &hash in hashes {
+        starts[partition_of(hash) + 1] += 1;
+    }
+    for p in 0..partitions {
+        starts[p + 1] += starts[p];
+    }
+    let mut next = starts.clone();
+    let mut order = vec![0u32; hashes.len()];
+    for (row, &hash) in hashes.iter().enumerate() {
+        let p = partition_of(hash);
+        order[next[p]] = row as u32;
+        next[p] += 1;
+    }
+    (starts, order)
 }
 
 fn evaluate_columns(

@@ -3924,16 +3924,16 @@ async fn test_hashjoin_hash_table_pushdown_partitioned() {
     // Apply the optimization with config setting that forces HashTable strategy
     let mut config = ConfigOptions::default();
     config.optimizer.hash_join_inlist_pushdown_max_size = 1;
+    config.optimizer.hash_join_bloom_max_size = 0;
     config.execution.parquet.pushdown_filters = true;
     config.optimizer.enable_dynamic_filter_pushdown = true;
     let (plan, batches) = optimize_and_collect_pushdown_plan(plan, config).await;
 
-    // Verify that the hash table strategy is used instead of IN (SET): a bloom
-    // over the build side's keys
+    // Verify that hash_lookup is used instead of IN (SET)
     let plan_str = format_plan_for_test(&plan).to_string();
     assert!(
-        plan_str.contains("bloom_lookup"),
-        "Expected bloom_lookup in plan but got: {plan_str}"
+        plan_str.contains("hash_lookup"),
+        "Expected hash_lookup in plan but got: {plan_str}"
     );
     assert!(
         !plan_str.contains("IN (SET)"),
@@ -4026,16 +4026,16 @@ async fn test_hashjoin_hash_table_pushdown_collect_left() {
     // Apply the optimization with config setting that forces HashTable strategy
     let mut config = ConfigOptions::default();
     config.optimizer.hash_join_inlist_pushdown_max_size = 1;
+    config.optimizer.hash_join_bloom_max_size = 0;
     config.execution.parquet.pushdown_filters = true;
     config.optimizer.enable_dynamic_filter_pushdown = true;
     let (plan, batches) = optimize_and_collect_pushdown_plan(plan, config).await;
 
-    // Verify that the hash table strategy is used instead of IN (SET): a bloom
-    // over the build side's keys
+    // Verify that hash_lookup is used instead of IN (SET)
     let plan_str = format_plan_for_test(&plan).to_string();
     assert!(
-        plan_str.contains("bloom_lookup"),
-        "Expected bloom_lookup in plan but got: {plan_str}"
+        plan_str.contains("hash_lookup"),
+        "Expected hash_lookup in plan but got: {plan_str}"
     );
     assert!(
         !plan_str.contains("IN (SET)"),

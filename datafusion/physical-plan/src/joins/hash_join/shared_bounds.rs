@@ -13,7 +13,7 @@ use crate::ExecutionPlanProperties;
 use crate::Partitioning;
 use crate::joins::Map;
 use crate::joins::PartitionMode;
-use crate::joins::hash_join::bloom::{self, BloomLookupExpr, JoinBloom};
+use crate::joins::hash_join::bloom::{BloomLookupExpr, JoinBloom};
 use crate::joins::hash_join::exec::HASH_JOIN_SEED;
 use crate::joins::hash_join::inlist_builder::build_struct_fields;
 use crate::joins::hash_join::not_in::NotIn;
@@ -308,11 +308,11 @@ pub(crate) struct SharedBuildAccumulator {
     in_list_max_values: usize,
     /// The random state the build side hashed its keys with.
     lookup_random_state: SeededRandomState,
-    /// Whether build and probe keys have the same types, so that equal keys hash
-    /// alike: a bloom over the build's hashes is published only then.
-    keys_hash_alike: bool,
-    /// Holds the memory of the bloom filter published to the probe side.
-    bloom_reservation: Mutex<MemoryReservation>,
+    /// The largest bloom filter to publish, 0 for none. A bloom over the build's
+    /// hashes needs probe keys that hash as the build's keys do.
+    bloom_max_size: usize,
+    /// The memory of the published bloom filter.
+    bloom_reservation: MemoryReservation,
 }
 
 /// Strategy for filter pushdown (decided at collection time)
@@ -427,7 +427,7 @@ impl SharedBuildAccumulator {
         not_in: Option<NotIn>,
         optimizer: &OptimizerOptions,
         lookup_random_state: SeededRandomState,
-        keys_hash_alike: bool,
+        bloom_max_size: usize,
         bloom_reservation: MemoryReservation,
     ) -> Self {
         // Troubleshooting: If partition counts are incorrect, verify this logic matches
@@ -489,21 +489,20 @@ impl SharedBuildAccumulator {
             in_list_max_size: optimizer.hash_join_inlist_pushdown_max_size,
             in_list_max_values: optimizer.hash_join_inlist_pushdown_max_distinct_values,
             lookup_random_state,
-            keys_hash_alike,
-            bloom_reservation: Mutex::new(bloom_reservation),
+            bloom_max_size,
+            bloom_reservation,
         }
     }
 
-    /// A [`BloomLookupExpr`] over the keys of `maps`, if every one is a hash table,
-    /// build and probe keys hash alike, and the filter fits its cap and the
-    /// query's memory.
+    /// A [`BloomLookupExpr`] over the keys of `maps`, if every one is a hash table
+    /// and the filter fits both [`Self::bloom_max_size`] and the memory pool.
     /// `pruning_bitmap` summarizes their key range for container pruning.
     fn bloom_lookup(
         &self,
         maps: &[&Map],
         pruning_bitmap: Option<Arc<KeyRangeBitmap>>,
     ) -> Option<Arc<dyn PhysicalExpr>> {
-        if !self.keys_hash_alike || maps.is_empty() {
+        if self.bloom_max_size == 0 || maps.is_empty() {
             return None;
         }
         let mut keys = 0;
@@ -514,9 +513,7 @@ impl SharedBuildAccumulator {
             }
         }
         let size = JoinBloom::size_for(keys);
-        if size > bloom::MAX_BYTES
-            || self.bloom_reservation.lock().try_grow(size).is_err()
-        {
+        if size > self.bloom_max_size || self.bloom_reservation.try_grow(size).is_err() {
             return None;
         }
         let mut filter = JoinBloom::with_keys(keys);
@@ -1271,8 +1268,8 @@ pub(super) fn make_partitioned_accumulator_for_test(
         in_list_max_size: 128 * 1024,
         in_list_max_values: 150,
         lookup_random_state: HASH_JOIN_SEED,
-        keys_hash_alike: false,
-        bloom_reservation: Mutex::new(test_bloom_reservation()),
+        bloom_max_size: 0,
+        bloom_reservation: test_bloom_reservation(),
     }
 }
 
@@ -1343,8 +1340,8 @@ mod tests {
             in_list_max_size: 128 * 1024,
             in_list_max_values: 150,
             lookup_random_state: HASH_JOIN_SEED,
-            keys_hash_alike: false,
-            bloom_reservation: Mutex::new(test_bloom_reservation()),
+            bloom_max_size: 0,
+            bloom_reservation: test_bloom_reservation(),
         }
     }
 
@@ -1684,7 +1681,7 @@ mod tests {
     }
 
     #[test]
-    fn partitioned_hash_tables_are_checked_in_one_pass() -> Result<()> {
+    fn partitioned_lookup_checks_each_partition() -> Result<()> {
         use crate::joins::join_hash_map::{JoinHashMapType, JoinHashMapU32};
         use datafusion_common::hash_utils::create_hashes;
 
@@ -1744,12 +1741,12 @@ mod tests {
     }
 
     #[test]
-    fn partitioned_hash_tables_are_checked_in_one_bloom() -> Result<()> {
+    fn partitioned_bloom_checks_all_partitions() -> Result<()> {
         use crate::joins::join_hash_map::{JoinHashMapType, JoinHashMapU32};
         use datafusion_common::hash_utils::create_hashes;
 
         let mut acc = make_partitioned_expr_accumulator_for_test(3);
-        acc.keys_hash_alike = true;
+        acc.bloom_max_size = usize::MAX;
         let probe: Vec<i32> = (0..30_000).collect();
         let probe_array: ArrayRef = Arc::new(Int32Array::from(probe.clone()));
         let mut lookups = vec![0; probe.len()];
@@ -2103,8 +2100,8 @@ mod tests {
             in_list_max_size: 128 * 1024,
             in_list_max_values: 150,
             lookup_random_state: HASH_JOIN_SEED,
-            keys_hash_alike: false,
-            bloom_reservation: Mutex::new(test_bloom_reservation()),
+            bloom_max_size: 0,
+            bloom_reservation: test_bloom_reservation(),
         }
     }
 
@@ -2323,8 +2320,8 @@ mod tests {
                 in_list_max_size: 128 * 1024,
                 in_list_max_values: 150,
                 lookup_random_state: HASH_JOIN_SEED,
-                keys_hash_alike: false,
-                bloom_reservation: Mutex::new(test_bloom_reservation()),
+                bloom_max_size: 0,
+                bloom_reservation: test_bloom_reservation(),
             };
 
             let bounds = PartitionBounds::new(

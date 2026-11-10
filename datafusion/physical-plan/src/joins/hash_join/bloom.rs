@@ -15,16 +15,12 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! A bloom filter over a hash join's build-side keys, for the dynamic
-//! filter the join publishes to its probe side.
+//! A bloom filter over a hash join's build-side key hashes, which the join's
+//! dynamic filter checks instead of the build side's hash tables.
 //!
-//! Checking a probe key in the build's hash table costs a probe of a large
-//! table, about as much as the join's own probe. A split-block bloom filter
-//! (the layout Parquet's bloom filters use: 256-bit blocks, eight bits set per
-//! key, one in each 32-bit word) answers from one 32-byte block, which stays
-//! in cache for the small builds whose filters reject most probe rows. It
-//! keeps every probe row whose key the build holds, and a small share of
-//! others.
+//! It has the split-block layout of Parquet's bloom filters (256-bit blocks,
+//! one bit set in each 32-bit word), so a check reads one 32-byte block, where
+//! a hash table lookup costs about as much as the join's own probe.
 
 use std::fmt::Display;
 use std::hash::Hash;
@@ -43,15 +39,16 @@ use datafusion_physical_expr_common::physical_expr::{PhysicalExpr, PhysicalExprR
 use crate::joins::hash_join::partitioned_hash_eval::SeededRandomState;
 use crate::joins::key_range_bitmap::KeyRangeBitmap;
 
-/// Bits per key for a filter small enough to stay in a core's L2 cache: about
-/// 0.1% false positives ...
-const BITS_PER_KEY_IN_CACHE: usize = 16;
+/// The largest filter that stays in a core's L2 cache.
 const IN_CACHE_BYTES: usize = 1 << 20;
-/// ... and for larger ones: about 1%.
+/// Bits per key of a filter that stays in cache: about 0.1% false positives.
+const BITS_PER_KEY_IN_CACHE: usize = 16;
+/// Bits per key of a larger filter: about 1% false positives.
 const BITS_PER_KEY: usize = 10;
-/// The largest filter: past the reach of the TLB, each check misses it as well
-/// as the cache, and costs about what the hash table's lookup does.
-pub(crate) const MAX_BYTES: usize = 8 << 20;
+/// How many rows ahead a check of a filter larger than the cache prefetches,
+/// enough to cover a memory access.
+const PREFETCH_ROWS: usize = 32;
+/// The salts of Parquet's split-block bloom filter.
 const SALT: [u32; 8] = [
     0x47b6137b, 0x44974d91, 0x8824ad5b, 0xa2b7289d, 0x705495c7, 0x2df1424b, 0x9efc4947,
     0x5c6bfb31,
@@ -73,7 +70,8 @@ impl JoinBloom {
         Self::blocks_for(keys) * size_of::<Block>()
     }
 
-    /// A power of two, so that filters can later be folded or merged.
+    /// The blocks of a filter for `keys` distinct keys: 16 bits per key while
+    /// the filter stays in cache, otherwise 10, rounded up to a power of two.
     fn blocks_for(keys: usize) -> usize {
         let blocks = |bits_per_key: usize| {
             (keys.max(1) * bits_per_key)
@@ -112,13 +110,11 @@ impl JoinBloom {
         }
     }
 
-    /// Without a branch per word: the filters that pay are those that reject
-    /// most keys, on which an early exit would mispredict.
-    /// Whether each of `hashes` may be in the filter. A filter larger than a
-    /// core's cache costs a memory access a row: the blocks of rows ahead are
-    /// prefetched, so the accesses overlap instead of following one another.
+    /// Whether each of `hashes` may be in the filter. A filter larger than the
+    /// cache prefetches the blocks of rows ahead, so that their memory accesses
+    /// overlap.
     pub(crate) fn contains_each(&self, hashes: &[u64]) -> BooleanBuffer {
-        if self.size() <= PREFETCH_ABOVE_BYTES {
+        if self.size() <= IN_CACHE_BYTES {
             return BooleanBuffer::collect_bool(hashes.len(), |row| {
                 self.contains(hashes[row])
             });
@@ -131,6 +127,9 @@ impl JoinBloom {
         })
     }
 
+    /// Whether `hash` may be in the filter. It checks every word without a
+    /// branch: the filters worth checking reject most keys, on which an early
+    /// exit would mispredict.
     pub(crate) fn contains(&self, hash: u64) -> bool {
         let block = &self.blocks[self.block(hash)].0;
         let mask = Self::mask(hash);
@@ -145,13 +144,6 @@ impl JoinBloom {
         self.blocks.len() * size_of::<Block>()
     }
 }
-
-/// Filters larger than this are checked with the blocks of rows ahead
-/// prefetched.
-const PREFETCH_ABOVE_BYTES: usize = 1 << 20;
-/// How many rows ahead a check prefetches, enough to cover a memory access at a
-/// few nanoseconds a row.
-const PREFETCH_ROWS: usize = 32;
 
 /// Physical expression that keeps the rows whose join keys may be in a hash
 /// join's build side, by a [`JoinBloom`] over the build's key hashes. A row with
@@ -312,7 +304,7 @@ mod tests {
     }
 
     #[test]
-    fn a_bloom_holds_every_key_it_was_given_and_few_others() {
+    fn test_bloom_false_positives() {
         // Sequential keys and two-column keys, hashed as the join hashes them.
         let single: ArrayRef = Arc::new(Int64Array::from_iter_values(0..110_000));
         let pairs: Vec<ArrayRef> = vec![
@@ -334,10 +326,10 @@ mod tests {
     }
 
     #[test]
-    fn a_filter_beyond_the_caches_checks_a_batch_as_it_checks_each_key() {
+    fn test_bloom_contains_each_with_prefetch() {
         let keys = 1_000_000;
         let mut bloom = JoinBloom::with_keys(keys);
-        assert!(bloom.size() > PREFETCH_ABOVE_BYTES);
+        assert!(bloom.size() > IN_CACHE_BYTES);
         let hashes =
             join_hashes(&[Arc::new(Int64Array::from_iter_values(0..3 * keys as i64))]);
         hashes[..keys].iter().for_each(|&hash| bloom.insert(hash));
@@ -349,9 +341,8 @@ mod tests {
     }
 
     #[test]
-    fn large_filters_take_fewer_bits_per_key() {
+    fn test_bloom_bits_per_key() {
         assert!(JoinBloom::size_for(10_000) <= IN_CACHE_BYTES);
-        assert!(JoinBloom::size_for(5_000_000) <= MAX_BYTES);
         assert!(JoinBloom::size_for(5_000_000) * 8 / 5_000_000 < BITS_PER_KEY_IN_CACHE);
     }
 }
