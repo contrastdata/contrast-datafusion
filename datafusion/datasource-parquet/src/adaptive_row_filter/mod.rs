@@ -39,8 +39,8 @@ mod counted;
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::task::Poll;
 
 use arrow::datatypes::SchemaRef;
@@ -52,6 +52,7 @@ use datafusion_physical_expr_common::physical_expr::{
     PhysicalExpr, is_volatile, snapshot_generation,
 };
 use datafusion_physical_plan::coalesce::{LimitedBatchCoalescer, PushBatchStatus};
+use datafusion_pruning::PruningPredicate;
 use futures::stream::BoxStream;
 use futures::{StreamExt, ready};
 use parking_lot::Mutex;
@@ -59,7 +60,7 @@ use parquet::file::metadata::ParquetMetaData;
 
 use self::counted::{CountedExpr, Counts, DeferredExpr};
 use crate::row_filter::{is_row_filter_candidate, root_column_bytes};
-use crate::row_group_filter::proven_by_statistics;
+use crate::row_group_filter::{proven_by_statistics, proving_predicate};
 
 /// Files a scan opens after a filter proved not to pay before it is sampled
 /// again.
@@ -135,19 +136,18 @@ enum Key {
 }
 
 impl AdaptiveRowFilters {
-    /// The row filter and after-decoding filter one file evaluates of `predicate`,
-    /// leaving out static conjuncts its statistics prove true for every row.
+    /// The row filter and after-decoding filter one file evaluates of
+    /// `conjuncts`, the [`unproven_conjuncts`] of the scan's predicate.
     /// `row_filter` builds the row filter over the conjunction to evaluate while
     /// decoding, in the order to evaluate them.
     pub(crate) fn file_filters<R>(
         &self,
-        predicate: Option<&Arc<dyn PhysicalExpr>>,
+        conjuncts: &[Arc<dyn PhysicalExpr>],
         file_schema: &SchemaRef,
         metadata: &ParquetMetaData,
         projected: &[usize],
         row_filter: impl FnOnce(&Arc<dyn PhysicalExpr>) -> Option<R>,
     ) -> Result<FileFilters<R>> {
-        let conjuncts = unproven_conjuncts(predicate, file_schema, metadata);
         if conjuncts.is_empty() {
             return Ok(FileFilters::default());
         }
@@ -156,7 +156,7 @@ impl AdaptiveRowFilters {
             dynamic_row_filters,
             trailing_row_filters,
             mut after_decoding,
-        } = self.place_conjuncts(&conjunction(conjuncts), projected, |roots| {
+        } = self.place_conjuncts(&conjunction(conjuncts.to_vec()), projected, |roots| {
             root_column_bytes(roots, metadata) as f64
                 / metadata.file_metadata().num_rows().max(1) as f64
         });
@@ -434,24 +434,55 @@ impl PlacedConjuncts {
     }
 }
 
+/// For each conjunct of a filter over files of one schema, the predicate whose
+/// pruning of a file's row groups proves it true for every row of the file;
+/// built on first use. A dynamic conjunct has none.
+#[derive(Debug, Default)]
+pub(crate) struct ConjunctProofs(OnceLock<Vec<Option<PruningPredicate>>>);
+
+impl ConjunctProofs {
+    fn get(
+        &self,
+        conjuncts: &[&Arc<dyn PhysicalExpr>],
+        file_schema: &SchemaRef,
+    ) -> &[Option<PruningPredicate>] {
+        self.0.get_or_init(|| {
+            conjuncts
+                .iter()
+                .map(|conjunct| {
+                    if conjunct
+                        .downcast_ref::<DynamicFilterPhysicalExpr>()
+                        .is_some()
+                    {
+                        None
+                    } else {
+                        proving_predicate(conjunct, file_schema)
+                    }
+                })
+                .collect()
+        })
+    }
+}
+
 /// The conjuncts of `predicate` but the static ones that the file's statistics
-/// prove true for every row.
-fn unproven_conjuncts(
+/// prove true for every row, by the `proofs` of the predicate.
+pub(crate) fn unproven_conjuncts(
     predicate: Option<&Arc<dyn PhysicalExpr>>,
+    proofs: &ConjunctProofs,
     file_schema: &SchemaRef,
     metadata: &ParquetMetaData,
 ) -> Vec<Arc<dyn PhysicalExpr>> {
-    predicate
-        .map(split_conjunction)
-        .unwrap_or_default()
+    let conjuncts = predicate.map(split_conjunction).unwrap_or_default();
+    let proofs = proofs.get(&conjuncts, file_schema);
+    conjuncts
         .into_iter()
-        .filter(|conjunct| {
-            conjunct
-                .downcast_ref::<DynamicFilterPhysicalExpr>()
-                .is_some()
-                || !proven_by_statistics(conjunct, file_schema, metadata)
+        .zip(proofs)
+        .filter(|(_, proof)| {
+            !proof.as_ref().is_some_and(|proving| {
+                proven_by_statistics(proving, file_schema, metadata)
+            })
         })
-        .cloned()
+        .map(|(conjunct, _)| Arc::clone(conjunct))
         .collect()
 }
 

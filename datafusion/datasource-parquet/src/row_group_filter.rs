@@ -3,7 +3,7 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use super::{ParquetAccessPlan, ParquetFileMetrics, RowGroupAccess};
 use crate::bloom_filter::BloomFilterStatistics;
@@ -301,6 +301,7 @@ impl RowGroupAccessPlanFilter {
             groups,
             None,
             predicate,
+            &FullyMatchedPredicate::default(),
             metrics,
         );
     }
@@ -320,6 +321,26 @@ impl RowGroupAccessPlanFilter {
         predicate: &PruningPredicate,
         metrics: &ParquetFileMetrics,
     ) {
+        self.prune_by_statistics_with(
+            arrow_schema,
+            metadata,
+            predicate,
+            &FullyMatchedPredicate::default(),
+            metrics,
+        );
+    }
+
+    /// [`Self::prune_by_statistics_with_metadata`] with the predicate that
+    /// proves row groups fully matched by `predicate`, which files of one
+    /// schema share.
+    pub(crate) fn prune_by_statistics_with(
+        &mut self,
+        arrow_schema: &Schema,
+        metadata: &ParquetMetaData,
+        predicate: &PruningPredicate,
+        fully_matched: &FullyMatchedPredicate,
+        metrics: &ParquetFileMetrics,
+    ) {
         let file_metadata = metadata.file_metadata();
         self.prune_by_statistics_inner(
             arrow_schema,
@@ -327,10 +348,12 @@ impl RowGroupAccessPlanFilter {
             metadata.row_groups(),
             file_metadata.column_orders().map(Vec::as_slice),
             predicate,
+            fully_matched,
             metrics,
         );
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn prune_by_statistics_inner(
         &mut self,
         arrow_schema: &Schema,
@@ -338,6 +361,7 @@ impl RowGroupAccessPlanFilter {
         groups: &[RowGroupMetaData],
         column_orders: Option<&[ColumnOrder]>,
         predicate: &PruningPredicate,
+        fully_matched: &FullyMatchedPredicate,
         metrics: &ParquetFileMetrics,
     ) {
         // scoped timer updates on drop
@@ -346,42 +370,18 @@ impl RowGroupAccessPlanFilter {
         assert_eq!(groups.len(), self.access_plan.len());
         // Indexes of row groups still to scan
         let row_group_indexes = self.access_plan.row_group_indexes();
-        let row_group_metadatas = row_group_indexes
-            .iter()
-            .map(|&i| &groups[i])
-            .collect::<Vec<_>>();
-
-        let pruning_stats = RowGroupPruningStatistics {
-            parquet_schema,
-            column_orders,
-            row_group_metadatas,
+        let verdicts = statistics_verdicts(
             arrow_schema,
-        };
-
-        // try to prune the row groups in a single call
-        match predicate.prune(&pruning_stats) {
-            Ok(values) => {
-                let mut fully_contained_candidates_original_idx: Vec<usize> =
-                    Vec::with_capacity(row_group_indexes.len());
-                for (idx, &value) in row_group_indexes.iter().zip(values.iter()) {
-                    if !value {
-                        self.access_plan.skip(*idx);
-                        metrics.row_groups_pruned_statistics.add_pruned(1);
-                    } else {
-                        metrics.row_groups_pruned_statistics.add_matched(1);
-                        fully_contained_candidates_original_idx.push(*idx);
-                    }
-                }
-
-                // Check if any of the matched row groups are fully contained by the predicate
-                self.identify_fully_matched_row_groups(
-                    &fully_contained_candidates_original_idx,
-                    &pruning_stats,
-                    groups,
-                    predicate,
-                    metrics,
-                );
-            }
+            parquet_schema,
+            groups,
+            column_orders,
+            &row_group_indexes,
+            predicate,
+            fully_matched,
+        );
+        match verdicts {
+            Ok(verdicts) => self
+                .prune_by_verdicts(row_group_indexes.into_iter().zip(verdicts), metrics),
             // stats filter array could not be built, so we can't prune
             Err(e) => {
                 log::debug!("Error evaluating row group predicate values {e}");
@@ -390,54 +390,52 @@ impl RowGroupAccessPlanFilter {
         }
     }
 
-    /// Identifies row groups that are fully matched by the predicate.
-    ///
-    /// This optimization checks whether all rows in a row group satisfy the predicate
-    /// by inverting the predicate and checking if it prunes the row group. If the
-    /// inverted predicate prunes a row group, it means no rows match the inverted
-    /// predicate, which implies all rows match the original predicate.
-    ///
-    /// Note: This optimization is relatively inexpensive for a limited number of row groups.
-    fn identify_fully_matched_row_groups(
+    /// Prunes the remaining row groups by `verdicts`, the
+    /// [`statistics_verdicts`] of every row group of the file, which the
+    /// parts that a file opens in share.
+    pub(crate) fn prune_by_file_verdicts(
         &mut self,
-        candidate_row_group_indices: &[usize],
-        pruning_stats: &RowGroupPruningStatistics<'_>,
-        groups: &[RowGroupMetaData],
-        predicate: &PruningPredicate,
+        verdicts: &Result<Vec<StatisticsVerdict>>,
         metrics: &ParquetFileMetrics,
     ) {
-        if candidate_row_group_indices.is_empty() {
-            return;
+        match verdicts {
+            Ok(verdicts) => {
+                let row_group_indexes = self.access_plan.row_group_indexes();
+                self.prune_by_verdicts(
+                    row_group_indexes
+                        .into_iter()
+                        .map(|idx| (idx, verdicts[idx])),
+                    metrics,
+                )
+            }
+            Err(e) => {
+                log::debug!("Error evaluating row group predicate values {e}");
+                metrics.predicate_evaluation_errors.add(1);
+            }
         }
-        let arrow_schema = pruning_stats.arrow_schema;
+    }
 
-        let Some(inverted_predicate) = build_inverted_predicate(predicate, arrow_schema)
-        else {
-            return;
-        };
-
-        let inverted_pruning_stats = RowGroupPruningStatistics {
-            parquet_schema: pruning_stats.parquet_schema,
-            column_orders: pruning_stats.column_orders,
-            row_group_metadatas: candidate_row_group_indices
-                .iter()
-                .map(|&i| &groups[i])
-                .collect::<Vec<_>>(),
-            arrow_schema,
-        };
-
-        let Ok(inverted_values) = inverted_predicate.prune(&inverted_pruning_stats)
-        else {
-            return;
-        };
-
-        for (i, &original_row_group_idx) in candidate_row_group_indices.iter().enumerate()
-        {
-            // If the inverted predicate *also* prunes this row group (meaning inverted_values[i] is false),
-            // it implies that *all* rows in this group satisfy the original predicate.
-            if !inverted_values[i] {
-                self.access_plan.mark_fully_matched(original_row_group_idx);
-                metrics.row_groups_pruned_statistics.add_fully_matched(1);
+    /// Skips the row groups whose statistics rule them out and marks those
+    /// that they prove fully matched.
+    fn prune_by_verdicts(
+        &mut self,
+        verdicts: impl Iterator<Item = (usize, StatisticsVerdict)>,
+        metrics: &ParquetFileMetrics,
+    ) {
+        for (idx, verdict) in verdicts {
+            match verdict {
+                StatisticsVerdict::Pruned => {
+                    self.access_plan.skip(idx);
+                    metrics.row_groups_pruned_statistics.add_pruned(1);
+                }
+                StatisticsVerdict::Matched => {
+                    metrics.row_groups_pruned_statistics.add_matched(1);
+                }
+                StatisticsVerdict::FullyMatched => {
+                    metrics.row_groups_pruned_statistics.add_matched(1);
+                    self.access_plan.mark_fully_matched(idx);
+                    metrics.row_groups_pruned_statistics.add_fully_matched(1);
+                }
             }
         }
     }
@@ -502,28 +500,121 @@ impl RowGroupAccessPlanFilter {
     }
 }
 
-/// Return true if the statistics of `metadata`'s row groups prove that every
-/// row passes `conjunct`: neither its inversion nor a NULL in a column it reads
-/// can match.
-pub(crate) fn proven_by_statistics(
+/// What the statistics of a row group say of a pruning predicate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StatisticsVerdict {
+    /// No row can pass the predicate.
+    Pruned,
+    /// Some rows may pass the predicate.
+    Matched,
+    /// Every row passes the predicate.
+    FullyMatched,
+}
+
+/// The verdicts of the statistics of the row groups `indexes` of `groups` on
+/// `predicate`.
+///
+/// A row group is fully matched if the inversion of the predicate, given as
+/// `fully_matched`, prunes it: no row matches the inversion, so every row
+/// passes the predicate.
+pub(crate) fn statistics_verdicts(
+    arrow_schema: &Schema,
+    parquet_schema: &SchemaDescriptor,
+    groups: &[RowGroupMetaData],
+    column_orders: Option<&[ColumnOrder]>,
+    indexes: &[usize],
+    predicate: &PruningPredicate,
+    fully_matched: &FullyMatchedPredicate,
+) -> Result<Vec<StatisticsVerdict>> {
+    let pruning_stats = RowGroupPruningStatistics {
+        parquet_schema,
+        column_orders,
+        row_group_metadatas: indexes.iter().map(|&i| &groups[i]).collect(),
+        arrow_schema,
+    };
+
+    // try to prune the row groups in a single call
+    let mut verdicts: Vec<StatisticsVerdict> = predicate
+        .prune(&pruning_stats)?
+        .into_iter()
+        .map(|may_match| match may_match {
+            true => StatisticsVerdict::Matched,
+            false => StatisticsVerdict::Pruned,
+        })
+        .collect();
+
+    // Check if any of the matched row groups are fully contained by the predicate
+    let candidates: Vec<usize> = (0..indexes.len())
+        .filter(|&i| verdicts[i] == StatisticsVerdict::Matched)
+        .collect();
+    if candidates.is_empty() {
+        return Ok(verdicts);
+    }
+    let Some(inverted_predicate) = fully_matched.get(predicate, arrow_schema) else {
+        return Ok(verdicts);
+    };
+    let inverted_pruning_stats = RowGroupPruningStatistics {
+        parquet_schema,
+        column_orders,
+        row_group_metadatas: candidates.iter().map(|&i| &groups[indexes[i]]).collect(),
+        arrow_schema,
+    };
+    let Ok(inverted_values) = inverted_predicate.prune(&inverted_pruning_stats) else {
+        return Ok(verdicts);
+    };
+    for (candidate, may_match_inverted) in candidates.into_iter().zip(inverted_values) {
+        // If the inverted predicate *also* prunes this row group, *all* rows in
+        // this group satisfy the original predicate.
+        if !may_match_inverted {
+            verdicts[candidate] = StatisticsVerdict::FullyMatched;
+        }
+    }
+    Ok(verdicts)
+}
+
+/// The predicate whose pruning of a row group proves that every row of it
+/// passes a pruning predicate, built on first use.
+#[derive(Debug, Default)]
+pub(crate) struct FullyMatchedPredicate(OnceLock<Option<PruningPredicate>>);
+
+impl FullyMatchedPredicate {
+    /// The predicate for `predicate` over files of `arrow_schema`, if it can
+    /// be built.
+    fn get(
+        &self,
+        predicate: &PruningPredicate,
+        arrow_schema: &Schema,
+    ) -> Option<&PruningPredicate> {
+        self.0
+            .get_or_init(|| build_inverted_predicate(predicate, arrow_schema))
+            .as_ref()
+    }
+}
+
+/// The predicate whose pruning of every row group of a file proves that every
+/// row passes `conjunct`: neither its inversion nor a NULL in a column it
+/// reads can match. `None` if there is no such predicate.
+pub(crate) fn proving_predicate(
     conjunct: &Arc<dyn PhysicalExpr>,
+    arrow_schema: &SchemaRef,
+) -> Option<PruningPredicate> {
+    let predicate = PruningPredicateBuilder::new()
+        .with_file_schema(Arc::clone(arrow_schema))
+        .try_build(Arc::clone(conjunct))
+        .ok()?;
+    let inverted = build_inverted_predicate(&predicate, arrow_schema)?;
+    (!inverted.always_true()).then_some(inverted)
+}
+
+/// Return true if the statistics of `metadata`'s row groups prove that every
+/// row passes the conjunct that `proving` is the [`proving_predicate`] of.
+pub(crate) fn proven_by_statistics(
+    proving: &PruningPredicate,
     arrow_schema: &SchemaRef,
     metadata: &ParquetMetaData,
 ) -> bool {
     let groups = metadata.row_groups();
     if groups.is_empty() {
-        return false;
-    }
-    let Ok(predicate) = PruningPredicateBuilder::new()
-        .with_file_schema(Arc::clone(arrow_schema))
-        .try_build(Arc::clone(conjunct))
-    else {
-        return false;
-    };
-    let Some(inverted) = build_inverted_predicate(&predicate, arrow_schema) else {
-        return false;
-    };
-    if inverted.always_true() {
         return false;
     }
     let file_metadata = metadata.file_metadata();
@@ -533,7 +624,7 @@ pub(crate) fn proven_by_statistics(
         row_group_metadatas: groups.iter().collect(),
         arrow_schema,
     };
-    inverted
+    proving
         .prune(&statistics)
         .is_ok_and(|may_match| may_match.iter().all(|may| !may))
 }
@@ -896,6 +987,84 @@ mod tests {
             &metrics,
         );
         assert_pruned(row_groups, ExpectedPruning::Some(vec![1]))
+    }
+
+    #[test]
+    fn row_groups_prune_by_the_verdicts_of_the_whole_file() {
+        use datafusion_expr::{col, lit};
+        let schema =
+            Arc::new(Schema::new(vec![Field::new("c1", DataType::Int32, false)]));
+        let expr = logical2physical(&col("c1").gt(lit(15)), &schema);
+        let pruning_predicate = build_test_pruning_predicate(expr, Arc::clone(&schema));
+
+        let field = PrimitiveTypeField::new("c1", PhysicalType::INT32);
+        let schema_descr = get_test_schema_descr(vec![field]);
+        let int32 = |min, max| {
+            get_row_group_meta_data(
+                &schema_descr,
+                vec![ParquetStatistics::int32(
+                    Some(min),
+                    Some(max),
+                    None,
+                    Some(0),
+                    false,
+                )],
+            )
+        };
+        let groups = [int32(1, 10), int32(11, 20), int32(21, 30), int32(31, 40)];
+
+        let verdicts = statistics_verdicts(
+            &schema,
+            &schema_descr,
+            &groups,
+            None,
+            &[0, 1, 2, 3],
+            &pruning_predicate,
+            &FullyMatchedPredicate::default(),
+        );
+        assert_eq!(
+            verdicts.as_ref().unwrap(),
+            &vec![
+                StatisticsVerdict::Pruned,
+                StatisticsVerdict::Matched,
+                StatisticsVerdict::FullyMatched,
+                StatisticsVerdict::FullyMatched,
+            ]
+        );
+
+        // A part of the file prunes its row groups as it would by their own
+        // statistics.
+        let part = || {
+            let mut plan = ParquetAccessPlan::new_all(4);
+            plan.skip(3);
+            RowGroupAccessPlanFilter::new(plan)
+        };
+        let metrics = parquet_file_metrics();
+        let mut by_verdicts = part();
+        by_verdicts.prune_by_file_verdicts(&verdicts, &metrics);
+        let own_metrics = parquet_file_metrics();
+        let mut by_statistics = part();
+        by_statistics.prune_by_statistics(
+            &schema,
+            &schema_descr,
+            &groups,
+            &pruning_predicate,
+            &own_metrics,
+        );
+        assert_eq!(
+            by_verdicts.is_fully_matched(),
+            by_statistics.is_fully_matched()
+        );
+        assert_eq!(
+            metrics.row_groups_pruned_statistics.pruned(),
+            own_metrics.row_groups_pruned_statistics.pruned()
+        );
+        assert_eq!(
+            metrics.row_groups_pruned_statistics.matched(),
+            own_metrics.row_groups_pruned_statistics.matched()
+        );
+        assert_eq!(by_verdicts.access_plan(), by_statistics.access_plan());
+        assert_pruned(by_verdicts, ExpectedPruning::Some(vec![1, 2]));
     }
 
     #[test]
