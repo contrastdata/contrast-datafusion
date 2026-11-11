@@ -165,7 +165,7 @@ mod tests {
     };
     use crate::source::DataSource;
     use crate::tests::make_partition;
-    use crate::{PartitionedFile, TableSchema};
+    use crate::{PartitionedFile, ScanCost, TableSchema};
     use arrow::array::{AsArray, RecordBatch};
     use arrow::datatypes::{DataType, Field, Int32Type, Schema};
     use datafusion_common::DataFusionError;
@@ -1272,6 +1272,31 @@ mod tests {
         Ok(())
     }
 
+    /// Verifies that sibling streams take the costliest shared files first.
+    #[tokio::test]
+    async fn morsel_shared_files_costliest_first() -> Result<()> {
+        let test = two_partition_morsel_test()
+            .with_scan_cost("file3.parquet", 30)
+            .with_scan_cost("file4.parquet", 20)
+            .with_file_stream_events(false);
+
+        // The other files cost their size, less than either.
+        insta::assert_snapshot!(test.run().await.unwrap(), @r"
+        ----- Partition 0 -----
+        Done
+        ----- Partition 1 -----
+        Batch: 103
+        Batch: 201
+        Batch: 101
+        Batch: 102
+        Done
+        ----- File Stream Events -----
+        (omitted due to with_file_stream_events(false))
+        ");
+
+        Ok(())
+    }
+
     /// Verifies that a stream that must preserve order keeps its files local
     /// and therefore cannot steal from a sibling shared queue.
     #[tokio::test]
@@ -1559,6 +1584,7 @@ mod tests {
     struct FileStreamMorselTest {
         morselizer: MockMorselizer,
         partition_files: BTreeMap<PartitionId, Vec<String>>,
+        scan_costs: BTreeMap<String, u64>,
         preserve_order: bool,
         declared_output_partitioning: bool,
         enable_file_stream_work_stealing: bool,
@@ -1575,6 +1601,7 @@ mod tests {
             Self {
                 morselizer: MockMorselizer::new(),
                 partition_files: BTreeMap::new(),
+                scan_costs: BTreeMap::new(),
                 preserve_order: false,
                 declared_output_partitioning: false,
                 enable_file_stream_work_stealing: true,
@@ -1584,6 +1611,12 @@ mod tests {
                 reads: vec![],
                 limit: None,
             }
+        }
+
+        /// Sets what reading the file `name` is expected to cost.
+        fn with_scan_cost(mut self, name: &str, cost: u64) -> Self {
+            self.scan_costs.insert(name.to_string(), cost);
+            self
         }
 
         /// Adds one file and its root planner to partition 0.
@@ -1822,7 +1855,13 @@ mod tests {
                         .get(&PartitionId(partition))
                         .into_iter()
                         .flat_map(|files| files.iter())
-                        .map(|name| PartitionedFile::new(name, 10))
+                        .map(|name| {
+                            let file = PartitionedFile::new(name, 10);
+                            match self.scan_costs.get(name) {
+                                Some(&cost) => file.with_extension(ScanCost(cost)),
+                                None => file,
+                            }
+                        })
                         .collect::<Vec<_>>()
                         .into()
                 })

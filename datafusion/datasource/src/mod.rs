@@ -75,6 +75,12 @@ pub type FileExtensions = datafusion_common::extensions::Extensions;
 pub type PartitionedFileStream =
     Pin<Box<dyn Stream<Item = Result<PartitionedFile>> + Send + Sync + 'static>>;
 
+/// What reading a file is expected to cost its scan, in a unit the scan's files
+/// share, such as the compressed bytes of the columns the scan reads. Sibling
+/// streams that share a scan's files take the costliest first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ScanCost(pub u64);
+
 /// A `[start, end)` byte range of a file. Non-overlapping ranges can be scanned
 /// in parallel. For Parquet, [`RowGroupRangeAssignment`] picks the row groups a
 /// range reads.
