@@ -46,6 +46,18 @@ impl WorkSource {
         }
     }
 
+    /// Pop a file to plan ahead of the one being read.
+    ///
+    /// A shared queue gives one only while a file is left for every other
+    /// sibling stream, so that planning ahead never takes the file a sibling
+    /// would read next.
+    pub(super) fn pop_ahead(&mut self) -> Option<PartitionedFile> {
+        match self {
+            Self::Local(files) => files.pop_front(),
+            Self::Shared(shared) => shared.pop_ahead(),
+        }
+    }
+
     /// Return how many queued files should be counted as already processed
     /// when this stream stops early after hitting a global limit.
     pub(super) fn skipped_on_limit(&self) -> usize {
@@ -72,15 +84,22 @@ pub(crate) struct SharedWorkSource {
 #[derive(Debug, Default)]
 pub(super) struct SharedWorkSourceInner {
     files: Mutex<VecDeque<PartitionedFile>>,
+    /// The sibling streams taking files from the queue.
+    streams: usize,
 }
 
 impl SharedWorkSource {
-    /// Create a shared work source containing the provided unopened files.
-    pub(crate) fn new(files: impl IntoIterator<Item = PartitionedFile>) -> Self {
+    /// Create a shared work source containing the provided unopened files,
+    /// which `streams` sibling streams take.
+    pub(crate) fn new(
+        files: impl IntoIterator<Item = PartitionedFile>,
+        streams: usize,
+    ) -> Self {
         let files = files.into_iter().collect();
         Self {
             inner: Arc::new(SharedWorkSourceInner {
                 files: Mutex::new(files),
+                streams,
             }),
         }
     }
@@ -110,7 +129,7 @@ impl SharedWorkSource {
             ))
         });
         let files = config.file_source.reorder_files(files);
-        Self::new(files)
+        Self::new(files, config.file_groups.len())
     }
 
     /// Pop the next file from the shared work queue.
@@ -118,5 +137,15 @@ impl SharedWorkSource {
     /// Returns `None` if the queue is empty
     fn pop_front(&self) -> Option<PartitionedFile> {
         self.inner.files.lock().pop_front()
+    }
+
+    /// Pop the next file if the files left after it are one for every sibling.
+    fn pop_ahead(&self) -> Option<PartitionedFile> {
+        let mut files = self.inner.files.lock();
+        if files.len() >= self.inner.streams {
+            files.pop_front()
+        } else {
+            None
+        }
     }
 }
