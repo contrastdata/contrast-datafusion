@@ -64,26 +64,30 @@ pub struct BaselineMetrics {
 impl BaselineMetrics {
     /// Create a new BaselineMetric structure, and set `start_time` to now
     pub fn new(metrics: &ExecutionPlanMetricsSet, partition: usize) -> Self {
-        let start_time = MetricBuilder::new(metrics).start_timestamp(partition);
+        // The metrics register together, taking the lock of `metrics` once.
+        let baseline = ExecutionPlanMetricsSet::new();
+        let start_time = MetricBuilder::new(&baseline).start_timestamp(partition);
         start_time.record();
 
-        Self {
-            end_time: MetricBuilder::new(metrics)
+        let this = Self {
+            end_time: MetricBuilder::new(&baseline)
                 .with_type(super::MetricType::Summary)
                 .end_timestamp(partition),
-            elapsed_compute: MetricBuilder::new(metrics)
+            elapsed_compute: MetricBuilder::new(&baseline)
                 .with_type(super::MetricType::Summary)
                 .elapsed_compute(partition),
-            output_rows: MetricBuilder::new(metrics)
+            output_rows: MetricBuilder::new(&baseline)
                 .with_type(super::MetricType::Summary)
                 .output_rows(partition),
-            output_bytes: MetricBuilder::new(metrics)
+            output_bytes: MetricBuilder::new(&baseline)
                 .with_type(super::MetricType::Summary)
                 .output_bytes(partition),
-            output_batches: MetricBuilder::new(metrics)
+            output_batches: MetricBuilder::new(&baseline)
                 .with_type(super::MetricType::Dev)
                 .output_batches(partition),
-        }
+        };
+        metrics.extend(&baseline);
+        this
     }
 
     /// Returns a [`BaselineMetrics`] that updates the same `elapsed_compute` ignoring

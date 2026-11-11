@@ -40,6 +40,15 @@ impl Registry {
         self.metrics.push(metric);
     }
 
+    pub(super) fn extend(&mut self, metrics: impl IntoIterator<Item = Arc<Metric>>) {
+        self.metrics.extend(metrics);
+    }
+
+    /// The metrics registered so far, in registration order.
+    pub(super) fn registered(&self) -> &[Arc<Metric>] {
+        &self.metrics
+    }
+
     /// Select metrics whose partition ID equals `partition`. `end` is an exclusive
     /// position in the full registration vector, including other partitions and
     /// global metrics. It fixes the membership of the requesting snapshot.

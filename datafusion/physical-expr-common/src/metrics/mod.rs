@@ -542,6 +542,13 @@ impl ExecutionPlanMetricsSet {
         self.inner.lock().register(metric)
     }
 
+    /// Add the metrics of `other` to the underlying metric set, taking its
+    /// lock once for all of them
+    pub fn extend(&self, other: &ExecutionPlanMetricsSet) {
+        let metrics = other.inner.lock().registered().to_vec();
+        self.inner.lock().extend(metrics)
+    }
+
     /// Return a snapshot of the currently registered metrics.
     ///
     /// Later registrations do not appear in this snapshot, but changes to the
@@ -699,6 +706,22 @@ mod tests {
     use chrono::{TimeZone, Utc};
 
     use super::*;
+
+    #[test]
+    fn test_extend_registers_the_metrics_of_another_set() {
+        let metrics = ExecutionPlanMetricsSet::new();
+        MetricBuilder::new(&metrics).global_counter("before").add(1);
+        let other = ExecutionPlanMetricsSet::new();
+        MetricBuilder::new(&other).counter("first", 0).add(2);
+        MetricBuilder::new(&other).counter("second", 0).add(3);
+
+        metrics.extend(&other);
+
+        let registered = metrics.clone_inner();
+        let names: Vec<_> = registered.iter().map(|m| m.value().name()).collect();
+        assert_eq!(names, vec!["before", "first", "second"]);
+        assert_eq!(registered.sum_by_name("second").unwrap().as_usize(), 3);
+    }
 
     #[test]
     fn test_display_no_labels_no_partition() {

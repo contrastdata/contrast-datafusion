@@ -183,10 +183,13 @@ impl ParquetFileMetrics {
         filename: &str,
         metrics: &ExecutionPlanMetricsSet,
     ) -> Self {
+        // A scan of many files creates these for every file: they register
+        // together, taking the lock of the scan's metrics once.
+        let file_metrics = &ExecutionPlanMetricsSet::new();
         // Share the filename label across all per-file metrics to avoid
         // allocating the same filename string for each metric.
         let filename_label = Label::new("filename", Arc::<str>::from(filename));
-        let builder = MetricBuilder::new(metrics).with_label(filename_label);
+        let builder = MetricBuilder::new(file_metrics).with_label(filename_label);
 
         // -----------------------
         // 'summary' level metrics
@@ -221,7 +224,7 @@ impl ParquetFileMetrics {
             .with_type(MetricType::Summary)
             .subset_time("metadata_load_time", partition);
 
-        let files_ranges_pruned_statistics = MetricBuilder::new(metrics)
+        let files_ranges_pruned_statistics = MetricBuilder::new(file_metrics)
             .with_type(MetricType::Summary)
             .pruning_metrics("files_ranges_pruned_statistics", partition);
 
@@ -278,10 +281,11 @@ impl ParquetFileMetrics {
             .with_category(MetricCategory::Rows)
             .gauge("predicate_cache_records", partition);
 
-        let row_groups_pruned_dynamic_filter = MetricBuilder::new(metrics)
+        let row_groups_pruned_dynamic_filter = MetricBuilder::new(file_metrics)
             .with_new_label("filename", filename.to_string())
             .with_type(MetricType::Summary)
             .counter("row_groups_pruned_dynamic_filter", partition);
+        metrics.extend(file_metrics);
 
         Self {
             files_ranges_pruned_statistics,
