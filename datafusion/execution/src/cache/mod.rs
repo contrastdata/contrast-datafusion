@@ -3,6 +3,7 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 pub mod cache_manager;
+pub mod condition_cache;
 pub mod lru_queue;
 
 pub mod default_cache;

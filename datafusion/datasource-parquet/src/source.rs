@@ -14,6 +14,7 @@ use crate::adaptive_row_filter::AdaptiveRowFilters;
 use crate::opener::ParquetMorselizer;
 use crate::opener::build_pruning_predicates;
 use crate::opener::build_virtual_columns_state;
+use crate::opener::condition::ConditionRows;
 use crate::opener::{FileSchemaPlans, ScanInputs};
 use crate::row_filter::can_expr_be_pushed_down_with_schemas;
 use arrow_schema::Fields;
@@ -618,12 +619,28 @@ impl FileSource for ParquetSource {
         // when pushdown is off the predicate stays above the scan as a
         // `FilterExec` and resolves virtual columns there; the row-filter
         // ban only applies to the pushdown path.
+        // A scan whose filter it evaluates itself skips the granules that its
+        // static filter matches no row of, and one that reads every row it
+        // plans, without a limit, records them, by the rows' numbers.
+        let condition_cache = parquet_file_reader_factory
+            .condition_cache()
+            .filter(|_| self.adaptive_row_filters() && self.predicate.is_some());
+        let virtual_columns = self.table_schema.virtual_columns();
         let virtual_state = build_virtual_columns_state(
-            self.table_schema.virtual_columns(),
+            virtual_columns,
             self.table_schema.file_schema(),
             self.predicate.as_ref(),
             self.pushdown_filters(),
         )?;
+        let condition_rows = match &condition_cache {
+            Some(_) if base_config.limit.is_none() => Some(ConditionRows::try_new(
+                virtual_columns,
+                self.table_schema.file_schema(),
+                self.predicate.as_ref(),
+                self.pushdown_filters(),
+            )?),
+            _ => None,
+        };
 
         let file_plans = self.file_plans.for_scan(ScanInputs {
             table_schema: self.table_schema.clone(),
@@ -695,6 +712,8 @@ impl FileSource for ParquetSource {
             file_plans,
             predicate_creation_errors,
             files_in_parts: Arc::default(),
+            condition_cache,
+            condition_rows,
         }))
     }
 
@@ -1315,13 +1334,15 @@ impl ParquetSource {
             .task_ctx()
             .runtime_env()
             .object_store(object_store_url)?;
-        let metadata_cache = ctx
-            .task_ctx()
-            .runtime_env()
-            .cache_manager
-            .get_file_metadata_cache();
-        let reader_factory =
-            Arc::new(CachedParquetFileReaderFactory::new(store, metadata_cache));
+        let task_ctx = ctx.task_ctx();
+        let cache_manager = &task_ctx.runtime_env().cache_manager;
+        let reader_factory = Arc::new(
+            CachedParquetFileReaderFactory::new(
+                store,
+                cache_manager.get_file_metadata_cache(),
+            )
+            .with_condition_cache(cache_manager.get_condition_cache()),
+        );
 
         let mut source = ParquetSource::new(table_schema)
             .with_parquet_file_reader_factory(reader_factory)

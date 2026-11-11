@@ -31,6 +31,7 @@ use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use std::sync::Arc;
 use tempfile::NamedTempFile;
 
+mod condition_cache;
 mod content_defined_chunking;
 mod custom_reader;
 mod dynamic_row_group_pruning;

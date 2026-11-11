@@ -77,6 +77,9 @@ pub struct ParquetFileMetrics {
     pub bytes_scanned: Count,
     /// Total rows filtered out by predicates pushed into parquet scan
     pub pushdown_rows_pruned: Count,
+    /// Rows left out because the condition cache knows that the scan's
+    /// static filter matches none of them
+    pub condition_cache_rows_skipped: Count,
     /// Total rows passed predicates pushed into parquet scan
     pub pushdown_rows_matched: Count,
     /// Total time spent evaluating row-level pushdown filters
@@ -249,6 +252,10 @@ impl ParquetFileMetrics {
             .clone()
             .with_category(MetricCategory::Rows)
             .counter("pushdown_rows_pruned", partition);
+        let condition_cache_rows_skipped = builder
+            .clone()
+            .with_category(MetricCategory::Rows)
+            .counter("condition_cache_rows_skipped", partition);
         let pushdown_rows_matched = builder
             .clone()
             .with_category(MetricCategory::Rows)
@@ -296,6 +303,7 @@ impl ParquetFileMetrics {
             row_groups_pruned_dynamic_filter,
             bytes_scanned,
             pushdown_rows_pruned,
+            condition_cache_rows_skipped,
             pushdown_rows_matched,
             row_pushdown_eval_time,
             statistics_eval_time,

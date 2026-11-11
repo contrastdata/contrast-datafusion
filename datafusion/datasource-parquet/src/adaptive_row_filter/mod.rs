@@ -79,6 +79,9 @@ pub(crate) struct FileFilters<R> {
     pub(crate) row_filter: Option<R>,
     /// Evaluated on each decoded batch.
     pub(crate) after_decoding: Option<Arc<dyn PhysicalExpr>>,
+    /// Evaluated on each decoded batch after `after_decoding`, when the file
+    /// keeps its dynamic conjuncts apart from its static ones.
+    pub(crate) dynamic_after_decoding: Option<Arc<dyn PhysicalExpr>>,
 }
 
 impl<R> Default for FileFilters<R> {
@@ -86,9 +89,11 @@ impl<R> Default for FileFilters<R> {
         Self {
             row_filter: None,
             after_decoding: None,
+            dynamic_after_decoding: None,
         }
     }
 }
+
 /// A static filter's counts if the next file evaluates it, and its counts so far.
 type SampledAndMeasured = (Option<Arc<Counts>>, Option<Arc<Counts>>);
 
@@ -103,8 +108,10 @@ struct PlacedConjuncts {
     /// Static conjuncts that do not pay alone, to evaluate while decoding after
     /// the others, each with what a row it rejects costs.
     trailing_row_filters: Vec<(f64, Arc<dyn PhysicalExpr>)>,
-    /// Conjuncts to evaluate on each decoded batch.
+    /// Conjuncts to evaluate on each decoded batch, the static ones first.
     after_decoding: Vec<Arc<dyn PhysicalExpr>>,
+    /// How many of `after_decoding` are static.
+    static_after_decoding: usize,
 }
 
 /// A static conjunct one file evaluates while decoding.
@@ -142,12 +149,16 @@ impl AdaptiveRowFilters {
     /// `conjuncts`, the [`unproven_conjuncts`] of the scan's predicate.
     /// `row_filter` builds the row filter over the conjunction to evaluate while
     /// decoding, in the order to evaluate them.
+    /// With `static_first`, the file evaluates every dynamic conjunct after
+    /// decoding and after its static ones, which then decide alone which rows
+    /// reach `after_decoding`'s end.
     pub(crate) fn file_filters<R>(
         &self,
         conjuncts: &[Arc<dyn PhysicalExpr>],
         file_schema: &SchemaRef,
         metadata: &ParquetMetaData,
         projected: &[usize],
+        static_first: bool,
         row_filter: impl FnOnce(&Arc<dyn PhysicalExpr>) -> Option<R>,
     ) -> Result<FileFilters<R>> {
         if conjuncts.is_empty() {
@@ -155,13 +166,15 @@ impl AdaptiveRowFilters {
         }
         let PlacedConjuncts {
             static_row_filters,
-            dynamic_row_filters,
+            mut dynamic_row_filters,
             trailing_row_filters,
             mut after_decoding,
+            static_after_decoding,
         } = self.place_conjuncts(&conjunction(conjuncts.to_vec()), projected, |roots| {
             root_column_bytes(roots, metadata) as f64
                 / metadata.file_metadata().num_rows().max(1) as f64
         });
+        let mut dynamic_after_decoding = after_decoding.split_off(static_after_decoding);
         // A static filter the decoder cannot evaluate in this file is evaluated
         // after it.
         let mut decoded = Vec::with_capacity(static_row_filters.len());
@@ -184,6 +197,10 @@ impl AdaptiveRowFilters {
             }
         }
         trailing.sort_by(|(a, _), (b, _)| a.total_cmp(b));
+        if static_first {
+            dynamic_after_decoding
+                .extend(dynamic_row_filters.drain(..).map(|(_, filter)| filter));
+        }
         let mut while_decoding = cheapest_first(&decoded, dynamic_row_filters);
         while_decoding.extend(trailing.iter().map(|(_, filter)| Arc::clone(filter)));
         let row_predicate =
@@ -202,11 +219,16 @@ impl AdaptiveRowFilters {
         if row_filter.is_none() {
             after_decoding.extend(trailing.into_iter().map(|(_, filter)| filter));
         }
-        let after_decoding =
-            (!after_decoding.is_empty()).then(|| conjunction(after_decoding));
+        if !static_first {
+            after_decoding.append(&mut dynamic_after_decoding);
+        }
+        let conjunction_of = |conjuncts: Vec<Arc<dyn PhysicalExpr>>| {
+            (!conjuncts.is_empty()).then(|| conjunction(conjuncts))
+        };
         Ok(FileFilters {
             row_filter,
-            after_decoding,
+            after_decoding: conjunction_of(after_decoding),
+            dynamic_after_decoding: conjunction_of(dynamic_after_decoding),
         })
     }
 
@@ -235,6 +257,7 @@ impl AdaptiveRowFilters {
             .collect();
         let mut placed = PlacedConjuncts::default();
         placed.place_static(fixed, &keys, &self.counts, files, projected, &column_bytes);
+        placed.static_after_decoding = placed.after_decoding.len();
         placed.place_dynamic(dynamic, &self.counts, files, projected, &column_bytes);
         placed
     }

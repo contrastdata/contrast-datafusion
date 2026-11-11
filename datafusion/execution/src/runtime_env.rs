@@ -518,6 +518,7 @@ impl RuntimeEnvBuilder {
                 runtime_env.cache_manager.get_file_metadata_cache(),
             ),
             metadata_cache_limit: runtime_env.cache_manager.get_metadata_cache_limit(),
+            condition_cache: runtime_env.cache_manager.get_condition_cache(),
         };
 
         Self {
