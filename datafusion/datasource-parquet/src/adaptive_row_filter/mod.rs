@@ -23,8 +23,10 @@
 //! takes, across the scan's files, and is evaluated while decoding while that
 //! pays: a static filter while it rejects long runs of rows, a dynamic filter
 //! while it costs less than the work it saves the operators after the scan.
-//! Before it is measured, one is evaluated while decoding if the scan outputs
-//! its columns and the other columns it may spare decoding dwarf them.
+//! Before it is measured, a static filter is evaluated while decoding if the
+//! scan outputs its columns and the other columns it may spare decoding dwarf
+//! them; so is a dynamic filter that static filters evaluated while decoding
+//! would keep rows from.
 //! Those evaluated while decoding go in the order of what a row they reject
 //! costs, cheapest first. Other conjuncts are evaluated on the decoded batches,
 //! except dynamic ones that do not pay, which the operator that made them
@@ -284,9 +286,10 @@ impl PlacedConjuncts {
         }
     }
 
-    /// Places the dynamic conjuncts: while decoding those that pay in runs the
-    /// decoder can skip and, before they are measured, those that check
-    /// something and promise to save; the others still checking or pending on the
+    /// Places the dynamic conjuncts, after the static ones: while decoding
+    /// those that pay in runs the decoder can skip and, before they are
+    /// measured, those that check something and promise to save behind static
+    /// filters evaluated there; the others still checking or pending on the
     /// decoded batches.
     fn place_dynamic(
         &mut self,
@@ -311,15 +314,20 @@ impl PlacedConjuncts {
             let bytes = column_bytes(&read);
             let while_decoding = state == DynamicState::Checking
                 && if counts.sampling() {
-                    // The scan outputs its columns, so checking them first
-                    // decodes nothing twice, and the other columns are large
-                    // enough to be worth sparing.
+                    // Static filters evaluated while decoding would leave it
+                    // few rows to be measured on; alone, it is measured on
+                    // every decoded row, and a file does not decode in two
+                    // passes for a filter that may keep them all. The scan
+                    // outputs its columns, so checking them first decodes
+                    // nothing twice, and the other columns are large enough
+                    // to be worth sparing.
                     let saved: Vec<usize> = projected
                         .iter()
                         .copied()
                         .filter(|index| !read.contains(index))
                         .collect();
-                    read.iter().all(|index| projected.contains(index))
+                    !self.static_row_filters.is_empty()
+                        && read.iter().all(|index| projected.contains(index))
                         && column_bytes(&saved) >= bytes * PROMISING_RATIO
                 } else {
                     counts.keeps_runs()
@@ -683,7 +691,7 @@ mod tests {
     }
 
     #[test]
-    fn promising_dynamic_filter_while_decoding_before_measured() {
+    fn dynamic_filter_behind_static_while_decoding_before_measured() {
         let schema = schema();
         let filter: Arc<dyn PhysicalExpr> = Arc::new(DynamicFilterPhysicalExpr::new(
             vec![col("a", &schema).unwrap()],
@@ -694,16 +702,23 @@ mod tests {
             .unwrap()
             .update(compare(&schema, Operator::Lt, 10))
             .unwrap();
+        // Alone, it is measured on the decoded batches, which hold every row:
+        // a filter that keeps them all must not have the file decoded in two
+        // passes.
         let filters = AdaptiveRowFilters::default();
-        // It reads a column the scan outputs, much smaller than the other.
         let file = filters.place_conjuncts(&filter, &[0, 1], sizes);
-        assert_eq!(file.dynamic_row_filters.len(), 1);
-        assert!(file.after_decoding.is_empty());
-        // Checking a column the scan does not output would decode it twice.
-        let filters = AdaptiveRowFilters::default();
-        let file = filters.place_conjuncts(&filter, &[1], sizes);
         assert!(file.dynamic_row_filters.is_empty());
         assert_eq!(file.after_decoding.len(), 1);
+        // A static filter evaluated while decoding would keep rows from it: it
+        // is evaluated there too, on a column the scan outputs, much smaller
+        // than the other.
+        let predicate =
+            conjunction([compare(&schema, Operator::Gt, 5), Arc::clone(&filter)]);
+        let filters = AdaptiveRowFilters::default();
+        let file = filters.place_conjuncts(&predicate, &[0, 1], sizes);
+        assert_eq!(file.static_row_filters.len(), 1);
+        assert_eq!(file.dynamic_row_filters.len(), 1);
+        assert!(file.after_decoding.is_empty());
     }
 
     #[test]
