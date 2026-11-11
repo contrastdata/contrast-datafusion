@@ -280,8 +280,11 @@ impl PlacedConjuncts {
             .iter()
             .enumerate()
             .map(|(index, conjunct)| {
-                // Rows it rejects spare decoding the other conjuncts' columns, which
-                // pays for a second pass over the rows only where they outweigh its own.
+                // Rows it rejects spare decoding the other conjuncts' columns. A
+                // filter decodes columns the scan does not output once, whether it
+                // checks rows while decoding or after, so it is measured if it
+                // spares any; one whose columns the scan outputs reads them in two
+                // passes, which pays only where the columns it spares outweigh its own.
                 let others: HashSet<usize> = reads
                     .iter()
                     .enumerate()
@@ -291,9 +294,12 @@ impl PlacedConjuncts {
                     .filter(|column| !reads[index].contains(column))
                     .collect();
                 let others: Vec<usize> = others.into_iter().collect();
+                let outputs_own =
+                    reads[index].iter().any(|column| projected.contains(column));
                 let spares = spares_output
                     || (!others.is_empty()
-                        && column_bytes(&others) >= column_bytes(&reads[index]));
+                        && (!outputs_own
+                            || column_bytes(&others) >= column_bytes(&reads[index])));
                 spares && !is_volatile(conjunct)
             })
             .collect();
@@ -1042,6 +1048,39 @@ mod tests {
         assert_eq!(file.static_row_filters.len(), 1);
         assert!(file.trailing_row_filters.is_empty());
         assert_eq!(file.after_decoding.len(), 1);
+    }
+
+    #[test]
+    fn unprojected_filter_measured_for_a_smaller_filter_column() {
+        let schema = schema();
+        let rows = SAMPLE_ROWS as i32;
+        // Keeps 10 rows of `b`, the larger column; the scan outputs no column,
+        // and the other filter, on `a`, keeps every row.
+        let selective: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            col("b", &schema).unwrap(),
+            Operator::Lt,
+            lit(10),
+        ));
+        let all = compare(&schema, Operator::GtEq, 0);
+        let predicate = conjunction([Arc::clone(&all), Arc::clone(&selective)]);
+        let filters = AdaptiveRowFilters::default();
+        let file = filters.place_conjuncts(&predicate, &[], sizes);
+        assert!(file.static_row_filters.is_empty());
+        let batch = batch(&schema, rows);
+        for filter in &file.after_decoding {
+            kept(filter, &batch);
+        }
+        // `b` is decoded once either way, so the filter on it is measured and
+        // pays; the one on `a` follows it while decoding.
+        let file = filters.place_conjuncts(&predicate, &[], sizes);
+        assert_eq!(file.static_row_filters.len(), 1);
+        assert_eq!(
+            file.static_row_filters[0].conjunct.to_string(),
+            selective.to_string()
+        );
+        assert_eq!(file.trailing_row_filters.len(), 1);
+        assert_eq!(file.trailing_row_filters[0].1.to_string(), all.to_string());
+        assert!(file.after_decoding.is_empty());
     }
 
     #[test]
