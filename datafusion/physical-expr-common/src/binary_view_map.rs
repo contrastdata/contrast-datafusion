@@ -5,6 +5,7 @@
 //! [`ArrowBytesViewMap`] and [`ArrowBytesViewSet`] for storing maps/sets of values from
 //! `StringViewArray`/`BinaryViewArray`.
 use crate::binary_map::{OutputType, single_null_buffer};
+use crate::group_hash_table::GroupHashTable;
 use arrow::array::cast::AsArray;
 use arrow::array::{
     Array, ArrayRef, BinaryViewArray, BinaryViewBuilder, ByteView, StringViewBuilder,
@@ -122,7 +123,7 @@ where
     /// Should the output be StringView or BinaryView?
     output_type: OutputType,
     /// Underlying hash set for each distinct value
-    map: hashbrown::hash_table::HashTable<Entry<V>>,
+    map: GroupHashTable<Entry<V>>,
     /// Hash table capacity to re-create the map with in [`Self::take`], so a
     /// map built with [`Self::with_capacity`] keeps its pre-allocation when it
     /// is emptied and reused
@@ -173,7 +174,7 @@ where
     pub fn with_capacity(output_type: OutputType, map_capacity: usize) -> Self {
         Self {
             output_type,
-            map: hashbrown::hash_table::HashTable::with_capacity(map_capacity),
+            map: GroupHashTable::with_capacity(map_capacity),
             initial_map_capacity: map_capacity,
             views: Vec::new(),
             in_progress: Vec::new(),
@@ -302,6 +303,7 @@ where
         assert_eq!(values.len(), self.hashes_buffer.len());
 
         for i in 0..values.len() {
+            self.map.prefetch_ahead(&self.hashes_buffer, i);
             let view_u128 = input_views[i];
             let hash = self.hashes_buffer[i];
 
@@ -397,7 +399,7 @@ where
                     payload,
                 };
 
-                self.map.insert_unique(hash, new_header, |h| h.hash);
+                self.map.insert(hash, new_header, |h| h.hash);
                 payload
             };
             observe_payload_fn(payload);
@@ -565,11 +567,11 @@ where
         // All fields below own their allocations. Count retained capacity rather
         // than used length because this value drives memory accounting.
         //
-        // `HashTable::allocation_size` reports the whole hashbrown allocation,
-        // which is the entry array plus the control bytes plus the trailing
-        // group, so it is larger than `capacity() * size_of::<Entry<V>>()`. It
-        // is a constant time layout calculation, not a walk of the table.
-        let map_size = self.map.allocation_size();
+        // `GroupHashTable::allocated_size` reports the whole table allocation,
+        // which is the entry array plus the control bytes or tags, so it is
+        // larger than `capacity() * size_of::<Entry<V>>()`. It is a constant
+        // time layout calculation, not a walk of the table.
+        let map_size = self.map.allocated_size();
         let views_size = self.views.allocated_size();
         let in_progress_size = self.in_progress.allocated_size();
         let completed_size = self.completed.allocated_size()
@@ -590,7 +592,7 @@ where
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ArrowBytesMap")
             .field("map", &"<map>")
-            .field("map_allocation_size", &self.map.allocation_size())
+            .field("map_allocation_size", &self.map.allocated_size())
             .field("views_len", &self.views.len())
             .field("completed_buffers", &self.completed.len())
             .field("random_state", &self.random_state)
@@ -826,7 +828,7 @@ mod tests {
         let map = ArrowBytesViewMap::<()>::new(OutputType::Utf8View);
 
         assert_eq!(map.map.capacity(), 0);
-        assert_eq!(map.map.allocation_size(), 0);
+        assert_eq!(map.map.allocated_size(), 0);
         assert_eq!(map.size(), 0);
     }
 
@@ -838,7 +840,7 @@ mod tests {
         );
 
         assert!(map.map.capacity() >= INITIAL_MAP_CAPACITY);
-        assert_eq!(map.size(), map.map.allocation_size());
+        assert_eq!(map.size(), map.map.allocated_size());
 
         // Before this accounting was corrected the map reported exactly
         // `capacity() * size_of::<Entry<V>>()`, which leaves out the control
@@ -888,7 +890,7 @@ mod tests {
         ));
         map.insert_if_new(&values, |_| (), |_| ());
 
-        let warm_size = map.map.allocation_size();
+        let warm_size = map.map.allocated_size();
         assert!(warm_size > 0);
 
         // `take` deliberately keeps the map warm, so it does not release the
@@ -901,7 +903,7 @@ mod tests {
         );
 
         map.clear_and_release();
-        assert_eq!(map.map.allocation_size(), 0);
+        assert_eq!(map.map.allocated_size(), 0);
         let released_size = map.size();
         assert!(
             released_size < 128,
@@ -944,7 +946,7 @@ mod tests {
                 .any(|buffer| buffer.capacity() > buffer.len())
         );
 
-        let expected_size = map.map.allocation_size()
+        let expected_size = map.map.allocated_size()
             + map.views.allocated_size()
             + map.in_progress.allocated_size()
             + map.completed.allocated_size()
@@ -953,7 +955,7 @@ mod tests {
         assert_eq!(map.size(), expected_size);
 
         // Verify the retained-capacity delta independently from the production formula.
-        let legacy_size = map.map.allocation_size()
+        let legacy_size = map.map.allocated_size()
             + map.views.len() * size_of::<u128>()
             + map.in_progress.capacity()
             + map.completed.iter().map(Buffer::len).sum::<usize>()
