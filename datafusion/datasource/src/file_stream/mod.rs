@@ -1420,6 +1420,41 @@ mod tests {
         Ok(())
     }
 
+    /// Verifies that a stream does not plan ahead the last shared files, which
+    /// its siblings would read next.
+    #[tokio::test]
+    async fn morsel_planning_ahead_leaves_siblings_a_file() -> Result<()> {
+        let test = FileStreamMorselTest::new()
+            .with_file_in_partition(
+                PartitionId(0),
+                MockPlanner::builder("file1.parquet")
+                    .add_plan(MockPlanBuilder::new().with_morsel(MorselId(10), 101))
+                    .return_none(),
+            )
+            .with_file_in_partition(
+                PartitionId(0),
+                MockPlanner::builder("file2.parquet")
+                    .add_plan(MockPlanBuilder::new().with_morsel(MorselId(11), 102))
+                    .return_none(),
+            )
+            .with_max_lookahead(1)
+            .with_reads(vec![PartitionId(0), PartitionId(1), PartitionId(0)])
+            .with_file_stream_events(false);
+
+        insta::assert_snapshot!(test.run().await.unwrap(), @r"
+        ----- Partition 0 -----
+        Batch: 101
+        Done
+        ----- Partition 1 -----
+        Batch: 102
+        Done
+        ----- File Stream Events -----
+        (omitted due to with_file_stream_events(false))
+        ");
+
+        Ok(())
+    }
+
     /// Ensures that if a sibling is built and polled
     /// before another sibling has been built and contributed its files to the
     /// shared queue, the first sibling does not finish prematurely.
