@@ -35,7 +35,7 @@ use regex::{CaptureLocations, Regex};
 use super::compile_regex;
 use regex_automata::meta;
 use regex_automata::{Anchored, Input};
-use regex_syntax::hir::{Hir, HirKind, Look};
+use regex_syntax::hir::{Class, Hir, HirKind, Look, Repetition};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
@@ -265,30 +265,77 @@ fn regex_replace_posix_groups(replacement: &str) -> String {
         .into_owned()
 }
 
-struct ShortRegex {
-    /// Shortened anchored regex used to extract capture group 1 directly.
-    /// See [`try_build_short_extract_regex`] for details.
-    short_re: Regex,
-    /// Reusable capture locations for `short_re` to avoid per-row allocation.
-    locs: CaptureLocations,
-    /// The shortened regex split at its capture group, when it has that shape.
-    split: Option<SplitCapture>,
+/// How the fast path finds capture group 1 of the shortened pattern.
+/// See [`short_extract_pattern`] for details.
+enum ShortExtract {
+    /// Without the capture engines of a regex.
+    Split(SplitCapture),
+    /// With the shortened regex, reusing capture locations to avoid per-row
+    /// allocation.
+    Captures {
+        short_re: Regex,
+        locs: CaptureLocations,
+    },
+}
+
+impl ShortExtract {
+    fn try_new(short_pattern: &str) -> Option<Self> {
+        if let Some(split) = SplitCapture::try_new(short_pattern) {
+            return Some(Self::Split(split));
+        }
+        let short_re = Regex::new(short_pattern).ok()?;
+        if short_re.captures_len() != 2 {
+            return None;
+        }
+        Some(Self::Captures {
+            locs: short_re.capture_locations(),
+            short_re,
+        })
+    }
 }
 
 /// A pattern `^P(C)S` split at its only capture group into `P` and `CS`, to
-/// find the group with two anchored searches that track no captures.
+/// find the group without tracking captures.
 ///
-/// A leftmost-first match takes the first way `P` matches whenever `CS`
-/// matches right after it, so the group then starts where `P` alone ends.
-/// Every match of `S` has the same length, so the group ends that many bytes
-/// before the end of `CS`.
+/// A leftmost-first match takes the first way `P` matches that `CS` matches
+/// right after, so the group starts where that match of `P` ends. Every match
+/// of `S` has the same length, so the group ends that many bytes before the
+/// end of `CS`.
 struct SplitCapture {
-    prefix: meta::Regex,
-    prefix_cache: meta::Cache,
-    rest: meta::Regex,
-    rest_cache: meta::Cache,
-    /// The length in bytes of every match of `S`.
-    suffix_len: usize,
+    prefix: PrefixMatcher,
+    rest: RestMatcher,
+}
+
+/// Matches `P` at the start of a value.
+enum PrefixMatcher {
+    /// The sequences of literals and classes that `P` matches, from the most
+    /// preferred.
+    Sequences(Vec<Vec<Atom>>),
+    Regex(meta::Regex, Box<meta::Cache>),
+}
+
+/// A literal, or one character of a class of bytes.
+#[derive(Clone)]
+enum Atom {
+    Literal(Box<[u8]>),
+    Class(Box<[bool; 256]>),
+}
+
+/// Matches `CS` at an offset of a value.
+enum RestMatcher {
+    /// `C` repeats a class of bytes as often as it can and `S` is a literal
+    /// that starts with none of them, so `C` takes the whole run of the class.
+    Run {
+        class: Box<[bool; 256]>,
+        min: usize,
+        suffix: Box<[u8]>,
+    },
+    Regex {
+        re: meta::Regex,
+        cache: Box<meta::Cache>,
+        /// The length in bytes of every match of `S`.
+        suffix_len: usize,
+    },
 }
 
 /// What [`SplitCapture::search`] finds in a value.
@@ -321,44 +368,218 @@ impl SplitCapture {
             .iter()
             .position(|part| matches!(part.kind(), HirKind::Capture(_)))?;
         let suffix = Hir::concat(parts.split_off(group + 1));
-        let suffix_len = suffix.properties().minimum_len()?;
-        if suffix.properties().maximum_len() != Some(suffix_len) {
-            return None;
-        }
         let HirKind::Capture(capture) = parts.pop()?.into_kind() else {
             return None;
         };
-        let prefix = meta::Regex::builder()
-            .build_from_hir(&Hir::concat(parts))
-            .ok()?;
-        let rest = meta::Regex::builder()
-            .build_from_hir(&Hir::concat(vec![*capture.sub, suffix]))
-            .ok()?;
         Some(Self {
-            prefix_cache: prefix.create_cache(),
-            prefix,
-            rest_cache: rest.create_cache(),
-            rest,
-            suffix_len,
+            prefix: PrefixMatcher::try_new(parts)?,
+            rest: RestMatcher::try_new(*capture.sub, suffix)?,
         })
     }
 
     fn search(&mut self, val: &str) -> SplitMatch {
-        let input = Input::new(val).anchored(Anchored::Yes);
-        let Some(prefix) = self.prefix.search_half_with(&mut self.prefix_cache, &input)
-        else {
-            return SplitMatch::NoMatch;
+        let matched = |start, (group_end, end)| SplitMatch::Match {
+            group: (start, group_end),
+            end,
         };
-        let start = prefix.offset();
-        let input = input.range(start..);
-        match self.rest.search_half_with(&mut self.rest_cache, &input) {
-            Some(rest) => SplitMatch::Match {
-                group: (start, rest.offset() - self.suffix_len),
-                end: rest.offset(),
-            },
-            None => SplitMatch::Unknown,
+        match &mut self.prefix {
+            PrefixMatcher::Sequences(sequences) => sequences
+                .iter()
+                .filter_map(|atoms| {
+                    atoms.iter().try_fold(0, |at, atom| atom.find(val, at))
+                })
+                .find_map(|start| Some(matched(start, self.rest.find(val, start)?)))
+                .unwrap_or(SplitMatch::NoMatch),
+            PrefixMatcher::Regex(re, cache) => {
+                let input = Input::new(val).anchored(Anchored::Yes);
+                let Some(prefix) = re.search_half_with(cache, &input) else {
+                    return SplitMatch::NoMatch;
+                };
+                let start = prefix.offset();
+                match self.rest.find(val, start) {
+                    Some(ends) => matched(start, ends),
+                    None => SplitMatch::Unknown,
+                }
+            }
         }
     }
+}
+
+impl PrefixMatcher {
+    /// Comparing more sequences than this costs more than walking an automaton.
+    const MAX_SEQUENCES: usize = 8;
+
+    /// A matcher of the concatenation of `parts`, the first of which is `^`.
+    fn try_new(parts: Vec<Hir>) -> Option<Self> {
+        if let Some(sequences) = Self::sequences(&Hir::concat(parts[1..].to_vec())) {
+            return Some(Self::Sequences(sequences));
+        }
+        let re = meta::Regex::builder()
+            .build_from_hir(&Hir::concat(parts))
+            .ok()?;
+        let cache = Box::new(re.create_cache());
+        Some(Self::Regex(re, cache))
+    }
+
+    /// The sequences `hir` matches from the most preferred, when they are few.
+    fn sequences(hir: &Hir) -> Option<Vec<Vec<Atom>>> {
+        let sequences = match hir.kind() {
+            HirKind::Empty => vec![vec![]],
+            HirKind::Literal(literal) => vec![vec![Atom::Literal(literal.0.clone())]],
+            HirKind::Class(class) => {
+                vec![vec![Atom::Class(Box::new(byte_class(class)?))]]
+            }
+            HirKind::Concat(parts) => {
+                parts.iter().try_fold(vec![vec![]], |heads, part| {
+                    let tails = Self::sequences(part)?;
+                    (heads.len() * tails.len() <= Self::MAX_SEQUENCES).then(|| {
+                        heads
+                            .iter()
+                            .flat_map(|head| {
+                                tails.iter().map(|tail| [&head[..], tail].concat())
+                            })
+                            .collect()
+                    })
+                })?
+            }
+            HirKind::Alternation(alternatives) => alternatives
+                .iter()
+                .map(Self::sequences)
+                .collect::<Option<Vec<_>>>()?
+                .concat(),
+            HirKind::Repetition(Repetition {
+                min: 0,
+                max: Some(1),
+                greedy,
+                sub,
+            }) => {
+                let mut sequences = Self::sequences(sub)?;
+                sequences.insert(if *greedy { sequences.len() } else { 0 }, vec![]);
+                sequences
+            }
+            _ => return None,
+        };
+        (sequences.len() <= Self::MAX_SEQUENCES).then_some(sequences)
+    }
+}
+
+impl Atom {
+    /// The end of this atom matched at `start` of `val`.
+    fn find(&self, val: &str, start: usize) -> Option<usize> {
+        match self {
+            Self::Literal(literal) => val.as_bytes()[start..]
+                .starts_with(literal)
+                .then_some(start + literal.len()),
+            Self::Class(class) => {
+                let char = val[start..].chars().next()?;
+                class[val.as_bytes()[start] as usize].then_some(start + char.len_utf8())
+            }
+        }
+    }
+}
+
+impl RestMatcher {
+    fn try_new(group: Hir, suffix: Hir) -> Option<Self> {
+        let suffix_len = suffix.properties().minimum_len()?;
+        if suffix.properties().maximum_len() != Some(suffix_len) {
+            return None;
+        }
+        if let Some(run) = Self::try_new_run(&group, &suffix) {
+            return Some(run);
+        }
+        let re = meta::Regex::builder()
+            .build_from_hir(&Hir::concat(vec![group, suffix]))
+            .ok()?;
+        Some(Self::Regex {
+            cache: Box::new(re.create_cache()),
+            re,
+            suffix_len,
+        })
+    }
+
+    fn try_new_run(group: &Hir, suffix: &Hir) -> Option<Self> {
+        // The length of a run tells that it holds a character, not how many.
+        let HirKind::Repetition(Repetition {
+            min: min @ 0..=1,
+            max: None,
+            greedy: true,
+            sub,
+        }) = group.kind()
+        else {
+            return None;
+        };
+        let HirKind::Class(class) = sub.kind() else {
+            return None;
+        };
+        let class = byte_class(class)?;
+        let suffix = match suffix.kind() {
+            HirKind::Empty => &[][..],
+            HirKind::Literal(literal) => &literal.0,
+            _ => return None,
+        };
+        if suffix.first().is_some_and(|byte| class[*byte as usize]) {
+            return None;
+        }
+        Some(Self::Run {
+            class: Box::new(class),
+            min: *min as usize,
+            suffix: suffix.into(),
+        })
+    }
+
+    /// The ends of the group and of `CS` matched at `start` of `val`.
+    fn find(&mut self, val: &str, start: usize) -> Option<(usize, usize)> {
+        match self {
+            Self::Run { class, min, suffix } => {
+                let bytes = &val.as_bytes()[start..];
+                let run = bytes
+                    .iter()
+                    .position(|byte| !class[*byte as usize])
+                    .unwrap_or(bytes.len());
+                (run >= *min && bytes[run..].starts_with(suffix))
+                    .then_some((start + run, start + run + suffix.len()))
+            }
+            Self::Regex {
+                re,
+                cache,
+                suffix_len,
+            } => {
+                let input = Input::new(val).anchored(Anchored::Yes).range(start..);
+                let end = re.search_half_with(cache, &input)?.offset();
+                Some((end - *suffix_len, end))
+            }
+        }
+    }
+}
+
+/// The bytes of the characters of `class`, when a byte of valid UTF-8 tells
+/// whether its character is in `class`: `class` holds ASCII characters only,
+/// or every character outside ASCII.
+fn byte_class(class: &Class) -> Option<[bool; 256]> {
+    let mut bytes = [false; 256];
+    match class {
+        Class::Unicode(class) => {
+            for range in class.ranges() {
+                let (start, end) = (range.start() as usize, range.end() as usize);
+                if range.end().is_ascii() {
+                    bytes[start..=end].fill(true);
+                } else if start <= 0x80 && range.end() == char::MAX {
+                    bytes[start..].fill(true);
+                } else {
+                    return None;
+                }
+            }
+        }
+        Class::Bytes(class) => {
+            for range in class.ranges() {
+                if !range.end().is_ascii() {
+                    return None;
+                }
+                bytes[range.start() as usize..=range.end() as usize].fill(true);
+            }
+        }
+    }
+    Some(bytes)
 }
 
 /// Holds the normal compiled regex together with the optional fast path used
@@ -367,32 +588,22 @@ struct OptimizedRegex {
     /// Full regex used for the normal replacement path and as a correctness fallback.
     re: Regex,
     /// Precomputed state for the direct-extraction fast path, when applicable.
-    short_re: Option<ShortRegex>,
+    short: Option<ShortExtract>,
 }
 
 impl OptimizedRegex {
     /// Builds any reusable state needed by the extraction fast path.
     ///
     /// The fast path is only enabled for single replacements where the pattern
-    /// and replacement satisfy [`try_build_short_extract_regex`].
+    /// and replacement satisfy [`short_extract_pattern`].
     fn new(re: Regex, limit: usize, pattern: &str, replacement: &str) -> Self {
-        let short_re = if limit == 1 {
-            try_build_short_extract_regex(pattern, replacement)
+        let short = if limit == 1 {
+            short_extract_pattern(pattern, replacement).and_then(ShortExtract::try_new)
         } else {
             None
         };
 
-        let short_re = short_re.map(|short_re| {
-            let locs = short_re.capture_locations();
-            let split = SplitCapture::try_new(short_re.as_str());
-            ShortRegex {
-                short_re,
-                locs,
-                split,
-            }
-        });
-
-        Self { re, short_re }
+        Self { re, short }
     }
 
     /// Applies the direct-extraction fast path when it preserves the result of
@@ -404,19 +615,19 @@ impl OptimizedRegex {
         replacement: &str,
     ) -> Cow<'a, str> {
         // If this pattern is not eligible for direct extraction, use the full regex.
-        let Some(ShortRegex {
-            short_re,
-            locs,
-            split,
-        }) = self.short_re.as_mut()
-        else {
+        let Some(short) = self.short.as_mut() else {
             return self.re.replacen(val, limit, replacement);
         };
 
-        let found = match split.as_mut().map(|split| split.search(val)) {
-            Some(SplitMatch::Match { group, end }) => Some((Some(group), end)),
-            Some(SplitMatch::NoMatch) => None,
-            Some(SplitMatch::Unknown) | None => short_re
+        let found = match short {
+            ShortExtract::Split(split) => match split.search(val) {
+                SplitMatch::Match { group, end } => Some((Some(group), end)),
+                SplitMatch::NoMatch => None,
+                SplitMatch::Unknown => {
+                    return self.re.replacen(val, limit, replacement);
+                }
+            },
+            ShortExtract::Captures { short_re, locs } => short_re
                 .captures_read(locs, val)
                 .map(|matched| (locs.get(1), matched.end())),
         };
@@ -443,21 +654,16 @@ impl OptimizedRegex {
 }
 
 /// For anchored patterns like `^...(capture)....*$` where the replacement
-/// is `\1`, build a shorter regex (stripping trailing `.*$`) and use
-/// `captures_read` with `CaptureLocations` for direct extraction — no
-/// `expand()`, no `String` allocation.
+/// is `\1`, the pattern without its trailing `.*$`: finding capture group 1
+/// of this shorter pattern extracts the result directly — no `expand()`, no
+/// `String` allocation.
 /// This pattern appears in ClickBench Q28: which uses a regexp like
 /// `^https?://(?:www\.)?([^/]+)/.*$`
-fn try_build_short_extract_regex(pattern: &str, replacement: &str) -> Option<Regex> {
-    if replacement != "${1}" || !pattern.starts_with('^') || !pattern.ends_with(".*$") {
+fn short_extract_pattern<'a>(pattern: &'a str, replacement: &str) -> Option<&'a str> {
+    if replacement != "${1}" || !pattern.starts_with('^') {
         return None;
     }
-    let short = &pattern[..pattern.len() - 3];
-    let re = Regex::new(short).ok()?;
-    if re.captures_len() != 2 {
-        return None;
-    }
-    Some(re)
+    pattern.strip_suffix(".*$")
 }
 
 /// Replaces substring(s) matching a PCRE-like regular expression.
@@ -1080,6 +1286,54 @@ mod tests {
     }
 
     #[test]
+    fn test_split_capture_matchers() {
+        let split = |pattern| SplitCapture::try_new(pattern).unwrap();
+        for pattern in [
+            r"^https?://(?:www\.)?([^/]+)/",
+            r"^(?i:http)s??://(?:www.|)([^/]+)/",
+            r"^([a-z.]*)",
+            r"^(?:a|ab)((?-u:[a-w])+)x",
+        ] {
+            let SplitCapture { prefix, rest } = split(pattern);
+            assert!(matches!(prefix, PrefixMatcher::Sequences(_)), "{pattern}");
+            assert!(matches!(rest, RestMatcher::Run { .. }), "{pattern}");
+        }
+        for pattern in [
+            // not a finite set of sequences
+            r"^a*(b+)",
+            r"^a{2}(b+)",
+            // more sequences than are worth comparing
+            r"^(?:aa|b)?(?:cc|d)?(?:ee|f)?(b+)",
+            // a byte does not tell whether its character is in the class
+            r"^\d(b+)",
+            // an assertion is not part of a sequence
+            r"^a\b(b+)",
+        ] {
+            assert!(
+                matches!(split(pattern).prefix, PrefixMatcher::Regex(..)),
+                "{pattern}"
+            );
+        }
+        for pattern in [
+            // a byte does not tell whether its character is in the class
+            r"^a(\d+)",
+            r"^a([^é]+)",
+            // the group does not take the whole run of its class
+            r"^a([^/]+?)/",
+            r"^a([^/]{2,})/",
+            r"^a([^/]{1,3})/",
+            r"^a([^/]+)b",
+            // the group is not a repeated class
+            r"^a(b+)",
+        ] {
+            assert!(
+                matches!(split(pattern).rest, RestMatcher::Regex { .. }),
+                "{pattern}"
+            );
+        }
+    }
+
+    #[test]
     fn test_split_capture_search() {
         let mut split = SplitCapture::try_new(r"^(?:a|ab)(c|bcd)x").unwrap();
         assert!(matches!(
@@ -1090,8 +1344,25 @@ mod tests {
             }
         ));
         assert!(matches!(split.search("xabcdx"), SplitMatch::NoMatch));
-        // only `ab` then `c` matches, and `a` is the first way the prefix matches
-        assert!(matches!(split.search("abcx"), SplitMatch::Unknown));
+        // `c` matches only after `ab`, the second sequence of the prefix
+        assert!(matches!(
+            split.search("abcx"),
+            SplitMatch::Match {
+                group: (2, 3),
+                end: 4
+            }
+        ));
+
+        let mut split = SplitCapture::try_new(r"^a*?(ab)x").unwrap();
+        assert!(matches!(
+            split.search("abxy"),
+            SplitMatch::Match {
+                group: (0, 2),
+                end: 3
+            }
+        ));
+        // `ab` matches only after `a`, and the prefix first matches nothing
+        assert!(matches!(split.search("aabx"), SplitMatch::Unknown));
     }
 
     #[test]
@@ -1118,6 +1389,33 @@ mod tests {
                 vec!["abcx", "abcdx", "acx", "abx", "ab"],
             ),
             (r"^a*?(a+)b.*$", vec!["aaab", "b", "ab", "aaa"]),
+            (r"^a*?(ab)x.*$", vec!["aabx", "abx", "aaabx", "ax"]),
+            // a run of a class after literals
+            (
+                r"^(?:a|ab)([^x]+)x.*$",
+                vec!["abcx", "abx", "ax", "abéx", "ab", "abc\nx", "abcx\n"],
+            ),
+            (
+                r"^(?:www\.)??([^/]*)/.*$",
+                vec!["www.a/b", "/b", "www./b", "a"],
+            ),
+            (r"^k=([a-z.]*).*$", vec!["k=a.b&c", "k=", "k=é", "j=a"]),
+            // classes among the literals of the prefix
+            (
+                r"^https?://(?:www.)?([^/]+)/.*$",
+                vec![
+                    "http://www.example.com/a",
+                    "http://wwwé.example.com/a",
+                    "http://www/a",
+                    "https://www./a",
+                    "http://ww\n.a/b",
+                ],
+            ),
+            (
+                r"^(?i:ab)??[^a]([b-z]+).*$",
+                vec!["ABxbc", "abbc", "bbc", "éb", "aBb"],
+            ),
+            (r"^((?-u:[a-w])*)x.*$", vec!["abx", "x", "aéx", "ax\nx"]),
             (r"^\w+\b(.*?)é.*$", vec!["ab cdé", "abé", "éé", "ab"]),
             (r"^(\d*)\b.*$", vec!["123 abc", "abc", "", "1é"]),
         ];
