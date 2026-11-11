@@ -15,6 +15,7 @@ pub mod access_plan;
 mod adaptive_row_filter;
 mod bloom_filter;
 mod bloom_filter_probe;
+mod byte_strings;
 mod decoder_projection;
 pub mod file_format;
 mod leaf_resolver;

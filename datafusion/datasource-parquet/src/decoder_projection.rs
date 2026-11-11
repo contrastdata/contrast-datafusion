@@ -15,7 +15,9 @@
 //!   not carry.
 //!
 //! The transform also drops the rows that the filter the scan evaluates after
-//! decoding rejects, before the projection evaluates its expressions.
+//! decoding rejects, before the projection evaluates its expressions, and
+//! checks the values of the kept rows of the columns read as bytes (see
+//! [`ByteStrings`]) as the strings they are.
 //!
 //! The opener constructs one [`DecoderProjection`] per file via
 //! [`DecoderProjection::try_new`] and hands it to the push-decoder stream,
@@ -39,6 +41,7 @@ use datafusion_physical_expr_adapter::replace_columns_with_literals;
 use parquet::arrow::ProjectionMask;
 use parquet::schema::types::SchemaDescriptor;
 
+use crate::byte_strings::{ByteStrings, validated_strings};
 use crate::opener::{VirtualColumnsState, append_fields};
 use crate::projection_read_plan::build_projection_read_plan;
 
@@ -57,6 +60,11 @@ pub(crate) struct DecoderProjection {
     filter: Option<Arc<dyn PhysicalExpr>>,
     /// The columns of the decoder's stream schema that the projection reads.
     projection_inputs: Vec<usize>,
+    /// The positions in `projection_inputs` of the columns read as bytes,
+    /// which the projection takes as strings.
+    byte_strings: Vec<usize>,
+    /// The schema of the `projection_inputs`, with those columns as strings.
+    input_schema: SchemaRef,
     /// Projects the `projection_inputs` of a batch.
     projector: Projector,
     output_schema: SchemaRef,
@@ -83,6 +91,9 @@ impl DecoderProjection {
     /// columns are stripped from the projection fed into
     /// `build_projection_read_plan` (which only understands file columns) and
     /// appended to the stream schema so the projector can resolve them.
+    ///
+    /// `byte_strings`, when present, are the columns the decoder produces as
+    /// bytes, which `filter` compares as such.
     pub(crate) fn try_new(
         projection: &ProjectionExprs,
         physical_file_schema: &SchemaRef,
@@ -90,6 +101,7 @@ impl DecoderProjection {
         output_schema: &SchemaRef,
         virtual_state: Option<&VirtualColumnsState>,
         filter: Option<&Arc<dyn PhysicalExpr>>,
+        byte_strings: Option<&ByteStrings>,
     ) -> Result<Self> {
         // Virtual columns are produced by the reader separately from the
         // projection mask, so strip them from the expressions we feed into
@@ -142,6 +154,15 @@ impl DecoderProjection {
             .into_iter()
             .collect::<Vec<_>>();
         let input_schema = Arc::new(stream_schema.project(&projection_inputs)?);
+        let byte_strings = input_schema
+            .fields()
+            .iter()
+            .enumerate()
+            .filter(|(_, field)| {
+                byte_strings.is_some_and(|columns| columns.contains(field.name()))
+            })
+            .map(|(position, _)| position)
+            .collect();
         let rebased_projection = projection
             .clone()
             .try_map_exprs(|expr| reassign_expr_columns(expr, &input_schema))?;
@@ -159,6 +180,8 @@ impl DecoderProjection {
             projection_mask: read_plan.projection_mask,
             filter,
             projection_inputs,
+            byte_strings,
+            input_schema,
             projector,
             output_schema: Arc::clone(output_schema),
             replace_schema,
@@ -190,6 +213,19 @@ impl DecoderProjection {
                 let kept = kept.into_array(batch.num_rows())?;
                 inputs = filter_record_batch(&inputs, as_boolean_array(&kept)?)?;
             }
+        }
+        if !self.byte_strings.is_empty() {
+            let num_rows = inputs.num_rows();
+            let mut columns = inputs.columns().to_vec();
+            for &position in &self.byte_strings {
+                columns[position] = validated_strings(&columns[position])?;
+            }
+            let options = RecordBatchOptions::new().with_row_count(Some(num_rows));
+            inputs = RecordBatch::try_new_with_options(
+                Arc::clone(&self.input_schema),
+                columns,
+                &options,
+            )?;
         }
         let projected = self.projector.project_batch(&inputs)?;
         if !self.replace_schema {
