@@ -109,16 +109,18 @@ use crate::{SendableRecordBatchStream, metrics};
 /// ## Partial Aggregation
 ///
 /// Partial aggregation can emit incomplete results because the final stage merges
-/// all intermediate states for the same group. If the memory reservation exceeds
-/// its limit after aggregating an input batch, this stream emits all accumulated
-/// states and continues aggregating the remaining input with an empty table.
+/// all intermediate states for the same group. After each input batch the stream
+/// reserves what the table holds and may grow into over the next batch; if that
+/// exceeds its limit, it emits all accumulated states and continues aggregating
+/// the remaining input with an empty table.
 ///
 /// ## Final Aggregation
 ///
 /// During final aggregation, group keys and states accumulate. If memory usage
 /// exceeds the budget, spilling is triggered as follows:
-/// 1. After aggregating a new input batch, if the memory reservation exceeds its
-///    limit, spill all accumulated groups and states.
+/// 1. After aggregating a new input batch, if the memory reservation, which covers
+///    what the table may grow into over the next batch, exceeds its limit, spill
+///    all accumulated groups and states.
 ///    - Sort all groups by the group keys before spilling.
 /// 2. Repeat until the input is exhausted.
 /// 3. Perform a sort-preserving merge of all spill files and feed the merged output
@@ -408,7 +410,9 @@ impl PartialHashAggregateStream {
         // -------------------------------------------------
         // Step 4: Larger-than-memory execution (early emit)
         // -------------------------------------------------
-        let resize_result = self.reservation.try_resize(hash_table.memory_size());
+        let resize_result = self
+            .reservation
+            .try_resize(hash_table.memory_size_for_next_batch(input_rows));
         match resize_result {
             Ok(()) => Ok(HandleInputResult::ProcessNext),
             Err(DataFusionError::ResourcesExhausted(_)) => Ok(HandleInputResult::OOM),
@@ -647,23 +651,26 @@ impl FinalHashAggregateStream {
             .is_some_and(|limit| limit <= hash_table.building_group_count())
     }
 
-    /// Reserve memory for the current aggregate table.
+    /// Reserve memory for the current aggregate table and, if it can spill, for
+    /// its growth over a next batch of `num_rows` rows, so that it spills first.
     fn reservation_size_for_table(
         hash_table: &AggregateHashTable<FinalMarker>,
         spill_context: Option<&AggregateSpill>,
+        num_rows: usize,
     ) -> usize {
-        let table_size = hash_table.memory_size();
         if spill_context.is_some() {
             // Count extra space needed for in-memory sorting and spilling. Only
             // count memory for indices, the payload will be materialize incrementally
             // in smaller chunks.
-            table_size.saturating_add(
-                hash_table
-                    .building_group_count()
-                    .saturating_mul(size_of::<u32>()),
-            )
+            hash_table
+                .memory_size_for_next_batch(num_rows)
+                .saturating_add(
+                    hash_table
+                        .building_group_count()
+                        .saturating_mul(size_of::<u32>()),
+                )
         } else {
-            table_size
+            hash_table.memory_size()
         }
     }
 
@@ -698,6 +705,7 @@ impl FinalHashAggregateStream {
                     .try_resize(Self::reservation_size_for_table(
                         hash_table,
                         spill_context.as_deref(),
+                        batch.num_rows(),
                     ));
 
             match resize_result {

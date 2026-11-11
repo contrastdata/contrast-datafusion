@@ -31,6 +31,7 @@ use arrow::compute::{max, min};
 use arrow::datatypes::{DataType, i256};
 use datafusion_common::Result;
 use datafusion_common::hash_utils::RandomState;
+use datafusion_common::utils::memory::estimate_peak_capacity;
 use datafusion_common::utils::split_vec_min_alloc;
 use datafusion_execution::memory_pool::proxy::VecAllocExt;
 use datafusion_expr::{EmitTo, GroupSelection};
@@ -251,6 +252,18 @@ where
             + self.dense.as_ref().map_or(0, DenseIndex::size)
     }
 
+    fn size_to_intern(&self, num_rows: usize) -> usize {
+        // The table may index every value: it rebuilds from them once the dense
+        // index gives up.
+        let groups = self.values.len().saturating_add(num_rows);
+        size_of::<Self>()
+            + self.table.size_to_hold(groups)
+            + estimate_peak_capacity(self.values.capacity(), groups)
+                * size_of::<T::Native>()
+            + estimate_peak_capacity(self.hashes.capacity(), num_rows) * size_of::<u64>()
+            + self.dense.as_ref().map_or(0, DenseIndex::size_to_widen)
+    }
+
     fn is_empty(&self) -> bool {
         self.values.is_empty()
     }
@@ -440,6 +453,11 @@ impl<N: DenseValue> DenseIndex<N> {
     fn size(&self) -> usize {
         self.slots.capacity() * size_of::<u32>()
     }
+
+    /// The most bytes the index holds while it widens: its slots and the new ones.
+    fn size_to_widen(&self) -> usize {
+        self.size() + MAX_DENSE_SPAN as usize * size_of::<u32>()
+    }
 }
 
 /// The group of `value`, which is within the span of the dense index with
@@ -553,6 +571,18 @@ impl<N: ArrowNativeTypeOp + HashValue> GroupTable<N> {
 
     fn size(&self) -> usize {
         self.slots.capacity() * size_of::<Slot<N>>()
+    }
+
+    /// The most bytes the table holds while it grows to hold `groups` values:
+    /// its slots and, if it grows, the new ones it moves them to.
+    fn size_to_hold(&self, groups: usize) -> usize {
+        let needed = groups.saturating_mul(2);
+        let slots = if needed <= self.slots.len() {
+            self.slots.capacity()
+        } else {
+            self.slots.capacity() + needed.next_power_of_two()
+        };
+        slots * size_of::<Slot<N>>()
     }
 }
 
@@ -800,6 +830,45 @@ mod tests {
         let arr: ArrayRef = Arc::new(Int32Array::from(vec![Some(3), Some(7), None]));
         gv.intern(&[arr], &mut groups)?;
         assert_eq!(groups, vec![2, 0, 1]);
+        Ok(())
+    }
+
+    #[test]
+    fn size_to_intern_covers_growth() -> Result<()> {
+        let mut gv = GroupValuesDense::<Int64Type>::new(DataType::Int64);
+        let mut groups = vec![];
+        let parts = |gv: &GroupValuesDense<Int64Type>| {
+            [
+                gv.table.size(),
+                gv.values.allocated_size(),
+                gv.hashes.allocated_size(),
+                gv.dense.as_ref().map_or(0, DenseIndex::size),
+            ]
+        };
+        for batch in 0..100 {
+            // Values too far apart for the dense index, each a new group.
+            let values: ArrayRef = Arc::new(Int64Array::from_iter_values(
+                (batch * 1000..(batch + 1) * 1000).map(|v| v * 7919),
+            ));
+            let estimate = gv.size_to_intern(values.len());
+            let before = parts(&gv);
+            gv.intern(&[values], &mut groups)?;
+            // A part that grows holds its old and new allocations at once.
+            let peak: usize = before
+                .iter()
+                .zip(parts(&gv))
+                .map(|(&before, after)| {
+                    if after > before {
+                        before + after
+                    } else {
+                        before
+                    }
+                })
+                .sum();
+            assert!(peak <= estimate, "{peak} > {estimate} in batch {batch}");
+        }
+        // With room for the rows, the estimate is the size.
+        assert_eq!(gv.size_to_intern(0), gv.size());
         Ok(())
     }
 }

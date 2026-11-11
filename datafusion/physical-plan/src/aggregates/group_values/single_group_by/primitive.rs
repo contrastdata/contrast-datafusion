@@ -12,6 +12,7 @@ use arrow::datatypes::{DataType, i256};
 use datafusion_common::Result;
 use datafusion_common::float_semantics::normalize_float;
 use datafusion_common::hash_utils::RandomState;
+use datafusion_common::utils::memory::estimate_peak_capacity;
 use datafusion_common::utils::split_vec_min_alloc;
 use datafusion_execution::memory_pool::proxy::VecAllocExt;
 use datafusion_expr::{EmitTo, GroupSelection};
@@ -163,6 +164,17 @@ where
 
     fn size(&self) -> usize {
         size_of::<Self>() + self.map.allocation_size() + self.values.allocated_size()
+    }
+
+    fn size_to_intern(&self, num_rows: usize) -> usize {
+        let groups = self.values.len().saturating_add(num_rows);
+        // A slot of the map takes an entry and a control byte.
+        let map = estimate_peak_capacity(self.map.capacity(), groups)
+            * (size_of::<(usize, u64)>() + 1);
+        size_of::<Self>()
+            + map.max(self.map.allocation_size())
+            + estimate_peak_capacity(self.values.capacity(), groups)
+                * size_of::<T::Native>()
     }
 
     fn is_empty(&self) -> bool {

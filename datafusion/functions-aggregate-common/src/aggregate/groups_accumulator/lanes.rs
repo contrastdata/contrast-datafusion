@@ -28,6 +28,15 @@ pub const LANES: usize = 4;
 /// first-level cache, and are cheap to fold per batch.
 pub const MAX_LANED_GROUPS: usize = 256;
 
+/// Returns the most lanes a batch over `total_num_groups` groups accumulates in.
+pub fn lanes_for(total_num_groups: usize) -> usize {
+    if total_num_groups <= MAX_LANED_GROUPS {
+        total_num_groups * LANES
+    } else {
+        0
+    }
+}
+
 /// Returns true if a batch of `values` over `total_num_groups` groups can accumulate
 /// in lanes. Lanes reorder the updates, which is exact for integers and decimals but
 /// not for floating point state.

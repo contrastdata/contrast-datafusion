@@ -5,6 +5,7 @@
 use arrow::array::NullBufferBuilder;
 use arrow::buffer::NullBuffer;
 use datafusion_common::Result;
+use datafusion_common::utils::memory::estimate_peak_capacity;
 use datafusion_expr::GroupSelection;
 
 /// Helper methods for NullBufferBuilder that are used in Group By columns
@@ -19,6 +20,9 @@ pub(crate) trait NullBufferBuilderExt {
         &self,
         selection: GroupSelection<'_>,
     ) -> Result<Option<NullBuffer>>;
+
+    /// Returns the most heap bytes this holds while it grows to `len` rows
+    fn allocated_size_to_hold(&self, len: usize) -> usize;
 
     /// Returns a NullBuffer representing the first `n` rows accumulated so far
     /// shifting any remaining down by `n`
@@ -38,6 +42,11 @@ impl NullBufferBuilderExt for NullBufferBuilder {
 
     fn is_null(&self, row: usize) -> bool {
         !self.is_valid(row)
+    }
+
+    fn allocated_size_to_hold(&self, len: usize) -> usize {
+        // `allocated_size` is in bytes, the capacity of the bitmap in bits.
+        estimate_peak_capacity(self.allocated_size() * 8, len).div_ceil(8)
     }
 
     fn build_preserving(

@@ -60,7 +60,9 @@ use datafusion_physical_expr_common::sort_expr::LexOrdering;
 use datafusion_physical_expr_common::utils::evaluate_expressions_to_arrays;
 
 use crate::sorts::IncrementalSortIterator;
-use datafusion_common::utils::memory::get_record_batch_memory_size;
+use datafusion_common::utils::memory::{
+    estimate_peak_capacity, get_record_batch_memory_size,
+};
 use futures::ready;
 use futures::stream::{Stream, StreamExt};
 use log::debug;
@@ -1006,12 +1008,35 @@ impl GroupedHashAggregateStream {
         }
     }
 
+    /// The most memory the groups hold while the next input batch is aggregated:
+    /// what to reserve before the batch may grow them.
+    fn groups_size_for_next_batch(&self) -> usize {
+        // Each grouping set interns every row.
+        let num_rows = self.batch_size.saturating_mul(self.group_by.groups().len());
+        let groups = self.group_values.len().saturating_add(num_rows);
+        self.accumulators
+            .iter()
+            .map(|acc| acc.size_for_groups(groups))
+            .sum::<usize>()
+            + self.group_values.size_to_intern(num_rows)
+            + estimate_peak_capacity(
+                self.current_group_indices.capacity(),
+                self.batch_size,
+            ) * size_of::<usize>()
+    }
+
     fn update_memory_reservation(&mut self) -> Result<()> {
         let acc = self.accumulators.iter().map(|x| x.size()).sum::<usize>();
-        let groups_and_acc_size = acc
-            + self.group_values.size()
-            + self.group_clustering.size()
-            + self.current_group_indices.allocated_size();
+        // Reserve the groups' growth over the next batch when running short of
+        // memory can spill or emit them first, and they are more than a batch
+        // has rows: fewer grow by about as much as the batch.
+        let groups_and_acc_size = if self.group_values.len() < self.batch_size
+            || self.oom_mode == OutOfMemoryMode::ReportError
+        {
+            acc + self.group_values.size() + self.current_group_indices.allocated_size()
+        } else {
+            self.groups_size_for_next_batch()
+        } + self.group_clustering.size();
 
         // Reserve extra headroom for sorting during potential spill.
         // When OOM triggers, group_aggregate_batch has already processed the

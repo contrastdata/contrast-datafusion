@@ -15,6 +15,7 @@ use datafusion_common::Result;
 use datafusion_common::float_semantics::normalize_floats;
 use datafusion_common::hash_utils::RandomState;
 use datafusion_common::hash_utils::create_hashes;
+use datafusion_common::utils::memory::estimate_peak_capacity;
 use datafusion_execution::memory_pool::proxy::VecAllocExt;
 use datafusion_expr::{EmitTo, GroupSelection};
 use hashbrown::hash_table::HashTable;
@@ -188,6 +189,18 @@ impl GroupValues for GroupValuesRows {
             + self.rows_buffer.size()
             - size_of::<Rows>()
             + self.hashes_buffer.allocated_size()
+    }
+
+    fn size_to_intern(&self, num_rows: usize) -> usize {
+        // The stored rows grow too, by an amount `Rows` does not tell.
+        let groups = self.len().saturating_add(num_rows);
+        // A slot of the map takes an entry and a control byte.
+        let map = estimate_peak_capacity(self.map.capacity(), groups)
+            * (size_of::<(u64, usize)>() + 1);
+        self.size() - self.map.allocation_size() - self.hashes_buffer.allocated_size()
+            + map.max(self.map.allocation_size())
+            + estimate_peak_capacity(self.hashes_buffer.capacity(), num_rows)
+                * size_of::<u64>()
     }
 
     fn is_empty(&self) -> bool {

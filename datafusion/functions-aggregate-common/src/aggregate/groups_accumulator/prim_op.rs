@@ -10,13 +10,14 @@ use arrow::buffer::NullBuffer;
 use arrow::compute;
 use arrow::datatypes::ArrowPrimitiveType;
 use arrow::datatypes::DataType;
+use datafusion_common::utils::memory::estimate_peak_capacity;
 use datafusion_common::{DataFusionError, Result, internal_datafusion_err};
 use datafusion_expr_common::groups_accumulator::{
     EmitTo, GroupSelection, GroupsAccumulator,
 };
 
 use super::accumulate::NullState;
-use super::lanes::{LANES, can_use_lanes, update_lanes};
+use super::lanes::{LANES, can_use_lanes, lanes_for, update_lanes};
 
 /// An accumulator that implements a single operation over
 /// [`ArrowPrimitiveType`] where the accumulated state is the same as
@@ -251,6 +252,14 @@ where
         (self.values.capacity() + self.lanes.capacity()) * size_of::<T::Native>()
             + self.null_state.size()
     }
+
+    fn size_for_groups(&self, total_num_groups: usize) -> usize {
+        let values = estimate_peak_capacity(self.values.capacity(), total_num_groups);
+        let lanes =
+            estimate_peak_capacity(self.lanes.capacity(), lanes_for(total_num_groups));
+        (values + lanes) * size_of::<T::Native>()
+            + self.null_state.size_for_groups(total_num_groups)
+    }
 }
 
 #[cfg(test)]
@@ -366,5 +375,37 @@ mod tests {
         assert!(accumulator.supports_evaluate_preserving());
         assert!(accumulator.supports_state_preserving());
         Ok(())
+    }
+
+    #[test]
+    fn size_for_groups_covers_growth() {
+        let mut accumulator =
+            PrimitiveGroupsAccumulator::<Int64Type, _>::new(&DataType::Int64, |x, y| {
+                *x = x.wrapping_add(y)
+            });
+        let mut groups = 0;
+        for _ in 0..100 {
+            let indices: Vec<usize> = (groups..groups + 1000).collect();
+            let values: ArrayRef = Arc::new(Int64Array::from_iter_values(0..1000));
+            groups += 1000;
+            let (before, estimate) =
+                (accumulator.size(), accumulator.size_for_groups(groups));
+            accumulator
+                .update_batch(&[values], &indices, None, groups)
+                .unwrap();
+            let after = accumulator.size();
+            // Growing, it holds its old and new values at once.
+            let peak = if after > before {
+                before + after
+            } else {
+                before
+            };
+            assert!(peak <= estimate, "{peak} > {estimate} at {groups} groups");
+        }
+        // With room for the groups, only the buffer that a null would allocate.
+        assert_eq!(
+            accumulator.size_for_groups(groups),
+            accumulator.size() + groups.div_ceil(8)
+        );
     }
 }

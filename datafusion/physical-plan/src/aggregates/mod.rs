@@ -7541,7 +7541,7 @@ mod tests {
         // test with spill
         run_test_with_spill_pool_if_necessary(20_000, true).await?;
         // test without spill
-        run_test_with_spill_pool_if_necessary(200_000, false).await?;
+        run_test_with_spill_pool_if_necessary(1_000_000, false).await?;
         Ok(())
     }
 

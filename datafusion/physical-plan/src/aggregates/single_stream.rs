@@ -63,8 +63,9 @@ use crate::stream::{ObservedStream, RecordBatchStreamAdapter};
 ///
 /// During aggregation, group keys and states accumulate. If memory usage exceeds
 /// the budget, spilling is triggered as follows:
-/// 1. After aggregating a new input batch, if the memory reservation exceeds its
-///    limit, spill all accumulated groups and states.
+/// 1. After aggregating a new input batch, if the memory reservation, which covers
+///    what the table may grow into over the next batch, exceeds its limit, spill
+///    all accumulated groups and states.
 ///    - Sort all groups by the group keys before spilling.
 /// 2. Repeat until the input is exhausted.
 /// 3. Perform a sort-preserving merge of all spill files and feed the merged output
@@ -296,20 +297,22 @@ impl SingleHashAggregateStream {
 }
 
 impl Aggregating {
-    /// Reserve memory for the current aggregate table.
-    fn reservation_size(&self) -> usize {
-        let table_size = self.hash_table.memory_size();
+    /// Reserve memory for the current aggregate table and, if it can spill, for
+    /// its growth over a next batch of `num_rows` rows, so that it spills first.
+    fn reservation_size(&self, num_rows: usize) -> usize {
         if self.spill_context.is_some() {
             // Count extra space needed for in-memory sorting and spilling. Only
             // count memory for indices, the payload will be materialize incrementally
             // in smaller chunks.
-            table_size.saturating_add(
-                self.hash_table
-                    .building_group_count()
-                    .saturating_mul(size_of::<u32>()),
-            )
+            self.hash_table
+                .memory_size_for_next_batch(num_rows)
+                .saturating_add(
+                    self.hash_table
+                        .building_group_count()
+                        .saturating_mul(size_of::<u32>()),
+                )
         } else {
-            table_size
+            self.hash_table.memory_size()
         }
     }
 
@@ -339,7 +342,7 @@ impl Aggregating {
             let _timer = elapsed_compute.timer();
             self.hash_table.aggregate_batch(&batch)?;
 
-            match reservation.try_resize(self.reservation_size()) {
+            match reservation.try_resize(self.reservation_size(batch.num_rows())) {
                 Ok(()) => {}
                 Err(oom @ DataFusionError::ResourcesExhausted(_)) => {
                     let Some(spill_context) = self.spill_context.as_mut() else {
