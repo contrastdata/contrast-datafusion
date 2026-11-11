@@ -20,6 +20,7 @@
 mod early_stop;
 mod encryption;
 mod file_plan;
+mod proven;
 
 use self::early_stop::EarlyStoppingStream;
 #[cfg(feature = "parquet_encryption")]
@@ -28,6 +29,7 @@ use self::file_plan::{
     FileInParts, FilePruning, FileSchemaPlan, FilesInParts, PrunedFile, PruningOptions,
 };
 pub(crate) use self::file_plan::{FileSchemaPlans, ScanFileSchemaPlans, ScanInputs};
+use self::proven::unproven_in_rows;
 use crate::access_plan::PreparedAccessPlan;
 use crate::adaptive_row_filter::{
     AdaptiveRowFilters, ConjunctProofs, FileFilters, awaits_dynamic_filter,
@@ -1741,11 +1743,12 @@ impl RowGroupsPrunedParquetOpen {
             after_decoding,
         } = match &prepared.adaptive_row_filters {
             Some(filters) => {
+                let own_proofs = ConjunctProofs::default();
+                let proofs = plan.as_ref().map_or(&own_proofs, |plan| &plan.proofs);
                 let unproven = || {
-                    let own_proofs = ConjunctProofs::default();
                     unproven_conjuncts(
                         prepared.predicate.as_ref(),
-                        plan.as_ref().map_or(&own_proofs, |plan| &plan.proofs),
+                        proofs,
                         &prepared.physical_file_schema,
                         file_metadata.as_ref(),
                     )
@@ -1757,6 +1760,23 @@ impl RowGroupsPrunedParquetOpen {
                         own_conjuncts = unproven();
                         &own_conjuncts
                     }
+                };
+                // The rows this opening reads may have bounds narrower than the file's,
+                // which prove conjuncts for them alone.
+                let narrowed;
+                let conjuncts = match &prepared.predicate {
+                    Some(predicate) => {
+                        narrowed = unproven_in_rows(
+                            conjuncts,
+                            predicate,
+                            proofs,
+                            &access_plan,
+                            file_metadata.as_ref(),
+                            &prepared.physical_file_schema,
+                        );
+                        &narrowed
+                    }
+                    None => conjuncts,
                 };
                 let conjuncts =
                     conjuncts.iter().map(as_bytes).collect::<Result<Vec<_>>>()?;
