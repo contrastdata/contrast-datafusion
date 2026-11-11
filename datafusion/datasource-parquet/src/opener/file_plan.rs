@@ -367,6 +367,9 @@ pub(super) struct FileInParts {
     reader_metadata: Mutex<ArrowReaderMetadata>,
     /// What prunes the file as of a generation of the scan's dynamic filters.
     pruned: Mutex<Option<(u64, Arc<PrunedFile>)>>,
+    /// The reader metadata that decodes the columns the scan's filters compare
+    /// as bytes, built from the reader metadata it holds.
+    byte_strings: Mutex<Option<(Arc<ParquetMetaData>, ArrowReaderMetadata)>>,
 }
 
 impl FileInParts {
@@ -375,7 +378,27 @@ impl FileInParts {
             object,
             reader_metadata: Mutex::new(reader_metadata),
             pruned: Mutex::default(),
+            byte_strings: Mutex::default(),
         }
+    }
+
+    /// The reader metadata that decodes the columns the scan's filters compare
+    /// as bytes, as `build` makes it from `metadata`, which is built again
+    /// once a part has loaded the page index.
+    pub(super) fn byte_strings(
+        &self,
+        metadata: &Arc<ParquetMetaData>,
+        build: impl FnOnce() -> datafusion_common::Result<ArrowReaderMetadata>,
+    ) -> datafusion_common::Result<ArrowReaderMetadata> {
+        let mut byte_strings = self.byte_strings.lock();
+        if let Some((source, decoder)) = byte_strings.as_ref()
+            && Arc::ptr_eq(source, metadata)
+        {
+            return Ok(decoder.clone());
+        }
+        let decoder = build()?;
+        *byte_strings = Some((Arc::clone(metadata), decoder.clone()));
+        Ok(decoder)
     }
 
     pub(super) fn reader_metadata(&self) -> ArrowReaderMetadata {
@@ -415,9 +438,6 @@ pub(super) struct PrunedFile {
     /// The conjuncts of the filter that the statistics do not prove true for
     /// every row.
     pub(super) unproven: OnceLock<Vec<Arc<dyn PhysicalExpr>>>,
-    /// The reader metadata that decodes the columns the filter compares as
-    /// bytes.
-    pub(super) byte_strings_metadata: OnceLock<ArrowReaderMetadata>,
 }
 
 impl PrunedFile {
@@ -576,6 +596,24 @@ mod tests {
         plan.file_in_parts(&object("a"), derive).unwrap();
         assert_eq!(derived.get(), 3);
         assert_eq!(plan.in_parts.lock().len(), 1);
+    }
+
+    #[test]
+    fn the_parts_of_a_file_build_its_byte_string_metadata_once() {
+        let file = FileInParts::new(object("a"), reader_metadata());
+        let metadata = Arc::clone(reader_metadata().metadata());
+        let builds = std::cell::Cell::new(0);
+        let build = || {
+            builds.set(builds.get() + 1);
+            Ok(reader_metadata())
+        };
+        file.byte_strings(&metadata, build).unwrap();
+        file.byte_strings(&metadata, build).unwrap();
+        assert_eq!(builds.get(), 1);
+        // Metadata with the page index loaded since makes another.
+        let with_page_index = Arc::clone(reader_metadata().metadata());
+        file.byte_strings(&with_page_index, build).unwrap();
+        assert_eq!(builds.get(), 2);
     }
 
     #[test]

@@ -1604,7 +1604,7 @@ impl RowGroupsPrunedParquetOpen {
             options,
             deferred_row_selection: _,
             plan,
-            file_in_parts: _,
+            file_in_parts,
         } = loaded;
 
         let file_metadata = Arc::clone(reader_metadata.metadata());
@@ -1837,24 +1837,15 @@ impl RowGroupsPrunedParquetOpen {
                 .collect();
 
             // The parts of a file share the metadata that decodes it.
-            let decoder_metadata = match (&byte_strings, &pruned_file) {
+            let decoder_metadata = match (&byte_strings, &file_in_parts) {
                 (None, _) => reader_metadata.clone(),
                 (Some(columns), None) => {
                     columns.reader_metadata(&file_metadata, &options)?
                 }
-                (Some(columns), Some(pruned_file)) => {
-                    match pruned_file.byte_strings_metadata.get() {
-                        Some(metadata) => metadata.clone(),
-                        None => {
-                            let metadata =
-                                columns.reader_metadata(&file_metadata, &options)?;
-                            pruned_file
-                                .byte_strings_metadata
-                                .get_or_init(|| metadata)
-                                .clone()
-                        }
-                    }
-                }
+                (Some(columns), Some(file)) => file
+                    .byte_strings(&file_metadata, || {
+                        columns.reader_metadata(&file_metadata, &options)
+                    })?,
             };
             let mut builder =
                 decoder_config.build(prepared_access_plan, decoder_metadata);
