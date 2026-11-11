@@ -89,6 +89,8 @@ impl<R> Default for FileFilters<R> {
         }
     }
 }
+/// A static filter's counts if the next file evaluates it, and its counts so far.
+type SampledAndMeasured = (Option<Arc<Counts>>, Option<Arc<Counts>>);
 
 /// The conjuncts of a scan's predicate, placed where one file evaluates them.
 #[derive(Debug, Default)]
@@ -232,7 +234,7 @@ impl AdaptiveRowFilters {
             .map(|conjunct| Key::Static(hash(conjunct)))
             .collect();
         let mut placed = PlacedConjuncts::default();
-        placed.place_static(fixed, keys, &self.counts, files, projected, &column_bytes);
+        placed.place_static(fixed, &keys, &self.counts, files, projected, &column_bytes);
         placed.place_dynamic(dynamic, &self.counts, files, projected, &column_bytes);
         placed
     }
@@ -248,7 +250,7 @@ impl PlacedConjuncts {
     fn place_static(
         &mut self,
         fixed: Vec<&Arc<dyn PhysicalExpr>>,
-        keys: Vec<Key>,
+        keys: &[Key],
         counts: &Mutex<HashMap<Key, Arc<Counts>>>,
         files: u64,
         projected: &[usize],
@@ -305,7 +307,7 @@ impl PlacedConjuncts {
             })
             .collect();
         // Files share the counts, the lock only while they look them up.
-        let looked_up: Vec<(Option<Arc<Counts>>, Option<Arc<Counts>>)> = {
+        let looked_up: Vec<SampledAndMeasured> = {
             let mut counts = counts.lock();
             keys.iter()
                 .zip(&candidates)
