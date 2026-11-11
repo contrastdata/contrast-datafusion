@@ -86,6 +86,16 @@ impl Counts {
         self.checked.load(Ordering::Relaxed) < SAMPLE_ROWS
     }
 
+    /// The share of the rows it checked that the filter kept; all of them before
+    /// a full sample.
+    pub(super) fn kept_share(&self) -> f64 {
+        let checked = self.checked.load(Ordering::Relaxed);
+        if checked < SAMPLE_ROWS {
+            return 1.0;
+        }
+        self.kept.load(Ordering::Relaxed) as f64 / checked as f64
+    }
+
     /// Whether a full sample showed the rows the filter keeps and rejects in
     /// runs long enough for the decoder to skip the rejected ones.
     pub(super) fn keeps_runs(&self) -> bool {

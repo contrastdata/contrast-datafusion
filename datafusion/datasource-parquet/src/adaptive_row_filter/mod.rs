@@ -28,9 +28,12 @@
 //! them; so is a dynamic filter that static filters evaluated while decoding
 //! would keep rows from.
 //! Those evaluated while decoding go in the order of what a row they reject
-//! costs, cheapest first. Other conjuncts are evaluated on the decoded batches,
-//! except dynamic ones that do not pay, which the operator that made them
-//! applies. A conjunct that stopped paying is measured again some files later.
+//! costs, cheapest first. Behind static filters that keep few rows, static
+//! filters that do not pay alone follow them: they check only the rows kept,
+//! whose columns are decoded anyway. Other conjuncts are evaluated on the
+//! decoded batches, except dynamic ones that do not pay, which the operator
+//! that made them applies. A conjunct that stopped paying is measured again
+//! some files later.
 
 mod counted;
 
@@ -67,6 +70,9 @@ const RESAMPLE_FILES: u64 = 16;
 /// save decoding must be for a file to evaluate them while decoding before
 /// they are measured.
 const PROMISING_RATIO: f64 = 4.0;
+/// The share of rows that static filters evaluated while decoding may keep for
+/// the static filters that do not pay alone to follow them there.
+const MAX_TRAILED_KEPT: f64 = 1.0 / 16.0;
 
 /// The filters one file evaluates.
 #[derive(Default)]
@@ -85,6 +91,9 @@ struct PlacedConjuncts {
     /// Dynamic conjuncts to evaluate while decoding, each with what a row it
     /// rejects costs.
     dynamic_row_filters: Vec<(f64, Arc<dyn PhysicalExpr>)>,
+    /// Static conjuncts that do not pay alone, to evaluate while decoding after
+    /// the others, each with what a row it rejects costs.
+    trailing_row_filters: Vec<(f64, Arc<dyn PhysicalExpr>)>,
     /// Conjuncts to evaluate on each decoded batch.
     after_decoding: Vec<Arc<dyn PhysicalExpr>>,
 }
@@ -137,6 +146,7 @@ impl AdaptiveRowFilters {
         let PlacedConjuncts {
             static_row_filters,
             dynamic_row_filters,
+            trailing_row_filters,
             mut after_decoding,
         } = self.place_conjuncts(&conjunction(conjuncts), projected, |roots| {
             root_column_bytes(roots, metadata) as f64
@@ -152,7 +162,20 @@ impl AdaptiveRowFilters {
                 after_decoding.push(filter.conjunct);
             }
         }
-        let while_decoding = cheapest_first(&decoded, dynamic_row_filters);
+        // Trailing filters need a static filter ahead of them.
+        let mut trailing = Vec::with_capacity(trailing_row_filters.len());
+        for (cost, filter) in trailing_row_filters {
+            if !decoded.is_empty()
+                && is_row_filter_candidate(&filter, file_schema, metadata)?
+            {
+                trailing.push((cost, filter));
+            } else {
+                after_decoding.push(filter);
+            }
+        }
+        trailing.sort_by(|(a, _), (b, _)| a.total_cmp(b));
+        let mut while_decoding = cheapest_first(&decoded, dynamic_row_filters);
+        while_decoding.extend(trailing.iter().map(|(_, filter)| Arc::clone(filter)));
         let row_predicate =
             (!while_decoding.is_empty()).then(|| conjunction(while_decoding));
         // The filters come in the order they are to be evaluated.
@@ -173,6 +196,9 @@ impl AdaptiveRowFilters {
                 Some(filter.conjunct)
             }
         }));
+        if row_filter.is_none() {
+            after_decoding.extend(trailing.into_iter().map(|(_, filter)| filter));
+        }
         let after_decoding =
             (!after_decoding.is_empty()).then(|| conjunction(after_decoding));
         Ok(FileFilters {
@@ -214,9 +240,11 @@ impl AdaptiveRowFilters {
 
 impl PlacedConjuncts {
     /// Places the static conjuncts `fixed`, known by `keys`. One is evaluated while
-    /// decoding if the scan outputs columns that no static conjunct reads, and it
-    /// has proved that it pays or, before it is measured, promises to; otherwise
-    /// on the decoded batches.
+    /// decoding if the rows it rejects spare decoding output columns that no static
+    /// conjunct reads, or the other conjuncts' columns where those outweigh its
+    /// own, and it has proved that it pays or, before it is measured, promises to;
+    /// one that does not pay follows filters evaluated while decoding that keep
+    /// few rows; the others are evaluated on the decoded batches.
     fn place_static(
         &mut self,
         fixed: Vec<&Arc<dyn PhysicalExpr>>,
@@ -226,46 +254,62 @@ impl PlacedConjuncts {
         projected: &[usize],
         column_bytes: &impl Fn(&[usize]) -> f64,
     ) {
-        let read: HashSet<usize> = fixed
-            .iter()
-            .flat_map(|conjunct| collect_columns(conjunct))
-            .map(|column| column.index())
-            .collect();
-        let saved: Vec<usize> = projected
-            .iter()
-            .copied()
-            .filter(|index| !read.contains(index))
-            .collect();
-        // Whether decoding the static filters first promises to save, by the
-        // file's column sizes; needed only for a filter not yet measured.
+        let reads: Vec<Vec<usize>> =
+            fixed.iter().map(|conjunct| columns(conjunct)).collect();
+        let read: HashSet<usize> = reads.iter().flatten().copied().collect();
+        // Whether decoding the static filters first promises to save decoding
+        // the output columns that none of them reads, by the file's column
+        // sizes; needed only for a filter not yet measured.
         let mut promising = None;
         let mut promising = || {
             *promising.get_or_insert_with(|| {
+                let saved: Vec<usize> = projected
+                    .iter()
+                    .copied()
+                    .filter(|index| !read.contains(index))
+                    .collect();
                 let read: Vec<usize> = read.iter().copied().collect();
                 column_bytes(&saved) >= column_bytes(&read) * PROMISING_RATIO
             })
         };
-        for (conjunct, key) in fixed.into_iter().zip(keys) {
+        // The share of rows the filters evaluated while decoding keep.
+        let mut kept = 1.0;
+        let mut unpaying = vec![];
+        let spares_output = projected.iter().any(|column| !read.contains(column));
+        for (index, (conjunct, key)) in fixed.into_iter().zip(keys).enumerate() {
+            // Rows it rejects spare decoding the other conjuncts' columns, which
+            // pays for a second pass over the rows only where they outweigh its own.
+            let others: HashSet<usize> = reads
+                .iter()
+                .enumerate()
+                .filter(|(other, _)| *other != index)
+                .flat_map(|(_, columns)| columns)
+                .copied()
+                .filter(|column| !reads[index].contains(column))
+                .collect();
+            let others: Vec<usize> = others.into_iter().collect();
+            let spares = spares_output
+                || (!others.is_empty()
+                    && column_bytes(&others) >= column_bytes(&reads[index]));
             // A filter whose columns the scan outputs can hand its rows to the
             // decoded batches when it stops paying; one whose columns it does
             // not would have them decoded twice for that, so it is measured on
             // decoded batches before files evaluate it while decoding, and
             // checks to the end of the files that do.
-            let hands_off = collect_columns(conjunct)
-                .iter()
-                .all(|column| projected.contains(&column.index()));
+            let hands_off = reads[index].iter().all(|column| projected.contains(column));
             // A volatile filter is evaluated once, after decoding.
-            let counts = (!saved.is_empty() && !is_volatile(conjunct))
+            let candidate = spares && !is_volatile(conjunct);
+            match candidate
                 .then(|| sampled(counts, key, false, 0, files))
-                .flatten();
-            match counts {
+                .flatten()
+            {
                 Some(counts) if counts.sampling() && !(hands_off && promising()) => {
                     self.after_decoding.push(counted(conjunct, counts));
                 }
                 Some(counts) => {
+                    kept *= counts.kept_share();
                     let stopped = hands_off.then(|| Arc::new(AtomicBool::new(false)));
-                    let cost =
-                        counts.nanos_per_rejected_row(column_bytes(&columns(conjunct)));
+                    let cost = counts.nanos_per_rejected_row(column_bytes(&reads[index]));
                     self.static_row_filters.push(StaticRowFilter {
                         while_decoding: Arc::new(CountedExpr::new(
                             Arc::clone(conjunct),
@@ -280,7 +324,20 @@ impl PlacedConjuncts {
                         cost,
                     });
                 }
+                None if !is_volatile(conjunct) => unpaying.push((conjunct, key, index)),
                 None => self.after_decoding.push(Arc::clone(conjunct)),
+            }
+        }
+        for (conjunct, key, index) in unpaying {
+            if !self.static_row_filters.is_empty() && kept <= MAX_TRAILED_KEPT {
+                // Measured alone, which orders the trailing filters by what a
+                // row they reject costs; one never measured goes last.
+                let cost = counts.get(&key).map_or(f64::MAX, |counts| {
+                    counts.nanos_per_rejected_row(column_bytes(&reads[index]))
+                });
+                self.trailing_row_filters.push((cost, Arc::clone(conjunct)));
+            } else {
+                self.after_decoding.push(Arc::clone(conjunct));
             }
         }
     }
@@ -845,6 +902,87 @@ mod tests {
         let next = filters.place_conjuncts(&other, &[0], wide);
         assert_eq!(next.static_row_filters.len(), 1);
         assert!(next.static_row_filters[0].after_decoding.is_none());
+    }
+
+    #[test]
+    fn filter_sparing_another_filters_column_measured() {
+        let schema = schema();
+        let rows = SAMPLE_ROWS as i32;
+        // Keeps the first eighth of the rows. The scan outputs no column, but the
+        // rows it rejects spare decoding `b` for the other filter.
+        let first = compare(&schema, Operator::Lt, rows / 8);
+        let other: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            col("b", &schema).unwrap(),
+            Operator::GtEq,
+            lit(0),
+        ));
+        let predicate = conjunction([Arc::clone(&first), Arc::clone(&other)]);
+        let filters = AdaptiveRowFilters::default();
+        let file = filters.place_conjuncts(&predicate, &[], sizes);
+        assert!(file.static_row_filters.is_empty());
+        let batch = batch(&schema, rows);
+        for filter in &file.after_decoding {
+            kept(filter, &batch);
+        }
+        // It pays; the other, which keeps every row, does not, and the eighth
+        // the first keeps is too many rows for it to follow while decoding.
+        let file = filters.place_conjuncts(&predicate, &[], sizes);
+        assert_eq!(file.static_row_filters.len(), 1);
+        assert_eq!(
+            file.static_row_filters[0].conjunct.to_string(),
+            first.to_string()
+        );
+        assert!(file.trailing_row_filters.is_empty());
+        assert_eq!(file.after_decoding.len(), 1);
+        assert_eq!(file.after_decoding[0].to_string(), other.to_string());
+    }
+
+    #[test]
+    fn unpaying_filter_follows_selective_one_while_decoding() {
+        let schema = schema();
+        let rows = SAMPLE_ROWS as i32;
+        let batch = batch(&schema, rows);
+        // Keeps every fourth row, of a column that outweighs the selective
+        // filter's: it is not measured alone.
+        let scattered: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(BinaryExpr::new(
+                col("b", &schema).unwrap(),
+                Operator::Modulo,
+                lit(4),
+            )),
+            Operator::Eq,
+            lit(0),
+        ));
+        let placed = |kept_rows: i32| {
+            let selective = compare(&schema, Operator::Lt, kept_rows);
+            let predicate = conjunction([Arc::clone(&scattered), selective]);
+            let filters = AdaptiveRowFilters::default();
+            let first = filters.place_conjuncts(&predicate, &[0, 1], sizes);
+            for filter in first
+                .static_row_filters
+                .iter()
+                .map(|filter| &filter.while_decoding)
+                .chain(&first.after_decoding)
+            {
+                kept(filter, &batch);
+            }
+            filters.place_conjuncts(&predicate, &[0, 1], sizes)
+        };
+        // Behind a filter that keeps a sixty-fourth of the rows, it checks the
+        // rows kept while decoding.
+        let file = placed(rows / 64);
+        assert_eq!(file.static_row_filters.len(), 1);
+        assert_eq!(file.trailing_row_filters.len(), 1);
+        assert_eq!(
+            file.trailing_row_filters[0].1.to_string(),
+            scattered.to_string()
+        );
+        assert!(file.after_decoding.is_empty());
+        // Behind one that keeps an eighth, on the decoded batches.
+        let file = placed(rows / 8);
+        assert_eq!(file.static_row_filters.len(), 1);
+        assert!(file.trailing_row_filters.is_empty());
+        assert_eq!(file.after_decoding.len(), 1);
     }
 
     #[test]
