@@ -25,6 +25,7 @@ use datafusion_common::HashMap;
 use datafusion_datasource::PartitionedFile;
 use datafusion_execution::cache::cache_manager::FileMetadata;
 use datafusion_execution::cache::cache_manager::FileMetadataCache;
+use datafusion_execution::cache::condition_cache::ConditionCache;
 use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
 use futures::FutureExt;
 use futures::TryFutureExt;
@@ -68,6 +69,12 @@ pub trait ParquetFileReaderFactory: Debug + Send + Sync + 'static {
         metadata_size_hint: Option<usize>,
         metrics: &ExecutionPlanMetricsSet,
     ) -> datafusion_common::Result<Box<dyn AsyncFileReader + Send>>;
+
+    /// The cache of the granules that scan filters match no row of, which the
+    /// scans whose readers this creates read and fill.
+    fn condition_cache(&self) -> Option<Arc<ConditionCache>> {
+        None
+    }
 }
 
 /// Default implementation of [`ParquetFileReaderFactory`]
@@ -122,6 +129,7 @@ impl ParquetFileReaderFactory for DefaultParquetFileReaderFactory {
 pub struct CachedParquetFileReaderFactory {
     store: Arc<dyn ObjectStore>,
     metadata_cache: Arc<FileMetadataCache>,
+    condition_cache: Option<Arc<ConditionCache>>,
 }
 
 impl CachedParquetFileReaderFactory {
@@ -132,7 +140,15 @@ impl CachedParquetFileReaderFactory {
         Self {
             store,
             metadata_cache,
+            condition_cache: None,
         }
+    }
+
+    /// The factory with the cache of the granules that scan filters match no
+    /// row of, which the scans whose readers it creates read and fill.
+    pub fn with_condition_cache(mut self, cache: Option<Arc<ConditionCache>>) -> Self {
+        self.condition_cache = cache;
+        self
     }
 }
 
@@ -159,6 +175,10 @@ impl ParquetFileReaderFactory for CachedParquetFileReaderFactory {
         .with_metadata_cache(Some(Arc::clone(&self.metadata_cache)));
 
         Ok(Box::new(reader))
+    }
+
+    fn condition_cache(&self) -> Option<Arc<ConditionCache>> {
+        self.condition_cache.clone()
     }
 }
 
