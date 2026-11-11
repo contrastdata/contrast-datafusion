@@ -16,7 +16,8 @@
 // under the License.
 
 use arrow::array::{
-    Array, ArrayRef, AsArray, BinaryArrayType, PrimitiveArray, StringArrayType,
+    Array, ArrayRef, AsArray, BinaryArrayType, GenericStringArray, OffsetSizeTrait,
+    PrimitiveArray, StringArrayType,
 };
 use arrow::datatypes::{DataType, Field, FieldRef, Int32Type};
 use datafusion_common::exec_err;
@@ -103,14 +104,8 @@ impl ScalarUDFImpl for SparkLengthFunc {
 
 fn spark_length(args: &[ArrayRef]) -> datafusion_common::Result<ArrayRef> {
     match args[0].data_type() {
-        DataType::Utf8 => {
-            let string_array = args[0].as_string::<i32>();
-            character_length::<_>(&string_array)
-        }
-        DataType::LargeUtf8 => {
-            let string_array = args[0].as_string::<i64>();
-            character_length::<_>(&string_array)
-        }
+        DataType::Utf8 => offset_character_length(args[0].as_string::<i32>()),
+        DataType::LargeUtf8 => offset_character_length(args[0].as_string::<i64>()),
         DataType::Utf8View => {
             let string_array = args[0].as_string_view();
             character_length::<_>(&string_array)
@@ -131,49 +126,87 @@ fn spark_length(args: &[ArrayRef]) -> datafusion_common::Result<ArrayRef> {
     }
 }
 
+/// The number of characters of each value of `array`, counted value by value.
 fn character_length<'a, V>(array: &V) -> datafusion_common::Result<ArrayRef>
 where
     V: StringArrayType<'a>,
 {
-    // String characters are variable length encoded in UTF-8, counting the
-    // number of chars requires expensive decoding, however checking if the
-    // string is ASCII only is relatively cheap.
-    // If strings are ASCII only, count bytes instead.
-    let is_array_ascii_only = array.is_ascii();
-    let nulls = array.nulls().cloned();
-    let array = {
-        if is_array_ascii_only {
-            let values: Vec<_> = (0..array.len())
-                .map(|i| {
-                    // Safety: we are iterating with array.len() so the index is always valid
-                    let value = unsafe { array.value_unchecked(i) };
-                    value.len() as i32
-                })
-                .collect();
-            PrimitiveArray::<Int32Type>::new(values.into(), nulls)
-        } else {
-            let values: Vec<_> = (0..array.len())
-                .map(|i| {
-                    // Safety: we are iterating with array.len() so the index is always valid
-                    if array.is_null(i) {
-                        i32::default()
-                    } else {
-                        let value = unsafe { array.value_unchecked(i) };
-                        if value.is_empty() {
-                            i32::default()
-                        } else if value.is_ascii() {
-                            value.len() as i32
-                        } else {
-                            value.chars().count() as i32
-                        }
-                    }
-                })
-                .collect();
-            PrimitiveArray::<Int32Type>::new(values.into(), nulls)
-        }
-    };
+    let values: Vec<i32> = (0..array.len())
+        .map(|i| {
+            // Safety: `i` is below `array.len()`.
+            let value = unsafe { array.value_unchecked(i) }.as_bytes();
+            (value.len() - continuation_bytes(value)) as i32
+        })
+        .collect();
+    Ok(Arc::new(PrimitiveArray::<Int32Type>::new(
+        values.into(),
+        array.nulls().cloned(),
+    )))
+}
 
-    Ok(Arc::new(array))
+/// The number of characters of each value of `array`, whose values share one
+/// buffer: checking that buffer for ASCII, where a value's characters are its
+/// bytes, costs little next to counting them.
+fn offset_character_length<O: OffsetSizeTrait>(
+    array: &GenericStringArray<O>,
+) -> datafusion_common::Result<ArrayRef> {
+    if !array.is_ascii() {
+        return character_length(&array);
+    }
+    let values: Vec<i32> = array
+        .offsets()
+        .windows(2)
+        .map(|window| (window[1] - window[0]).as_usize() as i32)
+        .collect();
+    Ok(Arc::new(PrimitiveArray::<Int32Type>::new(
+        values.into(),
+        array.nulls().cloned(),
+    )))
+}
+
+/// The continuation bytes of the UTF-8 `bytes` (`0b10xx_xxxx`), which follow
+/// the first byte of every character that takes more than one: their number
+/// subtracted from the bytes' is the number of characters. Counted in 16-byte
+/// chunks the compiler vectorizes, then in words, the last one ending with the
+/// bytes, so that no byte is counted one at a time past the first eight.
+fn continuation_bytes(bytes: &[u8]) -> usize {
+    let is_continuation = |byte: &u8| (*byte as i8) < -0x40;
+    if bytes.len() < 8 {
+        return bytes.iter().filter(|byte| is_continuation(byte)).count();
+    }
+    let mut chunks = bytes.chunks_exact(16);
+    let mut count = 0;
+    for chunk in &mut chunks {
+        // At most 16, so a byte holds the sum.
+        count += chunk
+            .iter()
+            .map(|byte| is_continuation(byte) as u8)
+            .sum::<u8>() as usize;
+    }
+    let mut rest = chunks.remainder();
+    if rest.len() >= 8 {
+        count += word_continuation_bytes(word(&rest[..8]));
+        rest = &rest[8..];
+    }
+    if !rest.is_empty() {
+        // The word that ends with the bytes, of which the last `rest.len()` are left.
+        let last = word(&bytes[bytes.len() - 8..]);
+        count += word_continuation_bytes(last >> (8 * (8 - rest.len())));
+    }
+    count
+}
+
+/// The 8 `bytes` as a little-endian word.
+fn word(bytes: &[u8]) -> u64 {
+    let mut word = [0; 8];
+    word.copy_from_slice(bytes);
+    u64::from_le_bytes(word)
+}
+
+/// The continuation bytes among the 8 bytes of `word`: those whose top bits are 10.
+fn word_continuation_bytes(word: u64) -> usize {
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    ((word & HIGH) & !((word << 1) & HIGH)).count_ones() as usize
 }
 
 fn byte_length<'a, V>(array: &V) -> datafusion_common::Result<ArrayRef>
@@ -198,7 +231,7 @@ where
 mod tests {
     use super::*;
     use crate::function::utils::test::test_scalar_function;
-    use arrow::array::Int32Array;
+    use arrow::array::{Int32Array, LargeStringArray, StringArray, StringViewArray};
     use arrow::datatypes::DataType::Int32;
     use datafusion_common::{Result, ScalarValue};
 
@@ -283,6 +316,42 @@ mod tests {
         test_spark_length_binary!(Some(String::from("").into_bytes()), Ok(Some(0)));
         test_spark_length_binary!(None, Ok(None));
 
+        Ok(())
+    }
+
+    #[test]
+    fn character_lengths_match_chars() -> Result<()> {
+        // Characters of one to four bytes, in values from empty to longer than
+        // two chunks, so that every way a value's tail is counted is reached.
+        let characters = ["a", "é", "€", "😀"];
+        let values: Vec<String> = (0..=40)
+            .flat_map(|len| {
+                (0..characters.len()).map(move |shift| {
+                    (0..len)
+                        .map(|i| characters[(i * 7 + shift) % characters.len()])
+                        .collect::<String>()
+                })
+            })
+            .chain(["a".repeat(40)])
+            .collect();
+        let expected: Vec<i32> =
+            values.iter().map(|v| v.chars().count() as i32).collect();
+        let arrays: Vec<ArrayRef> = vec![
+            Arc::new(StringArray::from_iter_values(&values)),
+            Arc::new(LargeStringArray::from_iter_values(&values)),
+            Arc::new(StringViewArray::from_iter_values(&values)),
+            Arc::new(StringArray::from_iter_values(["ascii", "only"])),
+        ];
+        for array in arrays {
+            let lengths = spark_length(&[Arc::clone(&array)])?;
+            let lengths = lengths.as_primitive::<Int32Type>();
+            let expected = if array.len() == 2 {
+                vec![5, 4]
+            } else {
+                expected.clone()
+            };
+            assert_eq!(lengths.values().to_vec(), expected, "{}", array.data_type());
+        }
         Ok(())
     }
 
