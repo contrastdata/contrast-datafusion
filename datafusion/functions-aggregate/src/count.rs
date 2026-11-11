@@ -42,6 +42,7 @@ use datafusion_functions_aggregate_common::aggregate::{
     count_distinct::FloatDistinctCountAccumulator,
     count_distinct::PrimitiveDistinctCountAccumulator,
     groups_accumulator::accumulate::accumulate_indices,
+    groups_accumulator::lanes::{LANES, MAX_LANED_GROUPS, count_lanes, lanes_for},
 };
 use datafusion_macros::user_doc;
 use datafusion_physical_expr::expressions;
@@ -661,11 +662,27 @@ struct CountGroupsAccumulator {
     /// for the counts, the output [`Int64Array`] can be created
     /// without copy.
     counts: Vec<i64>,
+    /// Partial counts of a batch over few groups, [`LANES`] per group.
+    lanes: Vec<i64>,
 }
 
 impl CountGroupsAccumulator {
     pub fn new() -> Self {
-        Self { counts: vec![] }
+        Self {
+            counts: vec![],
+            lanes: vec![],
+        }
+    }
+
+    /// Counts the rows of a batch over few groups in lanes, so that consecutive rows of
+    /// one group do not wait on each other's increment.
+    fn count_in_lanes(&mut self, group_indices: &[usize], total_num_groups: usize) {
+        self.lanes.clear();
+        self.lanes.resize(total_num_groups * LANES, 0);
+        count_lanes(group_indices, &mut self.lanes);
+        for (count, lanes) in self.counts.iter_mut().zip(self.lanes.chunks_exact(LANES)) {
+            *count += lanes.iter().sum::<i64>();
+        }
     }
 }
 
@@ -683,6 +700,14 @@ impl GroupsAccumulator for CountGroupsAccumulator {
         // Add one to each group's counter for each non null, non
         // filtered value
         self.counts.resize(total_num_groups, 0);
+        // Lanes count every row, so only where no row is null, logically too.
+        if opt_filter.is_none()
+            && total_num_groups <= MAX_LANED_GROUPS
+            && values.logical_null_count() == 0
+        {
+            self.count_in_lanes(group_indices, total_num_groups);
+            return Ok(());
+        }
         accumulate_indices(
             group_indices,
             values.logical_nulls().as_ref(),
@@ -824,12 +849,15 @@ impl GroupsAccumulator for CountGroupsAccumulator {
         Ok(vec![state_array])
     }
     fn size(&self) -> usize {
-        self.counts.heap_size(&mut DFHeapSizeCtx::default())
+        let mut ctx = DFHeapSizeCtx::default();
+        self.counts.heap_size(&mut ctx) + self.lanes.heap_size(&mut ctx)
     }
 
     fn size_for_groups(&self, total_num_groups: usize) -> usize {
-        estimate_peak_capacity(self.counts.capacity(), total_num_groups)
-            * size_of::<i64>()
+        let counts = estimate_peak_capacity(self.counts.capacity(), total_num_groups);
+        let lanes =
+            estimate_peak_capacity(self.lanes.capacity(), lanes_for(total_num_groups));
+        (counts + lanes) * size_of::<i64>()
     }
 }
 
@@ -973,6 +1001,63 @@ mod tests {
     use datafusion_expr::function::AccumulatorArgs;
     use datafusion_physical_expr::{PhysicalExpr, expressions::Column};
     use std::sync::Arc;
+
+    /// The counts of `values` by `groups` from one batch, and from the same batch row by row.
+    fn counts_in_one_batch_and_by_row(
+        values: ArrayRef,
+        groups: &[usize],
+        total_num_groups: usize,
+    ) -> (ArrayRef, ArrayRef) {
+        let mut batch = CountGroupsAccumulator::new();
+        batch
+            .update_batch(&[Arc::clone(&values)], groups, None, total_num_groups)
+            .unwrap();
+        let mut by_row = CountGroupsAccumulator::new();
+        for (row, &group) in groups.iter().enumerate() {
+            by_row
+                .update_batch(&[values.slice(row, 1)], &[group], None, total_num_groups)
+                .unwrap();
+        }
+        (
+            batch.evaluate(EmitTo::All).unwrap(),
+            by_row.evaluate(EmitTo::All).unwrap(),
+        )
+    }
+
+    #[test]
+    fn counts_of_few_groups_in_lanes_equal_counts_by_row() {
+        let groups: Vec<usize> = (0..1003).map(|row| (row * 7) % 19).collect();
+        let values: ArrayRef = Arc::new(Int32Array::from_iter_values(0..1003));
+        let (batch, by_row) = counts_in_one_batch_and_by_row(values, &groups, 19);
+        assert_eq!(batch.to_data(), by_row.to_data());
+        // Rows that are null, physically or only logically, are not counted.
+        let nulls: ArrayRef = Arc::new(Int32Array::from_iter(
+            (0..1003).map(|row| (row % 3 != 0).then_some(row)),
+        ));
+        let (batch, by_row) = counts_in_one_batch_and_by_row(nulls, &groups, 19);
+        assert_eq!(batch.to_data(), by_row.to_data());
+        let all_null: ArrayRef = Arc::new(NullArray::new(1003));
+        let (batch, _) = counts_in_one_batch_and_by_row(all_null, &groups, 19);
+        assert_eq!(
+            batch
+                .as_primitive::<Int64Type>()
+                .values()
+                .iter()
+                .sum::<i64>(),
+            0
+        );
+        let dictionary: ArrayRef =
+            Arc::new(create_dictionary_with_null_values().unwrap());
+        let (batch, by_row) =
+            counts_in_one_batch_and_by_row(dictionary, &[0, 1, 0, 1, 0], 2);
+        assert_eq!(batch.to_data(), by_row.to_data());
+        // Too many groups for lanes.
+        let many: Vec<usize> = (0..1003).map(|row| row % 300).collect();
+        let values: ArrayRef = Arc::new(Int32Array::from_iter_values(0..1003));
+        let (batch, by_row) = counts_in_one_batch_and_by_row(values, &many, 300);
+        assert_eq!(batch.to_data(), by_row.to_data());
+    }
+
     /// Helper function to create a dictionary array with non-null keys but some null values
     /// Returns a dictionary array where:
     /// - keys are [0, 1, 2, 0, 1] (all non-null)
@@ -998,7 +1083,9 @@ mod tests {
         assert!(acc.counts.capacity() > 0);
         let allocated_size = acc.counts.heap_size(&mut DFHeapSizeCtx::default());
         assert_eq!(allocated_size, acc.counts.capacity() * size_of::<i64>());
-        assert_eq!(acc.size(), allocated_size);
+        // A batch over few groups also holds its lanes.
+        let lanes = acc.lanes.capacity() * size_of::<i64>();
+        assert_eq!(acc.size(), allocated_size + lanes);
         assert!(acc.size() > empty_size);
 
         Ok(())

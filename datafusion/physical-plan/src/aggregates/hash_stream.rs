@@ -435,7 +435,12 @@ impl PartialHashAggregateStream {
         {
             Ok(()) => {}
             Err(DataFusionError::ResourcesExhausted(_)) => {
-                self.reservation.try_resize(hash_table_mem_size)?;
+                // The emptied table can keep more capacity than the reservation
+                // held for it, such as accumulator lanes, so only shrink the
+                // reservation: growing could fail at the memory limit
+                // (apache/datafusion#25900).
+                self.reservation
+                    .shrink(self.reservation.size().saturating_sub(hash_table_mem_size));
                 self.reduction_factor.add_part(remaining_groups.num_rows());
                 emitter
                     .emit(remaining_groups.record_output(&self.baseline_metrics))

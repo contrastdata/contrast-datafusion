@@ -52,6 +52,20 @@ pub fn can_use_lanes(
         && !state_type.is_floating()
 }
 
+/// Adds one to the lane of each row's group in `lanes`, `group * LANES + row % LANES`.
+#[inline]
+pub fn count_lanes(group_indices: &[usize], lanes: &mut [i64]) {
+    for groups in group_indices.chunks_exact(LANES) {
+        for lane in 0..LANES {
+            lanes[groups[lane] * LANES + lane] += 1;
+        }
+    }
+    let done = group_indices.len() / LANES * LANES;
+    for &group in &group_indices[done..] {
+        lanes[group * LANES] += 1;
+    }
+}
+
 /// Calls `update(slot, value)` for each row, where `slot` is the lane of the
 /// row's group that the row updates, `group * LANES + row % LANES`.
 #[inline]
