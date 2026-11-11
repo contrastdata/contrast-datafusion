@@ -393,6 +393,11 @@ impl RowGroupAccessPlanFilter {
             if !self.access_plan.should_scan(idx) {
                 continue;
             }
+            // Without a Bloom filter there is nothing to prune the group by.
+            if stats.is_empty() {
+                metrics.row_groups_pruned_bloom_filter.add_matched(1);
+                continue;
+            }
 
             // Can this group be pruned?
             let prune_group = match predicate.prune(stats) {
