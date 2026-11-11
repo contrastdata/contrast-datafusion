@@ -449,7 +449,7 @@ impl PlacedConjuncts {
 pub(crate) struct ConjunctProofs(OnceLock<Vec<Option<PruningPredicate>>>);
 
 impl ConjunctProofs {
-    fn get(
+    pub(crate) fn get(
         &self,
         conjuncts: &[&Arc<dyn PhysicalExpr>],
         file_schema: &SchemaRef,

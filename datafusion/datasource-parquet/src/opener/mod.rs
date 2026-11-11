@@ -8,6 +8,7 @@ mod early_stop;
 #[cfg(feature = "parquet_encryption")]
 mod encryption;
 mod file_plan;
+mod proven;
 
 use self::early_stop::EarlyStoppingStream;
 #[cfg(feature = "parquet_encryption")]
@@ -16,6 +17,7 @@ use self::file_plan::{
     FileInParts, FilePruning, FileSchemaPlan, FilesInParts, PrunedFile, PruningOptions,
 };
 pub(crate) use self::file_plan::{FileSchemaPlans, ScanFileSchemaPlans, ScanInputs};
+use self::proven::unproven_in_rows;
 use crate::access_plan::PreparedAccessPlan;
 use crate::adaptive_row_filter::{
     AdaptiveRowFilters, ConjunctProofs, FileFilters, awaits_dynamic_filter,
@@ -596,13 +598,15 @@ struct DecoderReadPlans {
 }
 
 impl DecoderReadPlans {
-    /// `plan` is the plan of the file's schema and `pruned_file` what the parts
-    /// of the file share, if it opens by them.
+    /// `plan` is the plan of the file's schema, `pruned_file` what the parts
+    /// of the file share, if it opens by them, and `access_plan` the rows the
+    /// opening reads (or rows that include them).
     fn try_new(
         prepared: &PreparedParquetOpen,
         metadata: &ArrowReaderMetadata,
         plan: Option<&FileSchemaPlan>,
         pruned_file: Option<&PrunedFile>,
+        access_plan: &ParquetAccessPlan,
     ) -> Result<Self> {
         let file_metadata = metadata.metadata();
         let byte_strings = prepared
@@ -650,11 +654,12 @@ impl DecoderReadPlans {
             after_decoding,
         } = match &prepared.adaptive_row_filters {
             Some(filters) => {
+                let own_proofs = ConjunctProofs::default();
+                let proofs = plan.map_or(&own_proofs, |plan| &plan.proofs);
                 let unproven = || {
-                    let own_proofs = ConjunctProofs::default();
                     unproven_conjuncts(
                         prepared.predicate.as_ref(),
-                        plan.map_or(&own_proofs, |plan| &plan.proofs),
+                        proofs,
                         &prepared.physical_file_schema,
                         file_metadata,
                     )
@@ -666,6 +671,23 @@ impl DecoderReadPlans {
                         own_conjuncts = unproven();
                         &own_conjuncts
                     }
+                };
+                // The rows this opening reads may have bounds narrower than the file's,
+                // which prove conjuncts for them alone.
+                let narrowed;
+                let conjuncts = match &prepared.predicate {
+                    Some(predicate) => {
+                        narrowed = unproven_in_rows(
+                            conjuncts,
+                            predicate,
+                            proofs,
+                            access_plan,
+                            file_metadata,
+                            &prepared.physical_file_schema,
+                        );
+                        &narrowed
+                    }
+                    None => conjuncts,
                 };
                 let conjuncts =
                     conjuncts.iter().map(as_bytes).collect::<Result<Vec<_>>>()?;
@@ -1743,6 +1765,8 @@ impl RowGroupsPrunedParquetOpen {
                     &self.prepared.loaded.reader_metadata,
                     self.prepared.loaded.plan.as_deref(),
                     self.prepared.pruned_file.as_deref(),
+                    // Before page pruning: the rows read are among these.
+                    self.row_groups.access_plan(),
                 )?),
             };
             // Partial indexes are supported: only a column read from a row group
@@ -2099,6 +2123,7 @@ impl RowGroupsPrunedParquetOpen {
                 &reader_metadata,
                 plan.as_deref(),
                 pruned_file.as_deref(),
+                &access_plan,
             )?,
         };
 
