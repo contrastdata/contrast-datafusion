@@ -26,6 +26,7 @@ use crate::adaptive_row_filter::AdaptiveRowFilters;
 use crate::opener::ParquetMorselizer;
 use crate::opener::build_pruning_predicates;
 use crate::opener::build_virtual_columns_state;
+use crate::opener::{FileSchemaPlans, ScanInputs};
 use crate::row_filter::can_expr_be_pushed_down_with_schemas;
 use arrow_schema::Fields;
 use arrow_schema::extension::ExtensionType;
@@ -63,6 +64,7 @@ use datafusion_physical_plan::filter_pushdown::{
 };
 use datafusion_physical_plan::metrics::Count;
 use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
+use datafusion_physical_plan::metrics::{MetricBuilder, MetricCategory};
 use log::warn;
 
 #[cfg(feature = "parquet_encryption")]
@@ -324,6 +326,9 @@ pub struct ParquetSource {
     sort_order_for_reorder: Option<LexOrdering>,
     /// Filter measurements shared by the scan's files.
     adaptive_filter_counts: Arc<AdaptiveRowFilters>,
+    /// The plans that the files of a schema open by in the scan the source
+    /// runs, shared by the scan's partitions.
+    file_plans: Arc<FileSchemaPlans>,
 }
 
 impl ParquetSource {
@@ -351,6 +356,7 @@ impl ParquetSource {
             reverse_row_groups: false,
             sort_order_for_reorder: None,
             adaptive_filter_counts: Arc::default(),
+            file_plans: Arc::default(),
         }
     }
 
@@ -646,8 +652,27 @@ impl FileSource for ParquetSource {
             self.pushdown_filters(),
         )?;
 
+        let file_plans = self.file_plans.for_scan(ScanInputs {
+            table_schema: self.table_schema.clone(),
+            predicate: self.predicate.clone(),
+            projection: self.projection.clone(),
+            expr_adapter_factory: base_config.expr_adapter_factory.clone(),
+            coerce_int96,
+            coerce_int96_tz: coerce_int96_tz.clone(),
+            filters_in_scan: self.pushdown_filters() || self.adaptive_row_filters(),
+            enable_page_index: self.enable_page_index(),
+            max_in_list_size: self.max_in_list_size(),
+        });
+        let predicate_creation_errors = MetricBuilder::new(self.metrics())
+            .with_category(MetricCategory::Rows)
+            .global_counter("num_predicate_creation_errors");
+
         Ok(Box::new(ParquetMorselizer {
             partition_index: partition,
+            output_schema: Arc::new(
+                self.projection
+                    .project_schema(self.table_schema.table_schema())?,
+            ),
             projection: self.projection.clone(),
             batch_size: self
                 .batch_size
@@ -680,6 +705,9 @@ impl FileSource for ParquetSource {
             reverse_row_groups: self.reverse_row_groups,
             sort_order_for_reorder: self.sort_order_for_reorder.clone(),
             virtual_state,
+            file_plans,
+            predicate_creation_errors,
+            files_in_parts: Arc::default(),
         }))
     }
 
