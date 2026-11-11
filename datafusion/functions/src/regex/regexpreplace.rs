@@ -518,71 +518,88 @@ fn byte_class(class: &Class) -> Option<[bool; 256]> {
 
 /// Holds the normal compiled regex together with the optional fast path used
 /// for `regexp_replace(str, '^...(capture)...*$', '\1')`.
-struct OptimizedRegex {
-    /// Full regex used for the normal replacement path and as a correctness fallback.
-    re: Regex,
+struct OptimizedRegex<'a> {
+    pattern: &'a str,
+    /// Full regex used for the normal replacement path and as a correctness
+    /// fallback, compiled when a value first needs it.
+    re: Option<Regex>,
     /// Precomputed state for the direct-extraction fast path, when applicable.
     short: Option<ShortExtract>,
 }
 
-impl OptimizedRegex {
+impl<'a> OptimizedRegex<'a> {
     /// Builds any reusable state needed by the extraction fast path.
     ///
     /// The fast path is only enabled for single replacements where the pattern
     /// and replacement satisfy [`short_extract_pattern`].
-    fn new(re: Regex, limit: usize, pattern: &str, replacement: &str) -> Self {
+    fn try_new(pattern: &'a str, limit: usize, replacement: &str) -> Result<Self> {
         let short = if limit == 1 {
             short_extract_pattern(pattern, replacement).and_then(ShortExtract::try_new)
         } else {
             None
         };
 
-        Self { re, short }
+        let mut optimized = Self {
+            pattern,
+            re: None,
+            short,
+        };
+        if optimized.short.is_none() {
+            optimized.re()?;
+        }
+        Ok(optimized)
+    }
+
+    fn re(&mut self) -> Result<&Regex> {
+        match &mut self.re {
+            Some(re) => Ok(re),
+            re => Ok(re.insert(
+                Regex::new(self.pattern)
+                    .map_err(|err| DataFusionError::External(Box::new(err)))?,
+            )),
+        }
     }
 
     /// Applies the direct-extraction fast path when it preserves the result of
     /// `Regex::replacen`; otherwise falls back to the full regex replacement.
-    fn replacen<'a>(
+    fn replacen<'v>(
         &mut self,
-        val: &'a str,
+        val: &'v str,
         limit: usize,
         replacement: &str,
-    ) -> Cow<'a, str> {
-        // If this pattern is not eligible for direct extraction, use the full regex.
-        let Some(short) = self.short.as_mut() else {
-            return self.re.replacen(val, limit, replacement);
-        };
-
-        let found = match short {
-            ShortExtract::Split(split) => match split.search(val) {
+    ) -> Result<Cow<'v, str>> {
+        let found = match self.short.as_mut() {
+            // If this pattern is not eligible for direct extraction, use the full regex.
+            None => return Ok(self.re()?.replacen(val, limit, replacement)),
+            Some(ShortExtract::Split(split)) => match split.search(val) {
                 SplitMatch::Match { group, end } => Some((Some(group), end)),
                 SplitMatch::NoMatch => None,
                 SplitMatch::Unknown => {
-                    return self.re.replacen(val, limit, replacement);
+                    return Ok(self.re()?.replacen(val, limit, replacement));
                 }
             },
-            ShortExtract::Captures { short_re, locs } => short_re
+            Some(ShortExtract::Captures { short_re, locs }) => short_re
                 .captures_read(locs, val)
                 .map(|matched| (locs.get(1), matched.end())),
         };
         // If the shortened regex does not match, the original anchored regex would
         // also leave the input unchanged.
         let Some((group, match_end)) = found else {
-            return Cow::Borrowed(val);
+            return Ok(Cow::Borrowed(val));
         };
 
         if memchr(b'\n', &val.as_bytes()[match_end..]).is_some() {
             // If there is a newline after the match, we can't use the short
             // regex since it won't match across lines. Fall back to the full
             // regex replacement.
-            return self.re.replacen(val, limit, replacement);
+            return Ok(self.re()?.replacen(val, limit, replacement));
         };
         // The fast path only applies to `${1}` replacements, so the result is
         // either capture group 1 or the empty string if that group did not match.
         if let Some((start, end)) = group {
-            Cow::Borrowed(&val[start..end])
+            Ok(Cow::Borrowed(&val[start..end]))
         } else {
-            Cow::Borrowed("")
+            Ok(Cow::Borrowed(""))
         }
     }
 }
@@ -851,14 +868,11 @@ fn regexp_replace_static_pattern_replace<T: OffsetSizeTrait>(
         None => (pattern.to_string(), 1),
     };
 
-    let re =
-        Regex::new(&pattern).map_err(|err| DataFusionError::External(Box::new(err)))?;
-
     // Replaces the posix groups in the replacement string
     // with rust ones.
     let replacement = regex_replace_posix_groups(replacement);
 
-    let mut opt_re = OptimizedRegex::new(re, limit, &pattern, &replacement);
+    let mut opt_re = OptimizedRegex::try_new(&pattern, limit, &replacement)?;
 
     let string_array_type = args[0].data_type();
     match string_array_type {
@@ -876,13 +890,13 @@ fn regexp_replace_static_pattern_replace<T: OffsetSizeTrait>(
             let mut new_offsets = BufferBuilder::<T>::new(string_array.len() + 1);
             new_offsets.append(T::zero());
 
-            string_array.iter().for_each(|val| {
+            for val in string_array.iter() {
                 if let Some(val) = val {
-                    let result = opt_re.replacen(val, limit, replacement.as_str());
+                    let result = opt_re.replacen(val, limit, replacement.as_str())?;
                     vals.append_slice(result.as_bytes());
                 }
                 new_offsets.append(T::from_usize(vals.len()).unwrap());
-            });
+            }
 
             let data = ArrayDataBuilder::new(GenericStringArray::<T>::DATA_TYPE)
                 .len(string_array.len())
@@ -899,7 +913,7 @@ fn regexp_replace_static_pattern_replace<T: OffsetSizeTrait>(
 
             for val in string_view_array.iter() {
                 if let Some(val) = val {
-                    let result = opt_re.replacen(val, limit, replacement.as_str());
+                    let result = opt_re.replacen(val, limit, replacement.as_str())?;
                     builder.append_value(result.as_ref());
                 } else {
                     builder.append_null();
@@ -1188,8 +1202,9 @@ mod tests {
     fn extract_both_ways(pattern: &str, value: &str) -> (String, String) {
         let re = Regex::new(pattern).unwrap();
         let expected = re.replacen(value, 1, "${1}").into_owned();
-        let mut optimized = OptimizedRegex::new(re, 1, pattern, "${1}");
-        (optimized.replacen(value, 1, "${1}").into_owned(), expected)
+        let mut optimized = OptimizedRegex::try_new(pattern, 1, "${1}").unwrap();
+        let actual = optimized.replacen(value, 1, "${1}").unwrap();
+        (actual.into_owned(), expected)
     }
 
     #[test]
