@@ -24,6 +24,7 @@ use arrow::array::{
 use arrow::datatypes::{DataType, i256};
 use datafusion_common::Result;
 use datafusion_common::hash_utils::RandomState;
+use datafusion_common::utils::memory::estimate_peak_capacity;
 use datafusion_common::utils::split_vec_min_alloc;
 use datafusion_execution::memory_pool::proxy::VecAllocExt;
 use datafusion_expr::EmitTo;
@@ -179,6 +180,13 @@ where
 
     fn size(&self) -> usize {
         self.map.capacity() * size_of::<(usize, u64)>() + self.values.allocated_size()
+    }
+
+    fn size_to_intern(&self, num_rows: usize) -> usize {
+        let groups = self.values.len().saturating_add(num_rows);
+        estimate_peak_capacity(self.map.capacity(), groups) * size_of::<(usize, u64)>()
+            + estimate_peak_capacity(self.values.capacity(), groups)
+                * size_of::<T::Native>()
     }
 
     fn is_empty(&self) -> bool {

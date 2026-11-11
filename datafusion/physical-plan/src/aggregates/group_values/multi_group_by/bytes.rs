@@ -25,6 +25,7 @@ use arrow::array::{
 };
 use arrow::buffer::{OffsetBuffer, ScalarBuffer};
 use arrow::datatypes::{ByteArrayType, DataType, GenericBinaryType};
+use datafusion_common::utils::memory::estimate_peak_capacity;
 use datafusion_common::utils::proxy::VecAllocExt;
 use datafusion_common::utils::split_vec_min_alloc;
 use datafusion_common::{Result, exec_datafusion_err};
@@ -334,6 +335,17 @@ where
         self.buffer.capacity() * size_of::<u8>()
             + self.offsets.allocated_size()
             + self.nulls.allocated_size()
+    }
+
+    fn size_to_append(&self, num_rows: usize) -> usize {
+        let len = self.len().saturating_add(num_rows);
+        // New values are taken to be as long as the stored ones on average.
+        let bytes = self.buffer.len().saturating_add(
+            (self.buffer.len() / self.len().max(1)).saturating_mul(num_rows),
+        );
+        estimate_peak_capacity(self.buffer.capacity(), bytes)
+            + estimate_peak_capacity(self.offsets.capacity(), len + 1) * size_of::<O>()
+            + self.nulls.allocated_size_to_hold(len)
     }
 
     fn build(self: Box<Self>) -> ArrayRef {

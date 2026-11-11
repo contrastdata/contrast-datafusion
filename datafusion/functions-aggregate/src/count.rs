@@ -30,6 +30,7 @@ use arrow::{
 };
 use datafusion_common::hash_utils::RandomState;
 use datafusion_common::heap_size::{DFHeapSize, DFHeapSizeCtx};
+use datafusion_common::utils::memory::estimate_peak_capacity;
 use datafusion_common::{
     HashMap, Result, ScalarValue, downcast_value, exec_err, internal_err, not_impl_err,
     stats::Precision, utils::expr::COUNT_STAR_EXPANSION,
@@ -776,6 +777,11 @@ impl GroupsAccumulator for CountGroupsAccumulator {
     }
     fn size(&self) -> usize {
         self.counts.heap_size(&mut DFHeapSizeCtx::default())
+    }
+
+    fn size_for_groups(&self, total_num_groups: usize) -> usize {
+        estimate_peak_capacity(self.counts.capacity(), total_num_groups)
+            * size_of::<i64>()
     }
 }
 

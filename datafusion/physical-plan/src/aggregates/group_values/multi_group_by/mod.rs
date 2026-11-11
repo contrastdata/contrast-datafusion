@@ -48,6 +48,7 @@ use arrow::datatypes::{
 };
 use datafusion_common::hash_utils::RandomState;
 use datafusion_common::hash_utils::create_hashes;
+use datafusion_common::utils::memory::estimate_peak_capacity;
 use datafusion_common::{Result, internal_datafusion_err, not_impl_err};
 use datafusion_execution::memory_pool::proxy::{HashTableAllocExt, VecAllocExt};
 use datafusion_expr::EmitTo;
@@ -105,6 +106,12 @@ pub trait GroupColumn: Send + Sync {
 
     /// Returns the number of bytes used by this [`GroupColumn`]
     fn size(&self) -> usize;
+
+    /// Returns the most bytes this [`GroupColumn`] holds while it appends
+    /// `num_rows` more rows. Defaults to [`Self::size`].
+    fn size_to_append(&self, _num_rows: usize) -> usize {
+        self.size()
+    }
 
     /// Builds a new array from all of the stored rows
     fn build(self: Box<Self>) -> ArrayRef;
@@ -1163,6 +1170,20 @@ impl<const STREAMING: bool> GroupValues for GroupValuesColumn<STREAMING> {
     fn size(&self) -> usize {
         let group_values_size: usize = self.group_values.iter().map(|v| v.size()).sum();
         group_values_size + self.map_size + self.hashes_buffer.allocated_size()
+    }
+
+    fn size_to_intern(&self, num_rows: usize) -> usize {
+        let groups = self.len().saturating_add(num_rows);
+        let group_values_size: usize = self
+            .group_values
+            .iter()
+            .map(|v| v.size_to_append(num_rows))
+            .sum();
+        group_values_size
+            + estimate_peak_capacity(self.map.capacity(), groups)
+                * size_of::<(u64, GroupIndexView)>()
+            + estimate_peak_capacity(self.hashes_buffer.capacity(), num_rows)
+                * size_of::<u64>()
     }
 
     fn is_empty(&self) -> bool {

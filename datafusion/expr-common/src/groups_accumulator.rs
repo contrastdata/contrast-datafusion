@@ -243,6 +243,13 @@ pub trait GroupsAccumulator: Send + std::any::Any {
     ///
     /// May be expensive; check the implementation before calling on hot paths.
     fn size(&self) -> usize;
+
+    /// Returns the most memory, in bytes, this accumulator holds while it grows
+    /// to `total_num_groups` groups, so that the memory can be reserved before
+    /// it grows. Defaults to [`Self::size`].
+    fn size_for_groups(&self, _total_num_groups: usize) -> usize {
+        self.size()
+    }
 }
 
 #[cfg(test)]

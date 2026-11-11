@@ -76,8 +76,9 @@ use crate::{InputOrderMode, RecordBatchStream, SendableRecordBatchStream};
 ///
 /// During aggregation, group keys and states accumulate. If memory usage exceeds
 /// the budget, spilling is triggered as follows:
-/// 1. After aggregating a new input batch, if the memory reservation exceeds its
-///    limit, spill all accumulated groups and states.
+/// 1. After aggregating a new input batch, if the memory reservation, which covers
+///    what the table may grow into over the next batch, exceeds its limit, spill
+///    all accumulated groups and states.
 ///    - Sort all groups by the group keys before spilling.
 /// 2. Repeat until the input is exhausted.
 /// 3. Perform a sort-preserving merge of all spill files and feed the merged output
@@ -389,21 +390,24 @@ impl SingleHashAggregateStream {
         Self::break_with_err(internal_datafusion_err!("{message}"))
     }
 
-    /// Reserve memory for the current aggregate table.
+    /// Reserve memory for the current aggregate table and, if it can spill, for
+    /// its growth over a next batch of `num_rows` rows, so that it spills first.
     fn reservation_size_for_table(
         hash_table: &AggregateHashTable<SingleMarker>,
         spill_context: Option<&SingleSpillContext>,
+        num_rows: usize,
     ) -> usize {
-        let table_size = hash_table.memory_size();
         if spill_context.is_some() {
             // See `SingleHashAggregateStream` comments for how this is estimated.
-            table_size.saturating_add(
-                hash_table
-                    .building_group_count()
-                    .saturating_mul(size_of::<u32>()),
-            )
+            hash_table
+                .memory_size_for_next_batch(num_rows)
+                .saturating_add(
+                    hash_table
+                        .building_group_count()
+                        .saturating_mul(size_of::<u32>()),
+                )
         } else {
-            table_size
+            hash_table.memory_size()
         }
     }
 
@@ -452,6 +456,7 @@ impl SingleHashAggregateStream {
                         .try_resize(Self::reservation_size_for_table(
                             &hash_table,
                             spill_context.as_deref(),
+                            batch.num_rows(),
                         ));
                 timer.done();
                 match resize_result {

@@ -104,6 +104,13 @@ pub trait GroupValues: Send {
     /// May be expensive; check the implementation before calling on hot paths.
     fn size(&self) -> usize;
 
+    /// Returns the most memory, in bytes, this [`GroupValues`] holds while it
+    /// interns `num_rows` more rows, so that the memory can be reserved before
+    /// it grows. Defaults to [`Self::size`].
+    fn size_to_intern(&self, _num_rows: usize) -> usize {
+        self.size()
+    }
+
     /// Returns true if this [`GroupValues`] is empty
     fn is_empty(&self) -> bool;
 

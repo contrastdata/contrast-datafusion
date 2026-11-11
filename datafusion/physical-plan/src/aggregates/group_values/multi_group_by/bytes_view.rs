@@ -25,6 +25,7 @@ use arrow::array::{
 use arrow::buffer::{Buffer, ScalarBuffer};
 use arrow::datatypes::ByteViewType;
 use datafusion_common::Result;
+use datafusion_common::utils::memory::estimate_peak_capacity;
 use datafusion_common::utils::split_vec_min_alloc;
 use std::marker::PhantomData;
 use std::mem::{replace, size_of};
@@ -595,6 +596,25 @@ impl<B: ByteViewType> GroupColumn for ByteViewGroupValueBuilder<B> {
             + self.in_progress.capacity() * size_of::<u8>()
             + buffers_size
             + size_of::<Self>()
+    }
+
+    fn size_to_append(&self, num_rows: usize) -> usize {
+        let len = self.len().saturating_add(num_rows);
+        // Values longer than a view holds are taken to be as long as the stored
+        // ones on average; each block they fill is kept and a new one started.
+        let stored = self.completed.iter().map(Buffer::len).sum::<usize>()
+            + self.in_progress.len();
+        let appended = (stored / self.len().max(1)).saturating_mul(num_rows);
+        let room = self.in_progress.capacity() - self.in_progress.len();
+        let blocks = appended
+            .saturating_sub(room)
+            .div_ceil(self.max_block_size)
+            .saturating_mul(self.max_block_size);
+        self.size() - self.views.capacity() * size_of::<u128>()
+            + estimate_peak_capacity(self.views.capacity(), len) * size_of::<u128>()
+            - self.nulls.allocated_size()
+            + self.nulls.allocated_size_to_hold(len)
+            + blocks
     }
 
     fn build(self: Box<Self>) -> ArrayRef {
