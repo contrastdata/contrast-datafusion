@@ -234,6 +234,9 @@ impl ScalarUDFImpl for DatePartFunc {
                 | DatePart::Microsecond
                 | DatePart::Nanosecond),
             ) => subsecond_part(array.as_ref(), part)?,
+            Ok(part @ (DatePart::Hour | DatePart::Minute)) => {
+                time_part(array.as_ref(), part)?
+            }
             Ok(part) => date_part(array.as_ref(), part)?,
             Err(_) if is_epoch(part_trim) => epoch(array.as_ref())?,
             // `timezone`, `timezone_hour` and `timezone_minute` have no
@@ -429,6 +432,67 @@ fn timezone_part_typed<T: ArrowTimestampType>(
             .map(|dt| part.project(dt.offset().fix().local_minus_utc()))
     });
     Ok(Arc::new(result))
+}
+
+/// The hour or minute of each value of `array`: of a timestamp in UTC or at a
+/// fixed offset by arithmetic on its value, of anything else by Arrow.
+fn time_part(array: &dyn Array, part: DatePart) -> Result<ArrayRef> {
+    let Timestamp(unit, timezone) = array.data_type() else {
+        return Ok(date_part(array, part)?);
+    };
+    let Some(offset) = fixed_offset_seconds(timezone.as_deref()) else {
+        return Ok(date_part(array, part)?);
+    };
+    let (period, count) = match part {
+        DatePart::Hour => (3600, 24),
+        DatePart::Minute => (60, 60),
+        _ => return Ok(date_part(array, part)?),
+    };
+    let per_second = match unit {
+        Second => 1,
+        Millisecond => 1_000,
+        Microsecond => 1_000_000,
+        Nanosecond => 1_000_000_000,
+    };
+    let part_of = move |value: i64| -> i32 {
+        ((value.div_euclid(per_second) + offset)
+            .div_euclid(period)
+            .rem_euclid(count)) as i32
+    };
+    let parts: Int32Array = match unit {
+        Second => as_timestamp_second_array(array)?.unary(part_of),
+        Millisecond => as_timestamp_millisecond_array(array)?.unary(part_of),
+        Microsecond => as_timestamp_microsecond_array(array)?.unary(part_of),
+        Nanosecond => as_timestamp_nanosecond_array(array)?.unary(part_of),
+    };
+    Ok(Arc::new(parts))
+}
+
+/// The offset from UTC, in seconds, of a timestamp's time zone that has a
+/// single one: none, UTC, or a fixed offset such as `+05:30`, `-0800` or `+09`.
+fn fixed_offset_seconds(timezone: Option<&str>) -> Option<i64> {
+    let Some(timezone) = timezone else {
+        return Some(0);
+    };
+    if matches!(timezone, "UTC" | "Etc/UTC" | "Z") {
+        return Some(0);
+    }
+    let (sign, digits) = match timezone.as_bytes().first()? {
+        b'+' => (1, &timezone[1..]),
+        b'-' => (-1, &timezone[1..]),
+        _ => return None,
+    };
+    let digits = digits.replace(':', "");
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let (hours, minutes) = match digits.len() {
+        2 => (&digits[..2], "0"),
+        4 => (&digits[..2], &digits[2..]),
+        _ => return None,
+    };
+    let seconds = hours.parse::<i64>().ok()? * 3600 + minutes.parse::<i64>().ok()? * 60;
+    Some(sign * seconds)
 }
 
 // Try to remove quote if exist, if the quote is invalid, return original string and let the downstream function handle the error
@@ -986,5 +1050,76 @@ mod tests {
             assert_eq!(field.data_type(), &DataType::Int32);
             assert!(field.is_nullable());
         }
+    }
+}
+
+#[cfg(test)]
+mod time_part_tests {
+    use super::*;
+    use arrow::array::{
+        TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
+        TimestampSecondArray,
+    };
+
+    fn values(per_second: i64) -> Vec<Option<i64>> {
+        let mut values =
+            vec![None, Some(0), Some(-1), Some(i32::MAX as i64 * per_second)];
+        let mut x: i64 = 0x1234_5678;
+        for _ in 0..200 {
+            x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            values.push(Some((x >> 20) % (4_000_000_000 * per_second)));
+        }
+        values
+    }
+
+    fn arrays(timezone: Option<&str>) -> Vec<ArrayRef> {
+        let tz: Option<Arc<str>> = timezone.map(Arc::from);
+        vec![
+            Arc::new(TimestampSecondArray::from(values(1)).with_timezone_opt(tz.clone())),
+            Arc::new(
+                TimestampMillisecondArray::from(values(1_000))
+                    .with_timezone_opt(tz.clone()),
+            ),
+            Arc::new(
+                TimestampMicrosecondArray::from(values(1_000_000))
+                    .with_timezone_opt(tz.clone()),
+            ),
+            Arc::new(
+                TimestampNanosecondArray::from(values(1_000_000_000))
+                    .with_timezone_opt(tz),
+            ),
+        ]
+    }
+
+    #[test]
+    fn time_parts_of_fixed_offsets_match_arrow() -> Result<()> {
+        for timezone in [
+            None,
+            Some("UTC"),
+            Some("+05:30"),
+            Some("-0345"),
+            Some("+09"),
+        ] {
+            assert!(fixed_offset_seconds(timezone).is_some(), "{timezone:?}");
+            for array in arrays(timezone) {
+                for part in [DatePart::Hour, DatePart::Minute] {
+                    let expected = date_part(array.as_ref(), part)?;
+                    let actual = time_part(array.as_ref(), part)?;
+                    assert_eq!(&actual, &expected, "{part:?} of {}", array.data_type());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn time_parts_of_other_time_zones_are_arrow_s() -> Result<()> {
+        assert_eq!(fixed_offset_seconds(Some("America/New_York")), None);
+        assert_eq!(fixed_offset_seconds(Some("+5")), None);
+        for array in arrays(Some("Asia/Kolkata")) {
+            let expected = date_part(array.as_ref(), DatePart::Minute)?;
+            assert_eq!(&time_part(array.as_ref(), DatePart::Minute)?, &expected);
+        }
+        Ok(())
     }
 }
