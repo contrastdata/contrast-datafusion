@@ -415,6 +415,9 @@ pub(super) struct PrunedFile {
     /// The conjuncts of the filter that the statistics do not prove true for
     /// every row.
     pub(super) unproven: OnceLock<Vec<Arc<dyn PhysicalExpr>>>,
+    /// The reader metadata that decodes the columns the filter compares as
+    /// bytes.
+    pub(super) byte_strings_metadata: OnceLock<ArrowReaderMetadata>,
 }
 
 impl PrunedFile {

@@ -34,6 +34,7 @@ use crate::adaptive_row_filter::{
     coalesce_batches, unproven_conjuncts,
 };
 use crate::bloom_filter_probe::load_probed;
+use crate::byte_strings::ByteStrings;
 use crate::decoder_projection::DecoderProjection;
 use crate::page_filter::PagePruningAccessPlanFilter;
 use crate::push_decoder::{
@@ -1600,13 +1601,38 @@ impl RowGroupsPrunedParquetOpen {
         let MetadataLoadedParquetOpen {
             prepared,
             reader_metadata,
-            options: _,
+            options,
             deferred_row_selection: _,
             plan,
             file_in_parts: _,
         } = loaded;
 
         let file_metadata = Arc::clone(reader_metadata.metadata());
+        // The string columns that the filters the scan evaluates compare only
+        // as bytes, which the decoder reads without checking them.
+        let byte_strings = prepared
+            .predicate
+            .as_ref()
+            .filter(|_| {
+                prepared.pushdown_filters || prepared.adaptive_row_filters.is_some()
+            })
+            .and_then(|predicate| {
+                ByteStrings::try_new(
+                    predicate,
+                    &prepared.physical_file_schema,
+                    reader_metadata.parquet_schema(),
+                    &prepared.projection.column_indices(),
+                )
+            });
+        let filter_schema = byte_strings
+            .as_ref()
+            .map_or(&prepared.physical_file_schema, |columns| {
+                columns.decode_schema()
+            });
+        let as_bytes = |filter: &Arc<dyn PhysicalExpr>| match &byte_strings {
+            Some(columns) => columns.rewrite(Arc::clone(filter)),
+            None => Ok(Arc::clone(filter)),
+        };
         let rg_metadata = file_metadata.row_groups();
 
         // Prune by limit if limit is set and limit order is not sensitive
@@ -1732,9 +1758,11 @@ impl RowGroupsPrunedParquetOpen {
                         &own_conjuncts
                     }
                 };
+                let conjuncts =
+                    conjuncts.iter().map(as_bytes).collect::<Result<Vec<_>>>()?;
                 filters.file_filters(
-                    conjuncts,
-                    &prepared.physical_file_schema,
+                    &conjuncts,
+                    filter_schema,
                     file_metadata.as_ref(),
                     &prepared.projection.column_indices(),
                     &prepared.file_metrics,
@@ -1754,16 +1782,19 @@ impl RowGroupsPrunedParquetOpen {
             &prepared.output_schema,
             prepared.virtual_state.as_deref(),
             after_decoding.as_ref(),
+            byte_strings.as_ref(),
         )?;
 
         let (decoder, rg_plan, has_row_selection) = {
             let pushdown_predicate = prepared
                 .pushdown_filters
                 .then_some(prepared.predicate.as_ref())
-                .flatten();
+                .flatten()
+                .map(as_bytes)
+                .transpose()?;
             let mut row_filter_generator = RowFilterGenerator::new(
-                pushdown_predicate,
-                &prepared.physical_file_schema,
+                pushdown_predicate.as_ref(),
+                filter_schema,
                 file_metadata.as_ref(),
                 prepared.reorder_predicates,
                 &prepared.file_metrics,
@@ -1805,8 +1836,28 @@ impl RowGroupsPrunedParquetOpen {
                 .map(|rg_index| RgPlanEntry { rg_index })
                 .collect();
 
+            // The parts of a file share the metadata that decodes it.
+            let decoder_metadata = match (&byte_strings, &pruned_file) {
+                (None, _) => reader_metadata.clone(),
+                (Some(columns), None) => {
+                    columns.reader_metadata(&file_metadata, &options)?
+                }
+                (Some(columns), Some(pruned_file)) => {
+                    match pruned_file.byte_strings_metadata.get() {
+                        Some(metadata) => metadata.clone(),
+                        None => {
+                            let metadata =
+                                columns.reader_metadata(&file_metadata, &options)?;
+                            pruned_file
+                                .byte_strings_metadata
+                                .get_or_init(|| metadata)
+                                .clone()
+                        }
+                    }
+                }
+            };
             let mut builder =
-                decoder_config.build(prepared_access_plan, reader_metadata.clone());
+                decoder_config.build(prepared_access_plan, decoder_metadata);
             if let Some(row_filter) =
                 row_filter_generator.next_filter().or(adaptive_row_filter)
             {
@@ -2867,6 +2918,131 @@ mod test {
             num_rows += batch.unwrap().num_rows();
         }
         assert_eq!(num_rows, 100);
+    }
+
+    /// A parquet file of a `UTF8` column `s`, whose second value is not valid
+    /// UTF-8, and a column `n` numbering the rows.
+    async fn write_invalid_utf8(store: &Arc<dyn ObjectStore>) -> PartitionedFile {
+        use parquet::data_type::{ByteArray, ByteArrayType, Int32Type};
+        use parquet::file::writer::SerializedFileWriter;
+        use parquet::schema::parser::parse_message_type;
+
+        let schema = Arc::new(
+            parse_message_type(
+                "message t { required binary s (UTF8); required int32 n; }",
+            )
+            .unwrap(),
+        );
+        let mut out = vec![];
+        let mut writer =
+            SerializedFileWriter::new(&mut out, schema, Default::default()).unwrap();
+        let mut row_group = writer.next_row_group().unwrap();
+        let strings = [b"a google b".to_vec(), vec![0xff, 0xfe], b"zzz".to_vec()]
+            .map(ByteArray::from);
+        let mut column = row_group.next_column().unwrap().unwrap();
+        column
+            .typed::<ByteArrayType>()
+            .write_batch(&strings, None, None)
+            .unwrap();
+        column.close().unwrap();
+        let mut column = row_group.next_column().unwrap().unwrap();
+        column
+            .typed::<Int32Type>()
+            .write_batch(&[0, 1, 2], None, None)
+            .unwrap();
+        column.close().unwrap();
+        row_group.close().unwrap();
+        writer.close().unwrap();
+        let size = out.len();
+        store
+            .put(&Path::from("invalid.parquet"), out.into())
+            .await
+            .unwrap();
+        PartitionedFile::new("invalid.parquet".to_string(), u64::try_from(size).unwrap())
+    }
+
+    /// The batches of a scan of [`write_invalid_utf8`]'s file with
+    /// `predicate`, evaluated by adaptive row filters or pushed down.
+    async fn scan_invalid_utf8(
+        predicate: Expr,
+        projection: &[usize],
+        adaptive: bool,
+    ) -> Result<Vec<RecordBatch>> {
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let file = write_invalid_utf8(&store).await;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("s", DataType::Utf8View, false),
+            Field::new("n", DataType::Int32, false),
+        ]));
+        let morselizer = ParquetMorselizerBuilder::new()
+            .with_store(store)
+            .with_schema(Arc::clone(&schema))
+            .with_projection_indices(projection)
+            .with_predicate(logical2physical(&predicate, &schema))
+            .with_adaptive_row_filters(adaptive)
+            .with_pushdown_filters(!adaptive)
+            .build();
+        let mut stream = open_file(&morselizer, file).await?;
+        let mut batches = vec![];
+        while let Some(batch) = stream.next().await {
+            batches.push(batch?);
+        }
+        Ok(batches)
+    }
+
+    fn text(value: &str) -> Expr {
+        lit(ScalarValue::Utf8View(Some(value.to_string())))
+    }
+
+    fn rows(batches: &[RecordBatch]) -> Vec<String> {
+        batches
+            .iter()
+            .flat_map(|batch| {
+                let formatted = arrow::util::pretty::pretty_format_batches(
+                    std::slice::from_ref(batch),
+                )
+                .unwrap()
+                .to_string();
+                formatted
+                    .lines()
+                    .skip(3)
+                    .filter(|line| line.starts_with('|'))
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn test_strings_compared_as_bytes_are_checked_only_where_kept() {
+        for adaptive in [true, false] {
+            // A column only the filter reads is never checked.
+            let batches =
+                scan_invalid_utf8(col("s").like(text("%google%")), &[1], adaptive)
+                    .await
+                    .unwrap();
+            assert_eq!(rows(&batches), ["| 0 |"]);
+            let batches = scan_invalid_utf8(col("s").not_eq(text("zzz")), &[1], adaptive)
+                .await
+                .unwrap();
+            assert_eq!(rows(&batches), ["| 0 |", "| 1 |"]);
+            // A kept value the scan returns is checked; a rejected one is not.
+            let batches =
+                scan_invalid_utf8(col("s").like(text("%google%")), &[0, 1], adaptive)
+                    .await
+                    .unwrap();
+            assert_eq!(rows(&batches), ["| a google b | 0 |"]);
+            let kept_invalid =
+                scan_invalid_utf8(col("s").not_eq(text("zzz")), &[0, 1], adaptive).await;
+            assert!(kept_invalid.is_err(), "adaptive: {adaptive}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_strings_matched_by_characters_are_checked() {
+        // `_` matches a character, not a byte: the column is read as strings.
+        let result = scan_invalid_utf8(col("s").like(text("%goo_le%")), &[1], true).await;
+        assert!(result.is_err());
     }
 
     #[tokio::test]

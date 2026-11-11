@@ -2085,6 +2085,7 @@ dependencies = [
  "object_store",
  "parking_lot",
  "parquet",
+ "simdutf8",
  "tempfile",
  "tokio",
  "twox-hash",
