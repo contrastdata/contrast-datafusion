@@ -231,10 +231,9 @@ impl AdaptiveRowFilters {
             .iter()
             .map(|conjunct| Key::Static(hash(conjunct)))
             .collect();
-        let mut counts = self.counts.lock();
         let mut placed = PlacedConjuncts::default();
-        placed.place_static(fixed, keys, &mut counts, files, projected, &column_bytes);
-        placed.place_dynamic(dynamic, &mut counts, files, projected, &column_bytes);
+        placed.place_static(fixed, keys, &self.counts, files, projected, &column_bytes);
+        placed.place_dynamic(dynamic, &self.counts, files, projected, &column_bytes);
         placed
     }
 }
@@ -250,7 +249,7 @@ impl PlacedConjuncts {
         &mut self,
         fixed: Vec<&Arc<dyn PhysicalExpr>>,
         keys: Vec<Key>,
-        counts: &mut HashMap<Key, Arc<Counts>>,
+        counts: &Mutex<HashMap<Key, Arc<Counts>>>,
         files: u64,
         projected: &[usize],
         column_bytes: &impl Fn(&[usize]) -> f64,
@@ -277,33 +276,51 @@ impl PlacedConjuncts {
         let mut kept = 1.0;
         let mut unpaying = vec![];
         let spares_output = projected.iter().any(|column| !read.contains(column));
-        for (index, (conjunct, key)) in fixed.into_iter().zip(keys).enumerate() {
-            // Rows it rejects spare decoding the other conjuncts' columns, which
-            // pays for a second pass over the rows only where they outweigh its own.
-            let others: HashSet<usize> = reads
-                .iter()
-                .enumerate()
-                .filter(|(other, _)| *other != index)
-                .flat_map(|(_, columns)| columns)
-                .copied()
-                .filter(|column| !reads[index].contains(column))
-                .collect();
-            let others: Vec<usize> = others.into_iter().collect();
-            let spares = spares_output
-                || (!others.is_empty()
-                    && column_bytes(&others) >= column_bytes(&reads[index]));
+        // A volatile filter is evaluated once, after decoding.
+        let candidates: Vec<bool> = fixed
+            .iter()
+            .enumerate()
+            .map(|(index, conjunct)| {
+                // Rows it rejects spare decoding the other conjuncts' columns, which
+                // pays for a second pass over the rows only where they outweigh its own.
+                let others: HashSet<usize> = reads
+                    .iter()
+                    .enumerate()
+                    .filter(|(other, _)| *other != index)
+                    .flat_map(|(_, columns)| columns)
+                    .copied()
+                    .filter(|column| !reads[index].contains(column))
+                    .collect();
+                let others: Vec<usize> = others.into_iter().collect();
+                let spares = spares_output
+                    || (!others.is_empty()
+                        && column_bytes(&others) >= column_bytes(&reads[index]));
+                spares && !is_volatile(conjunct)
+            })
+            .collect();
+        // Files share the counts, the lock only while they look them up.
+        let looked_up: Vec<(Option<Arc<Counts>>, Option<Arc<Counts>>)> = {
+            let mut counts = counts.lock();
+            keys.iter()
+                .zip(&candidates)
+                .map(|(key, &candidate)| {
+                    let sampled = candidate
+                        .then(|| sampled(&mut counts, *key, false, 0, files))
+                        .flatten();
+                    (sampled, counts.get(key).cloned())
+                })
+                .collect()
+        };
+        for (index, (conjunct, (sampled, measured))) in
+            fixed.into_iter().zip(looked_up).enumerate()
+        {
             // A filter whose columns the scan outputs can hand its rows to the
             // decoded batches when it stops paying; one whose columns it does
             // not would have them decoded twice for that, so it is measured on
             // decoded batches before files evaluate it while decoding, and
             // checks to the end of the files that do.
             let hands_off = reads[index].iter().all(|column| projected.contains(column));
-            // A volatile filter is evaluated once, after decoding.
-            let candidate = spares && !is_volatile(conjunct);
-            match candidate
-                .then(|| sampled(counts, key, false, 0, files))
-                .flatten()
-            {
+            match sampled {
                 Some(counts) if counts.sampling() && !(hands_off && promising()) => {
                     self.after_decoding.push(counted(conjunct, counts));
                 }
@@ -325,15 +342,17 @@ impl PlacedConjuncts {
                         cost,
                     });
                 }
-                None if !is_volatile(conjunct) => unpaying.push((conjunct, key, index)),
+                None if !is_volatile(conjunct) => {
+                    unpaying.push((conjunct, measured, index))
+                }
                 None => self.after_decoding.push(Arc::clone(conjunct)),
             }
         }
-        for (conjunct, key, index) in unpaying {
+        for (conjunct, measured, index) in unpaying {
             if !self.static_row_filters.is_empty() && kept <= MAX_TRAILED_KEPT {
                 // Measured alone, which orders the trailing filters by what a
                 // row they reject costs; one never measured goes last.
-                let cost = counts.get(&key).map_or(f64::MAX, |counts| {
+                let cost = measured.map_or(f64::MAX, |counts| {
                     counts.nanos_per_rejected_row(column_bytes(&reads[index]))
                 });
                 self.trailing_row_filters.push((cost, Arc::clone(conjunct)));
@@ -351,22 +370,31 @@ impl PlacedConjuncts {
     fn place_dynamic(
         &mut self,
         dynamic: Vec<(&Arc<dyn PhysicalExpr>, &DynamicFilterPhysicalExpr)>,
-        counts: &mut HashMap<Key, Arc<Counts>>,
+        counts: &Mutex<HashMap<Key, Arc<Counts>>>,
         files: u64,
         projected: &[usize],
         column_bytes: &impl Fn(&[usize]) -> f64,
     ) {
-        for (conjunct, filter) in dynamic {
-            let state = DynamicState::of(filter);
-            if state == DynamicState::Settled {
-                continue;
-            }
-            let Some(counts) = conjunct.expression_id().and_then(|id| {
-                let generation = snapshot_generation(conjunct);
-                sampled(counts, Key::Dynamic(id), true, generation, files)
-            }) else {
-                continue;
-            };
+        let dynamic: Vec<_> = dynamic
+            .into_iter()
+            .map(|(conjunct, filter)| (conjunct, DynamicState::of(filter)))
+            .filter(|(_, state)| *state != DynamicState::Settled)
+            .filter_map(|(conjunct, state)| {
+                let key = Key::Dynamic(conjunct.expression_id()?);
+                Some((conjunct, state, key, snapshot_generation(conjunct)))
+            })
+            .collect();
+        let sampled: Vec<_> = {
+            let mut counts = counts.lock();
+            dynamic
+                .into_iter()
+                .filter_map(|(conjunct, state, key, generation)| {
+                    let counts = sampled(&mut counts, key, true, generation, files)?;
+                    Some((conjunct, state, counts))
+                })
+                .collect()
+        };
+        for (conjunct, state, counts) in sampled {
             let read = columns(conjunct);
             let bytes = column_bytes(&read);
             let while_decoding = state == DynamicState::Checking
