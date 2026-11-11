@@ -15,12 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::cmp::Reverse;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use crate::PartitionedFile;
 use crate::file_groups::FileGroup;
 use crate::file_scan_config::FileScanConfig;
+use crate::{PartitionedFile, ScanCost};
 use parking_lot::Mutex;
 
 /// Source of work for `ScanState`.
@@ -86,16 +87,28 @@ impl SharedWorkSource {
 
     /// Create a shared work source for the unopened files in `config`.
     ///
-    /// Files are reordered by the file source (e.g. by statistics for TopK)
-    /// before being placed in the shared queue, so the most promising files
-    /// are processed first across all partitions.
+    /// The costliest files come first, by their [`ScanCost`] or else their
+    /// size, so that the last files the streams take are cheap and they finish
+    /// together. The file source then reorders them (e.g. by statistics for
+    /// TopK), so the most promising files are processed first across all
+    /// partitions.
     pub(crate) fn from_config(config: &FileScanConfig) -> Self {
-        let files: Vec<_> = config
+        let mut files: Vec<_> = config
             .file_groups
             .iter()
             .flat_map(FileGroup::iter)
             .cloned()
             .collect();
+        files.sort_by_key(|file| {
+            Reverse(file.extensions.get::<ScanCost>().map_or_else(
+                || {
+                    file.range.as_ref().map_or(file.object_meta.size, |range| {
+                        range.end.saturating_sub(range.start) as u64
+                    })
+                },
+                |cost| cost.0,
+            ))
+        });
         let files = config.file_source.reorder_files(files);
         Self::new(files)
     }
