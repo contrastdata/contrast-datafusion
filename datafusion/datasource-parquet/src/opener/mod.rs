@@ -2239,14 +2239,8 @@ impl RowGroupsPrunedParquetOpen {
                         Some(_) => &part,
                         None => &access_plan,
                     };
-                    // A TopK entry only gains granules to skip, the fewer
-                    // the rows a run's bounds let through: each run records
-                    // where the entry does not rule out the whole row group.
                     let unrecorded = entry.as_ref().is_none_or(|entry| {
-                        read.row_group_index_iter().any(|idx| match hashes.top_k {
-                            Some(_) => !entry.unmatched_all(idx),
-                            None => !entry.recorded(idx),
-                        })
+                        read.row_group_index_iter().any(|idx| !entry.recorded(idx))
                     });
                     // Filters pushed down whole would drop rows by the dynamic
                     // filters before a static recorder sees them.
