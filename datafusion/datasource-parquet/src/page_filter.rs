@@ -24,6 +24,7 @@ use super::metrics::ParquetFileMetrics;
 use crate::ParquetAccessPlan;
 
 use arrow::array::BooleanArray;
+use arrow::buffer::BooleanBuffer;
 use arrow::{
     array::ArrayRef,
     datatypes::{Schema, SchemaRef},
@@ -258,9 +259,8 @@ impl PagePruningAccessPlanFilter {
                         .first()
                         .map_or(0, |column| column.page_locations.len())
                 });
-            // stores the indexes of the matched pages
-            let mut matched_pages_in_group: HashSet<usize> =
-                HashSet::from_iter(0..total_pages_in_group);
+            // whether each page of the group may match every predicate so far
+            let mut matched_pages_in_group = BooleanBuffer::new_set(total_pages_in_group);
 
             for predicate in page_index_predicates {
                 let Some(column) = predicate.required_columns().single_column() else {
@@ -307,13 +307,11 @@ impl PagePruningAccessPlanFilter {
                     predicate.predicate_expr(),
                 );
 
-                let matched_pages_indexes: HashSet<_> = pages
-                    .into_iter()
-                    .enumerate()
-                    .filter(|x| x.1)
-                    .map(|x| x.0)
-                    .collect();
-                matched_pages_in_group.retain(|x| matched_pages_indexes.contains(x));
+                let matched_pages =
+                    BooleanBuffer::collect_bool(total_pages_in_group, |page| {
+                        pages.get(page).copied().unwrap_or(false)
+                    });
+                matched_pages_in_group = &matched_pages_in_group & &matched_pages;
 
                 overall_selection = update_selection(overall_selection, selection);
 
@@ -354,7 +352,7 @@ impl PagePruningAccessPlanFilter {
                     parquet_metadata.row_group(row_group_index).num_rows() as usize;
             }
 
-            let pages_matched = matched_pages_in_group.len();
+            let pages_matched = matched_pages_in_group.count_set_bits();
             total_pages_select += pages_matched;
             total_pages_skip += total_pages_in_group - pages_matched;
         }
