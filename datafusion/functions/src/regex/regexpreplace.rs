@@ -254,8 +254,51 @@ enum PrefixMatcher {
 /// A literal, or one character of a class of bytes.
 #[derive(Clone)]
 enum Atom {
-    Literal(Box<[u8]>),
+    Literal(Literal),
     Class(Box<[bool; 256]>),
+}
+
+/// The bytes of a literal, and of one of 16 bytes or fewer, those bytes as the low ones of a
+/// little-endian word with the mask of them, to compare with the next 16 bytes of a value at once.
+#[derive(Clone)]
+struct Literal {
+    bytes: Box<[u8]>,
+    word: Option<(u128, u128)>,
+}
+
+impl Literal {
+    fn new(bytes: Box<[u8]>) -> Self {
+        let word = (bytes.len() <= 16).then(|| {
+            let mut word = [0; 16];
+            let mut mask = [0; 16];
+            word[..bytes.len()].copy_from_slice(&bytes);
+            mask[..bytes.len()].fill(u8::MAX);
+            (u128::from_le_bytes(word), u128::from_le_bytes(mask))
+        });
+        Self { bytes, word }
+    }
+
+    /// Whether `bytes` start with the literal.
+    fn starts(&self, bytes: &[u8]) -> bool {
+        match (self.word, bytes.first_chunk::<16>()) {
+            (Some((word, mask)), Some(next)) => u128::from_le_bytes(*next) & mask == word,
+            _ => bytes.starts_with(&self.bytes),
+        }
+    }
+
+    /// The `atoms` with literals next to each other joined.
+    fn joined(atoms: Vec<Atom>) -> Vec<Atom> {
+        let mut joined: Vec<Atom> = Vec::with_capacity(atoms.len());
+        for atom in atoms {
+            match (joined.last_mut(), atom) {
+                (Some(Atom::Literal(last)), Atom::Literal(next)) => {
+                    *last = Self::new([&last.bytes[..], &next.bytes[..]].concat().into());
+                }
+                (_, atom) => joined.push(atom),
+            }
+        }
+        joined
+    }
 }
 
 /// Matches `CS` at an offset of a value.
@@ -349,7 +392,9 @@ impl PrefixMatcher {
     /// A matcher of the concatenation of `parts`, the first of which is `^`.
     fn try_new(parts: Vec<Hir>) -> Option<Self> {
         if let Some(sequences) = Self::sequences(&Hir::concat(parts[1..].to_vec())) {
-            return Some(Self::Sequences(sequences));
+            return Some(Self::Sequences(
+                sequences.into_iter().map(Literal::joined).collect(),
+            ));
         }
         let re = meta::Regex::builder()
             .build_from_hir(&Hir::concat(parts))
@@ -362,7 +407,9 @@ impl PrefixMatcher {
     fn sequences(hir: &Hir) -> Option<Vec<Vec<Atom>>> {
         let sequences = match hir.kind() {
             HirKind::Empty => vec![vec![]],
-            HirKind::Literal(literal) => vec![vec![Atom::Literal(literal.0.clone())]],
+            HirKind::Literal(literal) => {
+                vec![vec![Atom::Literal(Literal::new(literal.0.clone()))]]
+            }
             HirKind::Class(class) => {
                 vec![vec![Atom::Class(Box::new(byte_class(class)?))]]
             }
@@ -404,9 +451,9 @@ impl Atom {
     /// The end of this atom matched at `start` of `val`.
     fn find(&self, val: &str, start: usize) -> Option<usize> {
         match self {
-            Self::Literal(literal) => val.as_bytes()[start..]
-                .starts_with(literal)
-                .then_some(start + literal.len()),
+            Self::Literal(literal) => literal
+                .starts(&val.as_bytes()[start..])
+                .then_some(start + literal.bytes.len()),
             Self::Class(class) => {
                 let char = val[start..].chars().next()?;
                 class[val.as_bytes()[start] as usize].then_some(start + char.len_utf8())
@@ -1328,6 +1375,57 @@ mod tests {
         ] {
             assert!(SplitCapture::try_new(pattern).is_none(), "{pattern}");
         }
+    }
+
+    #[test]
+    fn test_split_capture_literals() {
+        // Literals of up to 16 bytes compare as words with the next 16 bytes of a value, if it
+        // has them, and longer ones byte by byte.
+        let text = b"0123456789abcdefghij";
+        for len in [0, 1, 7, 15, 16, 17, 20] {
+            let literal = Literal::new(text[..len].into());
+            for value_len in [len, len + 1, 16, 17, 20] {
+                let value = &text[..value_len.min(text.len())];
+                assert_eq!(
+                    literal.starts(value),
+                    value.starts_with(&text[..len]),
+                    "{len} {value_len}"
+                );
+            }
+            if len > 0 {
+                let mut differs = text.to_vec();
+                differs[len - 1] = b'_';
+                assert!(!literal.starts(&differs), "{len}");
+                assert!(!literal.starts(&text[..len - 1]), "{len}");
+            }
+        }
+        // The literals of a sequence are one.
+        let SplitCapture { prefix, .. } =
+            SplitCapture::try_new(r"^https?://(?:www\.)?([^/]+)/").unwrap();
+        let PrefixMatcher::Sequences(sequences) = prefix else {
+            panic!("not sequences");
+        };
+        let sequences: Vec<Vec<&[u8]>> = sequences
+            .iter()
+            .map(|atoms| {
+                atoms
+                    .iter()
+                    .map(|atom| match atom {
+                        Atom::Literal(literal) => &literal.bytes[..],
+                        Atom::Class(_) => b"[class]",
+                    })
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            sequences,
+            [
+                vec![&b"https://www."[..]],
+                vec![b"https://"],
+                vec![b"http://www."],
+                vec![b"http://"],
+            ]
+        );
     }
 
     #[test]
