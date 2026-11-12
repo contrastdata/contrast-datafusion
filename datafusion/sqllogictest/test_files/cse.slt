@@ -266,6 +266,16 @@ WHERE false;
 ----
 NULL 0
 
+# A DISTINCT aggregate groups by the CASE in an inner aggregation of its own.
+query II
+SELECT CASE WHEN a > 1 AND b < 3 THEN a ELSE 0 END AS v, count(DISTINCT b)
+FROM cse_nullable_case
+GROUP BY 1
+ORDER BY 1;
+----
+0 3
+2 1
+
 # Only conditionally evaluated expressions
 query TT
 EXPLAIN SELECT
