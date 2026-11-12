@@ -13,6 +13,7 @@ use crate::pruning::build_inverted_predicate;
 use crate::{ParquetAccessPlan, RowGroupAccess};
 
 use arrow::array::BooleanArray;
+use arrow::buffer::BooleanBuffer;
 use arrow::{
     array::ArrayRef,
     datatypes::{Schema, SchemaRef},
@@ -283,9 +284,6 @@ impl PagePruningAccessPlanFilter {
 
         // for each row group specified in the access plan
         let row_group_indexes = access_plan.row_group_indexes();
-        // Page index sets, reused across row groups
-        let mut matched_pages_in_group: HashSet<usize> = HashSet::new();
-        let mut matched_pages_indexes: HashSet<usize> = HashSet::new();
         for row_group_index in row_group_indexes {
             // Skip page pruning for fully matched row groups: all rows are
             // known to satisfy the predicate, so page-level pruning is wasted work.
@@ -307,9 +305,8 @@ impl PagePruningAccessPlanFilter {
                 .page_index()
                 .and_then(|page_index| page_index.offset_index(row_group_index, 0))
                 .map_or(0, |offset_index| offset_index.page_locations().len());
-            // stores the indexes of the matched pages
-            matched_pages_in_group.clear();
-            matched_pages_in_group.extend(0..total_pages_in_group);
+            // whether each page of the group may match every predicate so far
+            let mut matched_pages_in_group = BooleanBuffer::new_set(total_pages_in_group);
 
             for predicate in page_index_predicates {
                 let selection = prune_pages_for_predicate(
@@ -332,10 +329,11 @@ impl PagePruningAccessPlanFilter {
                     predicate.predicate_expr(),
                 );
 
-                matched_pages_indexes.clear();
-                matched_pages_indexes
-                    .extend(pages.into_iter().enumerate().filter(|x| x.1).map(|x| x.0));
-                matched_pages_in_group.retain(|x| matched_pages_indexes.contains(x));
+                let matched_pages =
+                    BooleanBuffer::collect_bool(total_pages_in_group, |page| {
+                        pages.get(page).copied().unwrap_or(false)
+                    });
+                matched_pages_in_group = &matched_pages_in_group & &matched_pages;
 
                 overall_selection = update_selection(overall_selection, selection);
 
@@ -425,7 +423,7 @@ impl PagePruningAccessPlanFilter {
                 }
             }
 
-            let pages_matched = matched_pages_in_group.len();
+            let pages_matched = matched_pages_in_group.count_set_bits();
             total_pages_select += pages_matched;
             total_pages_skip += total_pages_in_group - pages_matched;
         }
