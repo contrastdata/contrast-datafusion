@@ -1857,6 +1857,94 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn test_final_hash_stream_replay_leaves_memory_for_merge() -> Result<()> {
+        for (limit, num_batches, fan_in) in
+            [(48 * 1024, 3, 0), (48 * 1024, 16, 2), (64 * 1024, 28, 0)]
+        {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("k", DataType::Int64, false),
+                Field::new("v", DataType::Int64, false),
+            ]));
+            let groups =
+                PhysicalGroupBy::new_single(vec![(col("k", &schema)?, "k".into())]);
+            let aggregates = vec![Arc::new(
+                AggregateExprBuilder::new(count_udaf(), vec![col("v", &schema)?])
+                    .schema(Arc::clone(&schema))
+                    .alias("count")
+                    .build()?,
+            )];
+            let partial_schema = AggregateExec::try_new(
+                AggregateMode::Partial,
+                groups.clone(),
+                aggregates.clone(),
+                vec![None],
+                TestMemoryExec::try_new_exec(&[vec![]], Arc::clone(&schema), None)?,
+                Arc::clone(&schema),
+            )?
+            .schema();
+            let batches = (0..num_batches)
+                .map(|batch| {
+                    RecordBatch::try_new(
+                        Arc::clone(&partial_schema),
+                        vec![
+                            Arc::new(Int64Array::from_iter_values(
+                                (batch * 128..(batch + 1) * 128).map(|key| key * 100_000),
+                            )),
+                            Arc::new(Int64Array::from(vec![1; 128])),
+                        ],
+                    )
+                })
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let aggregate = AggregateExec::try_new(
+                AggregateMode::Final,
+                groups.as_final(),
+                aggregates,
+                vec![None],
+                TestMemoryExec::try_new_exec(&[batches], partial_schema, None)?,
+                schema,
+            )?;
+            let pool = Arc::new(
+                datafusion_execution::memory_pool::GreedyMemoryPool::new(limit),
+            );
+            let context = Arc::new(
+                TaskContext::default()
+                    .with_session_config(SessionConfig::new().with_batch_size(128))
+                    .with_runtime(
+                        RuntimeEnvBuilder::new()
+                            .with_max_spill_merge_fan_in(fan_in)
+                            .with_memory_pool(Arc::clone(&pool) as _)
+                            .build_arc()?,
+                    ),
+            );
+            let stream = FinalHashAggregateStream::new(&aggregate, &context, 0)?;
+            let output = collect(Box::pin(stream)).await?;
+            assert!(aggregate.metrics().unwrap().spill_count().unwrap() > 0);
+            let mut counts = std::collections::BTreeMap::new();
+            for batch in output {
+                let keys = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap();
+                let values = batch
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap();
+                for (key, value) in keys.values().iter().zip(values.values()) {
+                    assert!(counts.insert(*key, *value).is_none());
+                }
+            }
+            assert_eq!(counts.len() as i64, num_batches * 128);
+            assert!(
+                (0..num_batches * 128)
+                    .all(|key| counts.get(&(key * 100_000)) == Some(&1))
+            );
+        }
+        Ok(())
+    }
+
     /// A greedy pool that a sibling contends for: from [`Self::contend`] on, the
     /// sibling holds all free memory and takes every byte given back.
     #[derive(Debug)]

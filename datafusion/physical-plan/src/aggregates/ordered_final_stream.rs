@@ -357,7 +357,6 @@ impl OrderedFinalAggregateStream {
         let table_size = table.memory_size_for_next_batch(batch_size);
         let merge_reservation =
             reservation.split(reservation.size().saturating_sub(table_size));
-        // The table reserves as it grows if the pool refuses it now.
         let _ = reservation.try_resize(table_size);
         let input = merge.with_reservation(merge_reservation).build()?;
 
