@@ -856,8 +856,8 @@ impl HashAggregateAccumulator {
         self.accumulator.shrink_to_fit();
     }
 
-    pub(super) fn size_for_groups(&self, total_num_groups: usize) -> usize {
-        self.accumulator.size_for_groups(total_num_groups)
+    pub(super) fn size_for_merge(&self, total_num_groups: usize) -> usize {
+        self.accumulator.size_for_merge(total_num_groups)
     }
 
     pub(super) fn update_batch(

@@ -10,7 +10,6 @@ use std::sync::Arc;
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use datafusion_common::Result;
-use datafusion_common::utils::memory::estimate_peak_capacity;
 use datafusion_execution::memory_pool::proxy::VecAllocExt;
 use datafusion_expr::{AggregateMetrics, EmitTo};
 
@@ -285,27 +284,6 @@ impl<AggrMode> ClusteredAggregateTable<AggrMode> {
             + self.buffer.group_values.size()
             + self.buffer.group_clustering.size()
             + self.buffer.group_indices.allocated_size()
-    }
-
-    /// The most memory the table holds while it aggregates its next input batch
-    /// of `num_rows` rows: what to reserve before the batch may grow it.
-    pub(in crate::aggregates) fn memory_size_for_next_batch(
-        &self,
-        num_rows: usize,
-    ) -> usize {
-        let buffer = &self.buffer;
-        // Each grouping set interns every row.
-        let interned = num_rows.saturating_mul(buffer.group_by.groups().len());
-        let groups = buffer.group_values.len().saturating_add(interned);
-        buffer
-            .accumulators
-            .iter()
-            .map(|acc| acc.size_for_groups(groups))
-            .sum::<usize>()
-            + buffer.group_values.size_to_intern(interned)
-            + buffer.group_clustering.size()
-            + estimate_peak_capacity(buffer.group_indices.capacity(), num_rows)
-                * size_of::<usize>()
     }
 
     /// Releases the capacity that the buffer holds beyond its stored groups,

@@ -17,7 +17,8 @@
 
 //! A [`GroupValues`] for a single column of integers, which groups values
 //! within a small range by their distance above the smallest, and others in
-//! an open-addressing hash table.
+//! an open-addressing hash table while it stays in cache, and a
+//! [`GroupHashTable`] past that.
 
 use crate::aggregates::group_values::GroupValues;
 use crate::aggregates::group_values::HashValue;
@@ -29,12 +30,13 @@ use arrow::array::{
 };
 use arrow::compute::{max, min};
 use arrow::datatypes::{DataType, i256};
-use datafusion_common::Result;
 use datafusion_common::hash_utils::RandomState;
 use datafusion_common::utils::memory::estimate_peak_capacity;
 use datafusion_common::utils::split_vec_min_alloc;
+use datafusion_common::{Result, internal_err};
 use datafusion_execution::memory_pool::proxy::VecAllocExt;
 use datafusion_expr::{EmitTo, GroupSelection};
+use datafusion_physical_expr_common::group_hash_table::GroupHashTable;
 use half::f16;
 use std::mem::size_of;
 use std::sync::Arc;
@@ -43,10 +45,11 @@ use std::sync::Arc;
 const MAX_DENSE_SPAN: u64 = 1 << 12;
 /// The group of an empty slot in a dense index.
 const DENSE_EMPTY: u32 = u32::MAX;
-/// Tables larger than this are probed with the slots of rows ahead prefetched.
-const PREFETCH_ABOVE_BYTES: usize = 1 << 20;
-/// How many rows ahead a lookup prefetches its slot: enough to cover a memory access.
-const PREFETCH_ROWS: usize = 16;
+/// The most bytes of the linear-probing table, which stays in a core's cache:
+/// past them, the groups move to a [`GroupHashTable`], whose lookups prefetch,
+/// whose entries hold a 4-byte group and which fills more of its slots, so that
+/// it takes less memory and moves less of it as it grows.
+const SMALL_TABLE_BYTES: usize = 1 << 20;
 /// The group of an empty slot in the hash table.
 const TABLE_EMPTY: usize = usize::MAX;
 
@@ -104,7 +107,7 @@ pub(crate) struct GroupValuesDense<T: ArrowPrimitiveType> {
     /// The data type of the output array
     data_type: DataType,
     /// The group index of each value
-    table: GroupTable<T::Native>,
+    table: Table<T::Native>,
     /// The group index of the null value if any
     null_group: Option<usize>,
     /// The values for each group index
@@ -127,7 +130,7 @@ where
         assert!(PrimitiveArray::<T>::is_compatible(&data_type));
         Self {
             data_type,
-            table: GroupTable::with_capacity(64),
+            table: Table::Small(GroupTable::with_capacity(64)),
             values: Vec::with_capacity(128),
             null_group: None,
             random_state: crate::aggregates::AGGREGATION_HASH_SEED,
@@ -184,15 +187,21 @@ where
         true
     }
 
-    /// Indexes the groups `values` holds, but the null group, afresh.
+    /// Indexes the groups `values` holds, but the null group, afresh, in the
+    /// small table while they fit it.
     fn rebuild_table(&mut self) {
-        self.table.clear();
-        self.table.reserve(self.values.len(), &self.random_state);
-        for (group, &value) in self.values.iter().enumerate() {
-            if self.null_group != Some(group) {
-                let hash = value.hash(&self.random_state);
-                self.table.find_or_insert(value, hash, group);
+        let state = &self.random_state;
+        if GroupTable::<T::Native>::bytes_to_hold(self.values.len()) <= SMALL_TABLE_BYTES
+        {
+            let mut table = GroupTable::with_capacity(self.values.len());
+            for (group, &value) in self.values.iter().enumerate() {
+                if self.null_group != Some(group) {
+                    table.find_or_insert(value, value.hash(state), group);
+                }
             }
+            self.table = Table::Small(table);
+        } else {
+            self.table = Table::Large(large_table(&self.values, self.null_group, state));
         }
     }
 }
@@ -213,33 +222,62 @@ where
         self.hashes.clear();
         self.hashes
             .extend(array.values().iter().map(|value| value.hash(state)));
-        // Room for every row to start a group, so that no slot moves while
-        // the rows ahead are prefetched.
-        self.table.reserve(array.len(), &self.random_state);
-        let prefetch = self.table.size() > PREFETCH_ABOVE_BYTES;
-
         groups.resize(array.len(), 0);
-        for (row, value) in array.iter().enumerate() {
-            if prefetch && let Some(&ahead) = self.hashes.get(row + PREFETCH_ROWS) {
-                self.table.prefetch(ahead);
-            }
-            groups[row] = match value {
-                None => *self.null_group.get_or_insert_with(|| {
-                    let group_id = self.values.len();
-                    self.values.push(Default::default());
-                    group_id
-                }),
-                Some(value) => {
-                    let next_group = self.values.len();
-                    let group_id =
-                        self.table
-                            .find_or_insert(value, self.hashes[row], next_group);
-                    if group_id == next_group {
-                        self.values.push(value);
-                    }
-                    group_id
+        let groups_after = self.values.len().saturating_add(array.len());
+        if groups_after > u32::MAX as usize {
+            return internal_err!("more than {} groups of one integer column", u32::MAX);
+        }
+        if matches!(self.table, Table::Small(_))
+            && GroupTable::<T::Native>::bytes_to_hold(groups_after) > SMALL_TABLE_BYTES
+        {
+            // The groups outgrow the cache: they move to the large table.
+            self.table = Table::Large(large_table(&self.values, self.null_group, state));
+        }
+        let (values, null, hashes) =
+            (&mut self.values, &mut self.null_group, &self.hashes);
+        match &mut self.table {
+            Table::Small(table) => {
+                // Room for every row to start a group.
+                table.reserve(array.len(), state);
+                for (row, value) in array.iter().enumerate() {
+                    groups[row] = match value {
+                        None => null_group(null, values),
+                        Some(value) => {
+                            let next_group = values.len();
+                            let group =
+                                table.find_or_insert(value, hashes[row], next_group);
+                            if group == next_group {
+                                values.push(value);
+                            }
+                            group
+                        }
+                    };
                 }
-            };
+            }
+            Table::Large(table) => {
+                for (row, value) in array.iter().enumerate() {
+                    table.prefetch_ahead(hashes, row);
+                    groups[row] = match value {
+                        None => null_group(null, values),
+                        Some(value) => {
+                            let hash = hashes[row];
+                            match table.find(hash, |(found, _)| found.is_eq(value)) {
+                                Some(&(_, group)) => group as usize,
+                                None => {
+                                    let group = values.len();
+                                    values.push(value);
+                                    table.insert(
+                                        hash,
+                                        (value, group as u32),
+                                        |(value, _)| value.hash(state),
+                                    );
+                                    group
+                                }
+                            }
+                        }
+                    };
+                }
+            }
         }
         Ok(())
     }
@@ -290,7 +328,7 @@ where
 
         let array: PrimitiveArray<T> = match emit_to {
             EmitTo::All => {
-                self.table.clear();
+                self.table = Table::Small(GroupTable::with_capacity(64));
                 if let Some(dense) = &mut self.dense {
                     dense.clear_slots(&self.values, self.null_group);
                 }
@@ -357,7 +395,6 @@ where
         // The groups left are indexed afresh in a table sized for them,
         // unless the dense index holds them.
         if self.dense.is_none() {
-            self.table = GroupTable::with_capacity(self.values.len());
             self.rebuild_table();
         }
     }
@@ -370,7 +407,12 @@ where
         self.values.shrink_to(num_rows);
         self.hashes.clear();
         self.hashes.shrink_to(num_rows);
-        self.table = GroupTable::with_capacity(num_rows);
+        self.table =
+            if GroupTable::<T::Native>::bytes_to_hold(num_rows) <= SMALL_TABLE_BYTES {
+                Table::Small(GroupTable::with_capacity(num_rows))
+            } else {
+                Table::Large(GroupHashTable::with_capacity(num_rows))
+            };
         self.null_group = None;
     }
 }
@@ -479,6 +521,64 @@ fn dense_group<N: DenseValue>(
     *slot as usize
 }
 
+/// The group of the null value, which becomes the next group if there is none.
+fn null_group<N: Default>(null: &mut Option<usize>, values: &mut Vec<N>) -> usize {
+    *null.get_or_insert_with(|| {
+        values.push(N::default());
+        values.len() - 1
+    })
+}
+
+/// The large table of the groups of `values`, but the null group.
+fn large_table<N: ArrowNativeTypeOp + HashValue>(
+    values: &[N],
+    null_group: Option<usize>,
+    state: &RandomState,
+) -> GroupHashTable<(N, u32)> {
+    let mut table = GroupHashTable::with_capacity(values.len());
+    for (group, &value) in values.iter().enumerate() {
+        if null_group != Some(group) {
+            table.insert(value.hash(state), (value, group as u32), |(value, _)| {
+                value.hash(state)
+            });
+        }
+    }
+    table
+}
+
+/// The table of the groups of an integer column: an open-addressing one while it
+/// stays in cache, and a [`GroupHashTable`] of values beside 4-byte groups past
+/// [`SMALL_TABLE_BYTES`].
+enum Table<N> {
+    Small(GroupTable<N>),
+    Large(GroupHashTable<(N, u32)>),
+}
+
+impl<N: ArrowNativeTypeOp + HashValue> Table<N> {
+    fn size(&self) -> usize {
+        match self {
+            Table::Small(table) => table.size(),
+            Table::Large(table) => table.allocated_size(),
+        }
+    }
+
+    /// The most bytes the table holds while it grows to hold `groups` values,
+    /// moving to the large table if they do not fit the small one.
+    fn size_to_hold(&self, groups: usize) -> usize {
+        match self {
+            Table::Small(table)
+                if GroupTable::<N>::bytes_to_hold(groups) <= SMALL_TABLE_BYTES =>
+            {
+                table.size_to_hold(groups)
+            }
+            Table::Small(table) => {
+                table.size() + GroupHashTable::<(N, u32)>::default().size_to_hold(groups)
+            }
+            Table::Large(table) => table.size_to_hold(groups),
+        }
+    }
+}
+
 /// An open-addressing table, probed linearly, from values to their group
 /// indices. Each slot holds the value beside its group index, so that finding
 /// a value takes one access to memory, which a batch prefetches for the rows
@@ -515,6 +615,11 @@ impl<N: ArrowNativeTypeOp + HashValue> GroupTable<N> {
             shift: 64 - capacity.trailing_zeros(),
             len: 0,
         }
+    }
+
+    /// The bytes of the slots of a table that holds `groups` values.
+    fn bytes_to_hold(groups: usize) -> usize {
+        groups.saturating_mul(2).next_power_of_two().max(2) * size_of::<Slot<N>>()
     }
 
     fn first_slot(&self, hash: u64) -> usize {
@@ -558,15 +663,6 @@ impl<N: ArrowNativeTypeOp + HashValue> GroupTable<N> {
             }
             index = (index + 1) & mask;
         }
-    }
-
-    fn prefetch(&self, hash: u64) {
-        crate::common::prefetch(&self.slots[self.first_slot(hash)]);
-    }
-
-    fn clear(&mut self) {
-        self.slots.fill(Slot::empty());
-        self.len = 0;
     }
 
     fn size(&self) -> usize {
@@ -754,7 +850,7 @@ mod tests {
                 assert!(groups.iter().enumerate().all(|(i, &g)| g == start + i));
             }
         }
-        assert!(gv.table.size() > PREFETCH_ABOVE_BYTES);
+        assert!(matches!(gv.table, Table::Large(_)));
         assert_eq!(gv.len(), values.len());
 
         let n = 1000;

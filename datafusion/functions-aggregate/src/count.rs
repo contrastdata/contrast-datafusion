@@ -859,6 +859,12 @@ impl GroupsAccumulator for CountGroupsAccumulator {
             estimate_peak_capacity(self.lanes.capacity(), lanes_for(total_num_groups));
         (counts + lanes) * size_of::<i64>()
     }
+
+    fn size_for_merge(&self, total_num_groups: usize) -> usize {
+        (estimate_peak_capacity(self.counts.capacity(), total_num_groups)
+            + self.lanes.capacity())
+            * size_of::<i64>()
+    }
 }
 
 /// count null values for multiple columns

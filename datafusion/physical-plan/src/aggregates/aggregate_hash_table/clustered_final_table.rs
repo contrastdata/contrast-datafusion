@@ -11,6 +11,7 @@ use std::sync::Arc;
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use datafusion_common::Result;
+use datafusion_common::utils::memory::estimate_peak_capacity;
 
 use crate::aggregates::aggregate_hash_table::FinalMarker;
 use crate::aggregates::order::GroupClusteringMode;
@@ -29,6 +30,25 @@ use super::common_clustered::{ClusteredAggregateTable, ClusteredAggregateTableMe
 ///
 /// See comments at [`ClusteredAggregateTable`] for details.
 impl ClusteredAggregateTable<FinalMarker> {
+    /// The most memory the table holds while it merges its next input batch
+    /// of `num_rows` rows: what to reserve before the batch may grow it.
+    pub(in crate::aggregates) fn memory_size_for_next_batch(
+        &self,
+        num_rows: usize,
+    ) -> usize {
+        let buffer = &self.buffer;
+        let groups = buffer.group_values.len().saturating_add(num_rows);
+        buffer
+            .accumulators
+            .iter()
+            .map(|acc| acc.size_for_merge(groups))
+            .sum::<usize>()
+            + buffer.group_values.size_to_intern(num_rows)
+            + buffer.group_clustering.size()
+            + estimate_peak_capacity(buffer.group_indices.capacity(), num_rows)
+                * size_of::<usize>()
+    }
+
     pub(in crate::aggregates) fn new_with_group_clustering(
         agg: &AggregateExec,
         input_schema: &SchemaRef,
