@@ -329,7 +329,7 @@ impl<T: Copy> PrefetchingTable<T> {
 /// for the maps from group keys to group indices.
 ///
 /// A table that stays in cache is a hashbrown table, whose lookups are the
-/// fastest there; once it grows past [`PREFETCH_ABOVE_BYTES`], it moves to a
+/// fastest there; once it grows past `PREFETCH_ABOVE_BYTES`, it moves to a
 /// table whose lookups prefetch the memory of lookups ahead, so that the
 /// cache misses of successive lookups overlap.
 pub struct GroupHashTable<T> {

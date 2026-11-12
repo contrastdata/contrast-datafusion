@@ -47,7 +47,7 @@ pub struct DistinctViews {
 }
 
 /// The distinct views of `array`, a Utf8View or BinaryView array, if there are
-/// at most half as many as rows, and as many as the first [`PREFIX_ROWS`];
+/// at most half as many as rows, and as many as the first `PREFIX_ROWS`;
 /// the null rows share one, a null in `values`.
 /// Views that a slot of the table shared may appear twice in `values`.
 pub fn distinct_views(array: &dyn Array) -> Result<Option<DistinctViews>> {
@@ -159,7 +159,7 @@ const MAX_SKIPPED_BATCHES: u32 = 1 << 10;
 
 /// Whether to look for the distinct views of the next batch: after a batch
 /// whose views were mostly distinct, the next ones are skipped, twice as many
-/// after each further such batch, up to [`MAX_SKIPPED_BATCHES`]. Shared by
+/// after each further such batch, up to `MAX_SKIPPED_BATCHES`. Shared by
 /// threads, it only steers the cost of looking.
 #[derive(Debug, Default)]
 pub struct DistinctViewsGate {
