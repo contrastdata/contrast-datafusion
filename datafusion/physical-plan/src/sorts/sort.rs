@@ -6,13 +6,17 @@
 //! It will do in-memory sorting if it has enough memory budget
 //! but spills to disk if needed.
 
+use std::collections::hash_map::DefaultHasher;
 use std::fmt;
 use std::fmt::{Debug, Formatter};
 use std::future::Future;
+use std::hash::{Hash, Hasher};
 use std::sync::{Arc, OnceLock};
 
 use parking_lot::RwLock;
 
+use crate::coalesce_partitions::CoalescePartitionsExec;
+use crate::coop::CooperativeExec;
 use crate::execution_plan::{
     Boundedness, CardinalityEffect, EmissionType, has_same_children_properties,
     replace_children_if_necessary,
@@ -29,6 +33,7 @@ use crate::metrics::{
     SpillMetrics,
 };
 use crate::projection::{ProjectionExec, make_with_child, update_ordering};
+use crate::repartition::RepartitionExec;
 use crate::sorts::IncrementalSortIterator;
 use crate::sorts::streaming_merge::{SortedSpillFile, StreamingMergeBuilder};
 use crate::spill::get_record_batch_memory_size;
@@ -49,7 +54,7 @@ use arrow::array::{RecordBatch, RecordBatchOptions};
 use arrow::compute::{concat_batches, lexsort_to_indices, take_arrays};
 use arrow::datatypes::{DataType, SchemaRef};
 use datafusion_common::config::SpillCompression;
-use datafusion_common::tree_node::TreeNodeRecursion;
+use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::utils::{
     get_available_parallelism, memory::RecordBatchMemoryCounter,
 };
@@ -66,6 +71,7 @@ use datafusion_execution::runtime_env::RuntimeEnv;
 use datafusion_physical_expr::LexOrdering;
 use datafusion_physical_expr::PhysicalExpr;
 use datafusion_physical_expr::expressions::{DynamicFilterPhysicalExpr, lit};
+use datafusion_physical_expr_common::physical_expr::is_volatile;
 
 use futures::{Stream, StreamExt, TryStreamExt};
 use log::{debug, trace};
@@ -1777,6 +1783,13 @@ impl ExecutionPlan for SortExec {
             context.task_id()
         );
 
+        // Before the input opens its files, so that its scans know the salt.
+        if let (Some(filter), Some(fetch)) = (&self.filter, self.fetch)
+            && let Some(salt) = topk_condition_salt(&self.expr, fetch, &self.input)
+        {
+            filter.read().expr().set_condition_salt(salt);
+        }
+
         let mut input = self.input.execute(partition, Arc::clone(&context))?;
 
         let execution_options = &context.session_config().options().execution;
@@ -2481,6 +2494,66 @@ mod proto_tests {
     }
 }
 
+/// The condition salt (see [`DynamicFilterPhysicalExpr::set_condition_salt`])
+/// of the dynamic filter of a TopK that keeps the `fetch` rows first by `expr`
+/// of `input`: if the rows that reach it are those the one scan below keeps,
+/// through only projections, deterministic filters and repartitions, their
+/// expressions, with the TopK's own, are all its bounds depend on but the
+/// scan's rows.
+fn topk_condition_salt(
+    expr: &LexOrdering,
+    fetch: usize,
+    input: &Arc<dyn ExecutionPlan>,
+) -> Option<u64> {
+    let mut hasher = DefaultHasher::new();
+    fetch.hash(&mut hasher);
+    for sort in expr.iter() {
+        sort.expr.to_string().hash(&mut hasher);
+        sort.options.descending.hash(&mut hasher);
+        sort.options.nulls_first.hash(&mut hasher);
+    }
+    let fixed = |expr: &Arc<dyn PhysicalExpr>| {
+        !is_volatile(expr)
+            && !expr
+                .exists(|node| {
+                    Ok(node.downcast_ref::<DynamicFilterPhysicalExpr>().is_some())
+                })
+                .unwrap_or(true)
+    };
+    let mut node = Arc::clone(input);
+    loop {
+        let child = match node.children().as_slice() {
+            // The scan's own key covers its predicate and files.
+            [] => return Some(hasher.finish()),
+            // A limit below the TopK keeps whichever rows come first.
+            [child] if node.fetch().is_none() => Arc::clone(child),
+            _ => return None,
+        };
+        if let Some(projection) = node.downcast_ref::<ProjectionExec>() {
+            for projected in projection.expr() {
+                if !fixed(&projected.expr) {
+                    return None;
+                }
+                projected.expr.to_string().hash(&mut hasher);
+                projected.alias.hash(&mut hasher);
+            }
+        } else if let Some(filter) = node.downcast_ref::<FilterExec>() {
+            if !fixed(filter.predicate()) {
+                return None;
+            }
+            filter.predicate().to_string().hash(&mut hasher);
+            format!("{:?}", filter.projection()).hash(&mut hasher);
+        } else if node.downcast_ref::<RepartitionExec>().is_none()
+            && node.downcast_ref::<CoalescePartitionsExec>().is_none()
+            && node.downcast_ref::<CooperativeExec>().is_none()
+        {
+            return None;
+        }
+        node.name().hash(&mut hasher);
+        node = child;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -2495,6 +2568,7 @@ mod tests {
     use crate::execution_plan::Boundedness;
     use crate::expressions::col;
     use crate::filter_pushdown::{FilterPushdownPhase, PushedDown};
+    use crate::limit::GlobalLimitExec;
     use crate::statistics::StatisticsContext;
     use crate::test;
     use crate::test::TestMemoryExec;
@@ -2502,7 +2576,10 @@ mod tests {
         BlockingExec, TestStream, assert_strong_count_converges_to_zero,
     };
     use crate::test::{assert_is_pending, make_partition};
+    use crate::union::UnionExec;
     use crate::{collect, collect_partitioned};
+    use datafusion_expr::Operator;
+    use datafusion_physical_expr::expressions::BinaryExpr;
 
     use arrow::array::*;
     use arrow::compute::SortOptions;
@@ -4895,7 +4972,55 @@ mod tests {
 
         let _reset = Arc::clone(&sort).reset_state()?;
         assert_snapshot!(pushed_down.to_string(), @"DynamicFilter [ true ]");
+        Ok(())
+    }
 
+    #[test]
+    fn top_k_salts_cover_the_top_k_and_what_its_input_computes() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, true)]));
+        let scan = || -> Arc<dyn ExecutionPlan> {
+            Arc::new(EmptyExec::new(Arc::clone(&schema)))
+        };
+        let order = |descending| {
+            LexOrdering::new(vec![PhysicalSortExpr {
+                expr: col("a", &schema).unwrap(),
+                options: SortOptions {
+                    descending,
+                    nulls_first: false,
+                },
+            }])
+            .unwrap()
+        };
+        let filter = |value: i64, input| -> Result<Arc<dyn ExecutionPlan>> {
+            let predicate = Arc::new(BinaryExpr::new(
+                col("a", &schema)?,
+                Operator::Gt,
+                Arc::new(Literal::new(ScalarValue::Int64(Some(value)))),
+            ));
+            Ok(Arc::new(FilterExec::try_new(predicate, input)?))
+        };
+        let salt = |order, fetch, input| topk_condition_salt(&order, fetch, &input);
+        let base = salt(order(false), 10, scan()).unwrap();
+        assert_eq!(salt(order(false), 10, scan()), Some(base));
+        assert_ne!(salt(order(true), 10, scan()), Some(base));
+        assert_ne!(salt(order(false), 11, scan()), Some(base));
+        let filtered = salt(order(false), 10, filter(1, scan())?).unwrap();
+        assert_ne!(filtered, base);
+        assert_ne!(salt(order(false), 10, filter(2, scan())?), Some(filtered));
+        let coalesced: Arc<dyn ExecutionPlan> =
+            Arc::new(CoalescePartitionsExec::new(scan()));
+        assert!(salt(order(false), 10, coalesced).is_some());
+        // Rows of another input, or whichever come first, reach the TopK too.
+        assert_eq!(
+            salt(order(false), 10, UnionExec::try_new(vec![scan(), scan()])?),
+            None
+        );
+        let limited: Arc<dyn ExecutionPlan> =
+            Arc::new(CoalescePartitionsExec::new(scan()).with_fetch(Some(5)));
+        assert_eq!(salt(order(false), 10, limited), None);
+        let limit: Arc<dyn ExecutionPlan> =
+            Arc::new(GlobalLimitExec::new(scan(), 0, Some(5)));
+        assert_eq!(salt(order(false), 10, limit), None);
         Ok(())
     }
 }

@@ -118,6 +118,9 @@ struct Inner {
     /// This is redundant with the watch channel state, but allows us to return immediately
     /// from `wait_complete()` without subscribing if already complete.
     is_complete: bool,
+    /// What the filter's producer computes its bounds from, as
+    /// [`DynamicFilterPhysicalExpr::condition_salt`] describes.
+    condition_salt: Option<u64>,
 }
 
 impl Inner {
@@ -129,6 +132,7 @@ impl Inner {
             generation: 1,
             expr,
             is_complete: false,
+            condition_salt: None,
         }
     }
 
@@ -435,6 +439,24 @@ impl DynamicFilterPhysicalExpr {
         self.inner.read().is_complete
     }
 
+    /// Notes that the bounds of the filter, at any time, reject only rows
+    /// that cannot be in the output of its producer, whose identity `salt`
+    /// hashes: everything but the rows of the scans it filters that the
+    /// producer computes them from. Two filters with the same salt, over the
+    /// same rows, reject the same rows at the end of their producers' runs.
+    ///
+    /// A scan that knows the salt may remember which of its rows no bound of
+    /// the filter kept, and skip them in the next run of the same producer
+    /// over the same rows; a filter without one is never remembered.
+    pub fn set_condition_salt(&self, salt: u64) {
+        self.inner.write().condition_salt = Some(salt);
+    }
+
+    /// The salt [`Self::set_condition_salt`] gave the filter, if any.
+    pub fn condition_salt(&self) -> Option<u64> {
+        self.inner.read().condition_salt
+    }
+
     /// Subscribe to this filter's updates for cheap, synchronous change
     /// detection.
     ///
@@ -651,11 +673,14 @@ impl PhysicalExpr for DynamicFilterPhysicalExpr {
             None => vec![],
         };
 
+        // The condition salt stays in this process, whose scans share its
+        // condition cache.
         let Inner {
             expression_id,
             generation,
             expr,
             is_complete,
+            condition_salt: _,
         } = inner.read().clone();
         let inner_expr = Box::new(ctx.encode_child(&expr)?);
 
@@ -739,6 +764,8 @@ impl DynamicFilterPhysicalExpr {
             generation: *generation,
             expr: inner_expr,
             is_complete: *is_complete,
+            // Another process's scans do not share this one's condition cache.
+            condition_salt: None,
         };
 
         Ok(Arc::new(Self::from_parts(

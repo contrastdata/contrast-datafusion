@@ -14,7 +14,7 @@ use crate::adaptive_row_filter::AdaptiveRowFilters;
 use crate::opener::ParquetMorselizer;
 use crate::opener::build_pruning_predicates;
 use crate::opener::build_virtual_columns_state;
-use crate::opener::condition::ConditionRows;
+use crate::opener::condition::{ConditionRows, scan_hash};
 use crate::opener::{FileSchemaPlans, ScanInputs};
 use crate::row_filter::can_expr_be_pushed_down_with_schemas;
 use arrow_schema::Fields;
@@ -641,6 +641,15 @@ impl FileSource for ParquetSource {
             )?),
             _ => None,
         };
+        let condition_scan = condition_rows.as_ref().and_then(|_| {
+            scan_hash(
+                base_config
+                    .file_groups
+                    .iter()
+                    .flat_map(|group| group.iter()),
+                &self.projection,
+            )
+        });
 
         let file_plans = self.file_plans.for_scan(ScanInputs {
             table_schema: self.table_schema.clone(),
@@ -714,6 +723,7 @@ impl FileSource for ParquetSource {
             files_in_parts: Arc::default(),
             condition_cache,
             condition_rows,
+            condition_scan,
         }))
     }
 

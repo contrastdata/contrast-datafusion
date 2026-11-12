@@ -54,9 +54,13 @@ pub(crate) struct BatchFilters<'a> {
     pub filter: Option<&'a Arc<dyn PhysicalExpr>>,
     /// Drops the rows it rejects of those `filter` keeps.
     pub dynamic_filter: Option<&'a Arc<dyn PhysicalExpr>>,
-    /// Notes the rows `filter` keeps, before `dynamic_filter` sees them, by
-    /// the virtual column of row numbers it names.
+    /// Notes the rows `filter` keeps, before `dynamic_filter` sees them, or
+    /// those both and `observed` keep if it observes the output, by the
+    /// virtual column of row numbers it names.
     pub recorder: Option<(&'a Arc<ConditionRecorder>, &'a str)>,
+    /// Evaluated for the recorder alone: the operators after the scan apply
+    /// it to the rows it does not drop.
+    pub observed: Option<&'a Arc<dyn PhysicalExpr>>,
 }
 
 /// Per-file decoder projection: the [`ProjectionMask`] installed on the
@@ -77,6 +81,8 @@ pub(crate) struct DecoderProjection {
     /// Notes the rows `filter` keeps, by the row numbers of the stream
     /// schema's column at the index.
     recorder: Option<(Arc<ConditionRecorder>, usize)>,
+    /// Evaluated for the recorder alone, on the rows the filters keep.
+    observed: Option<Arc<dyn PhysicalExpr>>,
     /// The columns of the decoder's stream schema that the projection reads.
     projection_inputs: Vec<usize>,
     /// The positions in `projection_inputs` of the columns read as bytes,
@@ -126,6 +132,7 @@ impl DecoderProjection {
             filter,
             dynamic_filter,
             recorder,
+            observed,
         } = filters;
         // Virtual columns are produced by the reader separately from the
         // projection mask, so strip them from the expressions we feed into
@@ -142,6 +149,7 @@ impl DecoderProjection {
         let filters_for_read_plan = filter
             .into_iter()
             .chain(dynamic_filter)
+            .chain(observed)
             .map(|filter| match virtual_state {
                 None => Ok(Arc::clone(filter)),
                 Some(state) => replace_columns_with_literals(
@@ -199,6 +207,9 @@ impl DecoderProjection {
         let dynamic_filter = dynamic_filter
             .map(|filter| reassign_expr_columns(Arc::clone(filter), &stream_schema))
             .transpose()?;
+        let observed = observed
+            .map(|filter| reassign_expr_columns(Arc::clone(filter), &stream_schema))
+            .transpose()?;
         let recorder = recorder
             .map(|(recorder, row_number)| {
                 Ok::<_, DataFusionError>((
@@ -218,6 +229,7 @@ impl DecoderProjection {
             filter,
             dynamic_filter,
             recorder,
+            observed,
             projection_inputs,
             byte_strings,
             input_schema,
@@ -249,8 +261,17 @@ impl DecoderProjection {
             .map(|filter| kept_rows(filter, batch))
             .transpose()?
             .flatten();
-        if let Some((recorder, row_numbers)) = &self.recorder {
-            recorder.observe(batch.column(*row_numbers).as_primitive(), kept.as_ref());
+        let observe = |kept: Option<&BooleanArray>| {
+            if let Some((recorder, row_numbers)) = &self.recorder {
+                recorder.observe(batch.column(*row_numbers).as_primitive(), kept);
+            }
+        };
+        let observes_output = self
+            .recorder
+            .as_ref()
+            .is_some_and(|(recorder, _)| recorder.observes_output());
+        if !observes_output {
+            observe(kept.as_ref());
         }
         if let Some(dynamic) = self
             .dynamic_filter
@@ -263,6 +284,21 @@ impl DecoderProjection {
                 Some(kept) => and(&kept, &dynamic)?,
                 None => dynamic,
             });
+        }
+        if observes_output {
+            match self
+                .observed
+                .as_ref()
+                .map(|filter| kept_rows(filter, batch))
+                .transpose()?
+                .flatten()
+            {
+                Some(observed) => observe(Some(&match &kept {
+                    Some(kept) => and(kept, &observed)?,
+                    None => observed,
+                })),
+                None => observe(kept.as_ref()),
+            }
         }
         if let Some(kept) = kept {
             inputs = filter_record_batch(&inputs, &kept)?;
