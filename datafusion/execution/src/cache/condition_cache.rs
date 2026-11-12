@@ -75,6 +75,8 @@ struct RowGroupGranules {
     recorded: bool,
     /// One bit per granule, set if no row of the granule satisfies the filter.
     unmatched: Vec<u64>,
+    /// The number of granules.
+    count: usize,
 }
 
 /// What a [`ConditionCache`] knows of a filter on one file.
@@ -91,6 +93,7 @@ impl ConditionEntry {
                 Mutex::new(RowGroupGranules {
                     recorded: false,
                     unmatched: vec![0; granules(rows).div_ceil(64)],
+                    count: granules(rows),
                 })
             })
             .collect();
@@ -118,6 +121,20 @@ impl ConditionEntry {
             .iter()
             .any(|&word| word != 0)
             .then(|| granules.unmatched.clone())
+    }
+
+    /// Whether a scan recorded that no row of any granule of `row_group`
+    /// satisfies the filter.
+    pub fn unmatched_all(&self, row_group: usize) -> bool {
+        self.row_groups.get(row_group).is_some_and(|granules| {
+            let granules = granules.lock();
+            let ones: u32 = granules
+                .unmatched
+                .iter()
+                .map(|word| word.count_ones())
+                .sum();
+            ones as usize == granules.count
+        })
     }
 
     /// Records that no row satisfies the filter in the granules of
@@ -273,6 +290,7 @@ mod tests {
         entry.record(0, &[0b010]);
         assert!(entry.recorded(0));
         assert_eq!(entry.unmatched(0), Some(vec![0b111]));
+        assert!(entry.unmatched_all(0) && !entry.unmatched_all(1));
         assert!(!entry.recorded(1));
         assert!(Arc::ptr_eq(&entry, &cache.get(&key).unwrap()));
     }
