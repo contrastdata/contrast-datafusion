@@ -36,6 +36,7 @@ pub mod datum;
 pub mod distinct_views;
 pub mod group_hash_table;
 pub mod metrics;
+pub mod packed_keys;
 pub mod physical_expr;
 pub mod sort_expr;
 pub mod tree_node;
