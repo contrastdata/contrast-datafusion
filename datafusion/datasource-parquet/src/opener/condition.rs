@@ -429,43 +429,41 @@ impl ConditionRecorder {
     /// Notes the granules of the rows of a decoded batch, numbered
     /// `row_numbers` in the file, that `kept` keeps, or all of them.
     pub(crate) fn observe(&self, row_numbers: &Int64Array, kept: Option<&BooleanArray>) {
-        let mut matched = self.matched.lock();
-        // The row group of the last row noted, the rows it spans, and the
-        // granule of that row: rows come in order, mostly of one granule.
-        let mut current: Option<(usize, i64, i64)> = None;
-        let mut last_granule = None;
-        let mut note = |row_number: i64| {
-            let (group, start, _) = match current {
-                Some(group) if (group.1..group.2).contains(&row_number) => group,
-                _ => {
-                    let group = self
-                        .row_group_starts
-                        .partition_point(|&start| start <= row_number)
-                        .saturating_sub(1);
-                    let end = self
-                        .row_group_starts
-                        .get(group + 1)
-                        .copied()
-                        .unwrap_or(i64::MAX);
-                    last_granule = None;
-                    *current.insert((group, self.row_group_starts[group], end))
-                }
-            };
-            let granule = (row_number - start) as usize / GRANULE_ROWS;
-            if last_granule != Some(granule) {
-                set(&mut matched[group], granule);
-                last_granule = Some(granule);
-            }
-        };
-        match kept {
+        let kept_rows: Vec<i64>;
+        let rows = match kept {
             Some(kept) => {
                 let kept = match kept.nulls() {
                     Some(nulls) => kept.values() & nulls.inner(),
                     None => kept.values().clone(),
                 };
-                kept.set_indices().for_each(|i| note(row_numbers.value(i)));
+                kept_rows = kept.set_indices().map(|i| row_numbers.value(i)).collect();
+                &kept_rows
             }
-            None => row_numbers.values().iter().for_each(|&row| note(row)),
+            None => row_numbers.values().as_ref(),
+        };
+        let mut matched = self.matched.lock();
+        let mut i = 0;
+        while let Some(&row) = rows.get(i) {
+            let group = self
+                .row_group_starts
+                .partition_point(|&start| start <= row)
+                .saturating_sub(1);
+            let start = self.row_group_starts[group];
+            let granule = (row - start) as usize / GRANULE_ROWS;
+            set(&mut matched[group], granule);
+            // The rows after it of the same granule, which mostly come next;
+            // the last granule of a row group may end before the others do.
+            let end = self
+                .row_group_starts
+                .get(group + 1)
+                .copied()
+                .unwrap_or(i64::MAX);
+            let first = start + (granule * GRANULE_ROWS) as i64;
+            let granule_rows = first..(first + GRANULE_ROWS as i64).min(end);
+            i += 1 + rows[i + 1..]
+                .iter()
+                .take_while(|row| granule_rows.contains(row))
+                .count();
         }
     }
 
@@ -693,6 +691,49 @@ mod tests {
         plan.skip(1);
         let planned = file().with_extension(plan);
         assert_ne!(hash(vec![planned]), hash(vec![file()]));
+    }
+
+    #[test]
+    fn rows_of_the_next_row_group_note_their_own_granule() {
+        use datafusion_execution::cache::condition_cache::{
+            ConditionCache, ConditionKey,
+        };
+        use object_store::ObjectMeta;
+        use parquet::file::metadata::RowGroupMetaData;
+        use parquet::schema::types::{SchemaDescriptor, Type};
+
+        // Two row groups of ten rows: one short granule each.
+        let schema = Arc::new(SchemaDescriptor::new(Arc::new(
+            Type::group_type_builder("schema").build().unwrap(),
+        )));
+        let row_group = || {
+            RowGroupMetaData::builder(Arc::clone(&schema))
+                .set_num_rows(10)
+                .build()
+                .unwrap()
+        };
+        let row_groups = vec![row_group(), row_group()];
+        let cache = ConditionCache::new(1 << 20);
+        let meta = ObjectMeta {
+            location: "a.parquet".into(),
+            last_modified: Default::default(),
+            size: 1,
+            e_tag: None,
+            version: None,
+        };
+        let entry = cache.get_or_insert(&ConditionKey::new(&meta, 0), &[10, 10]);
+        let recorder = ConditionRecorder::new(
+            Arc::clone(&entry),
+            &ParquetAccessPlan::new_all(2),
+            &row_groups,
+            false,
+        );
+        // A row of each row group, in one batch.
+        recorder.observe(&Int64Array::from(vec![9, 10]), None);
+        recorder.finish();
+        assert_eq!(entry.unmatched(0), None);
+        assert_eq!(entry.unmatched(1), None);
+        assert!(entry.recorded(1));
     }
 
     #[test]
