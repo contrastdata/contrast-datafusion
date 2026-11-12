@@ -62,6 +62,7 @@ use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
 use datafusion_physical_plan::metrics::{BaselineMetrics, Count, Gauge};
 use datafusion_pruning::{PruningPredicate, PruningPredicateBuilder};
 
+use crate::ParquetFilePrefetch;
 use crate::access_plan::PreparedAccessPlan;
 use crate::decoder_projection::DecoderProjection;
 use crate::row_group_filter::RowGroupPruningStatistics;
@@ -286,12 +287,26 @@ pub(crate) struct PushDecoderStreamState {
     pub(crate) row_group_pruner: Option<RowGroupPruner>,
     /// Count of row groups skipped at runtime by [`Self::row_group_pruner`].
     pub(crate) row_groups_pruned_dynamic: Count,
+    /// Prefetches the next row group's data while the current one decodes.
+    pub(crate) prefetch: Option<Box<dyn ParquetFilePrefetch>>,
+    /// What the decoder returned for the next row group while the current one
+    /// decodes.
+    pub(crate) ahead: Option<Ahead>,
+}
+
+/// What the decoder returned for the next row group, ahead of reading it.
+pub(crate) enum Ahead {
+    /// The byte ranges it needs, which are being prefetched.
+    Ranges(Vec<Range<u64>>),
+    /// Its reader, as the decoder needs no more data for it.
+    Reader(ParquetRecordBatchReader),
 }
 
 impl PushDecoderStreamState {
     /// Starts fetching the data the decoder needs first, so that it arrives while the
-    /// stream waits to be polled. Not with a runtime row-group pruner, which must see
-    /// the decoder at the first row group's boundary before its data is fetched.
+    /// stream waits to be polled: through the prefetch, holding none of the data, if
+    /// it starts on all of it. Not with a runtime row-group pruner, which must see the
+    /// decoder at the first row group's boundary before its data is fetched.
     pub(crate) fn start_first_fetch(&mut self) -> Result<()> {
         if self.row_group_pruner.is_some() {
             return Ok(());
@@ -299,15 +314,47 @@ impl PushDecoderStreamState {
         let decoder = self.decoder.as_mut().expect("decoder present");
         match decoder.try_next_reader()? {
             DecodeResult::NeedsData(ranges) => {
-                let mut reader = self.reader.take().expect("reader present");
-                self.first_fetch = Some(SpawnedTask::spawn(async move {
-                    let data = reader.get_byte_ranges(ranges.clone()).await;
-                    (reader, ranges, data)
-                }));
+                let prefetched = self
+                    .prefetch
+                    .as_mut()
+                    .is_some_and(|prefetch| prefetch.prefetch(&ranges));
+                if prefetched {
+                    self.ahead = Some(Ahead::Ranges(ranges));
+                } else {
+                    let mut reader = self.reader.take().expect("reader present");
+                    self.first_fetch = Some(SpawnedTask::spawn(async move {
+                        let data = reader.get_byte_ranges(ranges.clone()).await;
+                        (reader, ranges, data)
+                    }));
+                }
             }
             DecodeResult::Data(reader) => {
                 self.rg_plan.pop_front();
                 self.active_reader = Some(reader);
+                self.look_ahead()?;
+            }
+            // The decoder reports it again when the stream drives it.
+            DecodeResult::Finished => {}
+        }
+        Ok(())
+    }
+
+    /// Asks the decoder for the next row group and prefetches the data it needs,
+    /// if the stream has a prefetch.
+    fn look_ahead(&mut self) -> Result<()> {
+        let Some(prefetch) = self.prefetch.as_mut() else {
+            return Ok(());
+        };
+        let decoder = self.decoder.as_mut().expect("decoder present");
+        match decoder.try_next_reader()? {
+            DecodeResult::NeedsData(ranges) => {
+                // What it does not start on is fetched when the stream reads it.
+                prefetch.prefetch(&ranges);
+                self.ahead = Some(Ahead::Ranges(ranges));
+            }
+            DecodeResult::Data(reader) => {
+                self.rg_plan.pop_front();
+                self.ahead = Some(Ahead::Reader(reader));
             }
             // The decoder reports it again when the stream drives it.
             DecodeResult::Finished => {}
@@ -456,6 +503,39 @@ impl PushDecoderStreamState {
                 continue;
             }
 
+            // Use what the decoder returned for this row group while the last one
+            // decoded.
+            match self.ahead.take() {
+                Some(Ahead::Ranges(ranges)) => {
+                    let data = self
+                        .reader
+                        .as_mut()
+                        .expect("reader present")
+                        .get_byte_ranges(ranges.clone())
+                        .await
+                        .map_err(DataFusionError::from);
+                    let pushed = data.and_then(|data| {
+                        self.decoder
+                            .as_mut()
+                            .expect("decoder present")
+                            .push_ranges(ranges, data)
+                            .map_err(DataFusionError::from)
+                    });
+                    if let Err(e) = pushed {
+                        return Some((Err(e), self));
+                    }
+                    continue;
+                }
+                Some(Ahead::Reader(reader)) => {
+                    self.active_reader = Some(reader);
+                    if let Err(e) = self.look_ahead() {
+                        return Some((Err(e), self));
+                    }
+                    continue;
+                }
+                None => {}
+            }
+
             // Step 3: drive the decoder.
             let decoder = self.decoder.as_mut().expect("decoder present");
             match decoder.try_next_reader() {
@@ -487,6 +567,9 @@ impl PushDecoderStreamState {
                     // the decoder is about to read).
                     self.rg_plan.pop_front();
                     self.active_reader = Some(reader);
+                    if let Err(e) = self.look_ahead() {
+                        return Some((Err(e), self));
+                    }
                 }
                 Ok(DecodeResult::Finished) => return None,
                 Err(e) => {
