@@ -483,6 +483,7 @@ impl MultiLevelMergeBuilder {
         // those bytes cover the first N spill files without additional pool
         // allocation, preventing starvation under memory pressure.
         let mut total_needed: usize = 0;
+        let mut reserved: usize = 0;
 
         for (spill, _) in &self.sorted_spill_files {
             if number_of_spills_to_read_for_current_phase >= max_spill_files {
@@ -502,6 +503,7 @@ impl MultiLevelMergeBuilder {
             match try_grow_reservation_to_at_least(reservation, total_needed) {
                 Ok(_) => {
                     number_of_spills_to_read_for_current_phase += 1;
+                    reserved = total_needed;
                 }
                 // If we can't grow the reservation, we need to stop
                 Err(err) => {
@@ -546,6 +548,12 @@ impl MultiLevelMergeBuilder {
                     break;
                 }
             }
+        }
+
+        // Give back pre-reserved bytes that reading the selected files does not
+        // need, so that the merge holds only what it uses.
+        if number_of_spills_to_read_for_current_phase > 0 {
+            reservation.shrink(reservation.size().saturating_sub(reserved));
         }
 
         let spills = self
