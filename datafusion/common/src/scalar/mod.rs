@@ -7707,6 +7707,36 @@ mod tests {
     }
 
     #[test]
+    fn scalar_try_from_array_list_keeps_field_metadata() {
+        let field = Arc::new(Field::new("element", DataType::Utf8, true).with_metadata(
+            HashMap::from([("PARQUET:field_id".to_string(), "4".to_string())]),
+        ));
+        let values = Arc::new(StringArray::from(vec!["u", "v"])) as ArrayRef;
+        let offsets = OffsetBuffer::from_lengths([2]);
+        let types = [
+            DataType::List(Arc::clone(&field)),
+            DataType::LargeList(Arc::clone(&field)),
+            DataType::ListView(Arc::clone(&field)),
+            DataType::LargeListView(Arc::clone(&field)),
+            DataType::FixedSizeList(Arc::clone(&field), 2),
+        ];
+        for data_type in types {
+            let list = arrow::compute::cast(
+                &ListArray::new(
+                    Arc::clone(&field),
+                    offsets.clone(),
+                    Arc::clone(&values),
+                    None,
+                ),
+                &data_type,
+            )
+            .unwrap();
+            let scalar = ScalarValue::try_from_array(&list, 0).unwrap();
+            assert_eq!(scalar.data_type(), data_type);
+        }
+    }
+
+    #[test]
     fn scalar_try_from_list_datatypes() {
         let inner_field = Arc::new(Field::new_list_field(DataType::Int32, true));
 
