@@ -562,6 +562,8 @@ message ParquetOptions {
   bool force_filter_selections = 34; // default = false
   // Fields of this fork are numbered from 1001, apart from upstream's.
   bool adaptive_row_filters = 1001; // default = false
+  bool condition_cache = 1002; // default = true
+  bool condition_cache_top_k = 1003; // default = true
   uint64 data_pagesize_limit = 7; // default = 1024 * 1024
   uint64 write_batch_size = 8; // default = 1024
   string writer_version = 9; // default = "1.0"

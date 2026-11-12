@@ -1064,6 +1064,8 @@ impl TryFrom<&protobuf::ParquetOptions> for ParquetOptions {
             reorder_filters: value.reorder_filters,
             force_filter_selections: value.force_filter_selections,
             adaptive_row_filters: value.adaptive_row_filters,
+            condition_cache: value.condition_cache,
+            condition_cache_top_k: value.condition_cache_top_k,
             data_pagesize_limit: value.data_pagesize_limit as usize,
             write_batch_size: value.write_batch_size as usize,
             writer_version: value.writer_version.parse().map_err(|e| {

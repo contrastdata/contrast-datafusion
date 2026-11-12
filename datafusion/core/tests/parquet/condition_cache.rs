@@ -24,6 +24,7 @@ use std::sync::Arc;
 
 use arrow::array::{Int64Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
+use datafusion::config::ConfigOptions;
 use datafusion::execution::cache::cache_manager::CacheManagerConfig;
 use datafusion::execution::cache::condition_cache::{ConditionCache, GRANULE_ROWS};
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
@@ -94,6 +95,17 @@ async fn context(
     partitions: usize,
     cache: &Arc<ConditionCache>,
 ) -> SessionContext {
+    context_with(dir, granules, partitions, cache, |_| {}).await
+}
+
+/// [`context`], with the options `configure` sets.
+async fn context_with(
+    dir: &TempDir,
+    granules: usize,
+    partitions: usize,
+    cache: &Arc<ConditionCache>,
+    configure: impl FnOnce(&mut ConfigOptions),
+) -> SessionContext {
     let path = write_file(dir, granules);
     let runtime = RuntimeEnvBuilder::new()
         .with_cache_manager(
@@ -104,6 +116,7 @@ async fn context(
     let mut config = SessionConfig::new();
     config.options_mut().execution.parquet.adaptive_row_filters = true;
     config.options_mut().execution.target_partitions = partitions;
+    configure(config.options_mut());
     let ctx = SessionContext::new_with_config_rt(config, runtime);
     ctx.register_parquet("t", &path, ParquetReadOptions::default())
         .await
@@ -193,4 +206,34 @@ async fn condition_cache_skips_granules_no_row_of_which_reached_a_top_k() {
         (more, skipped),
         (vec![rows - 1, rows - 2, rows - 3, rows - 4], 0)
     );
+}
+
+#[tokio::test]
+async fn condition_cache_settings_turn_its_entries_off() {
+    let fixed = format!("SELECT a FROM t WHERE a % {} < 5", 8 * GRANULE_ROWS);
+    let top_k = "SELECT a FROM t ORDER BY a DESC LIMIT 3";
+    // Off, a scan neither skips nor records.
+    let dir = TempDir::new().unwrap();
+    let cache = Arc::new(ConditionCache::new(1 << 20));
+    let ctx = context_with(&dir, 100, 1, &cache, |options| {
+        options.execution.parquet.condition_cache = false;
+    })
+    .await;
+    for _ in 0..2 {
+        assert_eq!(run(&ctx, &fixed).await.1, 0);
+        assert_eq!(run(&ctx, top_k).await.1, 0);
+    }
+    assert!(cache.is_empty());
+    // Without TopK entries, static filters keep theirs.
+    let dir = TempDir::new().unwrap();
+    let cache = Arc::new(ConditionCache::new(1 << 20));
+    let ctx = context_with(&dir, 100, 1, &cache, |options| {
+        options.execution.parquet.condition_cache_top_k = false;
+    })
+    .await;
+    for _ in 0..2 {
+        assert_eq!(run(&ctx, top_k).await.1, 0);
+    }
+    run(&ctx, &fixed).await;
+    assert!(run(&ctx, &fixed).await.1 > 0);
 }

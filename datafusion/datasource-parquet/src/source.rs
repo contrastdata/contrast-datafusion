@@ -649,9 +649,13 @@ impl FileSource for ParquetSource {
         // A scan whose filter it evaluates itself skips the granules that its
         // static filter matches no row of, and one that reads every row it
         // plans, without a limit, records them, by the rows' numbers.
-        let condition_cache = parquet_file_reader_factory
-            .condition_cache()
-            .filter(|_| self.adaptive_row_filters() && self.predicate.is_some());
+        let options = &self.table_parquet_options.global;
+        let condition_cache =
+            parquet_file_reader_factory.condition_cache().filter(|_| {
+                options.condition_cache
+                    && self.adaptive_row_filters()
+                    && self.predicate.is_some()
+            });
         let virtual_columns = self.table_schema.virtual_columns();
         let virtual_state = build_virtual_columns_state(
             virtual_columns,
@@ -668,15 +672,18 @@ impl FileSource for ParquetSource {
             )?),
             _ => None,
         };
-        let condition_scan = condition_rows.as_ref().and_then(|_| {
-            scan_hash(
-                base_config
-                    .file_groups
-                    .iter()
-                    .flat_map(|group| group.iter()),
-                &self.projection,
-            )
-        });
+        let condition_scan = condition_rows
+            .as_ref()
+            .filter(|_| options.condition_cache_top_k)
+            .and_then(|_| {
+                scan_hash(
+                    base_config
+                        .file_groups
+                        .iter()
+                        .flat_map(|group| group.iter()),
+                    &self.projection,
+                )
+            });
 
         let file_plans = self.file_plans.for_scan(ScanInputs {
             table_schema: self.table_schema.clone(),
