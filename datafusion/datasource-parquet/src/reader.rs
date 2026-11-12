@@ -84,6 +84,24 @@ pub trait ParquetFileReaderFactory: Debug + Send + Sync + 'static {
     fn condition_cache(&self) -> Option<Arc<ConditionCache>> {
         None
     }
+
+    /// Returns a [`ParquetFilePrefetch`] that the scan of `partitioned_file`
+    /// gives the byte ranges its decoder reads next, after pruning, before it
+    /// reads them; `None` (the default) for none.
+    fn create_prefetch(
+        &self,
+        _partition_index: usize,
+        _partitioned_file: &PartitionedFile,
+    ) -> Option<Box<dyn ParquetFilePrefetch>> {
+        None
+    }
+}
+
+/// Starts fetching byte ranges of a Parquet file before its reader reads them.
+pub trait ParquetFilePrefetch: Send {
+    /// Starts fetching `ranges`, which the reader reads next, without waiting;
+    /// returns whether it started on all of them.
+    fn prefetch(&mut self, ranges: &[Range<u64>]) -> bool;
 }
 
 /// Default implementation of [`ParquetFileReaderFactory`]

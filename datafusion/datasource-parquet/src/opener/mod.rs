@@ -2413,6 +2413,23 @@ impl RowGroupsPrunedParquetOpen {
             .file_metrics
             .row_groups_pruned_dynamic_filter
             .clone();
+
+        // Prefetch only if the scan reads every row group it plans to, which a
+        // dynamic filter or a limit the decoder does not count may prevent.
+        let reads_its_plan = row_group_pruner.is_none()
+            && !prepared
+                .file_pruner
+                .as_ref()
+                .is_some_and(FilePruner::is_watching)
+            && (prepared.limit.is_none() || after_decoding.is_none());
+        let prefetch = if reads_its_plan {
+            prepared
+                .parquet_file_reader_factory
+                .create_prefetch(prepared.partition_index, &prepared.partitioned_file)
+        } else {
+            None
+        };
+
         let mut stream = PushDecoderStreamState {
             decoder: Some(decoder),
             active_reader: None,
@@ -2430,6 +2447,8 @@ impl RowGroupsPrunedParquetOpen {
             filter_installed,
             row_filter_skipped_fully_matched,
             byte_progress,
+            prefetch,
+            ahead: None,
         };
         stream.start_first_fetch()?;
         let mut stream = stream.into_stream();
@@ -2682,7 +2701,7 @@ mod test {
     use arrow::array::{Array, AsArray, RecordBatch, record_batch};
     use arrow::buffer::BooleanBuffer;
     use arrow::datatypes::{DataType, Field, Int32Type, Schema, SchemaRef};
-    use bytes::{BufMut, BytesMut};
+    use bytes::{BufMut, Bytes, BytesMut};
     use datafusion_common::{
         ColumnStatistics, ScalarValue, Statistics, assert_contains, internal_err,
         stats::Precision,
@@ -2728,6 +2747,7 @@ mod test {
     use parquet::schema::parser::parse_message_type;
     use parquet::schema::types::{SchemaDescPtr, SchemaDescriptor};
     use std::collections::VecDeque;
+    use std::ops::Range;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -4377,6 +4397,187 @@ mod test {
         // The filter of each plan holds its files' partition value.
         assert_eq!(rows, vec![2, 2, 0]);
         assert_eq!(plans, vec![1, 1, 2]);
+    }
+
+    /// A read or a prefetch of byte ranges.
+    #[derive(Debug, Clone, PartialEq)]
+    enum Access {
+        Read(Vec<Range<u64>>),
+        Prefetch(Vec<Range<u64>>),
+    }
+
+    /// A reader factory that records the byte ranges its readers read and prefetch.
+    #[derive(Debug)]
+    struct RecordingReaderFactory {
+        inner: DefaultParquetFileReaderFactory,
+        accesses: Arc<std::sync::Mutex<Vec<Access>>>,
+    }
+
+    struct RecordingReader {
+        inner: Box<dyn AsyncFileReader + Send>,
+        accesses: Arc<std::sync::Mutex<Vec<Access>>>,
+    }
+
+    struct RecordingPrefetch(Arc<std::sync::Mutex<Vec<Access>>>);
+
+    impl ParquetFileReaderFactory for RecordingReaderFactory {
+        fn create_reader(
+            &self,
+            partition_index: usize,
+            partitioned_file: PartitionedFile,
+            metadata_size_hint: Option<usize>,
+            metrics: &ExecutionPlanMetricsSet,
+        ) -> Result<Box<dyn AsyncFileReader + Send>> {
+            Ok(Box::new(RecordingReader {
+                inner: self.inner.create_reader(
+                    partition_index,
+                    partitioned_file,
+                    metadata_size_hint,
+                    metrics,
+                )?,
+                accesses: Arc::clone(&self.accesses),
+            }))
+        }
+
+        fn create_prefetch(
+            &self,
+            _partition_index: usize,
+            _partitioned_file: &PartitionedFile,
+        ) -> Option<Box<dyn crate::ParquetFilePrefetch>> {
+            Some(Box::new(RecordingPrefetch(Arc::clone(&self.accesses))))
+        }
+    }
+
+    impl AsyncFileReader for RecordingReader {
+        fn get_bytes(
+            &mut self,
+            range: Range<u64>,
+        ) -> BoxFuture<'_, parquet::errors::Result<Bytes>> {
+            self.inner.get_bytes(range)
+        }
+
+        fn get_byte_ranges(
+            &mut self,
+            ranges: Vec<Range<u64>>,
+        ) -> BoxFuture<'_, parquet::errors::Result<Vec<Bytes>>> {
+            self.accesses
+                .lock()
+                .unwrap()
+                .push(Access::Read(ranges.clone()));
+            self.inner.get_byte_ranges(ranges)
+        }
+
+        fn get_metadata<'a>(
+            &'a mut self,
+            options: Option<&'a ArrowReaderOptions>,
+        ) -> BoxFuture<'a, parquet::errors::Result<Arc<ParquetMetaData>>> {
+            self.inner.get_metadata(options)
+        }
+    }
+
+    impl crate::ParquetFilePrefetch for RecordingPrefetch {
+        fn prefetch(&mut self, ranges: &[Range<u64>]) -> bool {
+            self.0
+                .lock()
+                .unwrap()
+                .push(Access::Prefetch(ranges.to_vec()));
+            true
+        }
+    }
+
+    /// Scans a file of four row groups of ten rows, returning the rows read, the
+    /// recorded accesses and the file's metadata.
+    async fn scan_recording(
+        configure: impl FnOnce(
+            ParquetMorselizerBuilder,
+            &SchemaRef,
+        ) -> ParquetMorselizerBuilder,
+    ) -> (usize, Vec<Access>, Arc<ParquetMetaData>) {
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let values: Vec<_> = (0..40).map(Some).collect();
+        let batch = record_batch!(("a", Int32, values)).unwrap();
+        let schema = batch.schema();
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(10))
+            .build();
+        let size = write_parquet_batches(
+            Arc::clone(&store),
+            "test.parquet",
+            vec![batch],
+            Some(props),
+        )
+        .await;
+        let file = PartitionedFile::new("test.parquet".to_string(), size as u64);
+        let accesses = Arc::default();
+        let factory = RecordingReaderFactory {
+            inner: DefaultParquetFileReaderFactory::new(Arc::clone(&store)),
+            accesses: Arc::clone(&accesses),
+        };
+        let builder = ParquetMorselizerBuilder::new()
+            .with_store(Arc::clone(&store))
+            .with_schema(Arc::clone(&schema))
+            .with_parquet_file_reader_factory(Arc::new(factory));
+        let morselizer = configure(builder, &schema).build();
+        let stream = open_file(&morselizer, file).await.unwrap();
+        let rows = count_batches_and_rows(stream).await.1;
+        let bytes = store
+            .get(&Path::from("test.parquet"))
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let metadata = ParquetMetaDataReader::new()
+            .parse_and_finish(&bytes)
+            .unwrap();
+        let accesses = accesses.lock().unwrap().clone();
+        (rows, accesses, Arc::new(metadata))
+    }
+
+    /// The byte range of the only column chunk of `row_group`.
+    fn chunk(metadata: &ParquetMetaData, row_group: usize) -> Range<u64> {
+        let (start, length) = metadata.row_group(row_group).column(0).byte_range();
+        start..start + length
+    }
+
+    #[tokio::test]
+    async fn test_the_next_row_group_read_is_prefetched_while_one_decodes() {
+        // Statistics rule out the last two row groups.
+        let (rows, accesses, metadata) = scan_recording(|builder, schema| {
+            builder
+                .with_predicate(logical2physical(&col("a").lt(lit(20)), schema))
+                .with_row_group_stats_pruning(true)
+        })
+        .await;
+        assert_eq!(rows, 20);
+        let (first, second) = (vec![chunk(&metadata, 0)], vec![chunk(&metadata, 1)]);
+        assert_eq!(
+            accesses,
+            [
+                Access::Prefetch(first.clone()),
+                Access::Read(first),
+                Access::Prefetch(second.clone()),
+                Access::Read(second),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_nothing_beyond_a_limit_is_prefetched() {
+        let (rows, accesses, metadata) =
+            scan_recording(|builder, _| builder.with_limit(15)).await;
+        assert_eq!(rows, 15);
+        // Only the first two row groups are needed for the limit.
+        let (first, second) = (vec![chunk(&metadata, 0)], vec![chunk(&metadata, 1)]);
+        assert_eq!(
+            accesses,
+            [
+                Access::Prefetch(first.clone()),
+                Access::Read(first),
+                Access::Prefetch(second.clone()),
+                Access::Read(second),
+            ]
+        );
     }
 
     #[tokio::test]

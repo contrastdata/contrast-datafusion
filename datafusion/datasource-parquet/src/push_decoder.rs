@@ -54,6 +54,7 @@ use datafusion_physical_plan::metrics::{
 use datafusion_pruning::{PruningPredicate, PruningPredicateBuilder};
 
 use crate::ParquetFileMetrics;
+use crate::ParquetFilePrefetch;
 use crate::decoder_projection::DecoderProjection;
 use crate::metrics::{ByteProgress, RowFilterSkippedFullyMatchedMetric};
 use crate::row_filter::{
@@ -323,6 +324,19 @@ pub(crate) struct PushDecoderStreamState {
     /// group at a time as they are decoded or skipped, and topped up to the
     /// full range when the stream is dropped.
     pub(crate) byte_progress: ByteProgress,
+    /// Prefetches the next row group's data while the current one decodes.
+    pub(crate) prefetch: Option<Box<dyn ParquetFilePrefetch>>,
+    /// What the decoder returned for the next row group while the current one
+    /// decodes.
+    pub(crate) ahead: Option<Ahead>,
+}
+
+/// What the decoder returned for the next row group, ahead of reading it.
+pub(crate) enum Ahead {
+    /// The byte ranges it needs, which are being prefetched.
+    Ranges(Vec<Range<u64>>),
+    /// Its reader, as the decoder needs no more data for it.
+    Reader(ParquetRecordBatchReader),
 }
 
 /// A reusable, `Arc`-shared list of prebuilt row-filter candidates.
@@ -416,8 +430,9 @@ impl RowFilterContext {
 
 impl PushDecoderStreamState {
     /// Starts fetching the data the decoder needs first, so that it arrives while the
-    /// stream waits to be polled. Not with a runtime row-group pruner, which must see
-    /// the decoder at the first row group's boundary before its data is fetched, nor
+    /// stream waits to be polled: through the prefetch, holding none of the data, if
+    /// it starts on all of it. Not with a runtime row-group pruner, which must see the
+    /// decoder at the first row group's boundary before its data is fetched, nor
     /// when the per-row filter installed for the first planned row group does not suit
     /// the row group the decoder will actually read first, which the boundary toggle
     /// in [`Self::transition`] has to fix before any data is pushed.
@@ -438,17 +453,65 @@ impl PushDecoderStreamState {
         let decoder = self.decoder.as_mut().expect("decoder present");
         match decoder.try_next_reader()? {
             DecodeResult::NeedsData(ranges) => {
-                let mut reader = self.reader.take().expect("reader present");
-                self.first_fetch = Some(SpawnedTask::spawn(async move {
-                    let data = reader.get_byte_ranges(ranges.clone()).await;
-                    (reader, ranges, data)
-                }));
+                let prefetched = self
+                    .prefetch
+                    .as_mut()
+                    .is_some_and(|prefetch| prefetch.prefetch(&ranges));
+                if prefetched {
+                    self.ahead = Some(Ahead::Ranges(ranges));
+                } else {
+                    let mut reader = self.reader.take().expect("reader present");
+                    self.first_fetch = Some(SpawnedTask::spawn(async move {
+                        let data = reader.get_byte_ranges(ranges.clone()).await;
+                        (reader, ranges, data)
+                    }));
+                }
             }
             DecodeResult::Data(reader) => {
                 if let Some(entry) = self.rg_plan.pop_front() {
                     self.byte_progress.credit(entry.bytes);
                 }
                 self.active_reader = Some(reader);
+                self.look_ahead()?;
+            }
+            // The decoder reports it again when the stream drives it.
+            DecodeResult::Finished => {}
+        }
+        Ok(())
+    }
+
+    /// Asks the decoder for the next row group and prefetches the data it needs,
+    /// if the stream has a prefetch. Not when the per-row filter installed does
+    /// not suit that row group: the boundary toggle in [`Self::transition`] has
+    /// to fix it before the decoder plans the row group's reads.
+    fn look_ahead(&mut self) -> Result<()> {
+        if self.prefetch.is_none() {
+            return Ok(());
+        }
+        if self.row_filter_context.is_some() {
+            self.sync_rg_plan_to_decoder_frontier()?;
+            let needs_toggle = self
+                .rg_plan
+                .front()
+                .is_some_and(|e| e.fully_matched == self.filter_installed);
+            if needs_toggle {
+                return Ok(());
+            }
+        }
+        let decoder = self.decoder.as_mut().expect("decoder present");
+        match decoder.try_next_reader()? {
+            DecodeResult::NeedsData(ranges) => {
+                // What it does not start on is fetched when the stream reads it.
+                if let Some(prefetch) = self.prefetch.as_mut() {
+                    prefetch.prefetch(&ranges);
+                }
+                self.ahead = Some(Ahead::Ranges(ranges));
+            }
+            DecodeResult::Data(reader) => {
+                if let Some(entry) = self.rg_plan.pop_front() {
+                    self.byte_progress.credit(entry.bytes);
+                }
+                self.ahead = Some(Ahead::Reader(reader));
             }
             // The decoder reports it again when the stream drives it.
             DecodeResult::Finished => {}
@@ -582,6 +645,42 @@ impl PushDecoderStreamState {
                 continue;
             }
 
+            // Use what the decoder returned for this row group while the last one
+            // decoded.
+            match self.ahead.take() {
+                Some(Ahead::Ranges(ranges)) => {
+                    // I/O, not compute.
+                    timer.stop();
+                    let data = self
+                        .reader
+                        .as_mut()
+                        .expect("reader present")
+                        .get_byte_ranges(ranges.clone())
+                        .await
+                        .map_err(DataFusionError::from);
+                    timer.restart();
+                    let pushed = data.and_then(|data| {
+                        self.decoder
+                            .as_mut()
+                            .expect("decoder present")
+                            .push_ranges(ranges, data)
+                            .map_err(DataFusionError::from)
+                    });
+                    if let Err(e) = pushed {
+                        return Some((Err(e), self));
+                    }
+                    continue;
+                }
+                Some(Ahead::Reader(reader)) => {
+                    self.active_reader = Some(reader);
+                    if let Err(e) = self.look_ahead() {
+                        return Some((Err(e), self));
+                    }
+                    continue;
+                }
+                None => {}
+            }
+
             // Step 3: drive the decoder.
             let decoder = self.decoder.as_mut().expect("decoder present");
             match decoder.try_next_reader() {
@@ -624,6 +723,9 @@ impl PushDecoderStreamState {
                         self.byte_progress.credit(entry.bytes);
                     }
                     self.active_reader = Some(reader);
+                    if let Err(e) = self.look_ahead() {
+                        return Some((Err(e), self));
+                    }
                 }
                 Ok(DecodeResult::Finished) => return None,
                 Err(e) => {
