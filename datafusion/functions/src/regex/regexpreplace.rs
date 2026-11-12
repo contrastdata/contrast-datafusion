@@ -18,13 +18,15 @@
 //! Regex expressions
 use memchr::memchr;
 
+use crate::strings::append_view;
 use arrow::array::ArrayDataBuilder;
 use arrow::array::BufferBuilder;
 use arrow::array::GenericStringArray;
-use arrow::array::StringViewBuilder;
+use arrow::array::make_view;
 use arrow::array::{Array, ArrayRef, OffsetSizeTrait};
 use arrow::array::{ArrayAccessor, StringViewArray};
 use arrow::array::{ArrayIter, AsArray, new_null_array};
+use arrow::buffer::{Buffer, ScalarBuffer};
 use arrow::datatypes::DataType;
 use datafusion_common::ScalarValue;
 use datafusion_common::cast::{
@@ -33,7 +35,8 @@ use datafusion_common::cast::{
 use datafusion_common::exec_err;
 use datafusion_common::plan_err;
 use datafusion_common::{
-    DataFusionError, Result, cast::as_generic_string_array, internal_err,
+    DataFusionError, Result, cast::as_generic_string_array, exec_datafusion_err,
+    internal_err,
 };
 use datafusion_expr::ColumnarValue;
 use datafusion_expr::TypeSignature;
@@ -909,18 +912,50 @@ fn regexp_replace_static_pattern_replace<T: OffsetSizeTrait>(
         DataType::Utf8View => {
             let string_view_array = as_string_view_array(&args[0])?;
 
-            let mut builder = StringViewBuilder::with_capacity(string_view_array.len());
-
-            for val in string_view_array.iter() {
-                if let Some(val) = val {
-                    let result = opt_re.replacen(val, limit, replacement.as_str())?;
-                    builder.append_value(result.as_ref());
-                } else {
-                    builder.append_null();
+            // A result longer than an inline view that is a part of its value is a view of the
+            // value's bytes in the input's buffers; the bytes of other results go to a buffer
+            // after those.
+            let input_buffers = string_view_array.data_buffers();
+            let replaced_buffer = u32::try_from(input_buffers.len())
+                .map_err(|_| exec_datafusion_err!("too many string view buffers"))?;
+            let mut views = Vec::with_capacity(string_view_array.len());
+            let mut replaced: Vec<u8> = vec![];
+            for (view, val) in string_view_array.views().iter().zip(string_view_array) {
+                let Some(val) = val else {
+                    views.push(0);
+                    continue;
+                };
+                let result = opt_re.replacen(val, limit, replacement.as_str())?;
+                if result.len() <= 12 {
+                    views.push(make_view(result.as_bytes(), 0, 0));
+                    continue;
+                }
+                match result {
+                    Cow::Borrowed(result) if let Some(start) = start_in(result, val) => {
+                        append_view(&mut views, view, result, start as u32);
+                    }
+                    result => {
+                        let offset = u32::try_from(replaced.len()).map_err(|_| {
+                            exec_datafusion_err!("replaced strings too long")
+                        })?;
+                        replaced.extend_from_slice(result.as_bytes());
+                        views.push(make_view(result.as_bytes(), replaced_buffer, offset));
+                    }
                 }
             }
-
-            let result = builder.finish();
+            let mut buffers = input_buffers.to_vec();
+            if !replaced.is_empty() {
+                buffers.push(Buffer::from_vec(replaced));
+            }
+            // SAFETY: each view is inline, of a range of a value of the input in the input's
+            // buffer, or of the bytes of another result in the buffer after the input's.
+            let result = unsafe {
+                StringViewArray::new_unchecked(
+                    ScalarBuffer::from(views),
+                    buffers,
+                    string_view_array.nulls().cloned(),
+                )
+            };
             Ok(Arc::new(result) as ArrayRef)
         }
         _ => unreachable!(
@@ -928,6 +963,12 @@ fn regexp_replace_static_pattern_replace<T: OffsetSizeTrait>(
             string_array_type
         ),
     }
+}
+
+/// Where `part` starts in `value`, if it is a part of it.
+fn start_in(part: &str, value: &str) -> Option<usize> {
+    let start = (part.as_ptr() as usize).checked_sub(value.as_ptr() as usize)?;
+    (start + part.len() <= value.len()).then_some(start)
 }
 
 /// Determine which implementation of the regexp_replace to use based
@@ -1196,6 +1237,59 @@ mod tests {
         LargeStringArray,
         i64
     );
+
+    #[test]
+    fn test_extraction_from_string_views_reuses_their_buffers() {
+        let pattern = r"^https?://(?:www\.)?([^/]+)/.*$";
+        let values = [
+            Some("https://www.a-rather-long-domain.example.com/path/to/page"),
+            Some("http://short.io/x"),
+            None,
+            Some("not a url but a value longer than twelve bytes"),
+            Some("short"),
+            // A newline after the match: the full regex replaces the value.
+            Some("https://another-long-domain.example.org/a\nb"),
+            Some("http://x.io/a\nb"),
+            Some("https://www.yet-another-domain.example.net/"),
+        ];
+        // Values over several buffers.
+        let mut builder = StringViewBuilder::new().with_fixed_block_size(64);
+        for value in values {
+            builder.append_option(value);
+        }
+        let views = builder.finish();
+        assert!(views.data_buffers().len() > 1);
+        let expected = |values: &[Option<&str>]| {
+            let strings = StringArray::from(values.to_vec());
+            let result = regexp_replace_static_pattern_replace::<i32>(&[
+                Arc::new(strings),
+                Arc::new(StringArray::from(vec![pattern])),
+                Arc::new(StringArray::from(vec!["${1}"])),
+            ])
+            .unwrap();
+            result
+                .as_string::<i32>()
+                .iter()
+                .map(|v| v.map(str::to_string))
+                .collect::<Vec<_>>()
+        };
+        for (offset, len) in [(0, values.len()), (1, 5), (3, 4)] {
+            let input = views.slice(offset, len);
+            let result = regexp_replace_static_pattern_replace::<i32>(&[
+                Arc::new(input.clone()),
+                Arc::new(StringArray::from(vec![pattern])),
+                Arc::new(StringArray::from(vec!["${1}"])),
+            ])
+            .unwrap();
+            let result = result.as_string_view();
+            result.to_data().validate_full().unwrap();
+            let actual: Vec<_> = result.iter().map(|v| v.map(str::to_string)).collect();
+            assert_eq!(actual, expected(&values[offset..offset + len]));
+            for (buffer, own) in input.data_buffers().iter().zip(result.data_buffers()) {
+                assert_eq!(buffer.as_ptr(), own.as_ptr());
+            }
+        }
+    }
 
     /// The replacement of the first match of `pattern` in `value` by its
     /// first group, through the fast path and through the regex alone.
