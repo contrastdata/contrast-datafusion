@@ -243,17 +243,29 @@ pub(crate) fn scan_hash<'a>(
         let meta = &file.object_meta;
         // What the scan reads of the file: its range, and the rows its plan or
         // selection keeps.
-        let reads = format!(
-            "{:?} {:?} {:?}",
-            file.range,
-            file.extensions.get::<ParquetAccessPlan>(),
-            file.extensions.get::<ParquetRowSelection>(),
-        );
+        let mut reads = DefaultHasher::new();
+        file.range.hash(&mut reads);
+        if let Some(plan) = file.extensions.get::<ParquetAccessPlan>() {
+            for access in plan.inner() {
+                match access {
+                    RowGroupAccess::Skip => 0u8.hash(&mut reads),
+                    RowGroupAccess::Scan => 1u8.hash(&mut reads),
+                    RowGroupAccess::Selection(selection) => {
+                        2u8.hash(&mut reads);
+                        hash_selection(selection, &mut reads);
+                    }
+                }
+            }
+        }
+        if let Some(selection) = file.extensions.get::<ParquetRowSelection>() {
+            3u8.hash(&mut reads);
+            hash_selection(selection.selection(), &mut reads);
+        }
         keys.push((
             meta.location.as_ref(),
             meta.size,
             meta.e_tag.as_deref(),
-            reads,
+            reads.finish(),
         ));
     }
     keys.sort_unstable();
@@ -262,6 +274,12 @@ pub(crate) fn scan_hash<'a>(
     keys.hash(&mut hasher);
     projection.to_string().hash(&mut hasher);
     Some(hasher.finish())
+}
+
+fn hash_selection(selection: &RowSelection, hasher: &mut impl Hasher) {
+    for selector in selection.iter() {
+        (selector.row_count, selector.skip).hash(hasher);
+    }
 }
 
 /// Leaves out of `access_plan` the granules that `entry` names, and returns the
