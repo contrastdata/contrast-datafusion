@@ -472,6 +472,64 @@ mod tests {
     }
 
     #[test]
+    fn packed_decimals_keep_groups_when_nulls_require_columns() -> Result<()> {
+        use arrow::array::{Decimal32Array, Decimal64Array};
+
+        let cases: Vec<(ArrayRef, ArrayRef)> = vec![
+            (
+                Arc::new(
+                    Decimal32Array::from(vec![Some(1), Some(2), None, Some(1), None])
+                        .with_precision_and_scale(2, -119)?,
+                ),
+                Arc::new(Int64Array::from(vec![7; 5])),
+            ),
+            (
+                Arc::new(
+                    Decimal64Array::from(vec![Some(1), Some(2), None, Some(1), None])
+                        .with_precision_and_scale(3, -12)?,
+                ),
+                Arc::new(Int32Array::from(vec![7; 5])),
+            ),
+        ];
+        let mut failures = vec![];
+        for (decimal, integer) in cases {
+            let columns = vec![decimal, integer, Arc::new(Int32Array::from(vec![3; 5]))];
+            let schema = Schema::new(
+                columns
+                    .iter()
+                    .enumerate()
+                    .map(|(index, array)| {
+                        Field::new(format!("key{index}"), array.data_type().clone(), true)
+                    })
+                    .collect::<Vec<_>>(),
+            );
+            let mut values = packed_group_values(&schema).unwrap();
+            let mut groups = vec![];
+            let first = columns
+                .iter()
+                .map(|column| column.slice(0, 2))
+                .collect::<Vec<_>>();
+            values.intern(&first, &mut groups)?;
+            assert_eq!(groups, vec![0, 1]);
+            let second = columns
+                .iter()
+                .map(|column| column.slice(2, 3))
+                .collect::<Vec<_>>();
+            if let Err(error) = values.intern(&second, &mut groups) {
+                failures.push(error);
+                continue;
+            }
+            assert_eq!(groups, vec![2, 0, 2]);
+            let output = values.emit(EmitTo::All)?;
+            for (actual, expected) in output.iter().zip(columns) {
+                assert_eq!(actual.to_data(), expected.slice(0, 3).to_data());
+            }
+        }
+        assert!(failures.is_empty(), "{failures:?}");
+        Ok(())
+    }
+
+    #[test]
     fn a_first_null_moves_the_groups_and_keeps_their_indices() {
         // Two 32-bit keys pack 64 bits until a null, then 65 and 66; two 64-bit
         // keys pack 128 bits until a null, past which they do not pack.
