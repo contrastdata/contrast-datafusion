@@ -2240,11 +2240,14 @@ impl RowGroupsPrunedParquetOpen {
                         None => &access_plan,
                     };
                     // A TopK entry only gains granules to skip, the fewer
-                    // the rows a run's bounds let through: each run records.
-                    let unrecorded = hashes.top_k.is_some()
-                        || entry.as_ref().is_none_or(|entry| {
-                            read.row_group_index_iter().any(|idx| !entry.recorded(idx))
-                        });
+                    // the rows a run's bounds let through: each run records
+                    // where the entry does not rule out the whole row group.
+                    let unrecorded = entry.as_ref().is_none_or(|entry| {
+                        read.row_group_index_iter().any(|idx| match hashes.top_k {
+                            Some(_) => !entry.unmatched_all(idx),
+                            None => !entry.recorded(idx),
+                        })
+                    });
                     // Filters pushed down whole would drop rows by the dynamic
                     // filters before a static recorder sees them.
                     (prepared.condition_rows.is_some()
@@ -2267,6 +2270,11 @@ impl RowGroupsPrunedParquetOpen {
             }
             _ => None,
         };
+        // A file the scan reads no row of, and records nothing of, needs no
+        // decoder.
+        if access_plan.row_group_index_iter().next().is_none() && recorder.is_none() {
+            return Ok(futures::stream::empty().boxed());
+        }
         // A file that records its static filter alone evaluates it before
         // the dynamic ones and reads every row group it plans; one that
         // records its TopK filters too reads as any other.
