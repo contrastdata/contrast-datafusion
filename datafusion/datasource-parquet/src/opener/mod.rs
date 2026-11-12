@@ -73,7 +73,9 @@ use datafusion_common::{
     ColumnStatistics, HashSet, Result, ScalarValue, Statistics, exec_err, internal_err,
 };
 use datafusion_datasource::{PartitionedFile, TableSchema};
-use datafusion_execution::cache::condition_cache::{ConditionCache, ConditionKey};
+use datafusion_execution::cache::condition_cache::{
+    ConditionCache, ConditionEntry, ConditionKey,
+};
 use datafusion_physical_expr::expressions::{Column, DynamicFilterTracking};
 use datafusion_physical_expr::simplifier::PhysicalExprSimplifier;
 use datafusion_physical_expr_adapter::PhysicalExprAdapterFactory;
@@ -554,6 +556,9 @@ struct FiltersPreparedParquetOpen {
 struct RowGroupsPrunedParquetOpen {
     prepared: FiltersPreparedParquetOpen,
     row_groups: RowGroupAccessPlanFilter,
+    /// The condition cache's key of the file's static filter, and the entry
+    /// it has for it yet, if any.
+    condition: Option<(ConditionKey, Option<Arc<ConditionEntry>>)>,
 }
 
 /// State of [`ParquetOpenState`]
@@ -1403,9 +1408,32 @@ impl FiltersPreparedParquetOpen {
                 .add_matched(remaining);
         }
 
+        // The granules that earlier scans of the file recorded its static
+        // filter matches no row of are left out, before the file reads what
+        // decides about the rest: bloom filters and the page index.
+        let condition = prepared
+            .condition_cache
+            .as_ref()
+            .zip(prepared.predicate.as_ref().and_then(|predicate| {
+                condition::condition_hash(predicate, &prepared.physical_file_schema)
+            }))
+            .map(|(cache, hash)| {
+                let key = ConditionKey::new(&prepared.partitioned_file.object_meta, hash);
+                let entry = cache.get(&key);
+                if let Some(entry) = &entry {
+                    let mut access_plan = row_groups.clone().build();
+                    prepared.file_metrics.condition_cache_rows_skipped.add(
+                        condition::skip_unmatched(&mut access_plan, entry, rg_metadata),
+                    );
+                    row_groups = RowGroupAccessPlanFilter::new(access_plan);
+                }
+                (key, entry)
+            });
+
         Ok(RowGroupsPrunedParquetOpen {
             prepared: self,
             row_groups,
+            condition,
         })
     }
 }
@@ -1607,6 +1635,7 @@ impl RowGroupsPrunedParquetOpen {
         let RowGroupsPrunedParquetOpen {
             prepared,
             mut row_groups,
+            condition,
         } = self;
         let FiltersPreparedParquetOpen {
             loaded,
@@ -1712,22 +1741,10 @@ impl RowGroupsPrunedParquetOpen {
             }
         }
 
-        // The granules the scan's static filter matches no row of, as earlier
-        // scans of the file recorded them, are left out; a file that the scan
-        // reads in full records them where no scan has yet.
-        let recorder = match prepared.condition_cache.as_ref().zip(
-            prepared.predicate.as_ref().and_then(|p| {
-                condition::condition_hash(p, &prepared.physical_file_schema)
-            }),
-        ) {
-            Some((cache, hash)) => {
-                let key = ConditionKey::new(&prepared.partitioned_file.object_meta, hash);
-                let entry = cache.get(&key);
-                if let Some(entry) = &entry {
-                    prepared.file_metrics.condition_cache_rows_skipped.add(
-                        condition::skip_unmatched(&mut access_plan, entry, rg_metadata),
-                    );
-                }
+        // A file that the scan reads in full records the granules its static
+        // filter matches no row of where no scan has yet.
+        let recorder = match (&prepared.condition_cache, condition) {
+            (Some(cache), Some((key, entry))) => {
                 let unrecorded = entry.as_ref().is_none_or(|entry| {
                     access_plan
                         .row_group_index_iter()
@@ -1751,8 +1768,13 @@ impl RowGroupsPrunedParquetOpen {
                         ))
                     })
             }
-            None => None,
+            _ => None,
         };
+        // A file the scan reads no row of, and records nothing of, needs no
+        // decoder.
+        if access_plan.row_group_index_iter().next().is_none() && recorder.is_none() {
+            return Ok(futures::stream::empty().boxed());
+        }
         // Only a file that records decodes the row numbers it records by.
         let condition_rows = prepared
             .condition_rows
@@ -2506,6 +2528,7 @@ mod test {
                 pruned_file: None,
             },
             row_groups: RowGroupAccessPlanFilter::new(plan),
+            condition: None,
         };
         open.should_load_page_index()
     }
