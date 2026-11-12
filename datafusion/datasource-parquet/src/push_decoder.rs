@@ -37,7 +37,8 @@ use parquet::DecodeResult;
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::metrics::ArrowReaderMetrics;
 use parquet::arrow::arrow_reader::{
-    ArrowReaderMetadata, ParquetRecordBatchReader, RowFilter, RowSelectionPolicy,
+    ArrowPredicate, ArrowReaderMetadata, ParquetRecordBatchReader, RowFilter,
+    RowSelectionPolicy,
 };
 use parquet::arrow::async_reader::AsyncFileReader;
 use parquet::arrow::push_decoder::{
@@ -57,8 +58,10 @@ use crate::ParquetFileMetrics;
 use crate::ParquetFilePrefetch;
 use crate::decoder_projection::DecoderProjection;
 use crate::metrics::{ByteProgress, RowFilterSkippedFullyMatchedMetric};
+use crate::opener::condition::RecordingPredicate;
 use crate::row_filter::{
-    PrebuiltRowFilterCandidate, prebuild_row_filter_candidates, row_filter_from_prebuilt,
+    PrebuiltRowFilterCandidate, prebuild_row_filter_candidates, predicates_from_prebuilt,
+    row_filter_from_prebuilt,
 };
 use crate::row_group_filter::RowGroupPruningStatistics;
 
@@ -372,6 +375,9 @@ pub(crate) struct RowFilterContext {
     pub(crate) reorder_predicates: bool,
     pub(crate) file_metrics: ParquetFileMetrics,
     pub(crate) max_predicate_cache_size: Option<usize>,
+    /// A predicate that every row filter evaluates after the first candidates,
+    /// the number given, also where the candidates are skipped.
+    pub(crate) recording: Option<(usize, RecordingPredicate)>,
 }
 
 impl RowFilterContext {
@@ -396,6 +402,7 @@ impl RowFilterContext {
                 reorder_predicates,
                 file_metrics,
                 max_predicate_cache_size,
+                recording: None,
             }),
             Ok(None) => None,
             Err(e) => {
@@ -403,6 +410,43 @@ impl RowFilterContext {
                 None
             }
         }
+    }
+
+    /// The context of the row filter of the candidates of `before`, then
+    /// `recording`, then the candidates of `after`, in that order. Returns
+    /// `None` when `before` has no push-downable conjuncts.
+    pub(crate) fn try_new_around(
+        before: &Arc<dyn PhysicalExpr>,
+        recording: RecordingPredicate,
+        after: Option<&Arc<dyn PhysicalExpr>>,
+        physical_file_schema: &SchemaRef,
+        file_metadata: &Arc<ParquetMetaData>,
+        file_metrics: ParquetFileMetrics,
+        max_predicate_cache_size: Option<usize>,
+    ) -> Option<Self> {
+        let candidates = |predicate| {
+            prebuild_row_filter_candidates(
+                predicate,
+                physical_file_schema,
+                file_metadata.as_ref(),
+            )
+            .unwrap_or_else(|e| {
+                debug!("Ignoring error prebuilding row filter candidates: {e}");
+                None
+            })
+        };
+        let mut prebuilt = candidates(before)?;
+        let position = prebuilt.len();
+        if let Some(after) = after.and_then(candidates) {
+            prebuilt.extend(after);
+        }
+        Some(Self {
+            prebuilt: PrebuiltRowFilterCandidateList::new(prebuilt),
+            reorder_predicates: false,
+            file_metrics,
+            max_predicate_cache_size,
+            recording: Some((position, recording)),
+        })
     }
 
     /// Whether any pushed-down predicate reads this Parquet leaf column.
@@ -420,10 +464,32 @@ impl RowFilterContext {
     /// Infallible by construction: [`Self::try_new`] only produces a context
     /// when the prebuilt candidate list is non-empty.
     pub(crate) fn build_row_filter(&self) -> RowFilter {
-        row_filter_from_prebuilt(
+        let Some((position, recording)) = &self.recording else {
+            return row_filter_from_prebuilt(
+                self.prebuilt.as_slice(),
+                self.reorder_predicates,
+                &self.file_metrics,
+            );
+        };
+        let mut predicates = predicates_from_prebuilt(
             self.prebuilt.as_slice(),
             self.reorder_predicates,
             &self.file_metrics,
+        );
+        predicates.insert(*position, Box::new(recording.clone()));
+        RowFilter::new(predicates)
+    }
+
+    /// The row filter of a row group whose rows all satisfy the candidates:
+    /// none of them, but the recording predicate, which notes every row.
+    pub(crate) fn build_skipped_row_filter(&self) -> RowFilter {
+        RowFilter::new(
+            self.recording
+                .iter()
+                .map(|(_, recording)| {
+                    Box::new(recording.clone()) as Box<dyn ArrowPredicate>
+                })
+                .collect(),
         )
     }
 }
@@ -874,7 +940,11 @@ impl PushDecoderStreamState {
                 self.filter_installed = true;
             } else {
                 // Skip per-row filtering for the upcoming fully-matched RG.
-                builder = builder.with_row_filter(RowFilter::new(vec![]));
+                let ctx = self
+                    .row_filter_context
+                    .as_ref()
+                    .expect("filter_needs_toggle ⇒ context set");
+                builder = builder.with_row_filter(ctx.build_skipped_row_filter());
                 self.filter_installed = false;
                 self.row_filter_skipped_fully_matched.add_one();
             }

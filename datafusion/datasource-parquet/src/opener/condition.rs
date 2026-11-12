@@ -27,10 +27,14 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 
-use arrow::array::{Array, BooleanArray, Int64Array};
+use arrow::array::{Array, AsArray, BooleanArray, Int64Array};
+use arrow::buffer::BooleanBuffer;
+use arrow::datatypes::Int64Type;
 use arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
+use arrow::error::ArrowError;
 use arrow::record_batch::RecordBatch;
 use datafusion_common::Result;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
@@ -45,9 +49,10 @@ use datafusion_physical_expr_common::physical_expr::{PhysicalExpr, is_volatile};
 use futures::Stream;
 use futures::stream::BoxStream;
 use parking_lot::Mutex;
-use parquet::arrow::RowNumber;
-use parquet::arrow::arrow_reader::{RowSelection, RowSelector};
+use parquet::arrow::arrow_reader::{ArrowPredicate, RowSelection, RowSelector};
+use parquet::arrow::{ProjectionMask, RowNumber};
 use parquet::file::metadata::RowGroupMetaData;
+use parquet::schema::types::SchemaDescriptor;
 
 use crate::access_plan::{
     DeferredParquetRowSelection, ParquetAccessPlan, ParquetRowSelection, RowGroupAccess,
@@ -344,6 +349,9 @@ pub(crate) struct ConditionRecorder {
     /// Whether the rows noted are those that pass all the scan's filters,
     /// rather than its static ones.
     observes_output: bool,
+    /// Set if the recorder could not note the rows of a batch: it then
+    /// records nothing.
+    abandoned: AtomicBool,
 }
 
 impl ConditionRecorder {
@@ -385,6 +393,7 @@ impl ConditionRecorder {
             read,
             matched: Mutex::new(matched),
             observes_output,
+            abandoned: AtomicBool::new(false),
         }
     }
 
@@ -439,6 +448,9 @@ impl ConditionRecorder {
 
     /// Records the granules the scan read every row of and kept none of.
     fn finish(&self) {
+        if self.abandoned.load(Ordering::Relaxed) {
+            return;
+        }
         let matched = self.matched.lock();
         for (idx, read) in &self.read {
             let unmatched: Vec<u64> = read
@@ -448,6 +460,57 @@ impl ConditionRecorder {
                 .collect();
             self.entry.record(*idx, &unmatched);
         }
+    }
+}
+
+/// Notes, while decoding, the rows that the predicates of a row filter ahead
+/// of it keep, by the row numbers the decoder gives the rows of each
+/// predicate, and keeps them all.
+#[derive(Clone)]
+pub(crate) struct RecordingPredicate {
+    recorder: Arc<ConditionRecorder>,
+    /// The virtual column of the row numbers.
+    row_number: String,
+    /// No column of the file: the decoder adds its virtual columns.
+    projection: ProjectionMask,
+}
+
+impl RecordingPredicate {
+    /// The predicate that notes the rows for `recorder` by the virtual column
+    /// `row_number`, of a file of `schema`.
+    pub(crate) fn new(
+        recorder: Arc<ConditionRecorder>,
+        row_number: &str,
+        schema: &SchemaDescriptor,
+    ) -> Self {
+        Self {
+            recorder,
+            row_number: row_number.to_string(),
+            projection: ProjectionMask::leaves(schema, std::iter::empty()),
+        }
+    }
+}
+
+impl ArrowPredicate for RecordingPredicate {
+    fn projection(&self) -> &ProjectionMask {
+        &self.projection
+    }
+
+    fn evaluate(
+        &mut self,
+        batch: RecordBatch,
+    ) -> std::result::Result<BooleanArray, ArrowError> {
+        match batch
+            .column_by_name(&self.row_number)
+            .and_then(|column| column.as_primitive_opt::<Int64Type>())
+        {
+            Some(row_numbers) => self.recorder.observe(row_numbers, None),
+            None => self.recorder.abandoned.store(true, Ordering::Relaxed),
+        }
+        Ok(BooleanArray::new(
+            BooleanBuffer::new_set(batch.num_rows()),
+            None,
+        ))
     }
 }
 
@@ -505,6 +568,90 @@ mod tests {
             read_granules(&RowGroupAccess::Selection(selection), rows),
             vec![0b110]
         );
+    }
+
+    #[test]
+    fn recording_predicate_notes_the_rows_the_predicates_ahead_keep() {
+        use arrow::array::{Int64Array, RecordBatch};
+        use arrow::datatypes::Field;
+        use bytes::Bytes;
+        use datafusion_execution::cache::condition_cache::{
+            ConditionCache, ConditionKey,
+        };
+        use object_store::ObjectMeta;
+        use parquet::arrow::ArrowWriter;
+        use parquet::arrow::arrow_reader::{
+            ArrowPredicateFn, ArrowReaderOptions, ParquetRecordBatchReaderBuilder,
+            RowFilter,
+        };
+
+        let rows = 3 * GRANULE_ROWS;
+        let batch = RecordBatch::try_from_iter([(
+            "a",
+            Arc::new(Int64Array::from_iter_values(0..rows as i64)) as _,
+        )])
+        .unwrap();
+        let mut file = vec![];
+        let mut writer = ArrowWriter::try_new(&mut file, batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let row_number = Field::new("row_number", DataType::Int64, false)
+            .with_extension_type(RowNumber);
+        let options = ArrowReaderOptions::new()
+            .with_virtual_columns(vec![Arc::new(row_number)])
+            .unwrap();
+        let builder = ParquetRecordBatchReaderBuilder::try_new_with_options(
+            Bytes::from(file),
+            options,
+        )
+        .unwrap();
+        let cache = ConditionCache::new(1 << 20);
+        let meta = ObjectMeta {
+            location: "a.parquet".into(),
+            last_modified: Default::default(),
+            size: 1,
+            e_tag: None,
+            version: None,
+        };
+        let entry = cache.get_or_insert(&ConditionKey::new(&meta, 0), &[rows]);
+        let row_groups = builder.metadata().row_groups().to_vec();
+        let recorder = Arc::new(ConditionRecorder::new(
+            Arc::clone(&entry),
+            &ParquetAccessPlan::new_all(1),
+            &row_groups,
+            false,
+        ));
+        let a = ProjectionMask::leaves(builder.parquet_schema(), [0]);
+        // The static filter keeps the first granule and some rows of the
+        // second; the dynamic one after the recorder rejects every row.
+        let fixed = ArrowPredicateFn::new(a.clone(), |batch: RecordBatch| {
+            let a = batch.column(0).as_primitive::<Int64Type>();
+            Ok(a.iter()
+                .map(|a| a.map(|a| a < GRANULE_ROWS as i64 + 5))
+                .collect())
+        });
+        let dynamic = ArrowPredicateFn::new(a, |batch: RecordBatch| {
+            Ok(BooleanArray::from(vec![false; batch.num_rows()]))
+        });
+        let recording = RecordingPredicate::new(
+            Arc::clone(&recorder),
+            "row_number",
+            builder.parquet_schema(),
+        );
+        let reader = builder
+            .with_row_filter(RowFilter::new(vec![
+                Box::new(fixed),
+                Box::new(recording),
+                Box::new(dynamic),
+            ]))
+            .build()
+            .unwrap();
+        assert_eq!(
+            reader.map(|batch| batch.unwrap().num_rows()).sum::<usize>(),
+            0
+        );
+        recorder.finish();
+        assert_eq!(entry.unmatched(0), Some(vec![0b100]));
     }
 
     #[test]

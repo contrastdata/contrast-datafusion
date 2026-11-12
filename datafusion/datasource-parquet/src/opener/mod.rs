@@ -58,7 +58,7 @@ use std::mem;
 use std::sync::Arc;
 
 use arrow::datatypes::{FieldRef, Schema, SchemaRef, TimeUnit};
-use condition::{ConditionRecorder, ConditionRows};
+use condition::{ConditionRecorder, ConditionRows, RecordingPredicate};
 #[cfg(feature = "parquet_encryption")]
 use datafusion_common::encryption::FileDecryptionProperties;
 use datafusion_common::parquet_config::RowGroupRangeAssignment;
@@ -68,7 +68,9 @@ use datafusion_common::{
     ColumnStatistics, HashSet, Result, ScalarValue, Statistics, exec_err, internal_err,
 };
 use datafusion_datasource::{PartitionedFile, TableSchema};
-use datafusion_execution::cache::condition_cache::{ConditionCache, ConditionKey};
+use datafusion_execution::cache::condition_cache::{
+    ConditionCache, ConditionEntry, ConditionKey,
+};
 use datafusion_physical_expr::expressions::{
     Column, DynamicFilterPhysicalExpr, DynamicFilterTracking, Literal,
 };
@@ -603,6 +605,15 @@ struct RowGroupsPrunedParquetOpen {
     /// The row groups of the file that its range takes, before the predicate
     /// pruned any.
     part: ParquetAccessPlan,
+    /// What the condition cache knows of the file, if the scan has one.
+    condition: Option<ConditionState>,
+}
+
+/// The hashes of a file's filter, and the entry of the condition cache that
+/// the file records in, if any, with the entry the cache has for it yet.
+struct ConditionState {
+    hashes: condition::ConditionHashes,
+    recording: Option<(ConditionKey, Option<Arc<ConditionEntry>>)>,
 }
 
 /// Per-file projection and filter plans shared by index loading and decoding.
@@ -679,10 +690,25 @@ impl DecoderReadPlans {
             recording.is_some_and(|(recorder, _)| !recorder.observes_output());
         // The filters evaluated while decoding, and with adaptive row filters
         // the one evaluated on the decoded batches.
+        // A file that records its static filter alone notes, while decoding,
+        // the rows its static row filters keep, if they are all it evaluates
+        // of them: its dynamic row filters still spare decoding the rows they
+        // reject.
+        let recording_predicate =
+            recording
+                .filter(|_| records_static)
+                .map(|(recorder, rows)| {
+                    RecordingPredicate::new(
+                        Arc::clone(recorder),
+                        &rows.name,
+                        metadata.parquet_schema(),
+                    )
+                });
         let FileFilters {
             row_filter: row_filter_context,
             after_decoding,
             dynamic_after_decoding,
+            records_while_decoding,
         } = match &prepared.adaptive_row_filters {
             Some(filters) => {
                 let own_proofs = ConjunctProofs::default();
@@ -728,8 +754,19 @@ impl DecoderReadPlans {
                     filter_schema,
                     file_metadata,
                     &prepared.projection.column_indices(),
-                    records_static,
-                    |predicate| row_filter_context(predicate, false),
+                    recording_predicate,
+                    |predicate, around| match around {
+                        None => row_filter_context(predicate, false),
+                        Some((recording, after)) => RowFilterContext::try_new_around(
+                            predicate,
+                            recording,
+                            after,
+                            filter_schema,
+                            file_metadata,
+                            prepared.file_metrics.clone(),
+                            prepared.max_predicate_cache_size,
+                        ),
+                    },
                 )?
             }
             None => FileFilters {
@@ -744,6 +781,7 @@ impl DecoderReadPlans {
                     }),
                 after_decoding: None,
                 dynamic_after_decoding: None,
+                records_while_decoding: false,
             },
         };
 
@@ -783,6 +821,7 @@ impl DecoderReadPlans {
                 filter: after_decoding.as_ref(),
                 dynamic_filter: dynamic_after_decoding.as_ref(),
                 recorder: recording
+                    .filter(|_| !records_while_decoding)
                     .map(|(recorder, rows)| (recorder, rows.name.as_str())),
                 observed: observed.as_ref(),
             },
@@ -1726,6 +1765,7 @@ impl FiltersPreparedParquetOpen {
                 row_groups,
                 decoder_read_plans: None,
                 part,
+                condition: None,
             });
         }
 
@@ -1776,11 +1816,53 @@ impl FiltersPreparedParquetOpen {
                 .add_matched(remaining);
         }
 
+        // The granules that earlier scans of the file recorded the scan's
+        // filter matches no row of are left out, before the file reads what
+        // decides about the rest: of its static conjuncts, and of those with
+        // its TopK filters.
+        let condition = match (&prepared.condition_cache, &prepared.predicate) {
+            (Some(cache), Some(predicate)) => {
+                let hashes = condition::condition_hashes(
+                    predicate,
+                    &prepared.physical_file_schema,
+                    prepared.condition_scan,
+                );
+                let mut access_plan = row_groups.build();
+                let mut recording = None;
+                for (hash, records) in
+                    [(hashes.fixed, hashes.top_k.is_none()), (hashes.top_k, true)]
+                {
+                    let Some(hash) = hash else {
+                        continue;
+                    };
+                    let key =
+                        ConditionKey::new(&prepared.partitioned_file.object_meta, hash);
+                    let entry = cache.get(&key);
+                    if let Some(entry) = &entry {
+                        prepared.file_metrics.condition_cache_rows_skipped.add(
+                            condition::skip_unmatched(
+                                &mut access_plan,
+                                entry,
+                                rg_metadata,
+                            ),
+                        );
+                    }
+                    if records {
+                        recording = Some((key, entry));
+                    }
+                }
+                row_groups = RowGroupAccessPlanFilter::new(access_plan);
+                Some(ConditionState { hashes, recording })
+            }
+            _ => None,
+        };
+
         Ok(RowGroupsPrunedParquetOpen {
             prepared: self,
             row_groups,
             decoder_read_plans: None,
             part,
+            condition,
         })
     }
 }
@@ -2051,6 +2133,7 @@ impl RowGroupsPrunedParquetOpen {
             mut row_groups,
             decoder_read_plans,
             part,
+            condition,
         } = self;
         let FiltersPreparedParquetOpen {
             loaded,
@@ -2144,48 +2227,11 @@ impl RowGroupsPrunedParquetOpen {
             }
         }
 
-        // The granules that earlier scans of the file recorded the scan's
-        // filter matches no row of are left out: of its static conjuncts, and
-        // of those with its TopK filters. A file that the scan reads in full
-        // records the latter if it has TopK filters, else the former, where no
-        // scan has yet.
-        let hashes = prepared
-            .condition_cache
-            .as_ref()
-            .and(prepared.predicate.as_ref())
-            .map(|predicate| {
-                condition::condition_hashes(
-                    predicate,
-                    &prepared.physical_file_schema,
-                    prepared.condition_scan,
-                )
-            })
-            .unwrap_or_default();
-        let recorder = match &prepared.condition_cache {
-            Some(cache) => {
-                let mut recording = None;
-                for (hash, records) in
-                    [(hashes.fixed, hashes.top_k.is_none()), (hashes.top_k, true)]
-                {
-                    let Some(hash) = hash else {
-                        continue;
-                    };
-                    let key =
-                        ConditionKey::new(&prepared.partitioned_file.object_meta, hash);
-                    let entry = cache.get(&key);
-                    if let Some(entry) = &entry {
-                        prepared.file_metrics.condition_cache_rows_skipped.add(
-                            condition::skip_unmatched(
-                                &mut access_plan,
-                                entry,
-                                rg_metadata,
-                            ),
-                        );
-                    }
-                    if records {
-                        recording = Some((key, entry));
-                    }
-                }
+        // A file that the scan reads in full records the granules its filter
+        // matches no row of where no scan has yet: of its TopK filters with
+        // its static conjuncts if it has any, else of the latter.
+        let recorder = match (&prepared.condition_cache, condition) {
+            (Some(cache), Some(ConditionState { hashes, recording })) => {
                 recording.and_then(|(key, entry)| {
                     // What a TopK filter's bounds pruned of the part has no
                     // row that passes them either: the file reads the part.
@@ -2219,7 +2265,7 @@ impl RowGroupsPrunedParquetOpen {
                         })
                 })
             }
-            None => None,
+            _ => None,
         };
         // A file that records its static filter alone evaluates it before
         // the dynamic ones and reads every row group it plans; one that
@@ -2394,9 +2440,7 @@ impl RowGroupsPrunedParquetOpen {
                     // skip happens at open time or at a later boundary. The
                     // real filter is only built (lazily, from the prebuilt
                     // candidates) at the first non-fully-matched boundary.
-                    builder = builder.with_row_filter(
-                        parquet::arrow::arrow_reader::RowFilter::new(vec![]),
-                    );
+                    builder = builder.with_row_filter(ctx.build_skipped_row_filter());
                     row_filter_skipped_fully_matched.add_one();
                 } else {
                     builder = builder.with_row_filter(ctx.build_row_filter());
@@ -3060,6 +3104,7 @@ mod test {
             row_groups: RowGroupAccessPlanFilter::new(plan.clone()),
             decoder_read_plans: None,
             part: plan,
+            condition: None,
         };
         open.should_load_page_index().unwrap()
     }
@@ -4048,6 +4093,78 @@ mod test {
                 .await,
             (10 * GRANULE_ROWS, 0)
         );
+    }
+
+    /// A row group whose statistics prove the static filter runs without its
+    /// row filter; a file recording that filter while decoding still notes
+    /// the row group's rows.
+    #[tokio::test]
+    async fn test_condition_cache_records_fully_matched_row_groups() {
+        let granule = GRANULE_ROWS as i32;
+        // Wide values in `c`, which the scan outputs, make decoding `a` first
+        // promise to pay: the static filter is evaluated while decoding.
+        let batch = RecordBatch::try_from_iter([
+            (
+                "a",
+                Arc::new(arrow::array::Int32Array::from_iter_values(0..6 * granule))
+                    as arrow::array::ArrayRef,
+            ),
+            (
+                "b",
+                Arc::new(arrow::array::Int32Array::from_iter_values(0..6 * granule)) as _,
+            ),
+            (
+                "c",
+                Arc::new(arrow::array::StringArray::from_iter_values(
+                    (0..6 * granule).map(|row| format!("{row:064}")),
+                )) as _,
+            ),
+        ])
+        .unwrap();
+        let schema = batch.schema();
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(2 * GRANULE_ROWS))
+            .build();
+        let size = write_parquet_batches(
+            Arc::clone(&store),
+            "groups.parquet",
+            vec![batch],
+            Some(props),
+        )
+        .await;
+        let file = PartitionedFile::new("groups.parquet", u64::try_from(size).unwrap());
+        // Proven of the first row group, of some rows of the second.
+        let fixed = logical2physical(&col("a").lt(lit(3 * granule)), &schema);
+        let dynamic =
+            make_dynamic_expr(logical2physical(&col("b").gt_eq(lit(0)), &schema));
+        let cache = Arc::new(ConditionCache::new(1 << 20));
+        let scan = async |predicate: Arc<dyn PhysicalExpr>| {
+            let metrics = ExecutionPlanMetricsSet::new();
+            let morselizer = ParquetMorselizerBuilder::new()
+                .with_store(Arc::clone(&store))
+                .with_schema(Arc::clone(&schema))
+                .with_projection_indices(&[0, 1, 2])
+                .with_predicate(predicate)
+                .with_row_group_stats_pruning(true)
+                .with_adaptive_row_filters(true)
+                .with_metrics(metrics.clone())
+                .with_condition_cache(Arc::clone(&cache))
+                .build();
+            let stream = open_file(&morselizer, file.clone()).await.unwrap();
+            let rows = count_batches_and_rows(stream).await.1;
+            (
+                rows,
+                counter_metric_value(&metrics, "condition_cache_rows_skipped"),
+            )
+        };
+        assert_eq!(
+            scan(conjunction([Arc::clone(&fixed), dynamic])).await,
+            (3 * GRANULE_ROWS, 0)
+        );
+        // Only the granule of the second row group past the filter's rows is
+        // skipped.
+        assert_eq!(scan(fixed).await, (3 * GRANULE_ROWS, GRANULE_ROWS));
     }
 
     /// A TopK filter of `salt` over `a`, which keeps the rows `current` keeps.

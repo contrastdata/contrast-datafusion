@@ -82,6 +82,9 @@ pub(crate) struct FileFilters<R> {
     /// Evaluated on each decoded batch after `after_decoding`, when the file
     /// keeps its dynamic conjuncts apart from its static ones.
     pub(crate) dynamic_after_decoding: Option<Arc<dyn PhysicalExpr>>,
+    /// Whether the row filter evaluates the recording predicate the file was
+    /// given.
+    pub(crate) records_while_decoding: bool,
 }
 
 impl<R> Default for FileFilters<R> {
@@ -90,6 +93,7 @@ impl<R> Default for FileFilters<R> {
             row_filter: None,
             after_decoding: None,
             dynamic_after_decoding: None,
+            records_while_decoding: false,
         }
     }
 }
@@ -148,18 +152,26 @@ impl AdaptiveRowFilters {
     /// The row filter and after-decoding filter one file evaluates of
     /// `conjuncts`, the [`unproven_conjuncts`] of the scan's predicate.
     /// `row_filter` builds the row filter over the conjunction to evaluate while
-    /// decoding, in the order to evaluate them.
-    /// With `static_first`, the file evaluates every dynamic conjunct after
-    /// decoding and after its static ones, which then decide alone which rows
-    /// reach `after_decoding`'s end.
-    pub(crate) fn file_filters<R>(
+    /// decoding, in the order to evaluate them, with a predicate and the
+    /// conjunction after it if it goes in between.
+    ///
+    /// With a `recording` predicate, the file evaluates its static conjuncts
+    /// before its dynamic ones. If it evaluates them all while decoding, the
+    /// predicate goes behind them in the row filter, ahead of the dynamic ones
+    /// it keeps there ([`FileFilters::records_while_decoding`]); else it
+    /// evaluates every dynamic conjunct after decoding and after its static
+    /// ones, which then decide alone which rows reach `after_decoding`'s end.
+    pub(crate) fn file_filters<R, P>(
         &self,
         conjuncts: &[Arc<dyn PhysicalExpr>],
         file_schema: &SchemaRef,
         metadata: &ParquetMetaData,
         projected: &[usize],
-        static_first: bool,
-        row_filter: impl FnOnce(&Arc<dyn PhysicalExpr>) -> Option<R>,
+        recording: Option<P>,
+        mut row_filter: impl FnMut(
+            &Arc<dyn PhysicalExpr>,
+            Option<(P, Option<&Arc<dyn PhysicalExpr>>)>,
+        ) -> Option<R>,
     ) -> Result<FileFilters<R>> {
         if conjuncts.is_empty() {
             return Ok(FileFilters::default());
@@ -197,6 +209,38 @@ impl AdaptiveRowFilters {
             }
         }
         trailing.sort_by(|(a, _), (b, _)| a.total_cmp(b));
+        let static_first = recording.is_some();
+        if let Some(recording) = recording
+            && after_decoding.is_empty()
+            && !decoded.is_empty()
+        {
+            let mut fixed = cheapest_first(&decoded, vec![]);
+            fixed.extend(trailing.iter().map(|(_, filter)| Arc::clone(filter)));
+            let mut dynamic = dynamic_row_filters.clone();
+            dynamic.sort_by(|(a, _), (b, _)| a.total_cmp(b));
+            let dynamic: Vec<_> = dynamic.into_iter().map(|(_, filter)| filter).collect();
+            let dynamic = (!dynamic.is_empty()).then(|| conjunction(dynamic));
+            let row_filter =
+                row_filter(&conjunction(fixed), Some((recording, dynamic.as_ref())));
+            if row_filter.is_some() {
+                // Static filters that stop checking while decoding check the
+                // rows after the recording predicate: they only keep rows
+                // that it noted.
+                after_decoding.extend(
+                    decoded
+                        .into_iter()
+                        .filter_map(|filter| filter.after_decoding),
+                );
+                after_decoding.append(&mut dynamic_after_decoding);
+                return Ok(FileFilters {
+                    row_filter,
+                    after_decoding: (!after_decoding.is_empty())
+                        .then(|| conjunction(after_decoding)),
+                    dynamic_after_decoding: None,
+                    records_while_decoding: true,
+                });
+            }
+        }
         if static_first {
             dynamic_after_decoding
                 .extend(dynamic_row_filters.drain(..).map(|(_, filter)| filter));
@@ -206,7 +250,9 @@ impl AdaptiveRowFilters {
         let row_predicate =
             (!while_decoding.is_empty()).then(|| conjunction(while_decoding));
         // The filters come in the order they are to be evaluated.
-        let row_filter = row_predicate.as_ref().and_then(row_filter);
+        let row_filter = row_predicate
+            .as_ref()
+            .and_then(|predicate| row_filter(predicate, None));
         // A static filter evaluated while decoding is checked after decoding
         // once it stops checking there.
         after_decoding.extend(decoded.into_iter().filter_map(|filter| {
@@ -229,6 +275,7 @@ impl AdaptiveRowFilters {
             row_filter,
             after_decoding: conjunction_of(after_decoding),
             dynamic_after_decoding: conjunction_of(dynamic_after_decoding),
+            records_while_decoding: false,
         })
     }
 

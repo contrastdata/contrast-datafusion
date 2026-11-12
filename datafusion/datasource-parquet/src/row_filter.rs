@@ -557,6 +557,19 @@ pub(crate) fn row_filter_from_prebuilt(
     reorder_predicates: bool,
     file_metrics: &ParquetFileMetrics,
 ) -> RowFilter {
+    RowFilter::new(predicates_from_prebuilt(
+        prebuilt,
+        reorder_predicates,
+        file_metrics,
+    ))
+}
+
+/// The predicates of [`row_filter_from_prebuilt`], in the order to evaluate them.
+pub(crate) fn predicates_from_prebuilt(
+    prebuilt: &[PrebuiltRowFilterCandidate],
+    reorder_predicates: bool,
+    file_metrics: &ParquetFileMetrics,
+) -> Vec<Box<dyn ArrowPredicate>> {
     let rows_pruned = &file_metrics.pushdown_rows_pruned;
     let rows_matched = &file_metrics.pushdown_rows_matched;
     let time = &file_metrics.row_pushdown_eval_time;
@@ -569,7 +582,7 @@ pub(crate) fn row_filter_from_prebuilt(
     }
 
     let total = ordered.len();
-    let filters: Vec<Box<dyn ArrowPredicate>> = ordered
+    ordered
         .into_iter()
         .enumerate()
         .map(|(idx, candidate)| {
@@ -588,8 +601,7 @@ pub(crate) fn row_filter_from_prebuilt(
                 time: time.clone(),
             }) as Box<dyn ArrowPredicate>
         })
-        .collect();
-    RowFilter::new(filters)
+        .collect()
 }
 
 #[cfg(test)]
