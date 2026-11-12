@@ -308,7 +308,9 @@ impl PushDecoderStreamState {
     /// it starts on all of it. Not with a runtime row-group pruner, which must see the
     /// decoder at the first row group's boundary before its data is fetched.
     pub(crate) fn start_first_fetch(&mut self) -> Result<()> {
-        if self.row_group_pruner.is_some() {
+        if self.row_group_pruner.is_some()
+            || tokio::runtime::Handle::try_current().is_err()
+        {
             return Ok(());
         }
         let decoder = self.decoder.as_mut().expect("decoder present");

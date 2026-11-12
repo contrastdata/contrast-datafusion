@@ -3922,6 +3922,38 @@ mod test {
         start..start + length
     }
 
+    #[test]
+    fn test_parquet_scan_without_tokio_runtime() {
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        futures::executor::block_on(async {
+            let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+            let values: Vec<_> = (0..40).map(Some).collect();
+            let batch = record_batch!(("a", Int32, values)).unwrap();
+            let schema = batch.schema();
+            let props = WriterProperties::builder()
+                .set_max_row_group_row_count(Some(10))
+                .build();
+            let size = write_parquet_batches(
+                Arc::clone(&store),
+                "without_tokio.parquet",
+                vec![batch.clone()],
+                Some(props),
+            )
+            .await;
+            let morselizer = ParquetMorselizerBuilder::new()
+                .with_store(store)
+                .with_schema(Arc::clone(&schema))
+                .build();
+            let file = PartitionedFile::new("without_tokio.parquet", size as u64);
+            let stream = open_file(&morselizer, file).await.unwrap();
+            let batches: Vec<_> = stream.map(|batch| batch.unwrap()).collect().await;
+            assert_eq!(
+                arrow::compute::concat_batches(&schema, &batches).unwrap(),
+                batch
+            );
+        });
+    }
+
     #[tokio::test]
     async fn test_the_next_row_group_read_is_prefetched_while_one_decodes() {
         // Statistics rule out the last two row groups.
