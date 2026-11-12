@@ -6221,3 +6221,59 @@ reset datafusion.optimizer.repartition_file_scans;
 
 statement ok
 set datafusion.execution.target_partitions = 4;
+
+# A constant of the side that an outer join pads with NULLs is not constant in
+# its output, so a window still sorts on it. The LEFT JOIN runs as a RIGHT join
+# with the filtered dimension on the left.
+statement ok
+CREATE TABLE pad_fact(k INT, sk INT) AS VALUES
+  (1, 20), (1, 10), (2, 30), (2, 20), (2, 10), (3, 20), (4, 20), (4, 30), (4, 20), (4, 10);
+
+statement ok
+CREATE TABLE pad_dim(sk INT, bal INT) AS VALUES (10, 5), (20, 7), (30, 5);
+
+query TT
+EXPLAIN SELECT f.k, f.sk, d.bal, rank() OVER (PARTITION BY f.k ORDER BY d.bal DESC) AS r
+FROM pad_fact f LEFT JOIN pad_dim d ON f.sk = d.sk AND d.bal = 5;
+----
+logical_plan
+01)Projection: f.k, f.sk, d.bal, rank() PARTITION BY [f.k] ORDER BY [d.bal DESC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW AS r
+02)--WindowAggr: windowExpr=[[rank() PARTITION BY [f.k] ORDER BY [d.bal DESC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]]
+03)----Projection: f.k, f.sk, d.bal
+04)------Left Join: f.sk = d.sk
+05)--------SubqueryAlias: f
+06)----------TableScan: pad_fact projection=[k, sk]
+07)--------SubqueryAlias: d
+08)----------Filter: pad_dim.bal = Int32(5)
+09)------------TableScan: pad_dim projection=[sk, bal]
+physical_plan
+01)ProjectionExec: expr=[k@0 as k, sk@1 as sk, bal@2 as bal, rank() PARTITION BY [f.k] ORDER BY [d.bal DESC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@3 as r]
+02)--BoundedWindowAggExec: wdw=[rank() PARTITION BY [f.k] ORDER BY [d.bal DESC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "rank() PARTITION BY [f.k] ORDER BY [d.bal DESC NULLS FIRST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": UInt64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
+03)----SortExec: expr=[k@0 ASC NULLS LAST, bal@2 DESC], preserve_partitioning=[true]
+04)------RepartitionExec: partitioning=Hash([k@0], 4), input_partitions=1
+05)--------HashJoinExec: mode=CollectLeft, join_type=Right, on=[(sk@0, sk@1)], projection=[k@2, sk@3, bal@1]
+06)----------FilterExec: bal@1 = 5
+07)------------DataSourceExec: partitions=1, partition_sizes=[1]
+08)----------DataSourceExec: partitions=1, partition_sizes=[1]
+
+query IIII
+SELECT f.k, f.sk, d.bal, rank() OVER (PARTITION BY f.k ORDER BY d.bal DESC) AS r
+FROM pad_fact f LEFT JOIN pad_dim d ON f.sk = d.sk AND d.bal = 5
+ORDER BY f.k, f.sk;
+----
+1 10 5 2
+1 20 NULL 1
+2 10 5 2
+2 20 NULL 1
+2 30 5 2
+3 20 NULL 1
+4 10 5 3
+4 20 NULL 1
+4 20 NULL 1
+4 30 5 3
+
+statement ok
+DROP TABLE pad_fact;
+
+statement ok
+DROP TABLE pad_dim;
