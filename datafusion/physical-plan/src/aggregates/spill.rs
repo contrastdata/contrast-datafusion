@@ -107,8 +107,6 @@ pub(super) struct AggregateSpill {
     replay_agg: AggregateExec,
     /// Task context.
     context: Arc<TaskContext>,
-    /// Original partition index.
-    partition: usize,
     /// Target batch size from configuration.
     batch_size: usize,
     /// Full group-key ordering kept by every spill file and the merged input.
@@ -139,7 +137,6 @@ impl AggregateSpill {
         label: &'static str,
         agg: &AggregateExec,
         context: &Arc<TaskContext>,
-        partition: usize,
         batch_size: usize,
         group_clustering_mode: &GroupClusteringMode,
         spill_schema: &SchemaRef,
@@ -198,7 +195,6 @@ impl AggregateSpill {
         Ok(Self {
             replay_agg,
             context: Arc::clone(context),
-            partition,
             batch_size,
             spill_expr,
             spill_manager,
@@ -287,7 +283,6 @@ impl AggregateSpill {
         let Self {
             replay_agg,
             context,
-            partition,
             batch_size,
             spill_expr,
             spill_manager,
@@ -297,40 +292,38 @@ impl AggregateSpill {
         } = self;
 
         let spill_schema = Arc::clone(spill_manager.schema());
-        // The merge and replay table are two components of the same aggregate
-        // operator. Keep them under one consumer registration so a fair memory
-        // pool does not divide this operator's quota between its own phases.
-        let merge_reservation = reservation.new_empty();
-        let merged = StreamingMergeBuilder::new()
-            .with_schema(spill_schema)
-            .with_spill_manager(spill_manager)
-            .with_sorted_spill_files(spills)
-            .with_expressions(&spill_expr)
-            .with_metrics(baseline_metrics.intermediate())
-            .with_batch_size(batch_size)
-            .with_max_batch_bytes(Some(SPILL_BATCH_TARGET_BYTES))
-            .with_reservation(merge_reservation)
-            .with_replay_headroom()
-            .with_intermediate_merge_sizing(Some(min_spill_batch_rows))
-            .build()?;
-        // A merged batch references the whole data buffers of the spilled
-        // batches its rows come from, and can hold all their dictionary
-        // values. Replay keeps the list states of a group, such as those of
-        // `array_agg`, until the group completes, so compact them to hold only
-        // the bytes of their own rows.
-        let merged: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
-            merged.schema(),
-            merged.map(|batch| gc_nested_arrays(&batch?)),
-        ));
-        let replay = ClusteredFinalAggregateStream::new_with_input_and_metrics(
+        // The merge and the replay table share the reservation the aggregate
+        // held: see `ClusteredFinalAggregateStream::new_replay`.
+        let merge = |merge_reservation| -> Result<SendableRecordBatchStream> {
+            let merged = StreamingMergeBuilder::new()
+                .with_schema(Arc::clone(&spill_schema))
+                .with_spill_manager(spill_manager)
+                .with_sorted_spill_files(spills)
+                .with_expressions(&spill_expr)
+                .with_metrics(baseline_metrics.intermediate())
+                .with_batch_size(batch_size)
+                .with_max_batch_bytes(Some(SPILL_BATCH_TARGET_BYTES))
+                .with_reservation(merge_reservation)
+                .with_replay_headroom()
+                .with_intermediate_merge_sizing(Some(min_spill_batch_rows))
+                .build()?;
+            // A merged batch references the whole data buffers of the spilled
+            // batches its rows come from, and can hold all their dictionary
+            // values. Replay keeps the list states of a group, such as those of
+            // `array_agg`, until the group completes, so compact them to hold only
+            // the bytes of their own rows.
+            Ok(Box::pin(RecordBatchStreamAdapter::new(
+                merged.schema(),
+                merged.map(|batch| gc_nested_arrays(&batch?)),
+            )))
+        };
+        let replay = ClusteredFinalAggregateStream::new_replay(
             &replay_agg,
             &context,
-            partition,
-            merged,
-            &GroupClusteringMode::Full,
+            &spill_schema,
+            merge,
             baseline_metrics.clone(),
             metrics,
-            None,
             reservation,
         )?;
         Ok(replay.into_stream())

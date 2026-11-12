@@ -116,7 +116,6 @@ impl ClusteredFinalAggregateStream {
         Self::new_with_input_and_metrics(
             agg,
             context,
-            partition,
             input,
             group_clustering_mode,
             baseline_metrics,
@@ -126,17 +125,69 @@ impl ClusteredFinalAggregateStream {
         )
     }
 
+    /// Builds the stream that finalizes the sorted spill runs of an aggregate,
+    /// with `reservation`: the memory the aggregate held. `merge` builds the
+    /// merged input of the runs, of `spill_schema`, from the reservation it
+    /// reads them with.
+    ///
+    /// The merge and the replay table are two components of the same aggregate
+    /// operator, so they share its consumer registration, and a fair memory pool
+    /// does not divide the operator's quota between its own phases. The table,
+    /// which cannot spill, first keeps what it needs for a batch, and the merge
+    /// reads the runs with the rest.
+    pub(in crate::aggregates) fn new_replay(
+        agg: &AggregateExec,
+        context: &Arc<TaskContext>,
+        spill_schema: &SchemaRef,
+        merge: impl FnOnce(MemoryReservation) -> Result<SendableRecordBatchStream>,
+        baseline_metrics: BaselineMetrics,
+        metrics: ClusteredAggregateTableMetrics,
+        reservation: MemoryReservation,
+    ) -> Result<Self> {
+        debug_assert!(matches!(
+            agg.mode,
+            AggregateMode::Final | AggregateMode::FinalPartitioned
+        ));
+        let schema = Arc::clone(&agg.schema);
+        let batch_size = context.session_config().batch_size();
+        let table = ClusteredAggregateTable::<FinalMarker>::new_with_group_clustering(
+            agg,
+            spill_schema,
+            Arc::clone(&schema),
+            &GroupClusteringMode::Full,
+            metrics,
+        )?;
+
+        let table_size = table.memory_size_for_next_batch(batch_size);
+        let merge_reservation =
+            reservation.split(reservation.size().saturating_sub(table_size));
+        // The table reserves as it grows if the pool refuses it now.
+        let _ = reservation.try_resize(table_size);
+        let input = merge(merge_reservation)?;
+
+        Ok(Self {
+            reservation,
+            context: ClusteredFinalAggregateContext {
+                schema,
+                batch_size,
+                baseline_metrics,
+            },
+            stage: ExecutionStage::Aggregating(Aggregating {
+                input,
+                table,
+                spill_context: None,
+            }),
+        })
+    }
+
+    /// Builds the stream with the reservation of its logical aggregate operator.
     #[expect(
         clippy::too_many_arguments,
-        reason = "keeps replay metric reuse explicit"
+        reason = "keeps the stream's metrics explicit"
     )]
-    /// Builds the stream with the reservation of its logical aggregate operator.
-    /// Replay callers pass a sibling of the reservation used by the merge input,
-    /// keeping both components under one memory-consumer registration.
     pub(in crate::aggregates) fn new_with_input_and_metrics(
         agg: &AggregateExec,
         context: &Arc<TaskContext>,
-        partition: usize,
         input: SendableRecordBatchStream,
         group_clustering_mode: &GroupClusteringMode,
         baseline_metrics: BaselineMetrics,
@@ -166,7 +217,6 @@ impl ClusteredFinalAggregateStream {
                 "ClusteredFinalAggregateSpill",
                 agg,
                 context,
-                partition,
                 batch_size,
                 group_clustering_mode,
                 &input_schema,
@@ -302,14 +352,16 @@ impl ClusteredFinalAggregateStream {
 
 impl Aggregating {
     /// Reserve the table footprint and, when spillable, one sort index per group.
-    fn reservation_size(&self) -> usize {
+    /// A stream that cannot spill keeps the `held` memory while it reads: a
+    /// sibling could take memory given back, and the table fail to get it again.
+    fn reservation_size(&self, held: usize) -> usize {
         let table_size = self.table.memory_size();
         if self.spill_context.is_some() {
             // See `ClusteredFinalAggregateStream` for the spill memory estimate.
             table_size
                 .saturating_add(self.table.num_groups().saturating_mul(size_of::<u32>()))
         } else {
-            table_size
+            table_size.max(held)
         }
     }
 
@@ -328,7 +380,9 @@ impl Aggregating {
             // Check the reservation before taking completed groups, as the partial
             // stream does, so spilling is unchanged. Without spilling, the refusal
             // is returned below only if no group is complete.
-            let oom = match reservation.try_resize(self.reservation_size()) {
+            let oom = match reservation
+                .try_resize(self.reservation_size(reservation.size()))
+            {
                 Ok(()) => None,
                 Err(oom @ DataFusionError::ResourcesExhausted(_)) => {
                     match self.spill_context.as_mut() {
@@ -339,13 +393,13 @@ impl Aggregating {
                             }
                             spill_context
                                 .sort_and_spill(self.table.take_state_batch()?)?;
-                            reservation.try_resize(self.table.memory_size()).map_err(
-                                |e| {
-                                    e.context(
-                                        "Decreasing allocation after spilling should succeed",
-                                    )
-                                },
-                            )?;
+                            // Spilling empties the table. Only shrink the
+                            // reservation: the emptied table can keep capacity
+                            // that the refused batch added, and growing could
+                            // fail at the memory limit.
+                            let held = reservation.size();
+                            reservation
+                                .shrink(held.saturating_sub(self.table.memory_size()));
                             continue;
                         }
                     }
@@ -383,12 +437,13 @@ impl Aggregating {
             spill_context.sort_and_spill(self.table.take_state_batch()?)?;
             let metrics = self.table.metrics();
             drop(self.table);
-            reservation.try_resize(0)?;
             // The outer ObservedStream counts output; replay only shares compute time.
+            // Hand the memory over to the replay: given back to the pool, a
+            // sibling could take it before the replay asks for it.
             let stream = (*spill_context).into_replay_stream(
                 &context.baseline_metrics.intermediate(),
                 metrics,
-                reservation.new_empty(),
+                reservation.split(reservation.size()),
             )?;
             timer.done();
             return Ok(Some(ExecutionStage::MergingSpills(stream)));
@@ -422,7 +477,7 @@ impl Outputting {
         let mut timer = elapsed_compute.timer();
         let (table_memory, next_stage) = match resume {
             Some(aggregating) => (
-                aggregating.reservation_size(),
+                aggregating.reservation_size(reservation.size()),
                 Some(ExecutionStage::Aggregating(aggregating)),
             ),
             None => (0, None),

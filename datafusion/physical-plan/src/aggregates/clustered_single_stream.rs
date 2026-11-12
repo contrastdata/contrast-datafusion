@@ -178,7 +178,6 @@ impl ClusteredSingleAggregateStream {
                 "ClusteredSingleAggregateSpill",
                 agg,
                 context,
-                partition,
                 batch_size,
                 &agg.group_clustering_mode,
                 &state_schema,
@@ -459,15 +458,17 @@ impl ClusteredSingleAggregateStream {
 
         let elapsed_compute = self.baseline_metrics.elapsed_compute().clone();
         let timer = elapsed_compute.timer();
-        let mut result = table
+        let result = table
             .take_state_batch()
             .and_then(|batch| spill_context.sort_and_spill(batch));
 
-        // Spilling shrinks the aggregate table and releases its accumulated
-        // memory. Update the reservation accordingly.
-        if let Err(e) = self.reservation.try_resize(table.memory_size()) {
-            result = Err(e);
-        }
+        // Spilling empties the aggregate table and releases its accumulated
+        // memory. Only shrink the reservation: the emptied table can keep
+        // capacity that the refused batch added, and growing could fail at the
+        // memory limit.
+        let held = self.reservation.size();
+        self.reservation
+            .shrink(held.saturating_sub(table.memory_size()));
 
         timer.done();
 
@@ -515,14 +516,13 @@ impl ClusteredSingleAggregateStream {
             Ok(()) => {
                 let metrics = table.metrics();
                 drop(table);
-                match self.reservation.try_resize(0) {
-                    Ok(()) => (*spill_context).into_replay_stream(
-                        &self.baseline_metrics,
-                        metrics,
-                        self.reservation.new_empty(),
-                    ),
-                    Err(e) => Err(e),
-                }
+                // Hand the memory over to the replay: given back to the pool,
+                // a sibling could take it before the replay asks for it.
+                (*spill_context).into_replay_stream(
+                    &self.baseline_metrics,
+                    metrics,
+                    self.reservation.take(),
+                )
             }
             Err(e) => Err(e),
         };

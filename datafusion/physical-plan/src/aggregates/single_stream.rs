@@ -20,6 +20,7 @@ use super::aggregate_hash_table::{
     AggregateHashTable, ClusteredAggregateTableMetrics, SingleMarker,
 };
 use super::order::GroupClusteringMode;
+use super::pool_share::PoolShare;
 use super::spill::AggregateSpill;
 use super::{AggregateExec, create_schema};
 use crate::SendableRecordBatchStream;
@@ -101,8 +102,8 @@ use crate::stream::{ObservedStream, RecordBatchStreamAdapter};
 /// cross the threshold. The downstream limit operator enforces the exact result
 /// size.
 pub(crate) struct SingleHashAggregateStream {
-    /// Covers group keys, accumulators, and spill sorting; replay reuses it
-    /// through a sibling reservation.
+    /// Covers group keys, accumulators, and spill sorting; replay takes over
+    /// what it holds.
     reservation: MemoryReservation,
     context: SingleHashAggregateContext,
     stage: ExecutionStage,
@@ -139,6 +140,8 @@ struct SingleHashAggregateContext {
     /// See the "Optimization: DISTINCT LIMIT Soft Limit" section in
     /// [`SingleHashAggregateStream`] for details.
     group_values_soft_limit: Option<usize>,
+    /// Limits the memory reserved ahead for the table's growth.
+    pool_share: PoolShare,
 }
 
 impl SingleHashAggregateStream {
@@ -180,7 +183,6 @@ impl SingleHashAggregateStream {
                 "SingleHashAggregateSpill",
                 agg,
                 context,
-                partition,
                 batch_size,
                 &GroupClusteringMode::None,
                 &state_schema,
@@ -204,6 +206,10 @@ impl SingleHashAggregateStream {
                 schema,
                 baseline_metrics,
                 group_values_soft_limit: agg.limit_options().map(|config| config.limit()),
+                pool_share: PoolShare::new(
+                    context.memory_pool(),
+                    agg.cache.output_partitioning().partition_count(),
+                ),
             },
             stage: ExecutionStage::Aggregating(Aggregating {
                 input,
@@ -299,21 +305,28 @@ impl SingleHashAggregateStream {
 impl Aggregating {
     /// Reserve memory for the current aggregate table and, if it can spill, for
     /// its growth over a next batch of `num_rows` rows, so that it spills first.
-    fn reservation_size(&self, num_rows: usize) -> usize {
-        if self.spill_context.is_some() {
-            // Count extra space needed for in-memory sorting and spilling. Only
-            // count memory for indices, the payload will be materialize incrementally
-            // in smaller chunks.
-            self.hash_table
-                .memory_size_for_next_batch(num_rows)
-                .saturating_add(
-                    self.hash_table
-                        .building_group_count()
-                        .saturating_mul(size_of::<u32>()),
-                )
-        } else {
-            self.hash_table.memory_size()
+    fn reserve(
+        &self,
+        context: &SingleHashAggregateContext,
+        reservation: &MemoryReservation,
+        num_rows: usize,
+    ) -> Result<()> {
+        if self.spill_context.is_none() {
+            return reservation.try_resize(self.hash_table.memory_size());
         }
+        let size = self.hash_table.memory_size_for_next_batch(num_rows);
+        // Count extra space needed for in-memory sorting and spilling. Only
+        // count memory for indices, the payload will be materialize incrementally
+        // in smaller chunks.
+        let sort_size = self
+            .hash_table
+            .building_group_count()
+            .saturating_mul(size_of::<u32>());
+        context.pool_share.try_reserve_ahead(
+            reservation,
+            size.saturating_add(sort_size),
+            size.saturating_sub(self.hash_table.memory_size()),
+        )
     }
 
     fn has_spills(&self) -> bool {
@@ -342,7 +355,7 @@ impl Aggregating {
             let _timer = elapsed_compute.timer();
             self.hash_table.aggregate_batch(&batch)?;
 
-            match reservation.try_resize(self.reservation_size(batch.num_rows())) {
+            match self.reserve(context, reservation, batch.num_rows()) {
                 Ok(()) => {}
                 Err(oom @ DataFusionError::ResourcesExhausted(_)) => {
                     let Some(spill_context) = self.spill_context.as_mut() else {
@@ -356,13 +369,13 @@ impl Aggregating {
                         "Single hash aggregate ran out of memory with no aggregated groups"
                     );
                     spill_context.sort_and_spill(self.hash_table.take_state_batch()?)?;
+                    // Spilling empties the aggregate table and releases its
+                    // accumulated memory. Only shrink the reservation: the
+                    // emptied table can keep capacity that the refused batch
+                    // added, and growing could fail at the memory limit.
+                    let held = reservation.size();
                     reservation
-                        .try_resize(self.hash_table.memory_size())
-                        .map_err(|e| {
-                            e.context(
-                                "Decreasing allocation after spilling should succeed",
-                            )
-                        })?;
+                        .shrink(held.saturating_sub(self.hash_table.memory_size()));
                     continue;
                 }
                 Err(e) => return Err(e),
@@ -391,12 +404,13 @@ impl Aggregating {
             // over the sort-preserving merge of all spill runs.
             let metrics = ClusteredAggregateTableMetrics::from_hash_table(&hash_table);
             drop(hash_table);
-            reservation.try_resize(0)?;
             // The outer ObservedStream counts output; replay only shares compute time.
+            // Hand the memory over to the replay: given back to the pool, a
+            // sibling could take it before the replay asks for it.
             let stream = spill_context.into_replay_stream(
                 &context.baseline_metrics.intermediate(),
                 metrics,
-                reservation.new_empty(),
+                reservation.split(reservation.size()),
             )?;
             return Ok(Some(ExecutionStage::MergingSpills(stream)));
         }

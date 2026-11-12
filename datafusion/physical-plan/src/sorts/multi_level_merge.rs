@@ -677,10 +677,12 @@ impl MultiLevelMergeBuilder {
             }
         }
 
-        if self.reserve_replay_headroom {
-            // `total_needed` may include a rejected candidate. Keep only the
-            // buffers that were admitted, releasing temporary replay headroom.
-            reservation.shrink(reservation.size() - accepted_memory);
+        // Give back pre-reserved bytes that reading the selected files does not
+        // need, so that the merge holds only what it uses. `total_needed` may
+        // include a rejected candidate; temporary replay headroom goes too.
+        if self.reserve_replay_headroom || number_of_spills_to_read_for_current_phase > 0
+        {
+            reservation.shrink(reservation.size().saturating_sub(accepted_memory));
         }
 
         let spills = self
