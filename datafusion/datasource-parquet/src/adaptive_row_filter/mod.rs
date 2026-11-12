@@ -88,9 +88,25 @@ pub(crate) struct FileFilters {
     /// Evaluated on each decoded batch after `after_decoding`, when the file
     /// keeps its dynamic conjuncts apart from its static ones.
     pub(crate) dynamic_after_decoding: Option<Arc<dyn PhysicalExpr>>,
-    /// Whether the row filter evaluates the recording predicate the file was
-    /// given.
-    pub(crate) records_while_decoding: bool,
+    /// Where the file notes the rows its static conjuncts keep, for the
+    /// recording predicate it was given.
+    pub(crate) records: Recording,
+}
+
+/// Where a file that records its static filter notes the rows that filter
+/// keeps.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Recording {
+    /// Nowhere: the file was given no recording predicate, or a dynamic
+    /// filter drops rows before any static one sees them.
+    #[default]
+    None,
+    /// In the row filter, by the recording predicate, ahead of the dynamic
+    /// filters there.
+    WhileDecoding,
+    /// On the decoded batches, after the static conjuncts there and before
+    /// the dynamic ones: the row filter has only static ones.
+    AfterDecoding,
 }
 
 /// A static filter's counts if the next file evaluates it, and its counts so far.
@@ -147,12 +163,9 @@ impl AdaptiveRowFilters {
     /// The row filter and after-decoding filter one file evaluates of
     /// `conjuncts`, the [`unproven_conjuncts`] of the scan's predicate.
     ///
-    /// With a `recording` predicate, the file evaluates its static conjuncts
-    /// before its dynamic ones. If it evaluates them all while decoding, the
-    /// predicate goes behind them in the row filter, ahead of the dynamic ones
-    /// it keeps there ([`FileFilters::records_while_decoding`]); else it
-    /// evaluates every dynamic conjunct after decoding and after its static
-    /// ones, which then decide alone which rows reach `after_decoding`'s end.
+    /// With a `recording` predicate, the file notes the rows its static
+    /// conjuncts keep where its order of evaluation lets it: see
+    /// [`FileFilters::records`].
     pub(crate) fn file_filters(
         &self,
         conjuncts: &[Arc<dyn PhysicalExpr>],
@@ -167,7 +180,7 @@ impl AdaptiveRowFilters {
         }
         let PlacedConjuncts {
             static_row_filters,
-            mut dynamic_row_filters,
+            dynamic_row_filters,
             trailing_row_filters,
             mut after_decoding,
             static_after_decoding,
@@ -198,60 +211,57 @@ impl AdaptiveRowFilters {
             }
         }
         trailing.sort_by(|(a, _), (b, _)| a.total_cmp(b));
-        let static_first = recording.is_some();
-        if let Some(recording) = recording
-            && after_decoding.is_empty()
-            && !decoded.is_empty()
-        {
-            let mut fixed = cheapest_first(&decoded, vec![]);
-            fixed.extend(trailing.iter().map(|(_, filter)| Arc::clone(filter)));
-            let mut dynamic = dynamic_row_filters.clone();
-            dynamic.sort_by(|(a, _), (b, _)| a.total_cmp(b));
-            let dynamic: Vec<_> = dynamic.into_iter().map(|(_, filter)| filter).collect();
-            let row_filter = build_row_filter_around(
-                &conjunction(fixed),
-                recording,
-                (!dynamic.is_empty()).then(|| conjunction(dynamic)).as_ref(),
-                file_schema,
-                metadata,
-                metrics,
-            )?;
-            if row_filter.is_some() {
-                // Static filters that stop checking while decoding check the
-                // rows after the recording predicate: they only keep rows
-                // that it noted.
-                after_decoding.extend(
-                    decoded
-                        .into_iter()
-                        .filter_map(|filter| filter.after_decoding),
-                );
-                after_decoding.append(&mut dynamic_after_decoding);
-                return Ok(FileFilters {
-                    row_filter,
-                    after_decoding: (!after_decoding.is_empty())
-                        .then(|| conjunction(after_decoding)),
-                    dynamic_after_decoding: None,
-                    records_while_decoding: true,
-                });
-            }
-        }
-        if static_first {
-            dynamic_after_decoding
-                .extend(dynamic_row_filters.drain(..).map(|(_, filter)| filter));
-        }
+        // The order the file evaluates its conjuncts in while decoding.
+        let dynamic = dynamic_row_filters.clone();
         let mut while_decoding = cheapest_first(&decoded, dynamic_row_filters);
+        let first_dynamic = while_decoding.iter().position(|filter| {
+            dynamic
+                .iter()
+                .any(|(_, dynamic)| Arc::ptr_eq(dynamic, filter))
+        });
         while_decoding.extend(trailing.iter().map(|(_, filter)| Arc::clone(filter)));
-        let row_predicate =
-            (!while_decoding.is_empty()).then(|| conjunction(while_decoding));
-        // The filters come in the order they are to be evaluated.
-        let row_filter = RowFilterGenerator::new(
-            row_predicate.as_ref(),
-            file_schema,
-            metadata,
-            false,
-            metrics,
-        )
-        .next_filter();
+        // A recording file evaluates its conjuncts in that order too, and
+        // notes the rows that the static ones ahead of the first dynamic one
+        // keep. Static conjuncts after it only ever keep granules it would
+        // have left out. If a dynamic filter comes first, nothing ahead of it
+        // to note, the file records nothing, as ClickHouse writes no entry for
+        // a filter that other filters dropped rows ahead of.
+        let (row_filter, records) = match (recording, first_dynamic) {
+            (Some(recording), Some(position)) if position > 0 => {
+                let after = while_decoding.split_off(position);
+                let row_filter = build_row_filter_around(
+                    &conjunction(while_decoding.clone()),
+                    recording,
+                    Some(&conjunction(after.clone())),
+                    file_schema,
+                    metadata,
+                    metrics,
+                )?;
+                while_decoding.extend(after);
+                match row_filter {
+                    Some(row_filter) => (Some(row_filter), Recording::WhileDecoding),
+                    None => (None, Recording::None),
+                }
+            }
+            (Some(_), None) => (None, Recording::AfterDecoding),
+            _ => (None, Recording::None),
+        };
+        let row_filter = match row_filter {
+            Some(row_filter) => Some(row_filter),
+            None => {
+                let row_predicate =
+                    (!while_decoding.is_empty()).then(|| conjunction(while_decoding));
+                // The filters come in the order they are to be evaluated.
+                RowFilterGenerator::new(
+                    row_predicate.as_ref(),
+                    file_schema,
+                    metadata,
+                    false,
+                    metrics,
+                )
+                .next_filter()
+            }
+        };
         // A static filter evaluated while decoding is checked after decoding
         // once it stops checking there.
         after_decoding.extend(decoded.into_iter().filter_map(|filter| {
@@ -264,7 +274,9 @@ impl AdaptiveRowFilters {
         if row_filter.is_none() {
             after_decoding.extend(trailing.into_iter().map(|(_, filter)| filter));
         }
-        if !static_first {
+        // A file that records after decoding notes the rows its static
+        // conjuncts keep there, before the dynamic ones see them.
+        if records != Recording::AfterDecoding {
             after_decoding.append(&mut dynamic_after_decoding);
         }
         let conjunction_of = |conjuncts: Vec<Arc<dyn PhysicalExpr>>| {
@@ -274,7 +286,7 @@ impl AdaptiveRowFilters {
             row_filter,
             after_decoding: conjunction_of(after_decoding),
             dynamic_after_decoding: conjunction_of(dynamic_after_decoding),
-            records_while_decoding: false,
+            records,
         })
     }
 
