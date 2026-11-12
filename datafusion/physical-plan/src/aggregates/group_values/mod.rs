@@ -14,6 +14,7 @@ pub mod multi_group_by;
 
 mod row;
 pub use row::GroupValuesRows;
+mod packed;
 mod single_group_by;
 use datafusion_physical_expr::binary_map::OutputType;
 use multi_group_by::{GroupValuesClustered, GroupValuesColumn};
@@ -150,6 +151,11 @@ pub trait GroupValues: Send {
 ///     the specific [`GroupValues`] implementation, such implementation
 ///     will be chosen.
 ///
+///   - If group by multiple columns of integers, dates, times or decimals of at
+///     most 8 bytes, in no order, whose values fit in 128 bits with a null bit
+///     for each column that holds a null, `GroupValuesPacked` groups their
+///     packed keys.
+///
 ///   - If group by multiple columns, and all column types have the specific
 ///     `GroupColumn` implementations, `GroupValuesColumn` will be chosen.
 ///
@@ -203,6 +209,12 @@ pub fn new_group_values(
             }
             _ => {}
         }
+    }
+
+    if matches!(group_clustering, GroupClustering::None)
+        && let Some(packed) = packed::packed_group_values(schema.as_ref())
+    {
+        return Ok(packed);
     }
 
     if multi_group_by::supported_schema(schema.as_ref()) {

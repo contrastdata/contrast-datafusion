@@ -454,6 +454,14 @@ impl<T: Copy> GroupHashTable<T> {
         }
     }
 
+    /// Calls `f` on every entry, in no particular order.
+    pub fn for_each(&self, mut f: impl FnMut(&T)) {
+        match &self.inner {
+            Inner::Cached(table) => table.iter().for_each(f),
+            Inner::Prefetching(table) => table.for_each(&mut f),
+        }
+    }
+
     /// Removes every entry, keeping room for `capacity` of them.
     pub fn clear_shrink(&mut self, capacity: usize) {
         *self = Self::with_capacity(capacity);

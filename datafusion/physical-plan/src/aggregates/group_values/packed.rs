@@ -1,0 +1,562 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+//! A [`GroupValues`] for several fixed-width columns, which packs each row's
+//! values into one integer key and groups the keys as a single column.
+
+use std::mem::size_of;
+use std::sync::Arc;
+
+use arrow::array::{Array, ArrayRef};
+use arrow::datatypes::{Field, Schema, SchemaRef};
+use datafusion_common::utils::memory::estimate_peak_capacity;
+use datafusion_common::utils::split_vec_min_alloc;
+use datafusion_common::{Result, exec_datafusion_err, internal_err};
+use datafusion_execution::memory_pool::proxy::VecAllocExt;
+use datafusion_expr::EmitTo;
+use datafusion_physical_expr_common::group_hash_table::GroupHashTable;
+use datafusion_physical_expr_common::packed_keys::{Key128, KeyPacking, PackedKey};
+
+use crate::aggregates::group_values::GroupValues;
+use crate::aggregates::group_values::multi_group_by::GroupValuesColumn;
+
+/// How the table holds a key: a word for the key and its group fit 16 bytes, so
+/// that a table too large for the cache takes as little memory as can be.
+pub(crate) trait TableKey: PackedKey {
+    /// Whether the table holds the hash of the key, with the key itself apart
+    /// in the order of the groups, rather than the key.
+    const APART: bool;
+    /// The word the table holds for this key, of `hash`.
+    fn word(self, hash: u64) -> u64;
+    /// The key a table word holds, if the table holds keys.
+    fn from_word(word: u64) -> Self;
+}
+
+impl TableKey for u64 {
+    const APART: bool = false;
+
+    #[inline]
+    fn word(self, _hash: u64) -> u64 {
+        self
+    }
+
+    #[inline]
+    fn from_word(word: u64) -> Self {
+        word
+    }
+}
+
+impl TableKey for Key128 {
+    const APART: bool = true;
+
+    #[inline]
+    fn word(self, hash: u64) -> u64 {
+        hash
+    }
+
+    fn from_word(_word: u64) -> Self {
+        unreachable!("the table holds the hashes of 128-bit keys")
+    }
+}
+
+/// The hash of the key whose table word is `word`.
+#[inline]
+fn word_hash<K: TableKey>(word: u64) -> u64 {
+    if K::APART {
+        word
+    } else {
+        K::from_word(word).hash()
+    }
+}
+
+/// The groups of rows of several integer, date, time or decimal columns, by
+/// their keys packed into a `u64` or, past 64 bits, a [`Key128`]: a table of
+/// 16-byte entries finds the group of a key, holding the key itself or, for a
+/// [`Key128`], its hash, with the keys apart in the order of the groups.
+pub(crate) struct GroupValuesPacked<K: TableKey> {
+    packing: KeyPacking,
+    /// The group of each key, by its word.
+    map: GroupHashTable<(u64, u32)>,
+    /// The number of groups.
+    len: usize,
+    /// The key of each group, if the table holds hashes.
+    keys: Vec<K>,
+    /// The keys of the batch being interned, and their hashes.
+    batch: Vec<K>,
+    hashes: Vec<u64>,
+}
+
+/// The most groups of keys past 64 bits that stay packed: a table of more no
+/// longer stays in cache, where [`GroupValuesColumn`] groups them as fast with
+/// less memory.
+const MAX_WIDE_GROUPS: usize = 1 << 12;
+
+/// The [`GroupValues`] of `schema`'s columns by packed keys, if there are
+/// several and they pack, as they do while no column holds a null.
+pub(crate) fn packed_group_values(schema: &Schema) -> Option<Box<dyn GroupValues>> {
+    if schema.fields().len() < 2 {
+        return None;
+    }
+    let with_nulls = vec![false; schema.fields().len()];
+    let (values, wide) = packed_values(schema, &with_nulls)?;
+    Some(Box::new(PackedGroupValues {
+        schema: Arc::new(schema.clone()),
+        with_nulls: Some(with_nulls),
+        wide,
+        values,
+    }))
+}
+
+/// The groups of packed keys of `schema`'s columns, with null bits for those
+/// of `with_nulls`, if they pack, and whether the keys take more than 64 bits.
+fn packed_values(
+    schema: &Schema,
+    with_nulls: &[bool],
+) -> Option<(Box<dyn GroupValues>, bool)> {
+    let fields: Vec<Field> = schema
+        .fields()
+        .iter()
+        .zip(with_nulls)
+        .map(|(field, &nulls)| field.as_ref().clone().with_nullable(nulls))
+        .collect();
+    let packing = KeyPacking::try_new(&fields)?;
+    Some(if packing.bits() <= u64::BITS {
+        (Box::new(GroupValuesPacked::<u64>::new(packing)), false)
+    } else {
+        (Box::new(GroupValuesPacked::<Key128>::new(packing)), true)
+    })
+}
+
+/// Groups of packed keys whose columns take a null bit only once they hold a
+/// null: most keys never do, and fit fewer bits without. The first null of a
+/// column moves the groups to keys with its bit, and keys past 64 bits move to
+/// [`GroupValuesColumn`] once they do not pack or their groups outgrow
+/// [`MAX_WIDE_GROUPS`], each group keeping its index.
+struct PackedGroupValues {
+    schema: SchemaRef,
+    /// The columns whose keys take a null bit, while the keys are packed.
+    with_nulls: Option<Vec<bool>>,
+    /// Whether the packed keys take more than 64 bits.
+    wide: bool,
+    values: Box<dyn GroupValues>,
+}
+
+impl PackedGroupValues {
+    /// Moves the groups to `values`, in the order of their groups.
+    #[cold]
+    fn move_to(&mut self, mut values: Box<dyn GroupValues>) -> Result<()> {
+        if !self.values.is_empty() {
+            // Distinct values interned in the order of their groups take the
+            // same groups.
+            let groups = self.values.emit(EmitTo::All)?;
+            values.intern(&groups, &mut vec![])?;
+        }
+        self.values = values;
+        Ok(())
+    }
+
+    /// Moves the groups to keys with null bits for the columns of `with_nulls`,
+    /// or by columns if those do not pack.
+    fn take_nulls(&mut self, with_nulls: Vec<bool>) -> Result<()> {
+        match packed_values(&self.schema, &with_nulls) {
+            Some((values, wide)) => {
+                self.move_to(values)?;
+                self.with_nulls = Some(with_nulls);
+                self.wide = wide;
+            }
+            None => self.group_by_columns()?,
+        }
+        Ok(())
+    }
+
+    fn group_by_columns(&mut self) -> Result<()> {
+        let schema = Arc::clone(&self.schema);
+        self.move_to(Box::new(GroupValuesColumn::<false>::try_new(schema)?))?;
+        self.with_nulls = None;
+        Ok(())
+    }
+}
+
+impl GroupValues for PackedGroupValues {
+    fn intern(&mut self, cols: &[ArrayRef], groups: &mut Vec<usize>) -> Result<()> {
+        if let Some(with_nulls) = &self.with_nulls {
+            let new_nulls =
+                |(col, &nulls): (&ArrayRef, &bool)| !nulls && col.null_count() > 0;
+            if cols.iter().zip(with_nulls).any(new_nulls) {
+                let with_nulls = cols
+                    .iter()
+                    .zip(with_nulls)
+                    .map(|(col, &nulls)| nulls || col.null_count() > 0)
+                    .collect();
+                self.take_nulls(with_nulls)?;
+            }
+        }
+        self.values.intern(cols, groups)?;
+        if self.with_nulls.is_some() && self.wide && self.values.len() > MAX_WIDE_GROUPS {
+            self.group_by_columns()?;
+        }
+        Ok(())
+    }
+
+    fn size(&self) -> usize {
+        self.values.size()
+    }
+
+    fn size_to_intern(&self, num_rows: usize) -> usize {
+        self.values.size_to_intern(num_rows)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
+    fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    fn emit(&mut self, emit_to: EmitTo) -> Result<Vec<ArrayRef>> {
+        self.values.emit(emit_to)
+    }
+
+    fn clear_shrink(&mut self, num_rows: usize) {
+        self.values.clear_shrink(num_rows);
+    }
+}
+
+impl<K: TableKey> GroupValuesPacked<K> {
+    fn new(packing: KeyPacking) -> Self {
+        Self {
+            packing,
+            map: GroupHashTable::with_capacity(0),
+            len: 0,
+            keys: vec![],
+            batch: vec![],
+            hashes: vec![],
+        }
+    }
+}
+
+impl<K: TableKey> GroupValues for GroupValuesPacked<K> {
+    fn intern(&mut self, cols: &[ArrayRef], groups: &mut Vec<usize>) -> Result<()> {
+        self.packing.pack(cols, &mut self.batch)?;
+        if self.len + self.batch.len() > u32::MAX as usize {
+            return internal_err!("more than {} groups of packed keys", u32::MAX);
+        }
+        self.hashes.clear();
+        self.hashes.extend(self.batch.iter().map(|key| key.hash()));
+        groups.clear();
+        groups.try_reserve(self.batch.len()).map_err(|e| {
+            exec_datafusion_err!("failed to reserve {} groups: {e}", self.batch.len())
+        })?;
+        for (row, (&key, &hash)) in self.batch.iter().zip(&self.hashes).enumerate() {
+            self.map.prefetch_ahead(&self.hashes, row);
+            let word = key.word(hash);
+            let keys = &self.keys;
+            let found = self.map.find(hash, |&(found, group)| {
+                found == word && (!K::APART || keys[group as usize] == key)
+            });
+            let group = match found {
+                Some(&(_, group)) => group as usize,
+                None => {
+                    let group = self.len;
+                    self.len += 1;
+                    if K::APART {
+                        self.keys.push(key);
+                    }
+                    self.map.insert(hash, (word, group as u32), |&(word, _)| {
+                        word_hash::<K>(word)
+                    });
+                    group
+                }
+            };
+            groups.push(group);
+        }
+        Ok(())
+    }
+
+    fn size(&self) -> usize {
+        size_of::<Self>()
+            + self.map.allocated_size()
+            + self.keys.allocated_size()
+            + self.batch.allocated_size()
+            + self.hashes.allocated_size()
+    }
+
+    fn size_to_intern(&self, num_rows: usize) -> usize {
+        let groups = self.len.saturating_add(num_rows);
+        // The keys apart, or those emitting places in the order of the groups.
+        let keys = if K::APART {
+            estimate_peak_capacity(self.keys.capacity(), groups)
+        } else {
+            groups
+        };
+        size_of::<Self>()
+            + self.map.size_to_hold(groups)
+            + keys * size_of::<K>()
+            + estimate_peak_capacity(self.batch.capacity(), num_rows) * size_of::<K>()
+            + estimate_peak_capacity(self.hashes.capacity(), num_rows) * size_of::<u64>()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn emit(&mut self, emit_to: EmitTo) -> Result<Vec<ArrayRef>> {
+        let n = match emit_to {
+            EmitTo::All => self.len,
+            EmitTo::First(n) => n.min(self.len),
+        };
+        let keys = if n == self.len {
+            let keys = if K::APART {
+                std::mem::take(&mut self.keys)
+            } else {
+                let mut keys = vec![K::default(); n];
+                self.map.for_each(|&(word, group)| {
+                    keys[group as usize] = K::from_word(word);
+                });
+                keys
+            };
+            self.map.clear_shrink(0);
+            keys
+        } else {
+            let mut keys = if K::APART {
+                split_vec_min_alloc(&mut self.keys, n)
+            } else {
+                vec![K::default(); n]
+            };
+            let n = n as u32;
+            self.map.retain(
+                |&(word, _)| word_hash::<K>(word),
+                |(word, group)| match group.checked_sub(n) {
+                    Some(remaining) => {
+                        *group = remaining;
+                        true
+                    }
+                    None => {
+                        if !K::APART {
+                            keys[*group as usize] = K::from_word(*word);
+                        }
+                        false
+                    }
+                },
+            );
+            keys
+        };
+        self.len -= keys.len();
+        self.packing.unpack(&keys)
+    }
+
+    fn clear_shrink(&mut self, num_rows: usize) {
+        self.map.clear_shrink(num_rows);
+        self.len = 0;
+        self.keys.clear();
+        self.keys.shrink_to(num_rows);
+        self.batch.clear();
+        self.batch.shrink_to(num_rows);
+        self.hashes.clear();
+        self.hashes.shrink_to(num_rows);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow::array::{Array, Int16Array, Int32Array, Int64Array, RecordBatch};
+    use arrow::datatypes::DataType;
+
+    /// The groups of each batch, and the values emitted first and then.
+    type Grouped = (Vec<Vec<usize>>, Vec<ArrayRef>, Vec<ArrayRef>);
+
+    /// The groups and emitted values of `batches`, by packed keys and by
+    /// columns.
+    fn groups_both_ways(
+        schema: Arc<Schema>,
+        batches: &[RecordBatch],
+        emit_first: usize,
+    ) -> [Grouped; 2] {
+        let mut packed = packed_group_values(&schema).unwrap();
+        let mut columns: Box<dyn GroupValues> =
+            Box::new(GroupValuesColumn::<false>::try_new(Arc::clone(&schema)).unwrap());
+        [&mut packed, &mut columns].map(|values| {
+            let mut groups = vec![];
+            for batch in batches {
+                let mut batch_groups = vec![];
+                values.intern(batch.columns(), &mut batch_groups).unwrap();
+                groups.push(batch_groups);
+            }
+            let first = values.emit(EmitTo::First(emit_first)).unwrap();
+            let rest = values.emit(EmitTo::All).unwrap();
+            (groups, first, rest)
+        })
+    }
+
+    #[test]
+    fn packed_keys_group_rows_as_their_columns_do() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Int16, true),
+        ]));
+        let batch = |a: Vec<Option<i32>>, b: Vec<Option<i16>>| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(Int32Array::from(a)), Arc::new(Int16Array::from(b))],
+            )
+            .unwrap()
+        };
+        let batches = [
+            batch(
+                vec![Some(1), None, Some(1), Some(-1), Some(0), None],
+                vec![Some(2), Some(2), Some(2), None, Some(0), None],
+            ),
+            batch(
+                (0..1000).map(|row| Some(row % 7 - 3)).collect(),
+                (0..1000)
+                    .map(|row| (row % 5 != 0).then_some(row as i16 % 3))
+                    .collect(),
+            ),
+        ];
+        let [packed, columns] = groups_both_ways(Arc::clone(&schema), &batches, 3);
+        assert_eq!(packed.0, columns.0);
+        for (packed, columns) in packed
+            .1
+            .iter()
+            .chain(&packed.2)
+            .zip(columns.1.iter().chain(&columns.2))
+        {
+            assert_eq!(packed.to_data(), columns.to_data());
+        }
+    }
+
+    #[test]
+    fn keys_past_64_bits_group_as_128_bit_keys() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("b", DataType::Int32, true),
+        ]));
+        let a: Vec<_> = (0..3000)
+            .map(|row| (row % 11 != 0).then_some(i64::MIN + row % 97))
+            .collect();
+        let b: Vec<_> = (0..3000).map(|row| Some(-(row % 13))).collect();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(a)), Arc::new(Int32Array::from(b))],
+        )
+        .unwrap();
+        let [packed, columns] = groups_both_ways(schema, &[batch], 10);
+        assert_eq!(packed.0, columns.0);
+        assert!(packed.1[0].len() == 10 && packed.2[0].len() > 900);
+        for (packed, columns) in packed
+            .1
+            .iter()
+            .chain(&packed.2)
+            .zip(columns.1.iter().chain(&columns.2))
+        {
+            assert_eq!(packed.to_data(), columns.to_data());
+        }
+    }
+
+    #[test]
+    fn a_first_null_moves_the_groups_and_keeps_their_indices() {
+        // Two 32-bit keys pack 64 bits until a null, then 65 and 66; two 64-bit
+        // keys pack 128 bits until a null, past which they do not pack.
+        for (a_type, b_type) in [
+            (DataType::Int32, DataType::Int32),
+            (DataType::Int64, DataType::UInt64),
+        ] {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("a", a_type.clone(), true),
+                Field::new("b", b_type.clone(), true),
+            ]));
+            let batch = |a: Vec<Option<i64>>, b: Vec<Option<u64>>| {
+                let a: ArrayRef = Arc::new(Int64Array::from(a));
+                let b: ArrayRef = Arc::new(arrow::array::UInt64Array::from(b));
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        arrow::compute::cast(&a, &a_type).unwrap(),
+                        arrow::compute::cast(&b, &b_type).unwrap(),
+                    ],
+                )
+                .unwrap()
+            };
+            let rows = 0..500;
+            let batches = [
+                batch(
+                    rows.clone().map(|row| Some(row % 5 - 2)).collect(),
+                    rows.clone().map(|row| Some(row as u64 % 3)).collect(),
+                ),
+                batch(
+                    rows.clone()
+                        .map(|row| (row % 4 != 0).then_some(row % 7 - 3))
+                        .collect(),
+                    rows.clone().map(|row| Some(row as u64 % 3)).collect(),
+                ),
+                batch(
+                    rows.clone().map(|row| Some(row % 5 - 2)).collect(),
+                    rows.map(|row| (row % 6 != 0).then_some(row as u64 % 4))
+                        .collect(),
+                ),
+            ];
+            let [packed, columns] = groups_both_ways(Arc::clone(&schema), &batches, 4);
+            assert_eq!(packed.0, columns.0);
+            for (packed, columns) in packed
+                .1
+                .iter()
+                .chain(&packed.2)
+                .zip(columns.1.iter().chain(&columns.2))
+            {
+                assert_eq!(packed.to_data(), columns.to_data());
+            }
+        }
+    }
+
+    #[test]
+    fn wide_keys_of_many_groups_move_to_columns_and_keep_their_groups() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("b", DataType::Int32, true),
+        ]));
+        let batch = |rows: std::ops::Range<i64>| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from_iter_values(
+                        rows.clone().map(|row| row * 7),
+                    )),
+                    Arc::new(Int32Array::from_iter_values(
+                        rows.map(|row| (row % 3) as i32),
+                    )),
+                ],
+            )
+            .unwrap()
+        };
+        let many = MAX_WIDE_GROUPS as i64 + 100;
+        let batches = [batch(0..1000), batch(1000..many), batch(0..many + 10)];
+        let [packed, columns] = groups_both_ways(Arc::clone(&schema), &batches, 5);
+        assert_eq!(packed.0, columns.0);
+        for (packed, columns) in packed
+            .1
+            .iter()
+            .chain(&packed.2)
+            .zip(columns.1.iter().chain(&columns.2))
+        {
+            assert_eq!(packed.to_data(), columns.to_data());
+        }
+    }
+
+    #[test]
+    fn single_floats_or_wide_columns_do_not_pack() {
+        let one = Schema::new(vec![Field::new("a", DataType::Int32, true)]);
+        assert!(packed_group_values(&one).is_none());
+        let float = Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Float32, true),
+        ]);
+        assert!(packed_group_values(&float).is_none());
+    }
+}
