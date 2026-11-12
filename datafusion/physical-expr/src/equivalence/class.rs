@@ -1733,4 +1733,34 @@ mod tests {
 
         Ok(())
     }
+
+    /// A side whose unmatched rows a join pads with NULLs keeps neither its
+    /// constants nor the equalities of its computed expressions.
+    #[test]
+    fn test_join_null_pads_outer_sides() -> Result<()> {
+        let schema = Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Int32, true),
+            Field::new("c", DataType::Int32, true),
+        ]);
+        let a = col("a", &schema)?;
+        let b = col("b", &schema)?;
+        let c_plus_1 = binary(col("c", &schema)?, Operator::Plus, lit(1), &schema)?;
+        let mut left = EquivalenceGroup::default();
+        left.add_constant(ConstExpr::from(Arc::clone(&a)));
+        left.add_equal_conditions(Arc::clone(&b), Arc::clone(&c_plus_1));
+
+        for (join_type, kept) in [
+            (JoinType::Inner, true),
+            (JoinType::Left, true),
+            (JoinType::Right, false),
+            (JoinType::Full, false),
+        ] {
+            let joined = left.join(&EquivalenceGroup::default(), &join_type, 3, &[])?;
+            assert_eq!(joined.is_expr_constant(&a).is_some(), kept, "{join_type}");
+            assert_eq!(joined.exprs_equal(&b, &c_plus_1), kept, "{join_type}");
+        }
+
+        Ok(())
+    }
 }
