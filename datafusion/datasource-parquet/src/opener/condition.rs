@@ -15,16 +15,26 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! What a scan learns of its static filter on a file, kept in a
-//! [`ConditionCache`]: the granules in which no row satisfies it, which the
-//! next scan of the file with the same filter skips.
+//! What a scan learns of its filter on a file, kept in a [`ConditionCache`]:
+//! the granules in which no row satisfies it, which the next scan of the file
+//! with the same filter skips.
 //!
-//! A file records only what it evaluated: the scan reads every row group it
-//! planned (no limit, no row group pruned as it reads), its dynamic filters
-//! drop rows only after the static filter has kept them, and only granules all
-//! of whose rows the scan read are recorded, and only once it has read them
-//! all. Rows a deletion vector removes, rows of another part of the file and
+//! A file records only what it evaluated, and only once it has read all it
+//! planned to: of a scan without a limit, only granules all of whose rows it
+//! read. Rows a deletion vector removes, rows of another part of the file and
 //! pages the page index ruled out leave their granules unrecorded.
+//!
+//! An entry of the static conjuncts of a filter holds for any scan of the
+//! file: the scan reads every row group it planned (no row group pruned as it
+//! reads), and its dynamic filters drop rows only after the static ones have
+//! kept them.
+//!
+//! A scan with TopK filters records, under the TopKs' salts and a hash of the
+//! scan's files, the granules no row of which passed all its filters as the
+//! TopKs ran. Their bounds only tighten, so such a granule holds no row of the
+//! TopKs' output, and the same TopKs over the same files leave it out. Row
+//! groups the bounds prune as the scan reads, and the rest of a file they end
+//! early, have no row that passes either.
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -37,6 +47,7 @@ use arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use datafusion_common::Result;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion_datasource::PartitionedFile;
 use datafusion_execution::cache::condition_cache::{
     ConditionEntry, GRANULE_ROWS, granules,
 };
@@ -51,7 +62,9 @@ use parquet::arrow::RowNumber;
 use parquet::arrow::arrow_reader::{RowSelection, RowSelector};
 use parquet::file::metadata::RowGroupMetaData;
 
-use crate::access_plan::{ParquetAccessPlan, RowGroupAccess};
+use crate::access_plan::{
+    DeferredParquetRowSelection, ParquetAccessPlan, ParquetRowSelection, RowGroupAccess,
+};
 use crate::opener::{VirtualColumnsState, build_virtual_columns_state};
 use crate::virtual_column::ParquetVirtualColumn;
 
@@ -106,60 +119,131 @@ impl ConditionRows {
     }
 }
 
-/// The hash of the static conjuncts of `predicate` over `schema`, in any order,
-/// that a [`ConditionCache`] knows them by; `None` if there are none or one is
-/// volatile, whose rows another scan would not see the same.
+/// What a [`ConditionCache`] knows a scan's filter on a file by.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ConditionHashes {
+    /// The static conjuncts of the filter, in any order: the granules no row
+    /// of which they keep.
+    pub(crate) fixed: Option<u64>,
+    /// The static conjuncts with the TopK filters of the scan, over the
+    /// scan's files: the granules no row of which they kept as the TopKs
+    /// ran, which hold no row of the TopKs' output.
+    pub(crate) top_k: Option<u64>,
+}
+
+/// The hashes of `predicate` over `schema` that a [`ConditionCache`] knows it
+/// by; none if a conjunct is volatile, whose rows another scan would not see
+/// the same, or holds a dynamic filter in another expression.
 ///
-/// A conjunct is hashed with its text, the types of the columns it reads and
-/// the session time zone of its functions, so that two filters that differ
-/// only where an expression's hash looks past are told apart.
-pub(super) fn condition_hash(
+/// A static conjunct is hashed with its text, the types of the columns it
+/// reads and the session time zone of its functions, so that two filters that
+/// differ only where an expression's hash looks past are told apart. A TopK
+/// filter is known by its condition salt, and the rows its bounds depend on by
+/// `scan`, the hash of the scan's files and projection, if it has one; a
+/// dynamic filter without a salt leaves the scan with no TopK hash.
+pub(super) fn condition_hashes(
     predicate: &Arc<dyn PhysicalExpr>,
     schema: &Schema,
-) -> Option<u64> {
-    let mut conjuncts = vec![];
+    scan: Option<u64>,
+) -> ConditionHashes {
+    let (mut fixed, mut salts, mut unsalted) = (vec![], vec![], false);
     for conjunct in split_conjunction(predicate) {
-        if conjunct
-            .downcast_ref::<DynamicFilterPhysicalExpr>()
-            .is_some()
-        {
+        if let Some(dynamic) = conjunct.downcast_ref::<DynamicFilterPhysicalExpr>() {
+            match dynamic.condition_salt() {
+                Some(salt) => salts.push(salt),
+                None => unsalted = true,
+            }
             continue;
         }
-        if is_volatile(conjunct) {
-            return None;
+        match conjunct_hash(conjunct, schema) {
+            Some(hash) => fixed.push(hash),
+            None => return ConditionHashes::default(),
         }
-        let mut hasher = DefaultHasher::new();
-        conjunct.hash(&mut hasher);
-        conjunct.to_string().hash(&mut hasher);
-        for column in collect_columns(conjunct) {
-            schema
-                .field_with_name(column.name())
-                .ok()?
-                .data_type()
-                .hash(&mut hasher);
-        }
-        conjunct
-            .apply(|node| {
-                if let Some(function) = node.downcast_ref::<ScalarFunctionExpr>() {
-                    function
-                        .config_options()
-                        .execution
-                        .time_zone
-                        .hash(&mut hasher);
-                }
-                Ok(TreeNodeRecursion::Continue)
-            })
-            .ok()?;
-        conjuncts.push(hasher.finish());
     }
-    if conjuncts.is_empty() {
+    fixed.sort_unstable();
+    fixed.dedup();
+    salts.sort_unstable();
+    let top_k = scan.filter(|_| !salts.is_empty() && !unsalted).map(|scan| {
+        let mut hasher = DefaultHasher::new();
+        GRANULE_ROWS.hash(&mut hasher);
+        fixed.hash(&mut hasher);
+        salts.hash(&mut hasher);
+        scan.hash(&mut hasher);
+        hasher.finish()
+    });
+    let fixed = (!fixed.is_empty()).then(|| {
+        let mut hasher = DefaultHasher::new();
+        GRANULE_ROWS.hash(&mut hasher);
+        fixed.hash(&mut hasher);
+        hasher.finish()
+    });
+    ConditionHashes { fixed, top_k }
+}
+
+/// The hash of a static conjunct over `schema`, as [`condition_hashes`] takes
+/// it; `None` if it is volatile or holds a dynamic filter.
+fn conjunct_hash(conjunct: &Arc<dyn PhysicalExpr>, schema: &Schema) -> Option<u64> {
+    if is_volatile(conjunct) {
         return None;
     }
-    conjuncts.sort_unstable();
-    conjuncts.dedup();
     let mut hasher = DefaultHasher::new();
-    GRANULE_ROWS.hash(&mut hasher);
-    conjuncts.hash(&mut hasher);
+    conjunct.hash(&mut hasher);
+    conjunct.to_string().hash(&mut hasher);
+    for column in collect_columns(conjunct) {
+        schema
+            .field_with_name(column.name())
+            .ok()?
+            .data_type()
+            .hash(&mut hasher);
+    }
+    let mut dynamic = false;
+    conjunct
+        .apply(|node| {
+            if node.downcast_ref::<DynamicFilterPhysicalExpr>().is_some() {
+                dynamic = true;
+                return Ok(TreeNodeRecursion::Stop);
+            }
+            if let Some(function) = node.downcast_ref::<ScalarFunctionExpr>() {
+                function
+                    .config_options()
+                    .execution
+                    .time_zone
+                    .hash(&mut hasher);
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .ok()?;
+    (!dynamic).then(|| hasher.finish())
+}
+
+/// The hash of the scan inputs of `file_groups` that a TopK filter's bounds
+/// depend on, with the scan's `projection`: the files, by what a
+/// [`ConditionCache`] knows a file by, in any order; `None` if one has rows
+/// left out of it or an access plan of its own, which change the rows that
+/// reach the TopK without a change to the files.
+pub(crate) fn scan_hash<'a>(
+    files: impl IntoIterator<Item = &'a PartitionedFile>,
+    projection: &impl std::fmt::Display,
+) -> Option<u64> {
+    let mut keys = vec![];
+    for file in files {
+        if file
+            .extensions
+            .get::<DeferredParquetRowSelection>()
+            .is_some()
+            || file.extensions.get::<ParquetRowSelection>().is_some()
+            || file.extensions.get::<ParquetAccessPlan>().is_some()
+        {
+            return None;
+        }
+        let meta = &file.object_meta;
+        keys.push((meta.location.as_ref(), meta.size, meta.e_tag.as_deref()));
+    }
+    keys.sort_unstable();
+    keys.dedup();
+    let mut hasher = DefaultHasher::new();
+    keys.hash(&mut hasher);
+    projection.to_string().hash(&mut hasher);
     Some(hasher.finish())
 }
 
@@ -266,16 +350,22 @@ pub(crate) struct ConditionRecorder {
     /// The row groups the scan reads, each with the granules it reads every row
     /// of.
     read: Vec<(usize, Vec<u64>)>,
-    /// For each row group, the granules with a row that the static filter keeps.
+    /// For each row group, the granules with a row that the filter keeps.
     matched: Mutex<Vec<Vec<u64>>>,
+    /// Whether the rows noted are those that pass all the scan's filters,
+    /// rather than its static ones.
+    observes_output: bool,
 }
 
 impl ConditionRecorder {
-    /// The recorder of a file whose `access_plan` the scan reads, into `entry`.
+    /// The recorder of a file whose `access_plan` the scan reads, into `entry`,
+    /// of the rows that pass all the scan's filters if `observes_output`, else
+    /// its static ones.
     pub(super) fn new(
         entry: Arc<ConditionEntry>,
         access_plan: &ParquetAccessPlan,
         row_groups: &[RowGroupMetaData],
+        observes_output: bool,
     ) -> Self {
         let mut start = 0;
         let row_group_starts = row_groups
@@ -305,7 +395,14 @@ impl ConditionRecorder {
             row_group_starts,
             read,
             matched: Mutex::new(matched),
+            observes_output,
         }
+    }
+
+    /// Whether the rows to note are those that pass all the scan's filters,
+    /// rather than its static ones.
+    pub(crate) fn observes_output(&self) -> bool {
+        self.observes_output
     }
 
     /// Notes the granules of the rows of a decoded batch, numbered

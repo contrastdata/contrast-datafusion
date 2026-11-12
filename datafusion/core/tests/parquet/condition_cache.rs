@@ -15,9 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! End-to-end test of the query condition cache: a scan with adaptive row
-//! filters records the granules its filter matches no row of, and the next
-//! query with the same filter skips them.
+//! End-to-end tests of the query condition cache: a scan with adaptive row
+//! filters records the granules its filter matches no row of, or that no row
+//! of passed a TopK's bounds, and the next query with the same filter, or the
+//! same TopK, skips them.
 
 use std::sync::Arc;
 
@@ -29,20 +30,33 @@ use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::physical_plan::{ExecutionPlan, collect};
 use datafusion::prelude::{ParquetReadOptions, SessionConfig, SessionContext};
 use parquet::arrow::ArrowWriter;
+use parquet::file::properties::WriterProperties;
 use tempfile::TempDir;
 
-/// A file of ten granules in one row group, `a` numbering its rows.
-fn write_file(dir: &TempDir) -> String {
-    let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
-    let rows = 10 * GRANULE_ROWS as i64;
+/// A file of `granules` granules in row groups of ten, `a` numbering its rows
+/// and `b` the same numbers in an order statistics tell nothing of.
+fn write_file(dir: &TempDir, granules: usize) -> String {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("a", DataType::Int64, false),
+        Field::new("b", DataType::Int64, false),
+    ]));
+    let rows = (granules * GRANULE_ROWS) as i64;
     let batch = RecordBatch::try_new(
         Arc::clone(&schema),
-        vec![Arc::new(Int64Array::from_iter_values(0..rows))],
+        vec![
+            Arc::new(Int64Array::from_iter_values(0..rows)),
+            Arc::new(Int64Array::from_iter_values(
+                (0..rows).map(|row| row * 7919 % rows),
+            )),
+        ],
     )
     .unwrap();
     let path = dir.path().join("t.parquet");
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(10 * GRANULE_ROWS))
+        .build();
     let mut writer =
-        ArrowWriter::try_new(std::fs::File::create(&path).unwrap(), schema, None)
+        ArrowWriter::try_new(std::fs::File::create(&path).unwrap(), schema, Some(props))
             .unwrap();
     writer.write(&batch).unwrap();
     writer.close().unwrap();
@@ -72,14 +86,17 @@ async fn run(ctx: &SessionContext, sql: &str) -> (usize, usize) {
     )
 }
 
-#[tokio::test]
-async fn condition_cache_skips_granules_the_filter_matched_no_row_of() {
-    let dir = TempDir::new().unwrap();
-    let path = write_file(&dir);
-    let cache = Arc::new(ConditionCache::new(1 << 20));
+/// A session with the table `t` of `granules` granules in `dir`, that keeps
+/// its condition cache in `cache`.
+async fn context(
+    dir: &TempDir,
+    granules: usize,
+    cache: &Arc<ConditionCache>,
+) -> SessionContext {
+    let path = write_file(dir, granules);
     let runtime = RuntimeEnvBuilder::new()
         .with_cache_manager(
-            CacheManagerConfig::default().with_condition_cache(Some(Arc::clone(&cache))),
+            CacheManagerConfig::default().with_condition_cache(Some(Arc::clone(cache))),
         )
         .build_arc()
         .unwrap();
@@ -89,6 +106,14 @@ async fn condition_cache_skips_granules_the_filter_matched_no_row_of() {
     ctx.register_parquet("t", &path, ParquetReadOptions::default())
         .await
         .unwrap();
+    ctx
+}
+
+#[tokio::test]
+async fn condition_cache_skips_granules_the_filter_matched_no_row_of() {
+    let dir = TempDir::new().unwrap();
+    let cache = Arc::new(ConditionCache::new(1 << 20));
+    let ctx = context(&dir, 10, &cache).await;
     // Rows `0..5` and `8 * GRANULE_ROWS..` the five after, of the first and
     // ninth granules: statistics cannot rule out any granule of a modulus.
     let sql = format!("SELECT a FROM t WHERE a % {} < 5", 8 * GRANULE_ROWS);
@@ -98,4 +123,70 @@ async fn condition_cache_skips_granules_the_filter_matched_no_row_of() {
     // A limit reads only what it needs, and the entry still serves it.
     let (rows, _) = run(&ctx, &format!("{sql} LIMIT 3")).await;
     assert_eq!(rows, 3);
+}
+
+/// The values of the rows of `sql`.
+async fn values(ctx: &SessionContext, sql: &str) -> (Vec<i64>, usize) {
+    let plan = ctx
+        .sql(sql)
+        .await
+        .unwrap()
+        .create_physical_plan()
+        .await
+        .unwrap();
+    let batches = collect(Arc::clone(&plan), ctx.task_ctx()).await.unwrap();
+    let values = batches
+        .iter()
+        .flat_map(|batch| {
+            let column = batch.column(0).as_any().downcast_ref::<Int64Array>();
+            column.unwrap().values().to_vec()
+        })
+        .collect();
+    (values, skipped(&plan))
+}
+
+#[tokio::test]
+async fn condition_cache_skips_granules_no_row_of_which_reached_a_top_k() {
+    let dir = TempDir::new().unwrap();
+    let cache = Arc::new(ConditionCache::new(1 << 20));
+    // Enough granules for the bounds to rule most out.
+    let ctx = context(&dir, 100, &cache).await;
+    let rows = 100 * GRANULE_ROWS as i64;
+    for (sql, expected) in [
+        (
+            "SELECT b FROM t ORDER BY b DESC LIMIT 3".to_string(),
+            vec![rows - 1, rows - 2, rows - 3],
+        ),
+        (
+            "SELECT b FROM t WHERE a % 2 = 1 ORDER BY b LIMIT 2".to_string(),
+            vec![1, 3],
+        ),
+    ] {
+        let (first, skipped) = values(&ctx, &sql).await;
+        assert_eq!((&first, skipped), (&expected, 0), "{sql}");
+        // The next runs read only the granules the ones before kept rows of,
+        // and keep fewer.
+        let (second, skipped) = values(&ctx, &sql).await;
+        assert_eq!(second, expected, "{sql}");
+        assert!(skipped > 0, "{sql}");
+        let (third, more) = values(&ctx, &sql).await;
+        assert_eq!(third, expected, "{sql}");
+        assert!(more >= skipped, "{sql}");
+    }
+    // Row groups the bounds pruned as a run read are recorded too: the runs
+    // come to read only the last one.
+    let sql = "SELECT a FROM t ORDER BY a DESC LIMIT 3";
+    let expected = vec![rows - 1, rows - 2, rows - 3];
+    for _ in 0..3 {
+        assert_eq!(values(&ctx, sql).await.0, expected);
+    }
+    let (last, skipped) = values(&ctx, sql).await;
+    assert_eq!(last, expected);
+    assert!(skipped >= 90 * GRANULE_ROWS, "{skipped}");
+    // Another limit has an entry of its own.
+    let (more, skipped) = values(&ctx, "SELECT b FROM t ORDER BY b DESC LIMIT 4").await;
+    assert_eq!(
+        (more, skipped),
+        (vec![rows - 1, rows - 2, rows - 3, rows - 4], 0)
+    );
 }
