@@ -73,11 +73,12 @@ async fn run(ctx: &SessionContext, sql: &str) -> (usize, usize) {
     )
 }
 
-/// A session with the table `t` of `granules` granules in `dir`, that keeps
-/// its condition cache in `cache`.
+/// A session of `partitions` partitions with the table `t` of `granules`
+/// granules in `dir`, that keeps its condition cache in `cache`.
 async fn context(
     dir: &TempDir,
     granules: usize,
+    partitions: usize,
     cache: &Arc<ConditionCache>,
 ) -> SessionContext {
     let path = write_file(dir, granules);
@@ -89,6 +90,7 @@ async fn context(
         .unwrap();
     let mut config = SessionConfig::new();
     config.options_mut().execution.parquet.adaptive_row_filters = true;
+    config.options_mut().execution.target_partitions = partitions;
     let ctx = SessionContext::new_with_config_rt(config, runtime);
     ctx.register_parquet("t", &path, ParquetReadOptions::default())
         .await
@@ -100,7 +102,7 @@ async fn context(
 async fn condition_cache_skips_granules_the_filter_matched_no_row_of() {
     let dir = TempDir::new().unwrap();
     let cache = Arc::new(ConditionCache::new(1 << 20));
-    let ctx = context(&dir, 10, &cache).await;
+    let ctx = context(&dir, 10, 4, &cache).await;
     // Rows `0..5` and `8 * GRANULE_ROWS..` the five after, of the first and
     // ninth granules: statistics cannot rule out any granule of a modulus.
     let sql = format!("SELECT a FROM t WHERE a % {} < 5", 8 * GRANULE_ROWS);
@@ -137,7 +139,7 @@ async fn condition_cache_skips_granules_no_row_of_which_reached_a_top_k() {
     let dir = TempDir::new().unwrap();
     let cache = Arc::new(ConditionCache::new(1 << 20));
     // Enough granules for the bounds to rule most out.
-    let ctx = context(&dir, 100, &cache).await;
+    let ctx = context(&dir, 100, 16, &cache).await;
     let rows = 100 * GRANULE_ROWS as i64;
     for (sql, expected) in [
         (
@@ -161,7 +163,9 @@ async fn condition_cache_skips_granules_no_row_of_which_reached_a_top_k() {
         assert!(more >= skipped, "{sql}");
     }
     // Row groups the bounds pruned as a run read are recorded too: the runs
-    // come to read only the last one.
+    // come to read only the last one, read first by one partition alone.
+    let dir = TempDir::new().unwrap();
+    let ctx = context(&dir, 100, 1, &cache).await;
     let sql = "SELECT a FROM t ORDER BY a DESC LIMIT 3";
     let expected = vec![rows - 1, rows - 2, rows - 3];
     for _ in 0..3 {
