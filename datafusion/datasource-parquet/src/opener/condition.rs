@@ -221,11 +221,12 @@ fn conjunct_hash(conjunct: &Arc<dyn PhysicalExpr>, schema: &Schema) -> Option<u6
     (!dynamic).then(|| hasher.finish())
 }
 
-/// The hash of the scan inputs of `file_groups` that a TopK filter's bounds
-/// depend on, with the scan's `projection`: the files, by what a
-/// [`ConditionCache`] knows a file by, in any order; `None` if one has rows
-/// left out of it or an access plan of its own, which change the rows that
-/// reach the TopK without a change to the files.
+/// The hash of the scan inputs of `files` that a TopK filter's bounds depend
+/// on, with the scan's `projection`: the files, by what a [`ConditionCache`]
+/// knows a file by, with the access plans and row selections the scan is given
+/// for them, in any order; `None` if one has rows left out of it that it reads
+/// only as it opens, which change the rows that reach the TopK without a
+/// change to the files.
 pub(crate) fn scan_hash<'a>(
     files: impl IntoIterator<Item = &'a PartitionedFile>,
     projection: &impl std::fmt::Display,
@@ -236,13 +237,24 @@ pub(crate) fn scan_hash<'a>(
             .extensions
             .get::<DeferredParquetRowSelection>()
             .is_some()
-            || file.extensions.get::<ParquetRowSelection>().is_some()
-            || file.extensions.get::<ParquetAccessPlan>().is_some()
         {
             return None;
         }
         let meta = &file.object_meta;
-        keys.push((meta.location.as_ref(), meta.size, meta.e_tag.as_deref()));
+        // What the scan reads of the file: its range, and the rows its plan or
+        // selection keeps.
+        let reads = format!(
+            "{:?} {:?} {:?}",
+            file.range,
+            file.extensions.get::<ParquetAccessPlan>(),
+            file.extensions.get::<ParquetRowSelection>(),
+        );
+        keys.push((
+            meta.location.as_ref(),
+            meta.size,
+            meta.e_tag.as_deref(),
+            reads,
+        ));
     }
     keys.sort_unstable();
     keys.dedup();
@@ -662,6 +674,25 @@ mod tests {
         );
         recorder.finish();
         assert_eq!(entry.unmatched(0), Some(vec![0b100]));
+    }
+
+    #[test]
+    fn scans_of_other_rows_hash_apart() {
+        let file = || PartitionedFile::new("a.parquet", 100);
+        let hash = |files: Vec<PartitionedFile>| scan_hash(files.iter(), &"a");
+        let both = hash(vec![file(), PartitionedFile::new("b.parquet", 10)]);
+        assert!(both.is_some());
+        assert_eq!(
+            hash(vec![PartitionedFile::new("b.parquet", 10), file()]),
+            both
+        );
+        assert_ne!(hash(vec![file()]), both);
+        assert_ne!(scan_hash([file()].iter(), &"b"), hash(vec![file()]));
+        // The rows a plan keeps of a file are part of what the scan reads.
+        let mut plan = ParquetAccessPlan::new_all(2);
+        plan.skip(1);
+        let planned = file().with_extension(plan);
+        assert_ne!(hash(vec![planned]), hash(vec![file()]));
     }
 
     #[test]
