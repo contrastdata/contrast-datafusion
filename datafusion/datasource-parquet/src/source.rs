@@ -968,6 +968,10 @@ impl FileSource for ParquetSource {
         };
         source.predicate = Some(predicate);
         source.table_parquet_options.global.adaptive_row_filters = adaptive_row_filters;
+        source.table_parquet_options.global.condition_cache &=
+            config.execution.parquet.condition_cache;
+        source.table_parquet_options.global.condition_cache_top_k &=
+            config.execution.parquet.condition_cache_top_k;
         source = source.with_pushdown_filters(pushdown_filters);
         let source = Arc::new(source);
         // If pushdown_filters is false we tell our parents that they still have to handle the filters,

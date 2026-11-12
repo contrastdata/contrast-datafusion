@@ -15,7 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! What a scan learns of its filter on a file, kept in a [`ConditionCache`]:
+//! What a scan learns of its filter on a file, kept in a
+//! [`ConditionCache`](datafusion_execution::cache::condition_cache::ConditionCache):
 //! the granules in which no row satisfies it, which the next scan of the file
 //! with the same filter skips.
 //!
@@ -124,7 +125,8 @@ impl ConditionRows {
     }
 }
 
-/// What a [`ConditionCache`] knows a scan's filter on a file by.
+/// What a [`ConditionCache`](datafusion_execution::cache::condition_cache::ConditionCache)
+/// knows a scan's filter on a file by.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ConditionHashes {
     /// The static conjuncts of the filter, in any order: the granules no row
@@ -136,7 +138,8 @@ pub(crate) struct ConditionHashes {
     pub(crate) top_k: Option<u64>,
 }
 
-/// The hashes of `predicate` over `schema` that a [`ConditionCache`] knows it
+/// The hashes of `predicate` over `schema` that a
+/// [`ConditionCache`](datafusion_execution::cache::condition_cache::ConditionCache) knows it
 /// by; none if a conjunct is volatile, whose rows another scan would not see
 /// the same, or holds a dynamic filter in another expression.
 ///
@@ -222,7 +225,8 @@ fn conjunct_hash(conjunct: &Arc<dyn PhysicalExpr>, schema: &Schema) -> Option<u6
 }
 
 /// The hash of the scan inputs of `files` that a TopK filter's bounds depend
-/// on, with the scan's `projection`: the files, by what a [`ConditionCache`]
+/// on, with the scan's `projection`: the files, by what a
+/// [`ConditionCache`](datafusion_execution::cache::condition_cache::ConditionCache)
 /// knows a file by, with the access plans and row selections the scan is given
 /// for them, in any order; `None` if one has rows left out of it that it reads
 /// only as it opens, which change the rows that reach the TopK without a

@@ -793,6 +793,164 @@ mod tests {
     }
 
     #[test]
+    fn recording_follows_static_prefix_without_reordering_dynamic_filters() {
+        use arrow::compute::filter_record_batch;
+        use bytes::Bytes;
+        use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
+        use parquet::arrow::ArrowWriter;
+        use parquet::arrow::ProjectionMask;
+        use parquet::arrow::arrow_reader::{
+            ArrowPredicateFn, ParquetRecordBatchReaderBuilder,
+        };
+
+        let schema = schema();
+        let mut bytes = Vec::new();
+        let mut writer =
+            ArrowWriter::try_new(&mut bytes, Arc::clone(&schema), None).unwrap();
+        writer.write(&batch(&schema, 16)).unwrap();
+        writer.close().unwrap();
+        let bytes = Bytes::from(bytes);
+        for (
+            dynamic_cost,
+            dynamic_runs,
+            handoff,
+            expected_recording,
+            expected_recorded,
+        ) in [
+            (0, 2, false, Recording::None, vec![]),
+            (10, 2, false, Recording::WhileDecoding, (0..8).collect()),
+            (10, 2, true, Recording::WhileDecoding, (0..16).collect()),
+            (
+                10,
+                SAMPLE_ROWS,
+                false,
+                Recording::AfterDecoding,
+                (4..8).collect(),
+            ),
+        ] {
+            let first = compare(&schema, Operator::Lt, 8);
+            let last = compare(&schema, Operator::GtEq, 4);
+            let dynamic: Arc<dyn PhysicalExpr> =
+                Arc::new(DynamicFilterPhysicalExpr::new(
+                    vec![col("a", &schema).unwrap()],
+                    compare(&schema, Operator::Lt, 6),
+                ));
+            let filters = AdaptiveRowFilters::default();
+            for (filter, cost, runs, is_dynamic) in [
+                (&first, 1, 2, false),
+                (&last, 20, 2, false),
+                (&dynamic, dynamic_cost, dynamic_runs, true),
+            ] {
+                let counts = Arc::new(Counts::new(is_dynamic));
+                counts.checked.store(SAMPLE_ROWS, Ordering::Relaxed);
+                counts.kept.store(SAMPLE_ROWS / 4, Ordering::Relaxed);
+                counts.runs.store(runs, Ordering::Relaxed);
+                counts.nanos.store(SAMPLE_ROWS * cost, Ordering::Relaxed);
+                counts
+                    .generation
+                    .store(snapshot_generation(filter), Ordering::Relaxed);
+                let key = if is_dynamic {
+                    Key::Dynamic(filter.expression_id().unwrap())
+                } else {
+                    Key::Static(hash(filter))
+                };
+                filters.counts.lock().insert(key, counts);
+            }
+            let builder =
+                ParquetRecordBatchReaderBuilder::try_new(bytes.clone()).unwrap();
+            let recorded = Arc::new(Mutex::new(Vec::<i32>::new()));
+            let observed = Arc::clone(&recorded);
+            let recording = ArrowPredicateFn::new(
+                ProjectionMask::roots(builder.parquet_schema(), [0]),
+                move |batch: RecordBatch| {
+                    observed.lock().extend_from_slice(
+                        batch
+                            .column(0)
+                            .as_any()
+                            .downcast_ref::<Int32Array>()
+                            .unwrap()
+                            .values(),
+                    );
+                    Ok(BooleanArray::from(vec![true; batch.num_rows()]))
+                },
+            );
+            let metrics = ParquetFileMetrics::new(
+                0,
+                "recording.parquet",
+                &ExecutionPlanMetricsSet::new(),
+            );
+            let first_key = Key::Static(hash(&first));
+            let FileFilters {
+                row_filter,
+                after_decoding,
+                dynamic_after_decoding,
+                records,
+            } = filters
+                .file_filters(
+                    &[first, dynamic, last],
+                    &schema,
+                    builder.metadata(),
+                    &[0, 1],
+                    &metrics,
+                    Some(Box::new(recording)),
+                )
+                .unwrap();
+            assert_eq!(records, expected_recording);
+            if handoff {
+                filters.counts.lock()[&first_key]
+                    .kept
+                    .store(SAMPLE_ROWS, Ordering::Relaxed);
+            }
+            let mut output = Vec::new();
+            for batch in builder
+                .with_row_filter(row_filter.unwrap())
+                .build()
+                .unwrap()
+            {
+                let mut batch = batch.unwrap();
+                for (index, filter) in
+                    [after_decoding.as_ref(), dynamic_after_decoding.as_ref()]
+                        .into_iter()
+                        .enumerate()
+                {
+                    if index == 1 && records == Recording::AfterDecoding {
+                        recorded.lock().extend_from_slice(
+                            batch
+                                .column(0)
+                                .as_any()
+                                .downcast_ref::<Int32Array>()
+                                .unwrap()
+                                .values(),
+                        );
+                    }
+                    if let Some(filter) = filter {
+                        let selected = filter
+                            .evaluate(&batch)
+                            .unwrap()
+                            .into_array(batch.num_rows())
+                            .unwrap();
+                        batch = filter_record_batch(
+                            &batch,
+                            selected.as_any().downcast_ref::<BooleanArray>().unwrap(),
+                        )
+                        .unwrap();
+                    }
+                }
+                output.extend_from_slice(
+                    batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Int32Array>()
+                        .unwrap()
+                        .values(),
+                );
+            }
+            assert_eq!(output, vec![4, 5]);
+            assert_eq!(*recorded.lock(), expected_recorded);
+        }
+    }
+
+    #[test]
     fn unselective_dynamic_filter_left_out() {
         let schema = schema();
         let a = col("a", &schema).unwrap();

@@ -6370,10 +6370,10 @@ impl serde::Serialize for ParquetOptions {
         if self.adaptive_row_filters {
             len += 1;
         }
-        if self.condition_cache {
+        if self.condition_cache.is_some() {
             len += 1;
         }
-        if self.condition_cache_top_k {
+        if self.condition_cache_top_k.is_some() {
             len += 1;
         }
         if self.data_pagesize_limit != 0 {
@@ -6488,11 +6488,11 @@ impl serde::Serialize for ParquetOptions {
         if self.adaptive_row_filters {
             struct_ser.serialize_field("adaptiveRowFilters", &self.adaptive_row_filters)?;
         }
-        if self.condition_cache {
-            struct_ser.serialize_field("conditionCache", &self.condition_cache)?;
+        if let Some(v) = self.condition_cache.as_ref() {
+            struct_ser.serialize_field("conditionCache", v)?;
         }
-        if self.condition_cache_top_k {
-            struct_ser.serialize_field("conditionCacheTopK", &self.condition_cache_top_k)?;
+        if let Some(v) = self.condition_cache_top_k.as_ref() {
+            struct_ser.serialize_field("conditionCacheTopK", v)?;
         }
         if self.data_pagesize_limit != 0 {
             #[allow(clippy::needless_borrow)]
@@ -6958,13 +6958,13 @@ impl<'de> serde::Deserialize<'de> for ParquetOptions {
                             if condition_cache__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("conditionCache"));
                             }
-                            condition_cache__ = Some(map_.next_value()?);
+                            condition_cache__ = map_.next_value()?;
                         }
                         GeneratedField::ConditionCacheTopK => {
                             if condition_cache_top_k__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("conditionCacheTopK"));
                             }
-                            condition_cache_top_k__ = Some(map_.next_value()?);
+                            condition_cache_top_k__ = map_.next_value()?;
                         }
                         GeneratedField::DataPagesizeLimit => {
                             if data_pagesize_limit__.is_some() {
@@ -7172,8 +7172,8 @@ impl<'de> serde::Deserialize<'de> for ParquetOptions {
                     reorder_filters: reorder_filters__.unwrap_or_default(),
                     force_filter_selections: force_filter_selections__.unwrap_or_default(),
                     adaptive_row_filters: adaptive_row_filters__.unwrap_or_default(),
-                    condition_cache: condition_cache__.unwrap_or_default(),
-                    condition_cache_top_k: condition_cache_top_k__.unwrap_or_default(),
+                    condition_cache: condition_cache__,
+                    condition_cache_top_k: condition_cache_top_k__,
                     data_pagesize_limit: data_pagesize_limit__.unwrap_or_default(),
                     write_batch_size: write_batch_size__.unwrap_or_default(),
                     writer_version: writer_version__.unwrap_or_default(),

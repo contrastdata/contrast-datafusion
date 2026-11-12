@@ -237,3 +237,97 @@ async fn condition_cache_settings_turn_its_entries_off() {
     run(&ctx, &fixed).await;
     assert!(run(&ctx, &fixed).await.1 > 0);
 }
+
+#[tokio::test]
+async fn condition_cache_settings_apply_after_registration() {
+    let dir = TempDir::new().unwrap();
+    let cache = Arc::new(ConditionCache::new(1 << 20));
+    let ctx = context(&dir, 100, 1, &cache).await;
+    let fixed = format!("SELECT a FROM t WHERE a % {} < 5", 8 * GRANULE_ROWS);
+    let fixed_values: Vec<i64> = (0..13)
+        .flat_map(|granule| {
+            (0..5).map(move |row| granule * 8 * GRANULE_ROWS as i64 + row)
+        })
+        .collect();
+    let top_k = "SELECT a FROM t ORDER BY a DESC LIMIT 3";
+    let rows = 100 * GRANULE_ROWS as i64;
+    let top_k_values = vec![rows - 1, rows - 2, rows - 3];
+    for (sql, expected) in [(&fixed[..], &fixed_values), (top_k, &top_k_values)] {
+        assert_eq!(values(&ctx, sql).await.0, *expected);
+        let (actual, skipped) = values(&ctx, sql).await;
+        assert_eq!(actual, *expected);
+        assert!(skipped > 0, "{sql}");
+    }
+    for option in ["condition_cache", "condition_cache_top_k"] {
+        ctx.sql(&format!(
+            "SET datafusion.execution.parquet.{option} = false"
+        ))
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+        let (actual, skipped) = values(&ctx, &fixed).await;
+        assert_eq!(actual, fixed_values);
+        if option == "condition_cache" {
+            assert_eq!(skipped, 0);
+        } else {
+            assert!(skipped > 0);
+        }
+        assert_eq!(values(&ctx, top_k).await, (top_k_values.clone(), 0));
+        ctx.sql(&format!("SET datafusion.execution.parquet.{option} = true"))
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        for (sql, expected) in [(&fixed[..], &fixed_values), (top_k, &top_k_values)] {
+            let (actual, skipped) = values(&ctx, sql).await;
+            assert_eq!(actual, *expected);
+            assert!(skipped > 0, "{option}: {sql}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn condition_cache_session_settings_preserve_table_disables() {
+    for option in ["condition_cache", "condition_cache_top_k"] {
+        let dir = TempDir::new().unwrap();
+        let cache = Arc::new(ConditionCache::new(1 << 20));
+        let ctx = context_with(&dir, 100, 1, &cache, |options| {
+            options
+                .set(&format!("datafusion.execution.parquet.{option}"), "false")
+                .unwrap();
+        })
+        .await;
+        ctx.sql(&format!("SET datafusion.execution.parquet.{option} = true"))
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let rows = 100 * GRANULE_ROWS as i64;
+        for _ in 0..2 {
+            assert_eq!(
+                values(&ctx, "SELECT a FROM t ORDER BY a DESC LIMIT 3").await,
+                (vec![rows - 1, rows - 2, rows - 3], 0)
+            );
+        }
+        assert!(cache.is_empty(), "{option}");
+        let fixed = format!("SELECT a FROM t WHERE a % {} < 5", 8 * GRANULE_ROWS);
+        let expected: Vec<i64> = (0..13)
+            .flat_map(|granule| {
+                (0..5).map(move |row| granule * 8 * GRANULE_ROWS as i64 + row)
+            })
+            .collect();
+        assert_eq!(values(&ctx, &fixed).await.0, expected);
+        let (actual, skipped) = values(&ctx, &fixed).await;
+        assert_eq!(actual, expected);
+        if option == "condition_cache" {
+            assert_eq!(skipped, 0);
+            assert!(cache.is_empty());
+        } else {
+            assert!(skipped > 0);
+        }
+    }
+}
