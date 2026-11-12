@@ -56,12 +56,15 @@ use datafusion_pruning::PruningPredicate;
 use futures::stream::BoxStream;
 use futures::{StreamExt, ready};
 use parking_lot::Mutex;
-use parquet::arrow::arrow_reader::RowFilter;
+use parquet::arrow::arrow_reader::{ArrowPredicate, RowFilter};
 use parquet::file::metadata::ParquetMetaData;
 
 use self::counted::{CountedExpr, Counts, DeferredExpr};
 use crate::ParquetFileMetrics;
-use crate::row_filter::{RowFilterGenerator, is_row_filter_candidate, root_column_bytes};
+use crate::row_filter::{
+    RowFilterGenerator, build_row_filter_around, is_row_filter_candidate,
+    root_column_bytes,
+};
 use crate::row_group_filter::{proven_by_statistics, proving_predicate};
 
 /// Files a scan opens after a filter proved not to pay before it is sampled
@@ -85,6 +88,9 @@ pub(crate) struct FileFilters {
     /// Evaluated on each decoded batch after `after_decoding`, when the file
     /// keeps its dynamic conjuncts apart from its static ones.
     pub(crate) dynamic_after_decoding: Option<Arc<dyn PhysicalExpr>>,
+    /// Whether the row filter evaluates the recording predicate the file was
+    /// given.
+    pub(crate) records_while_decoding: bool,
 }
 
 /// A static filter's counts if the next file evaluates it, and its counts so far.
@@ -140,9 +146,13 @@ enum Key {
 impl AdaptiveRowFilters {
     /// The row filter and after-decoding filter one file evaluates of
     /// `conjuncts`, the [`unproven_conjuncts`] of the scan's predicate.
-    /// With `static_first`, the file evaluates every dynamic conjunct after
-    /// decoding and after its static ones, which then decide alone which rows
-    /// reach `after_decoding`'s end.
+    ///
+    /// With a `recording` predicate, the file evaluates its static conjuncts
+    /// before its dynamic ones. If it evaluates them all while decoding, the
+    /// predicate goes behind them in the row filter, ahead of the dynamic ones
+    /// it keeps there ([`FileFilters::records_while_decoding`]); else it
+    /// evaluates every dynamic conjunct after decoding and after its static
+    /// ones, which then decide alone which rows reach `after_decoding`'s end.
     pub(crate) fn file_filters(
         &self,
         conjuncts: &[Arc<dyn PhysicalExpr>],
@@ -150,7 +160,7 @@ impl AdaptiveRowFilters {
         metadata: &ParquetMetaData,
         projected: &[usize],
         metrics: &ParquetFileMetrics,
-        static_first: bool,
+        recording: Option<Box<dyn ArrowPredicate>>,
     ) -> Result<FileFilters> {
         if conjuncts.is_empty() {
             return Ok(FileFilters::default());
@@ -188,6 +198,43 @@ impl AdaptiveRowFilters {
             }
         }
         trailing.sort_by(|(a, _), (b, _)| a.total_cmp(b));
+        let static_first = recording.is_some();
+        if let Some(recording) = recording
+            && after_decoding.is_empty()
+            && !decoded.is_empty()
+        {
+            let mut fixed = cheapest_first(&decoded, vec![]);
+            fixed.extend(trailing.iter().map(|(_, filter)| Arc::clone(filter)));
+            let mut dynamic = dynamic_row_filters.clone();
+            dynamic.sort_by(|(a, _), (b, _)| a.total_cmp(b));
+            let dynamic: Vec<_> = dynamic.into_iter().map(|(_, filter)| filter).collect();
+            let row_filter = build_row_filter_around(
+                &conjunction(fixed),
+                recording,
+                (!dynamic.is_empty()).then(|| conjunction(dynamic)).as_ref(),
+                file_schema,
+                metadata,
+                metrics,
+            )?;
+            if row_filter.is_some() {
+                // Static filters that stop checking while decoding check the
+                // rows after the recording predicate: they only keep rows
+                // that it noted.
+                after_decoding.extend(
+                    decoded
+                        .into_iter()
+                        .filter_map(|filter| filter.after_decoding),
+                );
+                after_decoding.append(&mut dynamic_after_decoding);
+                return Ok(FileFilters {
+                    row_filter,
+                    after_decoding: (!after_decoding.is_empty())
+                        .then(|| conjunction(after_decoding)),
+                    dynamic_after_decoding: None,
+                    records_while_decoding: true,
+                });
+            }
+        }
         if static_first {
             dynamic_after_decoding
                 .extend(dynamic_row_filters.drain(..).map(|(_, filter)| filter));
@@ -227,6 +274,7 @@ impl AdaptiveRowFilters {
             row_filter,
             after_decoding: conjunction_of(after_decoding),
             dynamic_after_decoding: conjunction_of(dynamic_after_decoding),
+            records_while_decoding: false,
         })
     }
 
