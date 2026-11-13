@@ -94,6 +94,8 @@ impl AggregateHashTable<PartialMarker> {
                 group_by: Arc::clone(&state.group_by),
                 group_values,
                 batch_group_indices: Default::default(),
+                batch_group_counts: Default::default(),
+                count_rows: false,
                 accumulators,
             }),
             _mode: PhantomData,
@@ -106,7 +108,7 @@ impl AggregateHashTable<PartialMarker> {
         &mut self,
         batch: &RecordBatch,
     ) -> Result<()> {
-        self.aggregate_batch_inner(batch, HashAggregateAccumulator::update_batch)
+        self.aggregate_batch_inner::<true>(batch, HashAggregateAccumulator::update_batch)
     }
 
     pub(in crate::aggregates) fn start_output(&mut self) -> Result<()> {
