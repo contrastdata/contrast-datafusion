@@ -1121,15 +1121,27 @@ impl FileSource for ParquetSource {
         };
         let reversed_satisfies =
             reversed_eq_properties.ordering_satisfy(order.iter().cloned())?;
-        // The request sorts the scan's output, whose projection may rename
-        // the table's columns: the files' statistics are of the latter.
+        // The request sorts the scan's output, whose projection may rename a
+        // table column, as Spark's does when a query selects only the column
+        // it sorts by: the files' statistics are of the table's name.
+        let output = eq_properties.schema();
         let sort_order = LexOrdering::new(order.iter().map(|sort_expr| {
-            PhysicalSortExpr::new(
-                self.projection
-                    .unproject_expr(&sort_expr.expr)
-                    .unwrap_or_else(|_| Arc::clone(&sort_expr.expr)),
-                sort_expr.options,
-            )
+            let renamed = |column: &Column| {
+                let in_output = output
+                    .fields()
+                    .get(column.index())
+                    .is_some_and(|field| field.name() == column.name());
+                let unprojected = self.projection.unproject_expr(&sort_expr.expr).ok()?;
+                let table_column = unprojected.downcast_ref::<Column>()?;
+                (in_output && table_column.name() != column.name())
+                    .then(|| Arc::clone(&unprojected))
+            };
+            let expr = sort_expr
+                .expr
+                .downcast_ref::<Column>()
+                .and_then(renamed)
+                .unwrap_or_else(|| Arc::clone(&sort_expr.expr));
+            PhysicalSortExpr::new(expr, sort_expr.options)
         }));
         let column_in_file_schema = sort_order.as_ref().is_some_and(|s| {
             s.first().expr.downcast_ref::<Column>().is_some_and(|col| {
