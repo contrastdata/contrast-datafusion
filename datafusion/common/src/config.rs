@@ -1251,6 +1251,20 @@ config_namespace! {
         /// decoded batches.
         pub adaptive_row_filters: bool, default = false
 
+        /// (reading) If true, a scan that applies its filters itself
+        /// (`adaptive_row_filters`) skips the granules of 8192 rows of a file in
+        /// which an earlier scan found no row its static filter keeps, and
+        /// records them, in the runtime's condition cache, if it has one. As
+        /// ClickHouse's `use_query_condition_cache`.
+        pub condition_cache: bool, default = true
+
+        /// (reading) If true, a scan with the dynamic filters of TopK sorts also
+        /// skips, and records, the granules no row of which reached the TopKs,
+        /// under the TopKs' plans and the files the scan reads. Has no effect
+        /// unless `condition_cache` is true. As ClickHouse's
+        /// `use_query_condition_cache_for_top_k`.
+        pub condition_cache_top_k: bool, default = true
+
         /// (reading) If true, parquet reader will read columns of `Utf8/Utf8Large` with `Utf8View`,
         /// and `Binary/BinaryLarge` with `BinaryView`.
         pub schema_force_view_types: bool, default = true
