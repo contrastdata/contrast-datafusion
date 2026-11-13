@@ -351,6 +351,8 @@ impl TryFrom<&ParquetOptionsProto> for ParquetOptions {
             reorder_filters: proto.reorder_filters,
             force_filter_selections: proto.force_filter_selections,
             adaptive_row_filters: proto.adaptive_row_filters,
+            condition_cache: proto.condition_cache.unwrap_or(true),
+            condition_cache_top_k: proto.condition_cache_top_k.unwrap_or(true),
             data_pagesize_limit: proto.data_pagesize_limit as usize,
             write_batch_size: proto.write_batch_size as usize,
             writer_version,
@@ -516,5 +518,34 @@ impl TryFrom<&TableParquetOptionsProto> for TableParquetOptions {
                 .collect(),
             ..Default::default()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use prost::Message;
+
+    #[test]
+    fn parquet_condition_cache_options_preserve_presence() {
+        for condition_cache in [None, Some(false), Some(true)] {
+            for condition_cache_top_k in [None, Some(false), Some(true)] {
+                let proto = ParquetOptionsProto {
+                    condition_cache,
+                    condition_cache_top_k,
+                    writer_version: "1.0".to_string(),
+                    ..Default::default()
+                };
+                let decoded =
+                    ParquetOptionsProto::decode(proto.encode_to_vec().as_slice())
+                        .unwrap();
+                let options = ParquetOptions::try_from(&decoded).unwrap();
+                assert_eq!(options.condition_cache, condition_cache.unwrap_or(true));
+                assert_eq!(
+                    options.condition_cache_top_k,
+                    condition_cache_top_k.unwrap_or(true)
+                );
+            }
+        }
     }
 }

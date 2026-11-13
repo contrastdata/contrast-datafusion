@@ -1064,6 +1064,8 @@ impl TryFrom<&protobuf::ParquetOptions> for ParquetOptions {
             reorder_filters: value.reorder_filters,
             force_filter_selections: value.force_filter_selections,
             adaptive_row_filters: value.adaptive_row_filters,
+            condition_cache: value.condition_cache.unwrap_or(true),
+            condition_cache_top_k: value.condition_cache_top_k.unwrap_or(true),
             data_pagesize_limit: value.data_pagesize_limit as usize,
             write_batch_size: value.write_batch_size as usize,
             writer_version: value.writer_version.parse().map_err(|e| {
@@ -1341,6 +1343,47 @@ mod tests {
         let proto: crate::protobuf_common::ParquetOptions =
             (&opts).try_into().expect("to_proto");
         ParquetOptions::try_from(&proto).expect("from_proto")
+    }
+
+    #[test]
+    fn test_parquet_condition_cache_options_binary_round_trip() {
+        use prost::Message;
+
+        for condition_cache in [false, true] {
+            for condition_cache_top_k in [false, true] {
+                let options = ParquetOptions {
+                    condition_cache,
+                    condition_cache_top_k,
+                    ..Default::default()
+                };
+                let proto: crate::protobuf_common::ParquetOptions =
+                    (&options).try_into().unwrap();
+                let decoded = crate::protobuf_common::ParquetOptions::decode(
+                    proto.encode_to_vec().as_slice(),
+                )
+                .unwrap();
+                let recovered = ParquetOptions::try_from(&decoded).unwrap();
+                assert_eq!(recovered.condition_cache, condition_cache);
+                assert_eq!(recovered.condition_cache_top_k, condition_cache_top_k);
+            }
+        }
+    }
+
+    #[test]
+    fn test_parquet_condition_cache_options_default_when_absent() {
+        use prost::Message;
+
+        let mut proto: crate::protobuf_common::ParquetOptions =
+            (&ParquetOptions::default()).try_into().unwrap();
+        proto.condition_cache = None;
+        proto.condition_cache_top_k = None;
+        let decoded = crate::protobuf_common::ParquetOptions::decode(
+            proto.encode_to_vec().as_slice(),
+        )
+        .unwrap();
+        let recovered = ParquetOptions::try_from(&decoded).unwrap();
+        assert!(recovered.condition_cache);
+        assert!(recovered.condition_cache_top_k);
     }
 
     fn table_parquet_options_proto_round_trip(
