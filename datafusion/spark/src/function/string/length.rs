@@ -435,7 +435,8 @@ mod tests {
 
     #[test]
     fn view_lengths_ignore_null_views() -> Result<()> {
-        let valid = StringViewArray::from(vec!["héllo", "a value longer than twelve bytes, é"]);
+        let valid =
+            StringViewArray::from(vec!["héllo", "a value longer than twelve bytes, é"]);
         let mut views = valid.views().to_vec();
         // A null slot whose view claims a long value in a buffer that does not exist.
         views.insert(1, u128::from_le_bytes([0xff; 16]));
@@ -451,7 +452,10 @@ mod tests {
         };
         let lengths = spark_length(&[Arc::new(array)])?;
         assert_eq!(
-            lengths.as_primitive::<Int32Type>().iter().collect::<Vec<_>>(),
+            lengths
+                .as_primitive::<Int32Type>()
+                .iter()
+                .collect::<Vec<_>>(),
             vec![Some(5), None, Some(35)]
         );
         Ok(())
