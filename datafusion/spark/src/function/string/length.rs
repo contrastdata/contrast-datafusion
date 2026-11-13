@@ -16,11 +16,9 @@
 // under the License.
 
 use arrow::array::{
-    Array, ArrayRef, AsArray, BinaryArrayType, GenericStringArray, OffsetSizeTrait,
-    PrimitiveArray, StringArrayType, StringViewArray,
+    Array, ArrayRef, AsArray, BinaryArrayType, ByteView, GenericStringArray,
+    MAX_INLINE_VIEW_LEN, OffsetSizeTrait, PrimitiveArray, StringArrayType, StringViewArray,
 };
-use arrow::buffer::ByteView;
-use arrow::datatypes::MAX_INLINE_VIEW_LEN;
 use arrow::datatypes::{DataType, Field, FieldRef, Int32Type};
 use datafusion_common::exec_err;
 use datafusion_expr::{
