@@ -147,28 +147,35 @@ where
 /// bytes, costs little next to counting them.
 fn view_character_length(array: &StringViewArray) -> datafusion_common::Result<ArrayRef> {
     let buffers = array.data_buffers();
-    let values: Vec<i32> = array
-        .views()
-        .iter()
-        .map(|&view| {
-            let len = view as u32 as usize;
-            let continuation = if len <= MAX_INLINE_VIEW_LEN as usize {
-                word_continuation_bytes((view >> 32) as u64)
-                    + word_continuation_bytes((view >> 96) as u64)
-            } else {
-                let view = ByteView::from(view);
-                let start = view.offset as usize;
-                // SAFETY: the views of a valid array address bytes of its data buffers.
-                let value = unsafe {
-                    buffers
-                        .get_unchecked(view.buffer_index as usize)
-                        .get_unchecked(start..start + len)
-                };
-                continuation_bytes(value)
+    let length = |view: u128| {
+        let len = view as u32 as usize;
+        let continuation = if len <= MAX_INLINE_VIEW_LEN as usize {
+            word_continuation_bytes((view >> 32) as u64)
+                + word_continuation_bytes((view >> 96) as u64)
+        } else {
+            let view = ByteView::from(view);
+            let start = view.offset as usize;
+            // SAFETY: the view of a valid slot of a valid array addresses bytes of its data
+            // buffers; null slots never reach here.
+            let value = unsafe {
+                buffers
+                    .get_unchecked(view.buffer_index as usize)
+                    .get_unchecked(start..start + len)
             };
-            (len - continuation) as i32
-        })
-        .collect();
+            continuation_bytes(value)
+        };
+        (len - continuation) as i32
+    };
+    let views = array.views();
+    // The view of a null slot may hold anything, so it is never read.
+    let values: Vec<i32> = match array.nulls().filter(|nulls| nulls.null_count() > 0) {
+        None => views.iter().map(|&view| length(view)).collect(),
+        Some(nulls) => views
+            .iter()
+            .zip(nulls.iter())
+            .map(|(&view, valid)| if valid { length(view) } else { 0 })
+            .collect(),
+    };
     Ok(Arc::new(PrimitiveArray::<Int32Type>::new(
         values.into(),
         array.nulls().cloned(),
@@ -423,6 +430,30 @@ mod tests {
             };
             assert_eq!(lengths.values().to_vec(), expected, "{}", array.data_type());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn view_lengths_ignore_null_views() -> Result<()> {
+        let valid = StringViewArray::from(vec!["héllo", "a value longer than twelve bytes, é"]);
+        let mut views = valid.views().to_vec();
+        // A null slot whose view claims a long value in a buffer that does not exist.
+        views.insert(1, u128::from_le_bytes([0xff; 16]));
+        let nulls = arrow::buffer::NullBuffer::from(vec![true, false, true]);
+        // SAFETY: the valid slots' views address the array's buffer; the null slot's view is
+        // garbage on purpose, which Arrow allows.
+        let array = unsafe {
+            StringViewArray::new_unchecked(
+                views.into(),
+                valid.data_buffers().to_vec(),
+                Some(nulls),
+            )
+        };
+        let lengths = spark_length(&[Arc::new(array)])?;
+        assert_eq!(
+            lengths.as_primitive::<Int32Type>().iter().collect::<Vec<_>>(),
+            vec![Some(5), None, Some(35)]
+        );
         Ok(())
     }
 
