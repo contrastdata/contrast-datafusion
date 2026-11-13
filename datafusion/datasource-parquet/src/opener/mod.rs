@@ -2062,6 +2062,9 @@ impl RowGroupsPrunedParquetOpen {
                 decoder_limit: prepared.limit.filter(|_| {
                     after_decoding.is_none() && dynamic_after_decoding.is_none()
                 }),
+                page_cache: prepared
+                    .parquet_file_reader_factory
+                    .page_cache(&prepared.partitioned_file),
             };
 
             let prepared_access_plan = prepare_access_plan(access_plan)?;

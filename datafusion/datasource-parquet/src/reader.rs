@@ -35,6 +35,7 @@ use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::arrow::async_reader::AsyncFileReader;
 use parquet::errors::ParquetError;
 use parquet::file::metadata::ParquetMetaData;
+use parquet::file::page_cache::PageCache;
 use std::any::Any;
 use std::fmt::Debug;
 use std::ops::Range;
@@ -73,6 +74,16 @@ pub trait ParquetFileReaderFactory: Debug + Send + Sync + 'static {
     /// The cache of the granules that scan filters match no row of, which the
     /// scans whose readers this creates read and fill.
     fn condition_cache(&self) -> Option<Arc<ConditionCache>> {
+        None
+    }
+
+    /// The decompressed pages of `partitioned_file` that scans whose readers
+    /// this creates take pages from and offer the pages they decompress to;
+    /// `None` (the default) for none.
+    fn page_cache(
+        &self,
+        _partitioned_file: &PartitionedFile,
+    ) -> Option<Arc<dyn PageCache>> {
         None
     }
 
