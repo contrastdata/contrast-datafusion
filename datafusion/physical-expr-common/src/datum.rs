@@ -111,8 +111,8 @@ fn eq_inline_view_scalar(
         Operator::NotEq => true,
         _ => return None,
     };
-    let (ColumnarValue::Array(array), ColumnarValue::Scalar(scalar))
-    | (ColumnarValue::Scalar(scalar), ColumnarValue::Array(array)) = (lhs, rhs)
+    let ((ColumnarValue::Array(array), ColumnarValue::Scalar(scalar))
+    | (ColumnarValue::Scalar(scalar), ColumnarValue::Array(array))) = (lhs, rhs)
     else {
         return None;
     };
