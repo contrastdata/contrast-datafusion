@@ -503,7 +503,9 @@ impl PushDecoderStreamState {
     /// the row group the decoder will actually read first, which the boundary toggle
     /// in [`Self::transition`] has to fix before any data is pushed.
     pub(crate) fn start_first_fetch(&mut self) -> Result<()> {
-        if self.row_group_pruner.is_some() {
+        if self.row_group_pruner.is_some()
+            || tokio::runtime::Handle::try_current().is_err()
+        {
             return Ok(());
         }
         if self.row_filter_context.is_some() {
