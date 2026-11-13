@@ -6532,6 +6532,128 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_collect_left_dynamic_filter_completes_without_dropped_probe_partitions()
+    -> Result<()> {
+        let mut session_config = SessionConfig::default();
+        session_config
+            .options_mut()
+            .optimizer
+            .enable_dynamic_filter_pushdown = true;
+        let task_ctx =
+            Arc::new(TaskContext::default().with_session_config(session_config));
+
+        let child_left_schema = Arc::new(Schema::new(vec![
+            Field::new("child_left_payload", DataType::Int32, false),
+            Field::new("child_key", DataType::Int32, false),
+        ]));
+        let child_right_schema = Arc::new(Schema::new(vec![
+            Field::new("child_right_payload", DataType::Int32, false),
+            Field::new("child_right_key", DataType::Int32, false),
+        ]));
+        let parent_left_schema = Arc::new(Schema::new(vec![
+            Field::new("parent_payload", DataType::Int32, false),
+            Field::new("parent_key", DataType::Int32, false),
+        ]));
+        let table = |schema: &SchemaRef, payload: i32, key: i32| {
+            RecordBatch::try_new(
+                Arc::clone(schema),
+                vec![
+                    Arc::new(Int32Array::from(vec![payload])),
+                    Arc::new(Int32Array::from(vec![key])),
+                ],
+            )
+        };
+
+        let child_left: Arc<dyn ExecutionPlan> = TestMemoryExec::try_new_exec(
+            &[vec![RecordBatch::try_new(
+                Arc::clone(&child_left_schema),
+                vec![
+                    Arc::new(Int32Array::from(vec![10, 11, 12, 13])),
+                    Arc::new(Int32Array::from(vec![0, 1, 2, 3])),
+                ],
+            )?]],
+            Arc::clone(&child_left_schema),
+            None,
+        )?;
+        let child_right: Arc<dyn ExecutionPlan> = TestMemoryExec::try_new_exec(
+            &[
+                vec![table(&child_right_schema, 20, 0)?],
+                vec![table(&child_right_schema, 21, 1)?],
+                vec![table(&child_right_schema, 22, 2)?],
+                vec![table(&child_right_schema, 23, 3)?],
+            ],
+            Arc::clone(&child_right_schema),
+            None,
+        )?;
+        let parent_left: Arc<dyn ExecutionPlan> = TestMemoryExec::try_new_exec(
+            &[
+                vec![table(&parent_left_schema, 30, 0)?],
+                vec![RecordBatch::new_empty(Arc::clone(&parent_left_schema))],
+                vec![table(&parent_left_schema, 32, 2)?],
+                vec![RecordBatch::new_empty(Arc::clone(&parent_left_schema))],
+            ],
+            Arc::clone(&parent_left_schema),
+            None,
+        )?;
+
+        let child_on = vec![(
+            Arc::new(Column::new_with_schema("child_key", &child_left_schema)?) as _,
+            Arc::new(Column::new_with_schema(
+                "child_right_key",
+                &child_right_schema,
+            )?) as _,
+        )];
+        let (child_join, child_dynamic_filter) = hash_join_with_dynamic_filter_and_mode(
+            child_left,
+            child_right,
+            child_on,
+            JoinType::Inner,
+            PartitionMode::CollectLeft,
+        )?;
+        let child_join: Arc<dyn ExecutionPlan> = Arc::new(child_join);
+
+        let parent_on = vec![(
+            Arc::new(Column::new_with_schema("parent_key", &parent_left_schema)?) as _,
+            Arc::new(Column::new_with_schema("child_key", &child_join.schema())?) as _,
+        )];
+        let parent_join = HashJoinExec::try_new(
+            parent_left,
+            child_join,
+            parent_on,
+            None,
+            &JoinType::RightSemi,
+            None,
+            PartitionMode::Partitioned,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?;
+
+        // Parent partitions 1 and 3 have empty build sides, so they drop their
+        // probe partitions of the child join without polling them.
+        let batches = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            crate::execution_plan::collect(Arc::new(parent_join), task_ctx),
+        )
+        .await
+        .expect("collect-left join under a partitioned join should not hang")?;
+        child_dynamic_filter.wait_complete().await;
+
+        assert_batches_sorted_eq!(
+            [
+                "+--------------------+-----------+---------------------+-----------------+",
+                "| child_left_payload | child_key | child_right_payload | child_right_key |",
+                "+--------------------+-----------+---------------------+-----------------+",
+                "| 10                 | 0         | 20                  | 0               |",
+                "| 12                 | 2         | 22                  | 2               |",
+                "+--------------------+-----------+---------------------+-----------------+",
+            ],
+            &batches
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_hash_join_skips_probe_on_empty_build_after_partition_bounds_report()
     -> Result<()> {
         let task_ctx = Arc::new(TaskContext::default());

@@ -398,8 +398,6 @@ enum AccumulatedBuildData {
     },
     CollectLeft {
         data: PartitionStatus,
-        reported_count: usize,
-        expected_reports: usize,
     },
 }
 
@@ -437,10 +435,10 @@ impl SharedBuildAccumulator {
     /// ## Partition Mode Execution Patterns
     ///
     /// - **CollectLeft**: Build side is collected ONCE from partition 0 and shared via `OnceFut`
-    ///   across all output partitions. Each output partition calls `collect_build_side` to access the shared build data.
-    ///   Although this results in multiple invocations, the  `report_partition_bounds` function contains deduplication logic to handle them safely.
-    ///   Expected calls = number of output partitions.
-    ///
+    ///   across all output partitions, so the first report already holds the whole build side
+    ///   and completes the filter. Waiting for every output partition instead would strand the
+    ///   reported ones whenever a sibling is dropped or never polled, as an output partition of
+    ///   a parent join whose own build side is empty is.
     ///
     /// - **Partitioned**: Each partition independently builds its own hash table by calling
     ///   `collect_build_side` once. Expected calls = number of build partitions.
@@ -452,7 +450,7 @@ impl SharedBuildAccumulator {
     ///
     /// We cannot build a partial filter from some partitions - it would incorrectly eliminate
     /// valid join results. We must wait until we have complete information from ALL
-    /// relevant partitions before updating the dynamic filter.
+    /// build partitions before updating the dynamic filter.
     #[expect(clippy::too_many_arguments)]
     pub(crate) fn new_from_partition_mode(
         partition_mode: PartitionMode,
@@ -466,23 +464,6 @@ impl SharedBuildAccumulator {
         bloom_max_size: usize,
         bloom_reservation: MemoryReservation,
     ) -> Self {
-        // Troubleshooting: If partition counts are incorrect, verify this logic matches
-        // the actual execution pattern in collect_build_side()
-        let expected_calls = match partition_mode {
-            // Each output partition accesses shared build data
-            PartitionMode::CollectLeft => {
-                right_child.output_partitioning().partition_count()
-            }
-            // Each partition builds its own data
-            PartitionMode::Partitioned => {
-                left_child.output_partitioning().partition_count()
-            }
-            // Default value, will be resolved during optimization (does not exist once `execute()` is called; will be replaced by one of the other two)
-            PartitionMode::Auto => unreachable!(
-                "PartitionMode::Auto should not be present at execution time. This is a bug in DataFusion, please report it!"
-            ),
-        };
-
         let mode_data = match partition_mode {
             PartitionMode::Partitioned => AccumulatedBuildData::Partitioned {
                 partitions: vec![
@@ -493,8 +474,6 @@ impl SharedBuildAccumulator {
             },
             PartitionMode::CollectLeft => AccumulatedBuildData::CollectLeft {
                 data: PartitionStatus::Pending,
-                reported_count: 0,
-                expected_reports: expected_calls,
             },
             PartitionMode::Auto => unreachable!(
                 "PartitionMode::Auto should not be present at execution time. This is a bug in DataFusion, please report it!"
@@ -604,11 +583,7 @@ impl SharedBuildAccumulator {
                     bounds,
                     keys_have_null,
                 },
-                AccumulatedBuildData::CollectLeft {
-                    data,
-                    reported_count,
-                    ..
-                },
+                AccumulatedBuildData::CollectLeft { data },
             ) => {
                 if matches!(data, PartitionStatus::Pending) {
                     *data = PartitionStatus::Reported(PartitionData {
@@ -617,7 +592,6 @@ impl SharedBuildAccumulator {
                         keys_have_null,
                     });
                 }
-                *reported_count += 1;
             }
             _ => {
                 return datafusion_common::internal_err!(
@@ -660,12 +634,8 @@ impl SharedBuildAccumulator {
                 Some(FinalizeInput::Partitioned(partitions.clone()))
             }
             AccumulatedBuildData::CollectLeft {
-                data,
-                reported_count,
-                expected_reports,
-            } if *reported_count == *expected_reports => {
-                Some(FinalizeInput::CollectLeft(data.clone()))
-            }
+                data: data @ PartitionStatus::Reported(_),
+            } => Some(FinalizeInput::CollectLeft(data.clone())),
             _ => None,
         }?;
 
@@ -1221,8 +1191,6 @@ mod tests {
         make_accumulator_for_test(
             AccumulatedBuildData::CollectLeft {
                 data: PartitionStatus::Pending,
-                reported_count: 0,
-                expected_reports: 1,
             },
             test_on_right(),
         )
