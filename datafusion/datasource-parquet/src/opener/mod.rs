@@ -1214,7 +1214,16 @@ impl ParquetMorselizer {
         // A projection that names the file is the file's own.
         let shares_plan =
             projection == before_file_name && partitioned_file.arrow_schema.is_none();
-        let opened_in_parts = file_range.is_some()
+        // A range from the first page, which follows the 4-byte magic, to the
+        // end of the file holds every row group: repartitioning gives such a
+        // range to every file it does not split, and it is the file's only
+        // part.
+        let part_of_file = file_range.as_ref().is_some_and(|range| {
+            range.start > 4
+                || u64::try_from(range.end)
+                    .is_ok_and(|end| end < partitioned_file.object_meta.size)
+        });
+        let opened_in_parts = part_of_file
             || extensions.get::<ParquetAccessPlan>().is_some()
             || extensions.get::<ParquetRowSelection>().is_some();
         let files_in_parts = opened_in_parts.then(|| Arc::clone(&self.files_in_parts));
@@ -5061,6 +5070,36 @@ mod test {
         }
         assert_eq!(rows, vec![15, 0, 5]);
         // The three parts opened by one record of the file.
+        assert_eq!(morselizer.file_plans.files_in_parts(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_a_range_of_the_whole_file_opens_it_whole() {
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let batch = record_batch!(("a", Int32, vec![Some(1), Some(2), Some(3)])).unwrap();
+        let schema = batch.schema();
+        let mut sizes = vec![];
+        for name in ["1.parquet", "2.parquet"] {
+            sizes.push(
+                write_parquet_batches(Arc::clone(&store), name, vec![batch.clone()], None)
+                    .await as u64,
+            );
+        }
+        let morselizer = ParquetMorselizerBuilder::new()
+            .with_store(Arc::clone(&store))
+            .with_schema(Arc::clone(&schema))
+            .build();
+        let whole = PartitionedFile::new("1.parquet".to_string(), sizes[0])
+            .with_range(4, sizes[0] as i64);
+        let stream = open_file(&morselizer, whole).await.unwrap();
+        assert_eq!(count_batches_and_rows(stream).await.1, 3);
+        assert_eq!(morselizer.file_plans.files_in_parts(), 0);
+
+        // A range that ends before the file does is a part of it.
+        let part = PartitionedFile::new("2.parquet".to_string(), sizes[1])
+            .with_range(0, sizes[1] as i64 - 1);
+        let stream = open_file(&morselizer, part).await.unwrap();
+        assert_eq!(count_batches_and_rows(stream).await.1, 3);
         assert_eq!(morselizer.file_plans.files_in_parts(), 1);
     }
 

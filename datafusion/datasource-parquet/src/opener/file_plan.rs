@@ -7,6 +7,7 @@
 //! partitions that open parts of one file share.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
 use arrow::datatypes::{SchemaRef, TimeUnit};
@@ -18,6 +19,7 @@ use datafusion_physical_expr_common::physical_expr::{PhysicalExpr, snapshot_gene
 use datafusion_physical_plan::metrics::Count;
 use datafusion_pruning::PruningPredicate;
 use object_store::ObjectMeta;
+use object_store::path::Path;
 use parking_lot::{Mutex, MutexGuard, RwLock};
 use parquet::arrow::ARROW_SCHEMA_META_KEY;
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
@@ -197,9 +199,11 @@ pub(super) struct FileSchemaPlan {
     pruning_options: PruningOptions,
     /// The pruning of `predicate` as of a generation of its dynamic filters.
     pruning: RwLock<Option<Arc<FilePruning>>>,
-    /// The files with the schema that open in parts, while a partition that
-    /// opened one of their parts runs.
-    in_parts: Mutex<Vec<Weak<FileInParts>>>,
+    /// The files with the schema that open in parts, by location, while a
+    /// partition that opened one of their parts runs.
+    in_parts: Mutex<HashMap<Path, Weak<FileInParts>>>,
+    /// How many files of `in_parts` were dropped since it last left them out.
+    dropped: Arc<AtomicUsize>,
 }
 
 impl FileSchemaPlan {
@@ -225,6 +229,7 @@ impl FileSchemaPlan {
             pruning_options,
             pruning: RwLock::default(),
             in_parts: Mutex::default(),
+            dropped: Arc::default(),
         }
     }
 
@@ -257,20 +262,28 @@ impl FileSchemaPlan {
             &ArrowReaderOptions,
         ) -> Result<ArrowReaderMetadata, ParquetError>,
     ) -> Result<Arc<FileInParts>, ParquetError> {
-        let mut files = self.in_parts.lock();
-        files.retain(|file| file.strong_count() > 0);
-        if let Some(file) = files
-            .iter()
-            .filter_map(Weak::upgrade)
-            .find(|file| file.object == *object)
-        {
+        let open = |files: &HashMap<Path, Weak<FileInParts>>| {
+            files
+                .get(&object.location)
+                .and_then(Weak::upgrade)
+                .filter(|file| file.object == *object)
+        };
+        if let Some(file) = open(&self.in_parts.lock()) {
             return Ok(file);
         }
-        let file = Arc::new(FileInParts::new(
-            object.clone(),
-            reader_metadata(&self.options)?,
-        ));
-        files.push(Arc::downgrade(&file));
+        // Built without the lock, which the partitions opening the other files
+        // of the schema take.
+        let mut file = FileInParts::new(object.clone(), reader_metadata(&self.options)?);
+        file.dropped = Some(Arc::clone(&self.dropped));
+        let file = Arc::new(file);
+        let mut files = self.in_parts.lock();
+        if let Some(open) = open(&files) {
+            return Ok(open);
+        }
+        if self.dropped.swap(0, Ordering::Relaxed) > 0 {
+            files.retain(|_, file| file.strong_count() > 0);
+        }
+        files.insert(object.location.clone(), Arc::downgrade(&file));
         Ok(file)
     }
 
@@ -363,8 +376,10 @@ pub(crate) struct FilesInParts(Mutex<Vec<Arc<FileInParts>>>);
 
 impl FilesInParts {
     pub(super) fn keep(&self, file: &Arc<FileInParts>) {
+        // A partition opens the parts of a file it reads in parts one after
+        // another, so only the last file it kept may be this one again.
         let mut files = self.0.lock();
-        if !files.iter().any(|kept| Arc::ptr_eq(kept, file)) {
+        if !files.last().is_some_and(|kept| Arc::ptr_eq(kept, file)) {
             files.push(Arc::clone(file));
         }
     }
@@ -382,6 +397,16 @@ pub(super) struct FileInParts {
     /// The reader metadata that decodes the columns the scan's filters compare
     /// as bytes, built from the reader metadata it holds.
     byte_strings: Mutex<Option<(Arc<ParquetMetaData>, ArrowReaderMetadata)>>,
+    /// What counts the file's drop for the plan that keeps it.
+    dropped: Option<Arc<AtomicUsize>>,
+}
+
+impl Drop for FileInParts {
+    fn drop(&mut self) {
+        if let Some(dropped) = &self.dropped {
+            dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 }
 
 impl FileInParts {
@@ -391,6 +416,7 @@ impl FileInParts {
             reader_metadata: Mutex::new(reader_metadata),
             pruned: Mutex::default(),
             byte_strings: Mutex::default(),
+            dropped: None,
         }
     }
 
@@ -475,7 +501,10 @@ impl ScanFileSchemaPlans {
             .iter()
             .map(|plan| {
                 let files = plan.in_parts.lock();
-                files.iter().filter(|file| file.strong_count() > 0).count()
+                files
+                    .values()
+                    .filter(|file| file.strong_count() > 0)
+                    .count()
             })
             .sum()
     }
