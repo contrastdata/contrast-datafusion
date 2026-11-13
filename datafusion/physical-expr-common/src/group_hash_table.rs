@@ -12,6 +12,8 @@ use hashbrown::hash_table::HashTable;
 
 /// Tags read at once, as one word.
 const GROUP_WIDTH: usize = 8;
+/// The widest control group used by hashbrown, including its SIMD backends.
+const MAX_CACHED_GROUP_WIDTH: usize = 16;
 /// The fewest slots of a table that holds anything.
 const MIN_CAPACITY: usize = 16;
 /// Tables larger than this do not stay in a core's cache, so that their
@@ -359,9 +361,15 @@ impl<T: Copy> GroupHashTable<T> {
         match &self.inner {
             Inner::Cached(table) if len <= table.capacity() => table.allocation_size(),
             Inner::Cached(table) => {
-                PrefetchingTable::<T>::size_for(len)
-                    + PrefetchingTable::<T>::size_for(len / 2)
-                        .max(table.allocation_size())
+                let size_for = |capacity| {
+                    let size = PrefetchingTable::<T>::size_for(capacity);
+                    if size <= PREFETCH_ABOVE_BYTES {
+                        size + MAX_CACHED_GROUP_WIDTH - GROUP_WIDTH
+                    } else {
+                        size
+                    }
+                };
+                size_for(len) + size_for(len.div_ceil(2)).max(table.allocation_size())
             }
             Inner::Prefetching(table) => table.size_to_hold(len),
         }
@@ -670,6 +678,44 @@ mod tests {
             Group::with_capacity(1 << 20).inner,
             Inner::Prefetching(_)
         ));
+    }
+
+    #[test]
+    fn test_group_size_to_hold_covers_growth_in_both_backends() {
+        let mut cached_growth = false;
+        let mut transition = false;
+        let mut prefetching_growth = false;
+        for capacity in [0, 14, 1000, 114_688, 229_376] {
+            for target in [
+                0, 1, 3, 4, 7, 8, 14, 15, 28, 29, 56, 57, 112, 113, 1000, 58_000,
+                114_688, 114_689, 229_376, 229_377, 400_000,
+            ] {
+                let mut table = Group::with_capacity(capacity);
+                let expected = table.size_to_hold(target);
+                let mut peak = table.allocated_size();
+                while table.len() < target {
+                    let before = table.allocated_size();
+                    let was_cached = matches!(table.inner, Inner::Cached(_));
+                    let hash = (table.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                    table.insert(hash, (hash, 0), hash_of);
+                    if table.allocated_size() > before {
+                        peak = peak.max(before + table.allocated_size());
+                        let is_cached = matches!(table.inner, Inner::Cached(_));
+                        cached_growth |= was_cached && is_cached;
+                        transition |= was_cached && !is_cached;
+                        prefetching_growth |= !was_cached;
+                    }
+                }
+                assert!(
+                    peak <= expected,
+                    "{peak} > {expected} for target {target}, initial capacity {capacity}"
+                );
+                assert_eq!(table.size_to_hold(table.len()), table.allocated_size());
+            }
+        }
+        assert!(cached_growth);
+        assert!(transition);
+        assert!(prefetching_growth);
     }
 
     #[test]
