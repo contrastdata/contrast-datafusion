@@ -20,7 +20,7 @@
 mod file_pruner;
 mod pruning_predicate;
 
-pub use file_pruner::FilePruner;
+pub use file_pruner::{FilePruner, SharedPruningPredicate};
 pub use pruning_predicate::{
     MAX_IN_LIST_SIZE, PredicateRewriter, PruningPredicate, PruningPredicateBuilder,
     PruningStatistics, RequiredColumns, UnhandledPredicateHook, build_pruning_predicate,
