@@ -37,6 +37,7 @@ use datafusion_physical_expr_common::sort_expr::LexOrdering;
 use futures::stream::{Stream, StreamExt};
 
 use super::aggregate_hash_table::{AggregateHashTable, SingleMarker};
+use super::group_counts::GroupCounts;
 use super::group_values::GroupByMetrics;
 use super::ordered_final_stream::OrderedFinalAggregateStream;
 use super::pool_share::PoolShare;
@@ -101,6 +102,11 @@ pub(crate) struct SingleHashAggregateStream {
 
     /// Limits the memory reserved ahead for the table's growth.
     pool_share: PoolShare,
+
+    /// The groups the plan's partitions reach, for later runs to allocate
+    /// ahead, recorded once a partition aggregated all its input in memory.
+    group_counts: Arc<GroupCounts>,
+    partition: usize,
 
     /// Tracks the high-level stream lifecycle. The hash table owns the lower-level
     /// state for emitting output batches.
@@ -326,7 +332,7 @@ impl SingleHashAggregateStream {
             AggregateMode::Partial,
         )?);
 
-        let hash_table = AggregateHashTable::<SingleMarker>::new(
+        let mut hash_table = AggregateHashTable::<SingleMarker>::new(
             agg,
             partition,
             Arc::clone(&schema),
@@ -351,6 +357,7 @@ impl SingleHashAggregateStream {
             MemoryConsumer::new(format!("SingleHashAggregateStream[{partition}]"))
                 .with_can_spill(can_spill)
                 .register(context.memory_pool());
+        hash_table.reserve_expected_groups(agg, &reservation);
 
         Ok(Self {
             schema,
@@ -361,6 +368,8 @@ impl SingleHashAggregateStream {
                 context.memory_pool(),
                 agg.cache.output_partitioning().partition_count(),
             ),
+            group_counts: Arc::clone(&agg.group_counts),
+            partition,
             state: Some(SingleHashAggregateState::ReadingInput {
                 hash_table,
                 spill_context,
@@ -496,6 +505,8 @@ impl SingleHashAggregateStream {
                         )
                     }
                     _ => {
+                        self.group_counts
+                            .record(self.partition, hash_table.building_group_count());
                         let elapsed_compute =
                             self.baseline_metrics.elapsed_compute().clone();
                         let timer = elapsed_compute.timer();

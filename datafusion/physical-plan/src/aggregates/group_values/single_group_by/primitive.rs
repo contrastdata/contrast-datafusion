@@ -24,7 +24,7 @@ use arrow::array::{
 use arrow::datatypes::{DataType, i256};
 use datafusion_common::Result;
 use datafusion_common::hash_utils::RandomState;
-use datafusion_common::utils::memory::estimate_peak_capacity;
+use datafusion_common::utils::memory::{estimate_memory_size, estimate_peak_capacity};
 use datafusion_common::utils::split_vec_min_alloc;
 use datafusion_execution::memory_pool::proxy::VecAllocExt;
 use datafusion_expr::EmitTo;
@@ -187,6 +187,20 @@ where
         estimate_peak_capacity(self.map.capacity(), groups) * size_of::<(usize, u64)>()
             + estimate_peak_capacity(self.values.capacity(), groups)
                 * size_of::<T::Native>()
+    }
+
+    fn size_to_reserve(&self, groups: usize) -> usize {
+        if !self.values.is_empty() {
+            return 0;
+        }
+        estimate_memory_size::<(usize, u64)>(groups, groups * size_of::<T::Native>())
+            .unwrap_or(usize::MAX)
+    }
+
+    fn reserve_groups(&mut self, groups: usize) {
+        if self.values.is_empty() && self.values.try_reserve(groups).is_ok() {
+            self.map.reserve(groups, |&(_, hash)| hash);
+        }
     }
 
     fn is_empty(&self) -> bool {

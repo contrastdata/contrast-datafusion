@@ -90,6 +90,14 @@ impl GroupValues for GroupValuesBytesView {
         Ok(false)
     }
 
+    fn size_to_reserve(&self, groups: usize) -> usize {
+        self.map.size_to_reserve(groups)
+    }
+
+    fn reserve_groups(&mut self, groups: usize) {
+        self.map.reserve(groups);
+    }
+
     fn intern(&mut self, cols: &[ArrayRef], groups: &mut Vec<usize>) -> Result<()> {
         assert_eq!(cols.len(), 1);
 

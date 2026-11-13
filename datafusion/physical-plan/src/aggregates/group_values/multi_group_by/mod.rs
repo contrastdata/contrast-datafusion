@@ -276,6 +276,11 @@ impl VectorizedOperationBuffers {
 }
 
 impl<const STREAMING: bool> GroupValuesColumn<STREAMING> {
+    /// The bytes its map takes once it makes room for `groups` groups.
+    pub(crate) fn size_for_groups(groups: usize) -> usize {
+        GroupHashTable::<(u64, GroupIndexView)>::size_for_capacity(groups)
+    }
+
     // ========================================================================
     // Initialization functions
     // ========================================================================
@@ -1191,6 +1196,19 @@ impl<const STREAMING: bool> GroupValues for GroupValuesColumn<STREAMING> {
             + self.map.size_to_hold(groups)
             + estimate_peak_capacity(self.hashes_buffer.capacity(), num_rows)
                 * size_of::<u64>()
+    }
+
+    fn size_to_reserve(&self, groups: usize) -> usize {
+        if !self.map.is_empty() {
+            return 0;
+        }
+        Self::size_for_groups(groups)
+    }
+
+    fn reserve_groups(&mut self, groups: usize) {
+        if self.map.is_empty() {
+            self.map = GroupHashTable::with_capacity(groups);
+        }
     }
 
     fn is_empty(&self) -> bool {

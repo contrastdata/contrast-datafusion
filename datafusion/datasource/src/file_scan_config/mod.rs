@@ -71,6 +71,7 @@ use datafusion_physical_plan::{
 };
 use log::{debug, warn};
 use std::any::Any;
+use std::hash::{Hash, Hasher};
 use std::{fmt::Debug, fmt::Formatter, fmt::Result as FmtResult, sync::Arc};
 
 /// [`FileScanConfig`] represents scanning data from a group of files
@@ -1233,6 +1234,21 @@ impl DataSource for FileScanConfig {
 }
 
 impl FileScanConfig {
+    /// Feeds `state` the files this scan reads and their ranges, by group.
+    pub fn hash_files(&self, mut state: &mut dyn Hasher) {
+        self.object_store_url.as_str().hash(&mut state);
+        for group in &self.file_groups {
+            group.len().hash(&mut state);
+            for file in group.iter() {
+                file.object_meta.location.as_ref().hash(&mut state);
+                file.range
+                    .as_ref()
+                    .map(|range| (range.start, range.end))
+                    .hash(&mut state);
+            }
+        }
+    }
+
     /// Returns only the output orderings that are validated against actual
     /// file group statistics.
     ///
@@ -2203,6 +2219,37 @@ mod tests {
         .unwrap()
         .with_statistics(statistics)
         .build()
+    }
+
+    #[test]
+    fn scans_hash_by_their_files_and_ranges() {
+        let hash = |files: Vec<PartitionedFile>| {
+            let config = FileScanConfigBuilder::new(
+                ObjectStoreUrl::parse("test:///").unwrap(),
+                Arc::new(MockSource::new(aggr_test_schema())),
+            )
+            .with_file_groups(vec![FileGroup::new(files)])
+            .build();
+            let mut hasher = std::hash::DefaultHasher::new();
+            config.hash_files(&mut hasher);
+            hasher.finish()
+        };
+        let file = |path: &str, start, end| {
+            PartitionedFile::new_with_range(path.to_string(), 100, start, end)
+        };
+        let scanned = hash(vec![file("a.parquet", 0, 100), file("b.parquet", 0, 50)]);
+        assert_eq!(
+            scanned,
+            hash(vec![file("a.parquet", 0, 100), file("b.parquet", 0, 50)])
+        );
+        assert_ne!(
+            scanned,
+            hash(vec![file("a.parquet", 0, 100), file("c.parquet", 0, 50)])
+        );
+        assert_ne!(
+            scanned,
+            hash(vec![file("a.parquet", 0, 100), file("b.parquet", 50, 100)])
+        );
     }
 
     #[test]
