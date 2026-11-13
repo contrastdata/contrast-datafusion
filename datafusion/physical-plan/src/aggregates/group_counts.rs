@@ -24,7 +24,6 @@
 //! times, moving every group it holds and faulting in fresh memory each time.
 
 use std::collections::HashMap;
-use std::fmt::{self, Write};
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
@@ -32,7 +31,7 @@ use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_physical_expr_common::physical_expr::snapshot_physical_expr;
 use hashbrown::DefaultHashBuilder;
 
-use crate::{DisplayFormatType, ExecutionPlan};
+use crate::ExecutionPlan;
 
 use super::AggregateExec;
 
@@ -108,9 +107,9 @@ impl GroupCounts {
 
 /// Hashes what tells `plan` from other plans without displaying all of it:
 /// each node's name, schema, partitions, limit and expressions, with dynamic
-/// filters as they stand, and each leaf's verbose display, which names its
-/// files and their ranges. An aggregation below adds its own key, so a plan
-/// hashes each subtree once however many aggregations it stacks.
+/// filters as they stand, and the data each leaf reads, such as a scan's files
+/// and their ranges. An aggregation below adds its own key, so a plan hashes
+/// each subtree once however many aggregations it stacks.
 fn hash_plan(plan: &dyn ExecutionPlan, hasher: &mut impl Hasher) {
     plan.name().hash(hasher);
     plan.schema().hash(hasher);
@@ -126,7 +125,7 @@ fn hash_plan(plan: &dyn ExecutionPlan, hasher: &mut impl Hasher) {
     let children = plan.children();
     children.len().hash(hasher);
     if children.is_empty() {
-        let _ = write!(HashWriter(hasher), "{}", VerboseLeaf(plan));
+        plan.hash_data(hasher);
     }
     for child in children {
         match child.downcast_ref::<AggregateExec>() {
@@ -136,27 +135,10 @@ fn hash_plan(plan: &dyn ExecutionPlan, hasher: &mut impl Hasher) {
     }
 }
 
-/// Displays a leaf as its verbose display does.
-struct VerboseLeaf<'a>(&'a dyn ExecutionPlan);
-
-impl fmt::Display for VerboseLeaf<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        self.0.fmt_as(DisplayFormatType::Verbose, f)
-    }
-}
-
-/// Feeds what is written to it to a hasher.
-struct HashWriter<'a, H>(&'a mut H);
-
-impl<H: Hasher> Write for HashWriter<'_, H> {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        self.0.write(s.as_bytes());
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use std::fmt;
+
     use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
     use datafusion_common::Result;
     use datafusion_execution::TaskContext;
@@ -169,8 +151,8 @@ mod tests {
     use crate::execution_plan::{Boundedness, EmissionType};
     use crate::filter::FilterExec;
     use crate::{
-        ChildrenPropertiesMode, DisplayAs, Partitioning, PlanProperties,
-        ReplaceChildrenOptions, SendableRecordBatchStream,
+        ChildrenPropertiesMode, DisplayAs, DisplayFormatType, Partitioning,
+        PlanProperties, ReplaceChildrenOptions, SendableRecordBatchStream,
     };
 
     /// A scan of files, which its verbose display lists as a file scan does.
