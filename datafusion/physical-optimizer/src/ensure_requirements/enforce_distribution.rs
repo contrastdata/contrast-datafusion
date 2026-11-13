@@ -1265,7 +1265,17 @@ pub fn ensure_distribution(
                 })
             );
 
-            let allow_subset_satisfy_partitioning = (current_partitions
+            // A source declares key groups for the operators above to use, so
+            // they are never broken up for parallelism alone. Matching key groups
+            // may satisfy a partitioned join through a subset of its keys: the
+            // co-partitioning check below requires that every side's groups
+            // stand for the same join keys under the same schemes.
+            let key_grouped = matches!(
+                child.plan.output_partitioning(),
+                Partitioning::KeyGrouped(_)
+            );
+
+            let allow_subset_satisfy_partitioning = ((current_partitions
                 >= subset_satisfaction_threshold
                 // `preserve_file_partitions` exposes existing file-group
                 // partitioning to the optimizer. Respect it when the only
@@ -1274,6 +1284,7 @@ pub fn ensure_distribution(
                 || (preserve_file_partition_threshold_met
                     && current_partitions < target_partitions))
                 && !is_partitioned_join
+                || key_grouped)
                 && !requires_grouping_id;
 
             let increases_partition_count = current_partitions < target_partitions;
@@ -1291,7 +1302,8 @@ pub fn ensure_distribution(
                 && roundrobin_beneficial_stats
                 // Unless partitioning increases the partition count, it is not beneficial:
                 && increases_partition_count
-                && !preserve_partial_aggregate_partitioning;
+                && !preserve_partial_aggregate_partitioning
+                && !key_grouped;
 
             // When `repartition_file_scans` is set, attempt to increase
             // parallelism at the source.
