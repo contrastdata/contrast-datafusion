@@ -375,7 +375,8 @@ impl<T: Copy> GroupHashTable<T> {
             Inner::Cached(table) if len <= table.capacity() => table.allocation_size(),
             Inner::Cached(table) => {
                 Self::size_for_capacity(len)
-                    + Self::size_for_capacity(len.div_ceil(2)).max(table.allocation_size())
+                    + Self::size_for_capacity(len.div_ceil(2))
+                        .max(table.allocation_size())
             }
             Inner::Prefetching(table) => table.size_to_hold(len),
         }

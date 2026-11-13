@@ -180,8 +180,7 @@ where
         if !self.is_empty() {
             return 0;
         }
-        GroupHashTable::<Entry<V>>::size_for_capacity(groups)
-            + groups * size_of::<u128>()
+        GroupHashTable::<Entry<V>>::size_for_capacity(groups) + groups * size_of::<u128>()
     }
 
     /// Makes room for `groups` distinct values before any is inserted.

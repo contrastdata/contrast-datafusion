@@ -282,7 +282,8 @@ mod tests {
             ],
         ] {
             let schema = Arc::new(Schema::new(fields));
-            let mut values = new_group_values(Arc::clone(&schema), &GroupOrdering::None).unwrap();
+            let mut values =
+                new_group_values(Arc::clone(&schema), &GroupOrdering::None).unwrap();
             let before = values.size();
             let reserved = values.size_to_reserve(groups);
             values.reserve_groups(groups);

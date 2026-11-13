@@ -67,7 +67,10 @@ impl GroupCounts {
     pub(super) fn expected(&self, agg: &AggregateExec) -> Option<usize> {
         let key = self.key(agg);
         let groups = GROUPS.lock().unwrap_or_else(|e| e.into_inner());
-        groups.get(&key).copied().filter(|&groups| groups >= MIN_GROUPS)
+        groups
+            .get(&key)
+            .copied()
+            .filter(|&groups| groups >= MIN_GROUPS)
     }
 
     /// Records that `partition` aggregated all its input into `groups`
