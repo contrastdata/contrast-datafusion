@@ -1040,22 +1040,20 @@ fn regexp_replace_static_pattern_replace<T: OffsetSizeTrait>(
                     views.push(make_view(result.as_bytes(), 0, 0));
                     continue;
                 }
-                match result {
-                    Cow::Borrowed(result) if let Some(start) = start_in(result, val) => {
-                        views.push(sub_view(
-                            *view,
-                            val.as_bytes(),
-                            start..start + result.len(),
-                        ));
-                    }
-                    result => {
-                        let offset = u32::try_from(replaced.len()).map_err(|_| {
-                            exec_datafusion_err!("replaced strings too long")
-                        })?;
-                        replaced.extend_from_slice(result.as_bytes());
-                        views.push(make_view(result.as_bytes(), replaced_buffer, offset));
-                    }
+                if let Cow::Borrowed(result) = &result
+                    && let Some(start) = start_in(result, val)
+                {
+                    views.push(sub_view(
+                        *view,
+                        val.as_bytes(),
+                        start..start + result.len(),
+                    ));
+                    continue;
                 }
+                let offset = u32::try_from(replaced.len())
+                    .map_err(|_| exec_datafusion_err!("replaced strings too long"))?;
+                replaced.extend_from_slice(result.as_bytes());
+                views.push(make_view(result.as_bytes(), replaced_buffer, offset));
             }
             let buffers: Arc<[Buffer]> = if replaced.is_empty() {
                 Arc::clone(input_buffers)
