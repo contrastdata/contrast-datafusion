@@ -18,6 +18,7 @@ use datafusion_expr::{
 use twox_hash::XxHash64;
 
 use crate::create_hashes_internal;
+use crate::function::hash::utils::check_hash_input_types;
 
 const DEFAULT_SEED: u64 = 42;
 
@@ -55,7 +56,8 @@ impl ScalarUDFImpl for SparkXxhash64 {
         internal_err!("return_field_from_args should be used instead")
     }
 
-    fn return_field_from_args(&self, _args: ReturnFieldArgs) -> Result<FieldRef> {
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        check_hash_input_types(self.name(), args.arg_fields)?;
         // Spark's HashExpression overrides nullable to false: NULL inputs are
         // skipped and the seed is used, so the result is never null.
         Ok(Arc::new(Field::new(self.name(), DataType::Int64, false)))

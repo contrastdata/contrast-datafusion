@@ -1,0 +1,90 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+# Tests for Spark-compatible hash (Murmur3, seed 42).
+# Expected values are the results of Spark 4.1.4.
+# Reference: https://spark.apache.org/docs/latest/api/sql/index.html#hash
+
+# Strings: every length of trailing bytes, multi-byte UTF-8, and each string type
+query IIIIIIII
+SELECT hash('Spark'), hash(''), hash('a'), hash('ab'), hash('abc'), hash('abcd'), hash('abcde'), hash('héllo wörld ☃');
+----
+228093765 142593372 1485273170 -97053317 1322437556 -396302900 814637928 -1320684065
+
+query III
+SELECT hash(arrow_cast('Spark', 'Utf8View')), hash(arrow_cast('Spark', 'LargeUtf8')), hash(arrow_cast('Spark', 'Dictionary(Int32, Utf8)'));
+----
+228093765 228093765 228093765
+
+query I
+SELECT hash(column1) FROM (VALUES (arrow_cast('Spark', 'Utf8View')), (arrow_cast(NULL, 'Utf8View')), (arrow_cast('héllo wörld ☃', 'Utf8View')));
+----
+228093765
+42
+-1320684065
+
+# NULL is skipped and leaves the seed
+query I
+SELECT hash(arrow_cast(NULL, 'Utf8'));
+----
+42
+
+# Example from the Spark documentation, and several arguments
+query II
+SELECT hash('Spark', make_array(arrow_cast(123, 'Int32')), arrow_cast(2, 'Int32')), hash('x', arrow_cast(1, 'Int32'), 'y');
+----
+-1321691492 -286920938
+
+# Booleans and integers of each width
+query IIIIIIIB
+SELECT hash(true), hash(false), hash(arrow_cast(-7, 'Int8')), hash(arrow_cast(300, 'Int16')), hash(arrow_cast(42, 'Int32')), hash(arrow_cast(-1, 'Int32')), hash(arrow_cast(9223372036854775807, 'Int64')), hash(arrow_cast(-1, 'Int32')) = hash(arrow_cast(-1, 'Int8'));
+----
+-559580957 933211791 -1618159745 -2133297984 29417773 -1604776387 -1604625029 true
+
+# Floating point: -0.0 hashes as 0
+query IIIIIB
+SELECT hash(arrow_cast(1.5, 'Float32')), hash(arrow_cast(-0.0, 'Float32')), hash(2.25), hash(-0.0), hash(arrow_cast('NaN', 'Float64')), hash(arrow_cast(-0.0, 'Float32')) = hash(false);
+----
+-221251528 933211791 1475949319 -1670924195 -1281358385 true
+
+# Decimals: up to 18 digits as their unscaled long, beyond as the bytes of the unscaled
+# value that Java's BigInteger.toByteArray gives
+query IIIIII
+SELECT hash(arrow_cast(123.45, 'Decimal128(10, 2)')), hash(arrow_cast('-123456789012345.678', 'Decimal128(18, 3)')), hash(arrow_cast('12345678901234567.89', 'Decimal128(19, 2)')), hash(arrow_cast('12345678901234567890.123', 'Decimal128(30, 3)')), hash(arrow_cast('-98765432109876543210', 'Decimal128(38, 0)')), hash(arrow_cast('99999999999999999999999999999999999999', 'Decimal128(38, 0)'));
+----
+1416086240 1466772144 -285683440 -434902821 1899828158 -817514053
+
+# Unscaled values that need a sign byte, or are zero
+query IIIIII
+SELECT hash(arrow_cast(0, 'Decimal128(19, 0)')), hash(arrow_cast(127, 'Decimal128(19, 0)')), hash(arrow_cast(128, 'Decimal128(19, 0)')), hash(arrow_cast(-128, 'Decimal128(19, 0)')), hash(arrow_cast(-129, 'Decimal128(19, 0)')), hash(arrow_cast('-0.0000000001', 'Decimal128(38, 10)'));
+----
+-783713497 1185089389 -544401882 775851899 -771458971 1398487324
+
+# Dates, timestamps in microseconds, and binary
+query III
+SELECT hash(DATE '2024-02-29'), hash(arrow_cast(TIMESTAMP '2024-02-29 12:34:56.789', 'Timestamp(Microsecond, None)')), hash(X'0102030405');
+----
+653915859 -291204334 -2064006189
+
+# Arrays hash their elements in order, skipping NULLs
+query IIII
+SELECT hash(make_array(arrow_cast(1, 'Int32'), arrow_cast(2, 'Int32'), arrow_cast(3, 'Int32'))), hash(make_array(arrow_cast(1, 'Int32'), arrow_cast(NULL, 'Int32'), arrow_cast(3, 'Int32'))), hash(make_array('a', 'bc', NULL)), hash(make_array(make_array(arrow_cast(1, 'Int32'), arrow_cast(2, 'Int32')), make_array(arrow_cast(3, 'Int32'))));
+----
+-912918097 1066699649 204370463 -912918097
+
+# Structs hash their fields in order
+query III
+SELECT hash(named_struct('a', arrow_cast(1, 'Int32'), 'b', 'two', 'c', arrow_cast(NULL, 'Int32'))), hash(named_struct('a', make_array(arrow_cast(1, 'Int32'), arrow_cast(2, 'Int32')), 'b', named_struct('k', 'v'))), hash(arrow_cast(1, 'Int32'), 'two', 3.0, make_array('x'), named_struct('y', arrow_cast(4, 'Int32')));
+----
+-676532360 1379948478 -1861915211
+
+# Spark rejects maps anywhere in the inputs, as equal maps may hash differently
+query error DataFusion error: Error during planning: Input to the function `hash` cannot contain elements of the "MAP" type
+SELECT hash(map(['a'], [1]));
+
+query error DataFusion error: Error during planning: Input to the function `hash` cannot contain elements of the "MAP" type
+SELECT hash(make_array(map(['a'], [1])));
+
+query error DataFusion error: Error during planning: Input to the function `xxhash64` cannot contain elements of the "MAP" type
+SELECT xxhash64(named_struct('m', map(['a'], [1])));

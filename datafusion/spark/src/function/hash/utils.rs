@@ -12,22 +12,79 @@
 //! <https://github.com/apache/datafusion-comet/blob/main/native/spark-expr/src/hash_funcs/utils.rs>
 
 use arrow::array::{Array, PrimitiveArray};
-use arrow::datatypes::ArrowPrimitiveType;
-use datafusion_common::Result;
+use arrow::datatypes::{ArrowPrimitiveType, DataType, FieldRef};
+use datafusion_common::{Result, plan_err};
+
+/// Spark's `HashExpression` rejects maps anywhere in its inputs: equal maps may hold their
+/// entries in different orders and so hash differently.
+pub(crate) fn check_hash_input_types(name: &str, fields: &[FieldRef]) -> Result<()> {
+    fn contains_map(data_type: &DataType) -> bool {
+        match data_type {
+            DataType::Map(_, _) => true,
+            DataType::List(field)
+            | DataType::LargeList(field)
+            | DataType::ListView(field)
+            | DataType::LargeListView(field)
+            | DataType::FixedSizeList(field, _) => contains_map(field.data_type()),
+            DataType::Struct(fields) => {
+                fields.iter().any(|field| contains_map(field.data_type()))
+            }
+            DataType::Dictionary(_, value) => contains_map(value),
+            _ => false,
+        }
+    }
+    if fields.iter().any(|field| contains_map(field.data_type())) {
+        return plan_err!(
+            "Input to the function `{name}` cannot contain elements of the \"MAP\" type: \
+             equal maps may have different hash codes"
+        );
+    }
+    Ok(())
+}
+
+/// The bytes of a decimal's unscaled value as Java's `BigInteger.toByteArray` gives them,
+/// which Spark hashes for decimals of more than 18 digits: big-endian two's complement in the
+/// fewest bytes that keep the sign.
+pub(crate) struct JavaBigIntegerBytes {
+    bytes: [u8; 16],
+    start: usize,
+}
+
+impl JavaBigIntegerBytes {
+    pub(crate) fn new(value: i128) -> Self {
+        let bytes = value.to_be_bytes();
+        let mut start = 0;
+        // A leading byte is redundant when it only repeats the sign of the byte after it.
+        while start < bytes.len() - 1
+            && ((bytes[start] == 0x00 && bytes[start + 1] & 0x80 == 0)
+                || (bytes[start] == 0xff && bytes[start + 1] & 0x80 != 0))
+        {
+            start += 1;
+        }
+        Self { bytes, start }
+    }
+}
+
+impl AsRef<[u8]> for JavaBigIntegerBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes[self.start..]
+    }
+}
 
 /// Hash the values of a primitive array, calling `transform` to convert each
 /// value into a byte slice before feeding it to `hash_method`.
 #[inline]
-pub(crate) fn hash_primitive_values<P, F, B, H>(
+pub(crate) fn hash_primitive_values<P, F, B, H, T>(
     array: &PrimitiveArray<P>,
-    hashes: &mut [u64],
+    hashes: &mut [T],
     transform: F,
     hash_method: H,
 ) where
     P: ArrowPrimitiveType,
     F: Fn(P::Native) -> B,
     B: AsRef<[u8]>,
-    H: Fn(B, u64) -> u64,
+    H: Fn(B, T) -> T,
+    T: Copy,
 {
     let values = array.values();
     if array.null_count() == 0 {
@@ -50,15 +107,16 @@ pub(crate) fn hash_primitive_values<P, F, B, H>(
 /// and their Large/View variants) and for arrays whose values need a small
 /// transform (e.g. booleans widened to `i32`, decimals to `i128` bytes).
 #[inline]
-pub(crate) fn hash_bytes_values<A, B, H>(
+pub(crate) fn hash_bytes_values<A, B, H, T>(
     array: &A,
-    hashes: &mut [u64],
+    hashes: &mut [T],
     value_at: impl Fn(&A, usize) -> B,
     hash_method: H,
 ) where
     A: Array,
     B: AsRef<[u8]>,
-    H: Fn(B, u64) -> u64,
+    H: Fn(B, T) -> T,
+    T: Copy,
 {
     if array.null_count() == 0 {
         for (i, hash) in hashes.iter_mut().enumerate() {
@@ -76,16 +134,17 @@ pub(crate) fn hash_bytes_values<A, B, H>(
 /// Fallible variant of [`hash_bytes_values`]: `value_at` may return an error
 /// (used by the small-decimal path, where values may not fit in `i64`).
 #[inline]
-pub(crate) fn try_hash_bytes_values<A, B, H>(
+pub(crate) fn try_hash_bytes_values<A, B, H, T>(
     array: &A,
-    hashes: &mut [u64],
+    hashes: &mut [T],
     value_at: impl Fn(&A, usize) -> Result<B>,
     hash_method: H,
 ) -> Result<()>
 where
     A: Array,
     B: AsRef<[u8]>,
-    H: Fn(B, u64) -> u64,
+    H: Fn(B, T) -> T,
+    T: Copy,
 {
     if array.null_count() == 0 {
         for (i, hash) in hashes.iter_mut().enumerate() {
@@ -226,7 +285,7 @@ macro_rules! hash_array_decimal {
         $crate::function::hash::utils::hash_bytes_values(
             array,
             $hashes,
-            |a, i| a.value(i).to_le_bytes(),
+            |a, i| $crate::function::hash::utils::JavaBigIntegerBytes::new(a.value(i)),
             $hash_method,
         );
     };
@@ -1010,4 +1069,22 @@ macro_rules! create_hashes_internal {
             }
         }
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::JavaBigIntegerBytes;
+
+    #[test]
+    fn decimal_bytes_follow_java_big_integer() {
+        let bytes = |value: i128| JavaBigIntegerBytes::new(value).as_ref().to_vec();
+        assert_eq!(bytes(0), [0x00]);
+        assert_eq!(bytes(127), [0x7f]);
+        assert_eq!(bytes(128), [0x00, 0x80]);
+        assert_eq!(bytes(-1), [0xff]);
+        assert_eq!(bytes(-128), [0x80]);
+        assert_eq!(bytes(-129), [0xff, 0x7f]);
+        assert_eq!(bytes(i128::MIN).len(), 16);
+        assert_eq!(bytes(i128::MAX).len(), 16);
+    }
 }
