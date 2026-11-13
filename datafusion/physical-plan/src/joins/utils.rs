@@ -33,8 +33,8 @@ use crate::metrics::{
 };
 use crate::projection::{ProjectionExec, ProjectionExpr};
 use crate::{
-    ColumnStatistics, ExecutionPlan, ExecutionPlanProperties, Partitioning,
-    RangePartitioning, Statistics,
+    ColumnStatistics, ExecutionPlan, ExecutionPlanProperties, KeyGroupedPartitioning,
+    Partitioning, RangePartitioning, Statistics,
 };
 // compatibility
 pub use super::join_filter::JoinFilter;
@@ -156,6 +156,18 @@ pub fn adjust_right_output_partitioning(
                 ordering,
                 range.split_points().to_vec(),
             ))
+        }
+        Partitioning::KeyGrouped(grouped) => {
+            let exprs = grouped
+                .exprs()
+                .iter()
+                .map(|expr| add_offset_to_expr(Arc::clone(expr), left_columns_len as _))
+                .collect::<Result<_>>()?;
+            Partitioning::KeyGrouped(KeyGroupedPartitioning::try_new(
+                exprs,
+                grouped.schemes().to_vec(),
+                grouped.partition_count(),
+            )?)
         }
         result => result.clone(),
     };
