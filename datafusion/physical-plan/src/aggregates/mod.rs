@@ -205,6 +205,7 @@ mod clustered_partial_stream;
 mod clustered_single_stream;
 #[cfg(test)]
 mod clustered_test_util;
+mod group_counts;
 pub mod group_values;
 mod grouped_hash_stream;
 mod grouped_topk_stream;
@@ -655,7 +656,6 @@ impl PartialEq for PhysicalGroupBy {
 /// partial state:              [g, AVG(x) state columns, e.g. sum/count]
 /// final result:               [g, AVG(x)]
 /// ```
-#[expect(clippy::large_enum_variant)]
 enum StreamType {
     /// Single group (no group by) aggregate stream.
     /// Input output scheme: initial input -> final result
@@ -894,6 +894,9 @@ pub struct AggregateExec {
     /// it remains `Some(..)` to enable dynamic filtering during aggregate execution;
     /// otherwise, it is cleared to `None`.
     dynamic_filter: Option<Arc<AggrDynFilter>>,
+    /// The groups its partitions reach, for later runs of the same plan to
+    /// allocate ahead.
+    group_counts: group_counts::PlanGroupCounts,
 }
 
 impl AggregateExec {
@@ -1080,6 +1083,7 @@ impl AggregateExec {
             group_clustering_mode,
             cache: Arc::new(cache),
             dynamic_filter: None,
+            group_counts: Default::default(),
         };
 
         exec.init_dynamic_filter();
@@ -2460,6 +2464,8 @@ impl ExecutionPlan for AggregateExec {
             // Derived at construction by `Self::compute_properties`.
             cache: _,
             dynamic_filter,
+            // Runtime execution state, rebuilt empty on decode.
+            group_counts: _,
         } = self;
 
         let group_by = self.group_by();

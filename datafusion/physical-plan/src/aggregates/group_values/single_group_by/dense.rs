@@ -120,6 +120,9 @@ pub(crate) struct GroupValuesDense<T: ArrowPrimitiveType> {
     /// distance above the smallest instead of by hashing. Once they span
     /// more, `table` indexes them instead, for good.
     dense: Option<DenseIndex<T::Native>>,
+    /// The groups an earlier run reached, which the large table makes room for
+    /// once the groups move to it.
+    expected_groups: usize,
 }
 
 impl<T: ArrowPrimitiveType> GroupValuesDense<T>
@@ -136,6 +139,7 @@ where
             random_state: crate::aggregates::AGGREGATION_HASH_SEED,
             hashes: vec![],
             dense: Some(DenseIndex::default()),
+            expected_groups: 0,
         }
     }
 
@@ -201,7 +205,12 @@ where
             }
             self.table = Table::Small(table);
         } else {
-            self.table = Table::Large(large_table(&self.values, self.null_group, state));
+            self.table = Table::Large(large_table(
+                &self.values,
+                self.null_group,
+                state,
+                self.expected_groups,
+            ));
         }
     }
 }
@@ -231,7 +240,12 @@ where
             && GroupTable::<T::Native>::bytes_to_hold(groups_after) > SMALL_TABLE_BYTES
         {
             // The groups outgrow the cache: they move to the large table.
-            self.table = Table::Large(large_table(&self.values, self.null_group, state));
+            self.table = Table::Large(large_table(
+                &self.values,
+                self.null_group,
+                state,
+                self.expected_groups,
+            ));
         }
         let (values, null, hashes) =
             (&mut self.values, &mut self.null_group, &self.hashes);
@@ -300,6 +314,14 @@ where
                 * size_of::<T::Native>()
             + estimate_peak_capacity(self.hashes.capacity(), num_rows) * size_of::<u64>()
             + self.dense.as_ref().map_or(0, DenseIndex::size_to_widen)
+    }
+
+    fn size_to_reserve(&self, groups: usize) -> usize {
+        GroupHashTable::<(T::Native, u32)>::size_for_capacity(groups)
+    }
+
+    fn reserve_groups(&mut self, groups: usize) {
+        self.expected_groups = groups;
     }
 
     fn is_empty(&self) -> bool {
@@ -534,8 +556,9 @@ fn large_table<N: ArrowNativeTypeOp + HashValue>(
     values: &[N],
     null_group: Option<usize>,
     state: &RandomState,
+    expected_groups: usize,
 ) -> GroupHashTable<(N, u32)> {
-    let mut table = GroupHashTable::with_capacity(values.len());
+    let mut table = GroupHashTable::with_capacity(values.len().max(expected_groups));
     for (group, &value) in values.iter().enumerate() {
         if null_group != Some(group) {
             table.insert(value.hash(state), (value, group as u32), |(value, _)| {

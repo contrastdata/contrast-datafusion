@@ -24,6 +24,7 @@ use super::aggregate_hash_table::{
     AggregateHashTable, ClusteredAggregateTableMetrics, FinalMarker, PartialMarker,
     PartialSkipMarker,
 };
+use super::group_counts::GroupCounts;
 use super::order::GroupClusteringMode;
 use super::pool_share::PoolShare;
 use super::skip_partial::SkipAggregationProbe;
@@ -162,6 +163,11 @@ pub(crate) struct PartialHashAggregateStream {
     /// be empty. See struct comments for details.
     group_values_soft_limit: Option<usize>,
 
+    /// The groups the plan's partitions reach, for later runs to allocate
+    /// ahead, recorded once a partition aggregated all its input into one table.
+    group_counts: Arc<GroupCounts>,
+    partition: usize,
+
     /// The hash table owns the lower-level state for emitting output batches.
     hash_table: Option<AggregateHashTable<PartialMarker>>,
 }
@@ -188,6 +194,10 @@ pub(crate) struct FinalHashAggregateStream {
 
     /// See comments for the same variable in [`PartialHashAggregateStream`].
     group_values_soft_limit: Option<usize>,
+
+    /// See comments for the same variable in [`PartialHashAggregateStream`].
+    group_counts: Arc<GroupCounts>,
+    partition: usize,
 
     /// The hash table owns the lower-level
     /// state for emitting output batches.
@@ -229,7 +239,7 @@ impl PartialHashAggregateStream {
         let early_emit_count =
             MetricBuilder::new(&agg.metrics).counter("early_emit_count", partition);
 
-        let hash_table = AggregateHashTable::<PartialMarker>::new(
+        let mut hash_table = AggregateHashTable::<PartialMarker>::new(
             agg,
             partition,
             Arc::clone(&schema),
@@ -264,9 +274,11 @@ impl PartialHashAggregateStream {
                 // to ensure fair application of back pressure amongst the memory consumers.
                 .with_can_spill(true)
                 .register(context.memory_pool());
+        hash_table.reserve_expected_groups(agg, &reservation);
 
         // Reserve memory for the initial hash table. that we hold for the lifetime of the stream.
-        reservation.try_grow(hash_table.memory_size())?;
+        // The groups an earlier run reached may be reserved and allocated already.
+        reservation.try_resize(hash_table.memory_size())?;
 
         Ok(Self {
             schema,
@@ -282,6 +294,8 @@ impl PartialHashAggregateStream {
             early_emit_count,
             skip_aggregation_probe,
             group_values_soft_limit: agg.limit_options().map(|config| config.limit()),
+            group_counts: agg.group_counts.shared(),
+            partition,
             hash_table: Some(hash_table),
         })
     }
@@ -306,6 +320,9 @@ impl PartialHashAggregateStream {
             let elapsed_compute = self.baseline_metrics.elapsed_compute().clone();
 
             let mut last_state = HandleInputResult::ProcessNext;
+            // Whether memory pressure emitted groups before the input ended, so
+            // that the table never held all of them.
+            let mut emitted_early = false;
             while let Some(batch) = self.input.next().await.transpose()? {
                 let timer = elapsed_compute.timer();
                 last_state = self.handle_input_batch(&batch, &mut hash_table)?;
@@ -324,6 +341,7 @@ impl PartialHashAggregateStream {
                         })?;
 
                         self.early_emit_count.add(1);
+                        emitted_early = true;
                         timer.done();
                         self.emit_on_memory_pressure(
                             materialized_group_states,
@@ -336,6 +354,11 @@ impl PartialHashAggregateStream {
             }
 
             let timer = elapsed_compute.timer();
+
+            if last_state == HandleInputResult::ProcessNext && !emitted_early {
+                self.group_counts
+                    .record(self.partition, hash_table.building_group_count());
+            }
 
             let skip_hash_table =
                 if last_state == HandleInputResult::SwitchToSkipAggregation {
@@ -578,7 +601,7 @@ impl FinalHashAggregateStream {
         let baseline_metrics = BaselineMetrics::new(&agg.metrics, partition);
         let spill_metrics = SpillMetrics::new(&agg.metrics, partition);
 
-        let hash_table = AggregateHashTable::<FinalMarker>::new(
+        let mut hash_table = AggregateHashTable::<FinalMarker>::new(
             agg,
             partition,
             Arc::clone(&schema),
@@ -604,9 +627,11 @@ impl FinalHashAggregateStream {
             MemoryConsumer::new(format!("FinalHashAggregateStream[{partition}]"))
                 .with_can_spill(can_spill)
                 .register(context.memory_pool());
+        hash_table.reserve_expected_groups(agg, &reservation);
 
         // Reserve memory for the initial hash table. that we hold for the lifetime of the stream.
-        reservation.try_grow(hash_table.memory_size())?;
+        // The groups an earlier run reached may be reserved and allocated already.
+        reservation.try_resize(hash_table.memory_size())?;
 
         Ok(Self {
             schema,
@@ -618,6 +643,8 @@ impl FinalHashAggregateStream {
                 agg.cache.output_partitioning().partition_count(),
             ),
             group_values_soft_limit: agg.limit_options().map(|config| config.limit()),
+            group_counts: agg.group_counts.shared(),
+            partition,
             hash_table: Some(hash_table),
             spill_context,
         })
@@ -653,6 +680,8 @@ impl FinalHashAggregateStream {
                 }
                 // Either all the input fit in memory or hit soft group limit with no spilling
                 spill_context => {
+                    self.group_counts
+                        .record(self.partition, hash_table.building_group_count());
                     self.produce_output_from_memory(hash_table, spill_context, emitter)
                         .await?
                 }

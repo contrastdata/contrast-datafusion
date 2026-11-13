@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fmt::Formatter;
+use std::hash::Hasher;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -1528,6 +1529,30 @@ impl<T: DisplayAs> fmt::Display for VerboseDisplay<T> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         self.0.fmt_as(DisplayFormatType::Verbose, f)
     }
+}
+
+/// Feeds `state` what `plan` displays in [`DisplayFormatType::Verbose`],
+/// without collecting it into a string.
+pub fn hash_verbose_display<T: DisplayAs + ?Sized>(plan: &T, state: &mut dyn Hasher) {
+    struct Verbose<'a, T: ?Sized>(&'a T);
+
+    impl<T: DisplayAs + ?Sized> fmt::Display for Verbose<'_, T> {
+        fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+            self.0.fmt_as(DisplayFormatType::Verbose, f)
+        }
+    }
+
+    struct HashWriter<'a>(&'a mut dyn Hasher);
+
+    impl fmt::Write for HashWriter<'_> {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            self.0.write(s.as_bytes());
+            Ok(())
+        }
+    }
+
+    let _ =
+        fmt::Write::write_fmt(&mut HashWriter(state), format_args!("{}", Verbose(plan)));
 }
 
 /// A wrapper to customize partitioned file display

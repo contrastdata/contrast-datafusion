@@ -31,10 +31,11 @@ pub use datafusion_physical_expr::{
 use std::any::Any;
 use std::collections::HashSet;
 use std::fmt::Debug;
+use std::hash::Hasher;
 use std::sync::{Arc, LazyLock};
 
 use crate::coalesce_partitions::CoalescePartitionsExec;
-use crate::display::DisplayableExecutionPlan;
+use crate::display::{DisplayableExecutionPlan, hash_verbose_display};
 use crate::metrics::MetricsSet;
 use crate::projection::ProjectionExec;
 use crate::repartition::RepartitionExec;
@@ -132,6 +133,13 @@ pub trait ExecutionPlan: Any + Debug + DisplayAs + Send + Sync {
     /// plan traversal or optimizer rewrites.
     fn downcast_delegate(&self) -> Option<&dyn ExecutionPlan> {
         None
+    }
+
+    /// Feeds `state` what tells the data this plan reads apart from other
+    /// data, such as a scan's files and their ranges, for keys that must change
+    /// with it. By default, its verbose display.
+    fn hash_data(&self, state: &mut dyn Hasher) {
+        hash_verbose_display(self, state)
     }
 
     /// Get the schema for this execution plan

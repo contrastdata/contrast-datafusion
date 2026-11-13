@@ -19,6 +19,7 @@ use futures::stream::StreamExt;
 use super::aggregate_hash_table::{
     AggregateHashTable, ClusteredAggregateTableMetrics, SingleMarker,
 };
+use super::group_counts::GroupCounts;
 use super::order::GroupClusteringMode;
 use super::pool_share::PoolShare;
 use super::spill::AggregateSpill;
@@ -123,6 +124,10 @@ struct Aggregating {
     hash_table: AggregateHashTable<SingleMarker>,
     /// `None` if spilling is not supported by the configured `DiskManager`.
     spill_context: Option<Box<AggregateSpill>>,
+    /// The groups the plan's partitions reach, for later runs to allocate
+    /// ahead, recorded once a partition aggregated all its input in memory.
+    group_counts: Arc<GroupCounts>,
+    partition: usize,
 }
 
 struct Outputting {
@@ -169,7 +174,7 @@ impl SingleHashAggregateStream {
             AggregateMode::Partial,
         )?);
 
-        let hash_table = AggregateHashTable::<SingleMarker>::new(
+        let mut hash_table = AggregateHashTable::<SingleMarker>::new(
             agg,
             partition,
             Arc::clone(&schema),
@@ -196,9 +201,11 @@ impl SingleHashAggregateStream {
             MemoryConsumer::new(format!("SingleHashAggregateStream[{partition}]"))
                 .with_can_spill(can_spill)
                 .register(context.memory_pool());
+        hash_table.reserve_expected_groups(agg, &reservation);
 
         // Reserve memory for the initial hash table. that we hold for the lifetime of the stream.
-        reservation.try_grow(hash_table.memory_size())?;
+        // The groups an earlier run reached may be reserved and allocated already.
+        reservation.try_resize(hash_table.memory_size())?;
 
         Ok(Self {
             reservation,
@@ -215,6 +222,8 @@ impl SingleHashAggregateStream {
                 input,
                 hash_table,
                 spill_context,
+                group_counts: agg.group_counts.shared(),
+                partition,
             }),
         })
     }
@@ -417,6 +426,8 @@ impl Aggregating {
 
         // Either all the input fit in memory or hit soft group limit with no spilling
         let mut hash_table = self.hash_table;
+        self.group_counts
+            .record(self.partition, hash_table.building_group_count());
         hash_table.start_output()?;
         Ok(Some(ExecutionStage::Outputting(Outputting { hash_table })))
     }

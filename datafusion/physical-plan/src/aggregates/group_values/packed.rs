@@ -170,6 +170,15 @@ impl PackedGroupValues {
         Ok(())
     }
 
+    /// Whether `groups` groups would outgrow the packed keys, which then move
+    /// by columns before any is interned.
+    fn groups_by_columns_ahead(&self, groups: usize) -> bool {
+        self.values.is_empty()
+            && self.with_nulls.is_some()
+            && self.wide
+            && groups > MAX_WIDE_GROUPS
+    }
+
     fn group_by_columns(&mut self) -> Result<()> {
         let schema = Arc::clone(&self.schema);
         self.move_to(Box::new(GroupValuesColumn::<false>::try_new(schema)?))?;
@@ -197,6 +206,23 @@ impl GroupValues for PackedGroupValues {
             self.group_by_columns()?;
         }
         Ok(())
+    }
+
+    fn size_to_reserve(&self, groups: usize) -> usize {
+        if self.groups_by_columns_ahead(groups) {
+            // The keys by columns as they start, before their map is resized.
+            let columns = GroupValuesColumn::<false>::try_new(Arc::clone(&self.schema))
+                .map_or(0, |columns| columns.size());
+            return columns + GroupValuesColumn::<false>::size_for_groups(groups);
+        }
+        self.values.size_to_reserve(groups)
+    }
+
+    fn reserve_groups(&mut self, groups: usize) {
+        if self.groups_by_columns_ahead(groups) && self.group_by_columns().is_err() {
+            return;
+        }
+        self.values.reserve_groups(groups);
     }
 
     fn size(&self) -> usize {
@@ -273,6 +299,19 @@ impl<K: TableKey> GroupValues for GroupValuesPacked<K> {
             groups.push(group);
         }
         Ok(())
+    }
+
+    fn size_to_reserve(&self, groups: usize) -> usize {
+        if self.len != 0 {
+            return 0;
+        }
+        GroupHashTable::<(u64, u32)>::size_for_capacity(groups)
+    }
+
+    fn reserve_groups(&mut self, groups: usize) {
+        if self.len == 0 {
+            self.map = GroupHashTable::with_capacity(groups);
+        }
     }
 
     fn size(&self) -> usize {

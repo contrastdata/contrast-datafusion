@@ -7,9 +7,11 @@
 use std::any::Any;
 use std::fmt;
 use std::fmt::{Debug, Formatter};
+use std::hash::Hasher;
 use std::sync::{Arc, OnceLock};
 
 use datafusion_physical_expr::projection::ProjectionExprs;
+use datafusion_physical_plan::display::hash_verbose_display;
 use datafusion_physical_plan::execution_plan::{
     Boundedness, EmissionType, SchedulingType,
 };
@@ -382,6 +384,13 @@ impl DisplayAs for DataSourceExec {
 impl ExecutionPlan for DataSourceExec {
     fn name(&self) -> &'static str {
         "DataSourceExec"
+    }
+
+    fn hash_data(&self, state: &mut dyn Hasher) {
+        match self.data_source.downcast_ref::<FileScanConfig>() {
+            Some(config) => config.hash_files(state),
+            None => hash_verbose_display(self, state),
+        }
     }
 
     fn properties(&self) -> &Arc<PlanProperties> {

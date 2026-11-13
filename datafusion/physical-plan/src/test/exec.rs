@@ -445,7 +445,7 @@ impl ExecutionPlan for BarrierExec {
     }
 
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
-        unimplemented!()
+        vec![]
     }
 
     fn replace_children(
@@ -599,7 +599,7 @@ impl ExecutionPlan for ErrorExec {
     }
 
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
-        unimplemented!()
+        vec![]
     }
 
     fn replace_children(

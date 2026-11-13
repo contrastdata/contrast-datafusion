@@ -15,6 +15,7 @@ use arrow::datatypes::{DataType, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use datafusion_common::utils::memory::estimate_peak_capacity;
 use datafusion_common::{Result, internal_err};
+use datafusion_execution::memory_pool::MemoryReservation;
 use datafusion_execution::memory_pool::proxy::VecAllocExt;
 use datafusion_expr::{AggregateMetrics, EmitTo, GroupsAccumulator};
 use datafusion_physical_expr::GroupsAccumulatorAdapter;
@@ -428,6 +429,25 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
             } else {
                 0
             }
+    }
+
+    /// Allocates the groups an earlier run of `agg` reached ahead, once
+    /// `reservation` grew by the memory that takes, before the table
+    /// aggregates its input; if it may not grow, the table grows as it goes.
+    pub(in crate::aggregates) fn reserve_expected_groups(
+        &mut self,
+        agg: &AggregateExec,
+        reservation: &MemoryReservation,
+    ) {
+        let Some(groups) = agg.group_counts.expected(agg) else {
+            return;
+        };
+        let group_values = &mut self.state.building_mut().group_values;
+        let size = group_values.size_to_reserve(groups);
+        if size == 0 || reservation.try_grow(size).is_err() {
+            return;
+        }
+        group_values.reserve_groups(groups);
     }
 
     /// Returns the number of distinct groups accumulated so far.
