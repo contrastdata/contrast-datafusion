@@ -30,7 +30,7 @@ use datafusion_physical_expr::projection::ProjectionExprs;
 use datafusion_physical_expr_adapter::PhysicalExprAdapterFactory;
 use datafusion_physical_expr_common::physical_expr::{PhysicalExpr, snapshot_generation};
 use datafusion_physical_plan::metrics::Count;
-use datafusion_pruning::PruningPredicate;
+use datafusion_pruning::{PruningPredicate, SharedPruningPredicate};
 use object_store::ObjectMeta;
 use object_store::path::Path;
 use parking_lot::{Mutex, MutexGuard, RwLock};
@@ -133,6 +133,8 @@ pub(crate) struct ScanFileSchemaPlans {
     plans: RwLock<Vec<Arc<FileSchemaPlan>>>,
     /// Held while a file plans its schema.
     planning: Mutex<()>,
+    /// The pruning predicate of the files whose predicate is the scan's.
+    pub(super) file_pruning: Arc<SharedPruningPredicate>,
 }
 
 impl ScanFileSchemaPlans {

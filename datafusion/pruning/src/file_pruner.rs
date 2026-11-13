@@ -17,17 +17,17 @@
 
 //! File-level pruning based on partition values and file-level statistics
 
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 
 use arrow::datatypes::{FieldRef, SchemaRef};
 use datafusion_common::{Result, internal_datafusion_err, pruning::PrunableStatistics};
 use datafusion_datasource::PartitionedFile;
 use datafusion_physical_expr::DynamicFilterTracking;
-use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
+use datafusion_physical_expr_common::physical_expr::{PhysicalExpr, snapshot_generation};
 use datafusion_physical_plan::metrics::Count;
 use log::debug;
 
-use crate::build_pruning_predicate;
+use crate::{PruningPredicate, build_pruning_predicate};
 
 /// Prune based on file-level statistics.
 ///
@@ -47,6 +47,45 @@ pub struct FilePruner {
     file_schema: SchemaRef,
     file_stats_pruning: PrunableStatistics,
     predicate_creation_errors: Count,
+    /// The pruning predicate that the pruners of the other files with the same
+    /// predicate and schema share, if any.
+    shared: Option<Arc<SharedPruningPredicate>>,
+}
+
+/// The pruning predicate of the `FilePruner`s of files that prune by the same
+/// predicate and schema, as the files of a scan do: built once for each
+/// generation of the predicate's dynamic filters rather than once for each file.
+#[derive(Debug, Default)]
+pub struct SharedPruningPredicate(RwLock<Option<(u64, Option<Arc<PruningPredicate>>)>>);
+
+impl SharedPruningPredicate {
+    /// The pruning predicate of `predicate` on `file_schema` as its dynamic
+    /// filters stand.
+    fn get(
+        &self,
+        predicate: &Arc<dyn PhysicalExpr>,
+        file_schema: &SchemaRef,
+        predicate_creation_errors: &Count,
+    ) -> Option<Arc<PruningPredicate>> {
+        let generation = snapshot_generation(predicate);
+        if let Some((built_at, built)) = self
+            .0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            && *built_at == generation
+        {
+            return built.clone();
+        }
+        let built = build_pruning_predicate(
+            Arc::clone(predicate),
+            file_schema,
+            predicate_creation_errors,
+        );
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) =
+            Some((generation, built.clone()));
+        built
+    }
 }
 
 impl FilePruner {
@@ -112,7 +151,15 @@ impl FilePruner {
             file_schema: Arc::clone(file_schema),
             file_stats_pruning,
             predicate_creation_errors,
+            shared: None,
         })
+    }
+
+    /// Prune by the pruning predicate that `shared` holds for the pruners of
+    /// the other files with this pruner's predicate and schema.
+    pub fn with_shared_predicate(mut self, shared: Arc<SharedPruningPredicate>) -> Self {
+        self.shared = Some(shared);
+        self
     }
 
     /// Returns `true` if this pruner watches a dynamic filter that can still
@@ -143,11 +190,18 @@ impl FilePruner {
         if !should_build {
             return Ok(false);
         }
-        let pruning_predicate = build_pruning_predicate(
-            Arc::clone(&self.predicate),
-            &self.file_schema,
-            &self.predicate_creation_errors,
-        );
+        let pruning_predicate = match &self.shared {
+            Some(shared) => shared.get(
+                &self.predicate,
+                &self.file_schema,
+                &self.predicate_creation_errors,
+            ),
+            None => build_pruning_predicate(
+                Arc::clone(&self.predicate),
+                &self.file_schema,
+                &self.predicate_creation_errors,
+            ),
+        };
         let Some(pruning_predicate) = pruning_predicate else {
             return Ok(false);
         };
@@ -167,5 +221,77 @@ impl FilePruner {
         }
 
         Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion_common::stats::Precision;
+    use datafusion_common::{ColumnStatistics, ScalarValue, Statistics};
+    use datafusion_expr_common::operator::Operator;
+    use datafusion_physical_expr::expressions::{
+        BinaryExpr, Column, DynamicFilterPhysicalExpr, lit,
+    };
+
+    /// A file whose column `a` holds values from `min` to `max`.
+    fn file(min: i32, max: i32) -> PartitionedFile {
+        let statistics = Statistics::new_unknown(&Schema::empty())
+            .with_num_rows(Precision::Exact(10))
+            .add_column_statistics(
+                ColumnStatistics::new_unknown()
+                    .with_min_value(Precision::Exact(ScalarValue::Int32(Some(min))))
+                    .with_max_value(Precision::Exact(ScalarValue::Int32(Some(max)))),
+            );
+        PartitionedFile::new("file", 1).with_statistics(Arc::new(statistics))
+    }
+
+    #[test]
+    fn pruners_share_the_pruning_predicate_of_a_generation() {
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, true)]));
+        let a: Arc<dyn PhysicalExpr> = Arc::new(Column::new("a", 0));
+        let filter = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![Arc::clone(&a)],
+            lit(true),
+        ));
+        let predicate: Arc<dyn PhysicalExpr> = Arc::clone(&filter) as _;
+        let shared = Arc::new(SharedPruningPredicate::default());
+        let prunes = |min, max| {
+            FilePruner::try_new(
+                Arc::clone(&predicate),
+                &schema,
+                &file(min, max),
+                Count::new(),
+            )
+            .unwrap()
+            .with_shared_predicate(Arc::clone(&shared))
+            .should_prune()
+            .unwrap()
+        };
+        let built = || {
+            shared
+                .0
+                .read()
+                .unwrap()
+                .as_ref()
+                .and_then(|(_, built)| built.clone())
+        };
+        let greater_than = |value: i32| -> Arc<dyn PhysicalExpr> {
+            Arc::new(BinaryExpr::new(Arc::clone(&a), Operator::Gt, lit(value)))
+        };
+
+        assert!(!prunes(1, 10));
+        assert!(built().is_none());
+
+        filter.update(greater_than(20)).unwrap();
+        assert!(prunes(1, 10));
+        let first = built().unwrap();
+        assert!(!prunes(30, 40));
+        assert!(Arc::ptr_eq(&first, &built().unwrap()));
+
+        filter.update(greater_than(45)).unwrap();
+        assert!(prunes(30, 40));
+        assert!(!Arc::ptr_eq(&first, &built().unwrap()));
     }
 }
