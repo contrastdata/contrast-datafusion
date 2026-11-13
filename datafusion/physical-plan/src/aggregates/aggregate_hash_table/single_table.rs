@@ -66,7 +66,7 @@ impl AggregateHashTable<SingleMarker> {
         &mut self,
         batch: &RecordBatch,
     ) -> Result<()> {
-        self.aggregate_batch_inner(batch, HashAggregateAccumulator::update_batch)
+        self.aggregate_batch_inner::<true>(batch, HashAggregateAccumulator::update_batch)
     }
 
     pub(in crate::aggregates) fn start_output(&mut self) -> Result<()> {
