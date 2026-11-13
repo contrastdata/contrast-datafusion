@@ -243,6 +243,8 @@ datafusion.execution.parquet.coerce_int96 NULL
 datafusion.execution.parquet.coerce_int96_tz NULL
 datafusion.execution.parquet.column_index_truncate_length 64
 datafusion.execution.parquet.compression zstd(3)
+datafusion.execution.parquet.condition_cache true
+datafusion.execution.parquet.condition_cache_top_k true
 datafusion.execution.parquet.content_defined_chunking.enabled false
 datafusion.execution.parquet.content_defined_chunking.max_chunk_size 1048576
 datafusion.execution.parquet.content_defined_chunking.min_chunk_size 262144
@@ -406,6 +408,8 @@ datafusion.execution.parquet.coerce_int96 NULL (reading) If true, parquet reader
 datafusion.execution.parquet.coerce_int96_tz NULL (reading) Optional timezone applied to INT96 columns when `coerce_int96` is set. When `Some`, INT96 columns coerce to `Timestamp(<coerce_int96>, Some(<tz>))` instead of the default `Timestamp(<coerce_int96>, None)`. Spark and other systems write INT96 values as UTC-adjusted instants, so callers that need the resulting Arrow type to be timezone-aware (e.g. for Spark `TimestampType` semantics) should set this to `"UTC"`. No effect when `coerce_int96` is `None`.
 datafusion.execution.parquet.column_index_truncate_length 64 (writing) Sets column index truncate length
 datafusion.execution.parquet.compression zstd(3) (writing) Sets default parquet compression codec. Valid values are: uncompressed, snappy, gzip(level), brotli(level), lz4, zstd(level), and lz4_raw. These values are not case sensitive. If NULL, uses default parquet writer setting Note that this default setting is not the same as the default parquet writer setting.
+datafusion.execution.parquet.condition_cache true (reading) If true, a scan that applies its filters itself (`adaptive_row_filters`) skips the granules of 8192 rows of a file in which an earlier scan found no row its static filter keeps, and records them, in the runtime's condition cache, if it has one. As ClickHouse's `use_query_condition_cache`.
+datafusion.execution.parquet.condition_cache_top_k true (reading) If true, a scan with the dynamic filters of TopK sorts also skips, and records, the granules no row of which reached the TopKs, under the TopKs' plans and the files the scan reads. Has no effect unless `condition_cache` is true. As ClickHouse's `use_query_condition_cache_for_top_k`.
 datafusion.execution.parquet.content_defined_chunking.enabled false (writing) EXPERIMENTAL: Enable content-defined chunking (CDC) when writing parquet files. When enabled, parallel writing is automatically disabled since the chunker state must persist across row groups.
 datafusion.execution.parquet.content_defined_chunking.max_chunk_size 1048576 Maximum chunk size in bytes. A split is forced when the accumulated size exceeds this value. Default is 1 MiB.
 datafusion.execution.parquet.content_defined_chunking.min_chunk_size 262144 Minimum chunk size in bytes. The rolling hash will not trigger a split until this many bytes have been accumulated. Default is 256 KiB.
