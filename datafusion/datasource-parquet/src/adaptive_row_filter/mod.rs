@@ -643,6 +643,16 @@ fn sampled(
     let entry = counts
         .entry(key)
         .or_insert_with(|| Arc::new(Counts::new(dynamic)));
+    // A full sample of a dynamic filter tells what it was: a TopK's filter keeps
+    // fewer rows each time it narrows, so where it goes is measured again.
+    // Files still decoding keep the old counts.
+    if dynamic
+        && !entry.sampling()
+        && entry.generation.load(Ordering::Relaxed) != generation
+    {
+        *entry = Arc::new(Counts::new(dynamic));
+        return Some(Arc::clone(entry));
+    }
     if !entry.pays() {
         if !entry.logged.swap(true, Ordering::Relaxed) {
             entry
@@ -656,9 +666,7 @@ fn sampled(
                 checked / entry.runs.load(Ordering::Relaxed).max(1) as f64,
             );
         }
-        if files < entry.resample_after.load(Ordering::Relaxed)
-            && entry.generation.load(Ordering::Relaxed) == generation
-        {
+        if files < entry.resample_after.load(Ordering::Relaxed) {
             return None;
         }
         // Files still decoding keep the old counts, and with them the
@@ -1022,6 +1030,37 @@ mod tests {
             .after_decoding
             .remove(0);
         assert_eq!(true_count(kept(&counted, &batch), batch.num_rows()), 10);
+    }
+
+    #[test]
+    fn narrowed_dynamic_filter_sampled_again() {
+        let schema = schema();
+        let filter: Arc<dyn PhysicalExpr> = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![col("a", &schema).unwrap()],
+            lit(true),
+        ));
+        let dynamic = filter.downcast_ref::<DynamicFilterPhysicalExpr>().unwrap();
+        dynamic
+            .update(compare(&schema, Operator::Lt, SAMPLE_ROWS as i32 / 2))
+            .unwrap();
+        let filters = AdaptiveRowFilters::default();
+        let checked = |filters: &AdaptiveRowFilters| {
+            let counts = filters.counts.lock();
+            counts.values().next().unwrap().checked.load(Ordering::Relaxed)
+        };
+        // It keeps half the rows of a full sample, and pays.
+        let counted = filters
+            .place_conjuncts(&filter, &[0, 1], sizes)
+            .after_decoding
+            .remove(0);
+        kept(&counted, &batch(&schema, SAMPLE_ROWS as i32));
+        set_cost_per_row(&filters, 2);
+        filters.place_conjuncts(&filter, &[0, 1], sizes);
+        assert_eq!(checked(&filters), SAMPLE_ROWS);
+        // Its producer narrows it: the next file measures it afresh.
+        dynamic.update(compare(&schema, Operator::Lt, 10)).unwrap();
+        filters.place_conjuncts(&filter, &[0, 1], sizes);
+        assert_eq!(checked(&filters), 0);
     }
 
     #[test]
