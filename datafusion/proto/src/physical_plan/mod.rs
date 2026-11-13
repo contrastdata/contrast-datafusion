@@ -108,7 +108,8 @@ mod file_scan_config_serde {
         ProjectionExpr as FileProjectionExpr, ProjectionExprs as FileProjectionExprs,
     };
     use datafusion_physical_expr::{
-        LexOrdering, Partitioning, PhysicalSortExpr, RangePartitioning, SplitPoint,
+        KeyGroupedPartitioning, LexOrdering, Partitioning, PhysicalSortExpr,
+        RangePartitioning, SplitPoint,
     };
     use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
     use object_store::ObjectStore;
@@ -294,6 +295,17 @@ mod file_scan_config_serde {
         )
     }
 
+    fn key_grouped_partitioning() -> Partitioning {
+        Partitioning::KeyGrouped(
+            KeyGroupedPartitioning::try_new(
+                vec![Arc::new(Column::new("value", 0))],
+                vec![Arc::from("iceberg.bucket(int)[2]")],
+                2,
+            )
+            .expect("valid key grouping"),
+        )
+    }
+
     fn decode_source(conf: &protobuf::FileScanExecConf) -> Result<Arc<dyn FileSource>> {
         Ok(Arc::new(SerdeTestSource::new(
             FileScanConfig::parse_table_schema_from_proto(conf)?,
@@ -356,12 +368,16 @@ mod file_scan_config_serde {
             test_config(Some(Partitioning::RoundRobinBatch(2))),
             test_config(Some(hash_partitioning())),
             test_config(Some(range_partitioning())),
+            test_config(Some(key_grouped_partitioning())),
             test_config(Some(Partitioning::UnknownPartitioning(4))),
         ] {
             let encoded = serde.encode(&config)?;
             let reencoded = serde.encode(&serde.decode(&encoded)?)?;
             assert_eq!(reencoded.output_partitioning, encoded.output_partitioning);
         }
+        let config = test_config(Some(key_grouped_partitioning()));
+        let decoded = serde.decode(&serde.encode(&config)?)?;
+        assert_eq!(decoded.output_partitioning, config.output_partitioning);
 
         Ok(())
     }

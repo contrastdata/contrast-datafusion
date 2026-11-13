@@ -2074,6 +2074,11 @@ impl ExecutionPlan for RepartitionExec {
                 repartition.batch_size = self.batch_size;
                 return Ok(Some(Arc::new(repartition)));
             }
+            KeyGrouped(_) => {
+                // Number of partitions is constrained by the source's key groups
+                // and cannot be changed
+                return Ok(None);
+            }
             UnknownPartitioning(_) => UnknownPartitioning(target_partitions),
         };
         Ok(Some(Arc::new(Self {
@@ -2177,6 +2182,11 @@ impl RepartitionExec {
         input: Arc<dyn ExecutionPlan>,
         partitioning: Partitioning,
     ) -> Result<Self> {
+        if let Partitioning::KeyGrouped(grouped) = &partitioning {
+            return not_impl_err!(
+                "Cannot repartition into a source-declared key grouping: {grouped}"
+            );
+        }
         let preserve_order = false;
         let cache = Self::compute_properties(&input, partitioning, preserve_order);
         Ok(RepartitionExec {

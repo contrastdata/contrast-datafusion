@@ -1705,6 +1705,14 @@ message PhysicalRangePartitioning {
   uint64 partition_count = 4;
 }
 
+// Rows grouped by a source-declared function of their keys: the scheme of each
+// key is an opaque identity of that function, such as `iceberg.bucket(long)[16]`.
+message PhysicalKeyGroupedPartitioning {
+  repeated PhysicalExprNode expr = 1;
+  repeated string scheme = 2;
+  uint64 partition_count = 3;
+}
+
 message PhysicalRangeSplitPoint {
   repeated datafusion_common.ScalarValue value = 1;
 }
@@ -1726,6 +1734,7 @@ message Partitioning {
     PhysicalHashRepartition hash = 2;
     uint64 unknown = 3;
     PhysicalRangePartitioning range = 4;
+    PhysicalKeyGroupedPartitioning key_grouped = 5;
   }
 }
 

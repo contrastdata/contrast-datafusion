@@ -64,8 +64,8 @@ use datafusion_physical_plan::operator_statistics::{
 };
 
 use datafusion_physical_expr::{
-    AcrossPartitions, ConstExpr, Distribution, Partitioning, RangePartitioning,
-    ScalarFunctionExpr, SplitPoint,
+    AcrossPartitions, ConstExpr, Distribution, KeyGroupedPartitioning, Partitioning,
+    RangePartitioning, ScalarFunctionExpr, SplitPoint,
 };
 use datafusion_physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion_physical_plan::execution_plan::ExecutionPlan;
@@ -2760,6 +2760,398 @@ fn range_left_anti_hash_join_rehashes_incompatible_null_options() -> Result<()> 
         DataSourceExec: file_groups={4 groups: [[p0], [p1], [p2], [p3]]}, projection=[a, b, c, d, e], output_partitioning=Range([a@0 ASC NULLS LAST], [(10), (20), (30)], 4), file_type=parquet
     "
     );
+
+    Ok(())
+}
+
+/// Source-declared key groups of `columns` of [`schema`], each under `scheme`.
+fn key_grouped(
+    columns: &[&str],
+    scheme: &str,
+    partitions: usize,
+) -> Result<Partitioning> {
+    Ok(Partitioning::KeyGrouped(KeyGroupedPartitioning::try_new(
+        columns
+            .iter()
+            .map(|column| col(column, &schema()))
+            .collect::<Result<Vec<_>>>()?,
+        columns.iter().map(|_| Arc::from(scheme)).collect(),
+        partitions,
+    )?))
+}
+
+fn key_grouped_scan(
+    columns: &[&str],
+    scheme: &str,
+    partitions: usize,
+) -> Result<Arc<DataSourceExec>> {
+    Ok(parquet_exec_with_output_partitioning(key_grouped(
+        columns, scheme, partitions,
+    )?))
+}
+
+/// The join of `left` and `right` on equal columns of the given names.
+fn join_on_columns(
+    left: Arc<dyn ExecutionPlan>,
+    right: Arc<dyn ExecutionPlan>,
+    columns: &[(&str, &str)],
+    join_type: JoinType,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let join_on = columns
+        .iter()
+        .map(|(l, r)| {
+            Ok((
+                Arc::new(Column::new_with_schema(l, &left.schema())?) as _,
+                Arc::new(Column::new_with_schema(r, &right.schema())?) as _,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(hash_join_exec(left, right, &join_on, &join_type))
+}
+
+/// The repartitions of `plan` once distribution is enforced with `target_partitions`.
+fn repartitions_after_enforcement(
+    plan: Arc<dyn ExecutionPlan>,
+    target_partitions: usize,
+) -> Vec<String> {
+    let plan = TestConfig::default()
+        .with_query_execution_partitions(target_partitions)
+        .to_plan(plan, &DISTRIB_DISTRIB_SORT);
+    displayable(plan.as_ref())
+        .indent(true)
+        .to_string()
+        .lines()
+        .filter(|line| line.contains("RepartitionExec:"))
+        .map(|line| line.trim().to_string())
+        .collect()
+}
+
+#[test]
+fn key_grouped_join_reuses_matching_key_groups() -> Result<()> {
+    let left = key_grouped_scan(&["a"], "bucket[4](long)", 4)?;
+    let right = key_grouped_scan(&["a"], "bucket[4](long)", 4)?;
+    let join = join_on_columns(left, right, &[("a", "a")], JoinType::Inner)?;
+
+    let plan = TestConfig::default()
+        .with_query_execution_partitions(10)
+        .to_plan(join, &DISTRIB_DISTRIB_SORT);
+
+    // Fewer groups than target partitions: no repartition to raise parallelism either.
+    assert_plan!(
+        plan,
+        @r"
+    HashJoinExec: mode=Partitioned, join_type=Inner, on=[(a@0, a@0)]
+      DataSourceExec: file_groups={4 groups: [[p0], [p1], [p2], [p3]]}, projection=[a, b, c, d, e], output_partitioning=KeyGrouped([a@0 bucket[4](long)], 4), file_type=parquet
+      DataSourceExec: file_groups={4 groups: [[p0], [p1], [p2], [p3]]}, projection=[a, b, c, d, e], output_partitioning=KeyGrouped([a@0 bucket[4](long)], 4), file_type=parquet
+    "
+    );
+
+    Ok(())
+}
+
+#[test]
+fn key_grouped_outer_semi_and_anti_joins_reuse_matching_key_groups() -> Result<()> {
+    for join_type in [
+        JoinType::Left,
+        JoinType::Right,
+        JoinType::Full,
+        JoinType::LeftSemi,
+        JoinType::RightSemi,
+        JoinType::LeftAnti,
+        JoinType::RightAnti,
+        JoinType::LeftMark,
+        JoinType::RightMark,
+    ] {
+        let left = key_grouped_scan(&["a"], "bucket[4](long)", 4)?;
+        let right = key_grouped_scan(&["a"], "bucket[4](long)", 4)?;
+        let join = join_on_columns(left, right, &[("a", "a")], join_type)?;
+        assert_eq!(
+            repartitions_after_enforcement(join, 4),
+            Vec::<String>::new(),
+            "{join_type}"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn key_grouped_join_rehashes_different_counts_or_schemes() -> Result<()> {
+    let cases = [
+        // A different count of groups: partition i holds different keys.
+        ("bucket[8](long)", 8),
+        // The same count under another scheme.
+        ("bucket[4](string)", 4),
+    ];
+    for (scheme, partitions) in cases {
+        let left = key_grouped_scan(&["a"], "bucket[4](long)", 4)?;
+        let right = key_grouped_scan(&["a"], scheme, partitions)?;
+        let join = join_on_columns(left, right, &[("a", "a")], JoinType::Inner)?;
+        assert_eq!(
+            repartitions_after_enforcement(join, 4),
+            vec![
+                "RepartitionExec: partitioning=Hash([a@0], 4), input_partitions=4"
+                    .to_string(),
+                format!(
+                    "RepartitionExec: partitioning=Hash([a@0], 4), input_partitions={partitions}"
+                ),
+            ],
+            "{scheme}"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn key_grouped_join_rehashes_groups_of_a_column_that_is_not_a_join_key() -> Result<()> {
+    let left = key_grouped_scan(&["a"], "bucket[4](long)", 4)?;
+    let right = key_grouped_scan(&["b"], "bucket[4](long)", 4)?;
+    let join = join_on_columns(left, right, &[("a", "a")], JoinType::Inner)?;
+    assert_eq!(repartitions_after_enforcement(join, 4).len(), 2);
+
+    Ok(())
+}
+
+#[test]
+fn key_grouped_join_never_pairs_key_groups_with_a_hash_repartition() -> Result<()> {
+    // One side grouped, the other read as plain files: both sides are hashed.
+    let left = key_grouped_scan(&["a"], "bucket[4](long)", 4)?;
+    let join = join_on_columns(
+        left,
+        parquet_exec_multiple(),
+        &[("a", "a")],
+        JoinType::Inner,
+    )?;
+    assert_eq!(
+        repartitions_after_enforcement(join, 4),
+        [
+            "RepartitionExec: partitioning=Hash([a@0], 4), input_partitions=4",
+            "RepartitionExec: partitioning=Hash([a@0], 4), input_partitions=2",
+        ]
+    );
+
+    // A third input joined on the same key: the grouped join stays, and its output is
+    // hashed with the third input rather than paired with it.
+    let left = key_grouped_scan(&["a"], "bucket[4](long)", 4)?;
+    let right = key_grouped_scan(&["a"], "bucket[4](long)", 4)?;
+    let inner = join_on_columns(left, right, &[("a", "a")], JoinType::Inner)?;
+    let third = parquet_exec_multiple();
+    let join = join_on_columns(inner, third, &[("a", "a")], JoinType::Inner)?;
+    let plan = TestConfig::default()
+        .with_query_execution_partitions(4)
+        .to_plan(join, &DISTRIB_DISTRIB_SORT);
+    assert_plan!(
+        plan,
+        @r"
+    HashJoinExec: mode=Partitioned, join_type=Inner, on=[(a@0, a@0)]
+      RepartitionExec: partitioning=Hash([a@0], 4), input_partitions=4
+        HashJoinExec: mode=Partitioned, join_type=Inner, on=[(a@0, a@0)]
+          DataSourceExec: file_groups={4 groups: [[p0], [p1], [p2], [p3]]}, projection=[a, b, c, d, e], output_partitioning=KeyGrouped([a@0 bucket[4](long)], 4), file_type=parquet
+          DataSourceExec: file_groups={4 groups: [[p0], [p1], [p2], [p3]]}, projection=[a, b, c, d, e], output_partitioning=KeyGrouped([a@0 bucket[4](long)], 4), file_type=parquet
+      RepartitionExec: partitioning=Hash([a@0], 4), input_partitions=2
+        DataSourceExec: file_groups={2 groups: [[x], [y]]}, projection=[a, b, c, d, e], file_type=parquet
+    "
+    );
+
+    Ok(())
+}
+
+#[test]
+fn key_grouped_multi_key_join_reuses_key_groups_of_aligned_keys() -> Result<()> {
+    // Rows with equal (a, b) have equal a: groups of a serve a join on (a, b).
+    let left = key_grouped_scan(&["a"], "bucket[4](long)", 4)?;
+    let right = key_grouped_scan(&["a"], "bucket[4](long)", 4)?;
+    let join = join_on_columns(left, right, &[("a", "a"), ("b", "b")], JoinType::Inner)?;
+    assert_eq!(
+        repartitions_after_enforcement(join, 4),
+        Vec::<String>::new()
+    );
+
+    // Groups of the first join key on one side and of the second on the other do not
+    // line up.
+    let left = key_grouped_scan(&["a"], "bucket[4](long)", 4)?;
+    let right = key_grouped_scan(&["b"], "bucket[4](long)", 4)?;
+    let join = join_on_columns(left, right, &[("a", "a"), ("b", "b")], JoinType::Inner)?;
+    assert_eq!(repartitions_after_enforcement(join, 4).len(), 2);
+
+    // Nor do groups of the first key on one side and of both keys on the other.
+    let left = key_grouped_scan(&["a"], "bucket[4](long)", 4)?;
+    let right = key_grouped_scan(&["a", "b"], "bucket[4](long)", 4)?;
+    let join = join_on_columns(left, right, &[("a", "a"), ("b", "b")], JoinType::Inner)?;
+    assert_eq!(repartitions_after_enforcement(join, 4).len(), 2);
+
+    Ok(())
+}
+
+#[test]
+fn key_grouped_join_follows_key_groups_through_projections() -> Result<()> {
+    let left = key_grouped_scan(&["a"], "bucket[4](long)", 4)?;
+    let right = projection_exec_with_alias(
+        key_grouped_scan(&["a"], "bucket[4](long)", 4)?,
+        vec![
+            ("a".to_string(), "a1".to_string()),
+            ("b".to_string(), "b1".to_string()),
+        ],
+    );
+    let join = join_on_columns(left, right, &[("a", "a1")], JoinType::Inner)?;
+    let plan = TestConfig::default()
+        .with_query_execution_partitions(4)
+        .to_plan(join, &DISTRIB_DISTRIB_SORT);
+    assert_plan!(
+        plan,
+        @r"
+    HashJoinExec: mode=Partitioned, join_type=Inner, on=[(a@0, a1@0)]
+      DataSourceExec: file_groups={4 groups: [[p0], [p1], [p2], [p3]]}, projection=[a, b, c, d, e], output_partitioning=KeyGrouped([a@0 bucket[4](long)], 4), file_type=parquet
+      ProjectionExec: expr=[a@0 as a1, b@1 as b1]
+        DataSourceExec: file_groups={4 groups: [[p0], [p1], [p2], [p3]]}, projection=[a, b, c, d, e], output_partitioning=KeyGrouped([a@0 bucket[4](long)], 4), file_type=parquet
+    "
+    );
+
+    // A projection that drops the key loses the groups.
+    let left = key_grouped_scan(&["a"], "bucket[4](long)", 4)?;
+    let right = projection_exec_with_alias(
+        key_grouped_scan(&["a"], "bucket[4](long)", 4)?,
+        vec![("b".to_string(), "a1".to_string())],
+    );
+    let join = join_on_columns(left, right, &[("a", "a1")], JoinType::Inner)?;
+    assert_eq!(repartitions_after_enforcement(join, 4).len(), 2);
+
+    // A filter keeps them.
+    let left = key_grouped_scan(&["a"], "bucket[4](long)", 4)?;
+    let right = filter_exec(key_grouped_scan(&["a"], "bucket[4](long)", 4)?);
+    let join = join_on_columns(left, right, &[("a", "a")], JoinType::Inner)?;
+    assert_eq!(
+        repartitions_after_enforcement(join, 10),
+        Vec::<String>::new()
+    );
+
+    Ok(())
+}
+
+#[test]
+fn key_grouped_sort_merge_join_reuses_matching_key_groups() -> Result<()> {
+    let left = key_grouped_scan(&["a"], "bucket[4](long)", 4)?;
+    let right = key_grouped_scan(&["a"], "bucket[4](long)", 4)?;
+    let join_on = vec![(
+        Arc::new(Column::new_with_schema("a", &left.schema())?) as _,
+        Arc::new(Column::new_with_schema("a", &right.schema())?) as _,
+    )];
+    let join = sort_merge_join_exec(left, right, &join_on, &JoinType::Inner);
+    assert_eq!(
+        repartitions_after_enforcement(join, 4),
+        Vec::<String>::new()
+    );
+
+    Ok(())
+}
+
+#[test]
+fn key_grouped_aggregate_reuses_key_groups() -> Result<()> {
+    let input = key_grouped_scan(&["a"], "bucket[4](long)", 4)?;
+    let aggregate =
+        aggregate_exec_with_alias(input, vec![("a".to_string(), "a".to_string())]);
+    let plan = TestConfig::default()
+        .with_query_execution_partitions(10)
+        .to_plan(aggregate, &DISTRIB_DISTRIB_SORT);
+    assert_plan!(
+        plan,
+        @r"
+    AggregateExec: mode=FinalPartitioned, gby=[a@0 as a], aggr=[]
+      AggregateExec: mode=Partial, gby=[a@0 as a], aggr=[]
+        DataSourceExec: file_groups={4 groups: [[p0], [p1], [p2], [p3]]}, projection=[a, b, c, d, e], output_partitioning=KeyGrouped([a@0 bucket[4](long)], 4), file_type=parquet
+    "
+    );
+
+    // Groups of a serve a grouping by (a, b) below the subset threshold too.
+    let input = key_grouped_scan(&["a"], "bucket[4](long)", 4)?;
+    let aggregate = aggregate_exec_with_alias(
+        input,
+        vec![
+            ("a".to_string(), "a".to_string()),
+            ("b".to_string(), "b".to_string()),
+        ],
+    );
+    let mut config = TestConfig::default().with_query_execution_partitions(10);
+    config.config.optimizer.subset_repartition_threshold = 100;
+    let plan = config.to_plan(aggregate, &DISTRIB_DISTRIB_SORT);
+    assert!(
+        !displayable(plan.as_ref())
+            .indent(true)
+            .to_string()
+            .contains("RepartitionExec"),
+        "{}",
+        displayable(plan.as_ref()).indent(true)
+    );
+
+    // Groups of another column do not.
+    let input = key_grouped_scan(&["b"], "bucket[4](long)", 4)?;
+    let aggregate =
+        aggregate_exec_with_alias(input, vec![("a".to_string(), "a".to_string())]);
+    assert_eq!(
+        repartitions_after_enforcement(aggregate, 4),
+        ["RepartitionExec: partitioning=Hash([a@0], 4), input_partitions=4"]
+    );
+
+    Ok(())
+}
+
+#[test]
+fn key_grouped_grouping_set_aggregate_rehashes_with_grouping_id() -> Result<()> {
+    let input = key_grouped_scan(&["a"], "bucket[3](long)", 3)?;
+    let input_schema = input.schema();
+    let group_by = PhysicalGroupBy::new(
+        vec![
+            (col("a", &input_schema)?, "a".to_string()),
+            (col("b", &input_schema)?, "b".to_string()),
+        ],
+        vec![
+            (lit(ScalarValue::Int64(None)), "a".to_string()),
+            (lit(ScalarValue::Int64(None)), "b".to_string()),
+        ],
+        vec![vec![false, true], vec![false, false]],
+        true,
+    );
+    let partial = Arc::new(AggregateExec::try_new(
+        AggregateMode::Partial,
+        group_by.clone(),
+        vec![],
+        vec![],
+        input,
+        Arc::clone(&input_schema),
+    )?);
+    let aggregate = Arc::new(AggregateExec::try_new(
+        AggregateMode::FinalPartitioned,
+        group_by.as_final(),
+        vec![],
+        vec![],
+        Arc::clone(&partial) as _,
+        partial.schema(),
+    )?);
+    assert_eq!(
+        repartitions_after_enforcement(aggregate, 3),
+        [
+            "RepartitionExec: partitioning=Hash([a@0, b@1, __grouping_id@2], 3), input_partitions=3"
+        ]
+    );
+
+    Ok(())
+}
+
+#[test]
+fn key_grouped_union_interleaves_matching_key_groups() -> Result<()> {
+    let union = union_exec(vec![
+        key_grouped_scan(&["a"], "bucket[4](long)", 4)? as _,
+        key_grouped_scan(&["a"], "bucket[4](long)", 4)? as _,
+    ]);
+    let aggregate =
+        aggregate_exec_with_alias(union, vec![("a".to_string(), "a".to_string())]);
+    let plan = TestConfig::default()
+        .with_query_execution_partitions(4)
+        .to_plan(aggregate, &DISTRIB_DISTRIB_SORT);
+    let plan = displayable(plan.as_ref()).indent(true).to_string();
+    assert!(plan.contains("InterleaveExec"), "{plan}");
+    assert!(!plan.contains("RepartitionExec"), "{plan}");
 
     Ok(())
 }

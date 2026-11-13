@@ -118,6 +118,9 @@ pub enum Partitioning {
     Hash(Vec<Arc<dyn PhysicalExpr>>, usize),
     /// Partition rows by source-declared ranges
     Range(RangePartitioning),
+    /// Partition rows by source-declared groups of key values, such as the
+    /// buckets of a bucket-partitioned table
+    KeyGrouped(KeyGroupedPartitioning),
     /// Unknown partitioning scheme with a known number of partitions
     UnknownPartitioning(usize),
 }
@@ -135,10 +138,141 @@ impl Display for Partitioning {
                 write!(f, "Hash([{phy_exprs_str}], {size})")
             }
             Partitioning::Range(range) => write!(f, "{range}"),
+            Partitioning::KeyGrouped(grouped) => write!(f, "{grouped}"),
             Partitioning::UnknownPartitioning(size) => {
                 write!(f, "UnknownPartitioning({size})")
             }
         }
+    }
+}
+
+/// Physical partitioning by source-declared groups of key values.
+///
+/// [`KeyGroupedPartitioning`] describes data that a source has already placed
+/// into partitions by a function of its key values, such as the buckets of a
+/// bucket-partitioned table. Each key has a scheme: an opaque identity of the
+/// function that maps its values to groups, for example
+/// `iceberg.bucket(long)[16]`. The source guarantees that:
+///
+/// - rows whose keys map to the same groups under their schemes are in the
+///   same partition, and
+/// - partition `i` of two layouts with the same partition count and the same
+///   scheme for each key holds the same groups of key values.
+///
+/// The first guarantee makes it satisfy [`Distribution::KeyPartitioned`] on its
+/// keys, and on supersets of them, since rows with equal values of more keys
+/// have equal values of these. The second makes two inputs co-partitioned when
+/// their keys line up under the same schemes, so that a partitioned join can
+/// pair partition `i` of one with partition `i` of the other without a
+/// shuffle. Unlike [`Partitioning::Hash`], nothing here says how a value maps
+/// to a partition, so a layout is never compatible with a hash repartition.
+///
+/// Like range partitioning, DataFusion does not validate that a source upholds
+/// these guarantees.
+#[derive(Debug, Clone)]
+pub struct KeyGroupedPartitioning {
+    exprs: Vec<Arc<dyn PhysicalExpr>>,
+    schemes: Vec<Arc<str>>,
+    partition_count: usize,
+}
+
+impl KeyGroupedPartitioning {
+    /// Key-grouped partitioning of `exprs`, the scheme of each in `schemes`, into
+    /// `partition_count` partitions.
+    pub fn try_new(
+        exprs: Vec<Arc<dyn PhysicalExpr>>,
+        schemes: Vec<Arc<str>>,
+        partition_count: usize,
+    ) -> Result<Self> {
+        if exprs.is_empty() {
+            return datafusion_common::internal_err!(
+                "Key-grouped partitioning requires at least one key"
+            );
+        }
+        if exprs.len() != schemes.len() {
+            return datafusion_common::internal_err!(
+                "Key-grouped partitioning has {} keys but {} schemes",
+                exprs.len(),
+                schemes.len()
+            );
+        }
+        if partition_count == 0 {
+            return datafusion_common::internal_err!(
+                "Key-grouped partitioning requires at least one partition"
+            );
+        }
+        Ok(Self {
+            exprs,
+            schemes,
+            partition_count,
+        })
+    }
+
+    /// The key expressions.
+    pub fn exprs(&self) -> &[Arc<dyn PhysicalExpr>] {
+        &self.exprs
+    }
+
+    /// The scheme of each key, in the order of [`Self::exprs`].
+    pub fn schemes(&self) -> &[Arc<str>] {
+        &self.schemes
+    }
+
+    /// Returns the number of partitions.
+    pub fn partition_count(&self) -> usize {
+        self.partition_count
+    }
+
+    /// The position in `required` of each key, compared through the
+    /// equivalences of `eq_properties`, or `None` if a key is not among them.
+    pub fn key_positions(
+        &self,
+        required: &[Arc<dyn PhysicalExpr>],
+        eq_properties: &EquivalenceProperties,
+    ) -> Option<Vec<usize>> {
+        let keys = normalize_exprs(&self.exprs, eq_properties);
+        let required = normalize_exprs(required, eq_properties);
+        keys.iter()
+            .map(|key| required.iter().position(|expr| expr.eq(key)))
+            .collect()
+    }
+
+    /// Calculates the key-grouped partitioning after applying the given
+    /// projection, or `None` if a key cannot be projected.
+    fn project(
+        &self,
+        mapping: &ProjectionMapping,
+        input_eq_properties: &EquivalenceProperties,
+    ) -> Option<Self> {
+        let exprs = input_eq_properties
+            .project_expressions(&self.exprs, mapping)
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self {
+            exprs,
+            schemes: self.schemes.clone(),
+            partition_count: self.partition_count,
+        })
+    }
+}
+
+impl PartialEq for KeyGroupedPartitioning {
+    fn eq(&self, other: &Self) -> bool {
+        physical_exprs_equal(&self.exprs, &other.exprs)
+            && self.schemes == other.schemes
+            && self.partition_count == other.partition_count
+    }
+}
+
+impl Display for KeyGroupedPartitioning {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let keys = self
+            .exprs
+            .iter()
+            .zip(&self.schemes)
+            .map(|(expr, scheme)| format!("{expr} {scheme}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        write!(f, "KeyGrouped([{keys}], {})", self.partition_count)
     }
 }
 
@@ -741,6 +875,7 @@ impl Partitioning {
         match self {
             RoundRobinBatch(n) | Hash(_, n) | UnknownPartitioning(n) => *n,
             Range(range) => range.partition_count(),
+            KeyGrouped(grouped) => grouped.partition_count(),
         }
     }
 
@@ -818,6 +953,12 @@ impl Partitioning {
                         allow_subset,
                     )
                 }
+                Partitioning::KeyGrouped(grouped) => Self::key_satisfaction(
+                    grouped.exprs(),
+                    required_exprs,
+                    eq_properties,
+                    allow_subset,
+                ),
                 Partitioning::RoundRobinBatch(_)
                 | Partitioning::UnknownPartitioning(_) => {
                     PartitioningSatisfaction::NotSatisfied
@@ -856,8 +997,11 @@ impl Partitioning {
                 eq_properties,
                 allow_subset,
             ),
+            // Key groups keep their keys local exactly where they satisfy the
+            // requirement, checked above.
             Self::RoundRobinBatch(_)
             | Self::Hash(_, _)
+            | Self::KeyGrouped(_)
             | Self::UnknownPartitioning(_) => false,
         }
     }
@@ -923,6 +1067,12 @@ impl Partitioning {
                     Partitioning::Range(projected)
                 } else {
                     Partitioning::UnknownPartitioning(range.partition_count())
+                }
+            }
+            Partitioning::KeyGrouped(grouped) => {
+                match grouped.project(mapping, input_eq_properties) {
+                    Some(projected) => Partitioning::KeyGrouped(projected),
+                    None => Partitioning::UnknownPartitioning(grouped.partition_count()),
                 }
             }
             Partitioning::RoundRobinBatch(_) | Partitioning::UnknownPartitioning(_) => {
@@ -1020,6 +1170,19 @@ impl Partitioning {
                         split_point,
                         sample_point,
                         partition_count: partition_count(range.partition_count())?,
+                    },
+                )
+            }
+            Partitioning::KeyGrouped(grouped) => {
+                protobuf::partitioning::PartitionMethod::KeyGrouped(
+                    protobuf::PhysicalKeyGroupedPartitioning {
+                        expr: ctx.encode_children_expressions(grouped.exprs())?,
+                        scheme: grouped
+                            .schemes()
+                            .iter()
+                            .map(|scheme| scheme.to_string())
+                            .collect(),
+                        partition_count: partition_count(grouped.partition_count())?,
                     },
                 )
             }
@@ -1121,6 +1284,22 @@ impl Partitioning {
                     Partitioning::Range(range_partitioning)
                 }
             }
+            protobuf::partitioning::PartitionMethod::KeyGrouped(grouped) => {
+                let exprs = grouped
+                    .expr
+                    .iter()
+                    .map(|expr| ctx.decode(expr))
+                    .collect::<Result<Vec<_>>>()?;
+                Partitioning::KeyGrouped(KeyGroupedPartitioning::try_new(
+                    exprs,
+                    grouped
+                        .scheme
+                        .iter()
+                        .map(|scheme| Arc::from(scheme.as_str()))
+                        .collect(),
+                    partition_count(grouped.partition_count)?,
+                )?)
+            }
         };
         Ok(Some(partitioning))
     }
@@ -1139,6 +1318,9 @@ impl PartialEq for Partitioning {
                 true
             }
             (Partitioning::Range(left), Partitioning::Range(right)) => left == right,
+            (Partitioning::KeyGrouped(left), Partitioning::KeyGrouped(right)) => {
+                left == right
+            }
             _ => false,
         }
     }
@@ -2577,6 +2759,120 @@ mod tests {
         };
         assert_eq!(partition_count, 2);
 
+        Ok(())
+    }
+
+    fn key_grouped(
+        fixture: &PartitioningTestFixture,
+        indices: impl IntoIterator<Item = usize>,
+        scheme: &str,
+        partition_count: usize,
+    ) -> Result<Partitioning> {
+        let exprs = fixture.cols(indices);
+        let schemes = exprs.iter().map(|_| Arc::from(scheme)).collect();
+        Ok(Partitioning::KeyGrouped(KeyGroupedPartitioning::try_new(
+            exprs,
+            schemes,
+            partition_count,
+        )?))
+    }
+
+    #[test]
+    fn key_grouped_partitioning_metadata_and_validation() -> Result<()> {
+        let fixture = PartitioningTestFixture::int64(&["a", "b"])?;
+        let grouped = key_grouped(&fixture, [0], "bucket[8](long)", 8)?;
+        assert_eq!(grouped.partition_count(), 8);
+        assert_eq!(grouped.to_string(), "KeyGrouped([a@0 bucket[8](long)], 8)");
+        assert_eq!(grouped, key_grouped(&fixture, [0], "bucket[8](long)", 8)?);
+        assert_ne!(grouped, key_grouped(&fixture, [0], "bucket[8](string)", 8)?);
+        assert_ne!(grouped, key_grouped(&fixture, [1], "bucket[8](long)", 8)?);
+        assert_ne!(grouped, fixture.hash_partitioning([0], 8));
+
+        assert!(KeyGroupedPartitioning::try_new(vec![], vec![], 8).is_err());
+        assert!(KeyGroupedPartitioning::try_new(fixture.cols([0]), vec![], 8).is_err());
+        assert!(
+            KeyGroupedPartitioning::try_new(fixture.cols([0]), vec![Arc::from("s")], 0)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn key_grouped_partitioning_key_distribution_satisfaction() -> Result<()> {
+        let fixture = PartitioningTestFixture::int64(&["a", "b", "c"])?;
+        let grouped_a = key_grouped(&fixture, [0], "bucket[4](long)", 4)?;
+
+        assert_satisfaction(
+            "exact key",
+            &grouped_a,
+            &fixture.key_distribution([0]),
+            &fixture.eq_properties,
+            PartitioningSatisfaction::Exact,
+            PartitioningSatisfaction::Exact,
+        );
+        assert_satisfaction(
+            "subset key",
+            &grouped_a,
+            &fixture.key_distribution([1, 0]),
+            &fixture.eq_properties,
+            PartitioningSatisfaction::Subset,
+            PartitioningSatisfaction::NotSatisfied,
+        );
+        assert_satisfaction(
+            "another key",
+            &grouped_a,
+            &fixture.key_distribution([1]),
+            &fixture.eq_properties,
+            PartitioningSatisfaction::NotSatisfied,
+            PartitioningSatisfaction::NotSatisfied,
+        );
+
+        let mut eq_properties = fixture.eq_properties.clone();
+        eq_properties.add_equal_conditions(fixture.col(0), fixture.col(2))?;
+        assert_satisfaction(
+            "equivalent key",
+            &grouped_a,
+            &fixture.key_distribution([2]),
+            &eq_properties,
+            PartitioningSatisfaction::Exact,
+            PartitioningSatisfaction::Exact,
+        );
+
+        let Partitioning::KeyGrouped(grouped) = &grouped_a else {
+            unreachable!()
+        };
+        assert_eq!(
+            grouped.key_positions(&fixture.cols([1, 0]), &fixture.eq_properties),
+            Some(vec![1])
+        );
+        assert_eq!(
+            grouped.key_positions(&fixture.cols([1, 2]), &fixture.eq_properties),
+            None
+        );
+        assert_eq!(
+            grouped.key_positions(&fixture.cols([1, 2]), &eq_properties),
+            Some(vec![1])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn key_grouped_partitioning_projects_like_its_keys() -> Result<()> {
+        let fixture = PartitioningTestFixture::int64(&["a", "b"])?;
+        let grouped = key_grouped(&fixture, [1], "bucket[2](long)", 2)?;
+
+        let keep_b = ProjectionMapping::from_indices(&[1], &fixture.schema)?;
+        assert_eq!(
+            grouped.project(&keep_b, &fixture.eq_properties).to_string(),
+            "KeyGrouped([b@0 bucket[2](long)], 2)"
+        );
+
+        let drop_b = ProjectionMapping::from_indices(&[0], &fixture.schema)?;
+        let projected = grouped.project(&drop_b, &fixture.eq_properties);
+        let Partitioning::UnknownPartitioning(partition_count) = projected else {
+            panic!("expected UnknownPartitioning, got {projected:?}");
+        };
+        assert_eq!(partition_count, 2);
         Ok(())
     }
 
