@@ -21,7 +21,7 @@ pub(crate) use self::file_plan::{FileSchemaPlans, ScanFileSchemaPlans, ScanInput
 use self::proven::unproven_in_rows;
 use crate::access_plan::PreparedAccessPlan;
 use crate::adaptive_row_filter::{
-    AdaptiveRowFilters, ConjunctProofs, FileFilters, awaits_dynamic_filter,
+    AdaptiveRowFilters, ConjunctProofs, FileFilters, Recording, awaits_dynamic_filter,
     coalesce_batches, unproven_conjuncts,
 };
 use crate::bloom_filter_probe::load_probed;
@@ -629,6 +629,8 @@ struct DecoderReadPlans {
     /// The string columns that the filters the scan evaluates compare only as
     /// bytes, which the decoder reads without checking them.
     byte_strings: Option<ByteStrings>,
+    /// Where a file that records its static filter notes the rows it keeps.
+    records: Recording,
 }
 
 impl DecoderReadPlans {
@@ -708,7 +710,7 @@ impl DecoderReadPlans {
             row_filter: row_filter_context,
             after_decoding,
             dynamic_after_decoding,
-            records_while_decoding,
+            records,
         } = match &prepared.adaptive_row_filters {
             Some(filters) => {
                 let own_proofs = ConjunctProofs::default();
@@ -781,10 +783,16 @@ impl DecoderReadPlans {
                     }),
                 after_decoding: None,
                 dynamic_after_decoding: None,
-                records_while_decoding: false,
+                records: Recording::None,
             },
         };
 
+        // A file that records its static filter alone records nothing where a
+        // dynamic filter drops rows ahead of it; one that records what passes
+        // its TopK filters records anyway.
+        let recording = recording.filter(|(recorder, _)| {
+            recorder.observes_output() || records != Recording::None
+        });
         // A file that records what passes its TopK filters checks them
         // itself where the TopKs would.
         let observed = match (recording, &prepared.predicate) {
@@ -821,7 +829,7 @@ impl DecoderReadPlans {
                 filter: after_decoding.as_ref(),
                 dynamic_filter: dynamic_after_decoding.as_ref(),
                 recorder: recording
-                    .filter(|_| !records_while_decoding)
+                    .filter(|_| records != Recording::WhileDecoding)
                     .map(|(recorder, rows)| (recorder, rows.name.as_str())),
                 observed: observed.as_ref(),
             },
@@ -833,6 +841,7 @@ impl DecoderReadPlans {
             after_decoding,
             dynamic_after_decoding,
             byte_strings,
+            records,
         })
     }
 
@@ -2269,18 +2278,6 @@ impl RowGroupsPrunedParquetOpen {
         if access_plan.row_group_index_iter().next().is_none() && recorder.is_none() {
             return Ok(futures::stream::empty().boxed());
         }
-        // A file that records its static filter alone evaluates it before
-        // the dynamic ones and reads every row group it plans; one that
-        // records its TopK filters too reads as any other.
-        let records_static = recorder
-            .as_ref()
-            .is_some_and(|recorder| !recorder.observes_output());
-        // Only a file that records decodes the row numbers it records by.
-        let condition_rows = prepared
-            .condition_rows
-            .as_ref()
-            .filter(|_| recorder.is_some());
-        let recording_state = condition_rows.and_then(|rows| rows.virtual_state.as_ref());
 
         // Prepare access plans, then apply row-group ordering tweaks per
         // run. Two composable steps:
@@ -2327,6 +2324,7 @@ impl RowGroupsPrunedParquetOpen {
             after_decoding,
             dynamic_after_decoding,
             byte_strings,
+            records,
         } = match decoder_read_plans {
             // A file that records filters for its recorder.
             Some(plans) if recorder.is_none() => plans,
@@ -2336,9 +2334,22 @@ impl RowGroupsPrunedParquetOpen {
                 plan.as_deref(),
                 pruned_file.as_deref(),
                 &access_plan,
-                recorder.as_ref().zip(condition_rows),
+                recorder.as_ref().zip(prepared.condition_rows.as_ref()),
             )?,
         };
+        // A file that records its static filter alone reads every row group
+        // it plans; one that records its TopK filters too reads as any other.
+        let recorder = recorder
+            .filter(|recorder| recorder.observes_output() || records != Recording::None);
+        let records_static = recorder
+            .as_ref()
+            .is_some_and(|recorder| !recorder.observes_output());
+        // Only a file that records decodes the row numbers it records by.
+        let condition_rows = prepared
+            .condition_rows
+            .as_ref()
+            .filter(|_| recorder.is_some());
+        let recording_state = condition_rows.and_then(|rows| rows.virtual_state.as_ref());
 
         // Lazily-registered suppression counter shared by the open-time first-RG
         // skip below and the stream's per-RG toggle (registered on first use so

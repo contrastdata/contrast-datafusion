@@ -363,6 +363,8 @@ impl TryFrom<&ParquetOptionsProto> for ParquetOptions {
             reorder_filters: proto.reorder_filters,
             force_filter_selections: proto.force_filter_selections,
             adaptive_row_filters: proto.adaptive_row_filters,
+            condition_cache: proto.condition_cache.unwrap_or(true),
+            condition_cache_top_k: proto.condition_cache_top_k.unwrap_or(true),
             data_pagesize_limit: to_usize(
                 proto.data_pagesize_limit,
                 "data_pagesize_limit",
@@ -571,6 +573,7 @@ impl TryFrom<&TableParquetOptionsProto> for TableParquetOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use prost::Message;
 
     #[test]
     fn rejects_invalid_parquet_encoding() {
@@ -638,5 +641,28 @@ mod tests {
                 .contains("Invalid time zone: Not/A_Timezone."),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn parquet_condition_cache_options_preserve_presence() {
+        for condition_cache in [None, Some(false), Some(true)] {
+            for condition_cache_top_k in [None, Some(false), Some(true)] {
+                let proto = ParquetOptionsProto {
+                    condition_cache,
+                    condition_cache_top_k,
+                    writer_version: "1.0".to_string(),
+                    ..Default::default()
+                };
+                let decoded =
+                    ParquetOptionsProto::decode(proto.encode_to_vec().as_slice())
+                        .unwrap();
+                let options = ParquetOptions::try_from(&decoded).unwrap();
+                assert_eq!(options.condition_cache, condition_cache.unwrap_or(true));
+                assert_eq!(
+                    options.condition_cache_top_k,
+                    condition_cache_top_k.unwrap_or(true)
+                );
+            }
+        }
     }
 }
