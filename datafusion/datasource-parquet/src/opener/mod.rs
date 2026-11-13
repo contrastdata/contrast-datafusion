@@ -61,7 +61,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::mem;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use arrow::datatypes::{FieldRef, Schema, SchemaRef, TimeUnit};
 use condition::ConditionRows;
@@ -85,7 +85,7 @@ use datafusion_physical_expr_adapter::PhysicalExprAdapterFactory;
 use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
 use datafusion_physical_expr_common::sort_expr::LexOrdering;
 use datafusion_physical_plan::metrics::{
-    BaselineMetrics, Count, ExecutionPlanMetricsSet, PruningMetrics,
+    BaselineMetrics, Count, ExecutionPlanMetricsSet,
 };
 use datafusion_pruning::{FilePruner, PruningPredicate, PruningPredicateBuilder};
 
@@ -338,9 +338,9 @@ pub(super) struct ParquetMorselizer {
     pub(crate) file_plans: Arc<ScanFileSchemaPlans>,
     /// Counts the predicates that could not be built for pruning.
     pub(crate) predicate_creation_errors: Count,
-    /// Counts the files and parts that their statistics ruled out before they
-    /// were prepared to open.
-    pub(crate) files_ranges_pruned_statistics: PruningMetrics,
+    /// The metrics of the files and parts that their statistics ruled out before
+    /// they were prepared to open: those of the first, which the others count in.
+    pub(crate) pruned_file_metrics: OnceLock<ParquetFileMetrics>,
     /// The files this partition opened parts of.
     pub(crate) files_in_parts: Arc<FilesInParts>,
     /// The granules that the scan's static filter matches no row of in its
@@ -905,7 +905,16 @@ impl ParquetMorselizer {
         if let Some(file_pruner) = &mut file_pruner
             && file_pruner.should_prune()?
         {
-            self.files_ranges_pruned_statistics.add_pruned(1);
+            self.pruned_file_metrics
+                .get_or_init(|| {
+                    ParquetFileMetrics::new(
+                        self.partition_index,
+                        partitioned_file.object_meta.location.as_ref(),
+                        &self.metrics,
+                    )
+                })
+                .files_ranges_pruned_statistics
+                .add_pruned(1);
             return Ok(None);
         }
 
@@ -2427,7 +2436,6 @@ mod test {
         DefaultPhysicalExprAdapterFactory, replace_columns_with_literals,
     };
     use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
-    use datafusion_physical_plan::metrics::{MetricBuilder, MetricType};
     use datafusion_pruning::MAX_IN_LIST_SIZE;
     use futures::StreamExt;
     use futures::stream::BoxStream;
@@ -2867,9 +2875,6 @@ mod test {
                 })
                 .transpose()?;
 
-            let files_ranges_pruned_statistics = MetricBuilder::new(&self.metrics)
-                .with_type(MetricType::Summary)
-                .pruning_metrics("files_ranges_pruned_statistics", self.partition_index);
             Ok(ParquetMorselizer {
                 partition_index: self.partition_index,
                 output_schema: Arc::new(
@@ -2914,7 +2919,7 @@ mod test {
                 virtual_state,
                 file_plans: Arc::default(),
                 predicate_creation_errors: Count::new(),
-                files_ranges_pruned_statistics,
+                pruned_file_metrics: OnceLock::new(),
                 files_in_parts: Arc::default(),
                 condition_cache: self.condition_cache,
                 condition_rows,
@@ -4361,9 +4366,11 @@ mod test {
                 ),
         ));
 
-        for (bound, rows, pruning) in
-            [(5, 0, "1 total → 0 matched"), (0, 3, "1 total → 1 matched")]
-        {
+        for (bound, rows, pruning, file_metrics) in [
+            (5, 0, "2 total → 0 matched", 1),
+            // An opened file's reader registers metrics of the file too.
+            (0, 3, "2 total → 2 matched", 4),
+        ] {
             let metrics = ExecutionPlanMetricsSet::new();
             let expr = col("a").gt(lit(bound));
             let morselizer = ParquetMorselizerBuilder::new()
@@ -4373,15 +4380,23 @@ mod test {
                 .with_predicate(make_dynamic_expr(logical2physical(&expr, &schema)))
                 .with_metrics(metrics.clone())
                 .build();
-            let stream = open_file(&morselizer, file.clone()).await.unwrap();
-            assert_eq!(count_batches_and_rows(stream).await.1, rows);
+            for _ in 0..2 {
+                let stream = open_file(&morselizer, file.clone()).await.unwrap();
+                assert_eq!(count_batches_and_rows(stream).await.1, rows);
+            }
             let metrics = metrics.clone_inner();
             let pruned = metrics
                 .sum_by_name("files_ranges_pruned_statistics")
                 .unwrap();
             assert_contains!(pruned.to_string(), pruning);
-            // Only a file that opens has the metrics of a file.
-            assert_eq!(metrics.sum_by_name("bytes_scanned").is_some(), rows > 0);
+            // The files ruled out share the metrics of one file, which still
+            // show how they were pruned.
+            let bytes_scanned = metrics
+                .iter()
+                .filter(|metric| metric.value().name() == "bytes_scanned")
+                .count();
+            assert_eq!(bytes_scanned, file_metrics);
+            assert!(metrics.sum_by_name("predicate_evaluation_errors").is_some());
         }
     }
 
