@@ -1129,7 +1129,28 @@ impl FileSource for ParquetSource {
         };
         let reversed_satisfies =
             reversed_eq_properties.ordering_satisfy(order.iter().cloned())?;
-        let sort_order = LexOrdering::new(order.iter().cloned());
+        // The request sorts the scan's output, whose projection may rename a
+        // table column, as Spark's does when a query selects only the column
+        // it sorts by: the files' statistics are of the table's name.
+        let output = eq_properties.schema();
+        let sort_order = LexOrdering::new(order.iter().map(|sort_expr| {
+            let renamed = |column: &Column| {
+                let in_output = output
+                    .fields()
+                    .get(column.index())
+                    .is_some_and(|field| field.name() == column.name());
+                let unprojected = self.projection.unproject_expr(&sort_expr.expr).ok()?;
+                let table_column = unprojected.downcast_ref::<Column>()?;
+                (in_output && table_column.name() != column.name())
+                    .then(|| Arc::clone(&unprojected))
+            };
+            let expr = sort_expr
+                .expr
+                .downcast_ref::<Column>()
+                .and_then(renamed)
+                .unwrap_or_else(|| Arc::clone(&sort_expr.expr));
+            PhysicalSortExpr::new(expr, sort_expr.options)
+        }));
         let column_in_file_schema = sort_order.as_ref().is_some_and(|s| {
             s.first().expr.downcast_ref::<Column>().is_some_and(|col| {
                 self.table_schema
@@ -1714,6 +1735,41 @@ mod tests {
             !inner_parquet.reverse_row_groups(),
             "ASC request must not set reverse_row_groups",
         );
+    }
+
+    /// A projection that renames the sort column, as Spark's does when the
+    /// query selects only it, still reorders by the table's column.
+    #[test]
+    fn try_pushdown_sort_reorders_by_the_column_an_alias_renames() {
+        use arrow::datatypes::{DataType, Field, Schema};
+        use datafusion_physical_expr::EquivalenceProperties;
+        use datafusion_physical_expr::expressions::Column;
+        use datafusion_physical_expr::projection::ProjectionExpr;
+        use pushdown_sort_helpers::*;
+
+        let schema = schema_with_a_int();
+        let mut source = ParquetSource::new(Arc::clone(&schema));
+        source.projection = ProjectionExprs::new([ProjectionExpr::new(
+            Arc::new(Column::new("a", 0)),
+            "x",
+        )]);
+        let output = Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, true)]));
+        let order = vec![sort_expr_on(&output, "x", false)];
+        let eq = EquivalenceProperties::new(Arc::clone(&output));
+
+        let result = source.try_pushdown_sort(&order, &eq).unwrap();
+
+        let SortOrderPushdownResult::Inexact { inner } = result else {
+            panic!("expected Inexact, got a different variant");
+        };
+        let inner_parquet = inner
+            .downcast_ref::<ParquetSource>()
+            .expect("inner is ParquetSource");
+        let sort_order = inner_parquet
+            .sort_order_for_reorder
+            .as_ref()
+            .expect("sort_order_for_reorder must be set so the opener can reorder");
+        assert_eq!(sort_order.first().expr.to_string(), "a@0");
     }
 
     /// Same as above but for DESC. `reverse_row_groups` must also be
