@@ -7,8 +7,7 @@ use arrow::array::{
     LargeBinaryBuilder, LargeStringBuilder, StringBuilder, StringViewBuilder,
 };
 use arrow::datatypes::DataType;
-use datafusion_common::hash_map::Entry;
-use datafusion_common::{HashMap, Result, internal_err};
+use datafusion_common::{Result, internal_err};
 use datafusion_expr::{EmitTo, GroupSelection, GroupsAccumulator};
 use datafusion_functions_aggregate_common::aggregate::groups_accumulator::nulls::apply_filter_as_nulls;
 use std::mem::size_of;
@@ -159,125 +158,45 @@ impl GroupsAccumulator for MinMaxBytesAccumulator {
 
         // apply filter if needed
         let array = apply_filter_as_nulls(array, opt_filter)?;
+        let array = array.as_ref();
+        let is_min = self.is_min;
+        let state = &mut self.inner;
 
-        // dispatch to appropriate kernel / specialized implementation
-        fn string_min(a: &[u8], b: &[u8]) -> bool {
-            // safety: only called from this function, which ensures a and b come
-            // from an array with valid utf8 data
-            unsafe {
-                let a = std::str::from_utf8_unchecked(a);
-                let b = std::str::from_utf8_unchecked(b);
-                a < b
-            }
-        }
-        fn string_max(a: &[u8], b: &[u8]) -> bool {
-            // safety: only called from this function, which ensures a and b come
-            // from an array with valid utf8 data
-            unsafe {
-                let a = std::str::from_utf8_unchecked(a);
-                let b = std::str::from_utf8_unchecked(b);
-                a > b
-            }
-        }
-        fn binary_min(a: &[u8], b: &[u8]) -> bool {
-            a < b
-        }
-
-        fn binary_max(a: &[u8], b: &[u8]) -> bool {
-            a > b
-        }
-
-        fn str_to_bytes<'a>(
-            it: impl Iterator<Item = Option<&'a str>>,
-        ) -> impl Iterator<Item = Option<&'a [u8]>> {
-            it.map(|s| s.map(|s| s.as_bytes()))
+        macro_rules! update {
+            ($array:expr) => {{
+                let array = $array;
+                let value = move |row: usize| AsRef::<[u8]>::as_ref(array.value(row));
+                if is_min {
+                    state.update_batch(
+                        array,
+                        value,
+                        group_indices,
+                        total_num_groups,
+                        |a, b| a < b,
+                    )
+                } else {
+                    state.update_batch(
+                        array,
+                        value,
+                        group_indices,
+                        total_num_groups,
+                        |a, b| a > b,
+                    )
+                }
+            }};
         }
 
-        match (self.is_min, &self.inner.data_type) {
-            // Utf8/LargeUtf8/Utf8View Min
-            (true, &DataType::Utf8) => self.inner.update_batch(
-                str_to_bytes(array.as_string::<i32>().iter()),
-                group_indices,
-                total_num_groups,
-                string_min,
-            ),
-            (true, &DataType::LargeUtf8) => self.inner.update_batch(
-                str_to_bytes(array.as_string::<i64>().iter()),
-                group_indices,
-                total_num_groups,
-                string_min,
-            ),
-            (true, &DataType::Utf8View) => self.inner.update_batch(
-                str_to_bytes(array.as_string_view().iter()),
-                group_indices,
-                total_num_groups,
-                string_min,
-            ),
-
-            // Utf8/LargeUtf8/Utf8View Max
-            (false, &DataType::Utf8) => self.inner.update_batch(
-                str_to_bytes(array.as_string::<i32>().iter()),
-                group_indices,
-                total_num_groups,
-                string_max,
-            ),
-            (false, &DataType::LargeUtf8) => self.inner.update_batch(
-                str_to_bytes(array.as_string::<i64>().iter()),
-                group_indices,
-                total_num_groups,
-                string_max,
-            ),
-            (false, &DataType::Utf8View) => self.inner.update_batch(
-                str_to_bytes(array.as_string_view().iter()),
-                group_indices,
-                total_num_groups,
-                string_max,
-            ),
-
-            // Binary/LargeBinary/BinaryView Min
-            (true, &DataType::Binary) => self.inner.update_batch(
-                array.as_binary::<i32>().iter(),
-                group_indices,
-                total_num_groups,
-                binary_min,
-            ),
-            (true, &DataType::LargeBinary) => self.inner.update_batch(
-                array.as_binary::<i64>().iter(),
-                group_indices,
-                total_num_groups,
-                binary_min,
-            ),
-            (true, &DataType::BinaryView) => self.inner.update_batch(
-                array.as_binary_view().iter(),
-                group_indices,
-                total_num_groups,
-                binary_min,
-            ),
-
-            // Binary/LargeBinary/BinaryView Max
-            (false, &DataType::Binary) => self.inner.update_batch(
-                array.as_binary::<i32>().iter(),
-                group_indices,
-                total_num_groups,
-                binary_max,
-            ),
-            (false, &DataType::LargeBinary) => self.inner.update_batch(
-                array.as_binary::<i64>().iter(),
-                group_indices,
-                total_num_groups,
-                binary_max,
-            ),
-            (false, &DataType::BinaryView) => self.inner.update_batch(
-                array.as_binary_view().iter(),
-                group_indices,
-                total_num_groups,
-                binary_max,
-            ),
-
+        match state.data_type.clone() {
+            DataType::Utf8 => update!(array.as_string::<i32>()),
+            DataType::LargeUtf8 => update!(array.as_string::<i64>()),
+            DataType::Utf8View => update!(array.as_string_view()),
+            DataType::Binary => update!(array.as_binary::<i32>()),
+            DataType::LargeBinary => update!(array.as_binary::<i64>()),
+            DataType::BinaryView => update!(array.as_binary_view()),
             _ => internal_err!(
                 "Unexpected combination for MinMaxBytesAccumulator: ({:?}, {:?})",
-                self.is_min,
-                self.inner.data_type
+                is_min,
+                state.data_type
             ),
         }
     }
@@ -407,7 +326,15 @@ struct MinMaxBytesState {
     total_data_bytes: usize,
     /// The retained inner vector capacities, cached to keep `size()` O(1).
     total_data_capacity: usize,
+    /// For each group, the row of the batch being updated that holds its new
+    /// min/max so far, or [`NO_ROW`]
+    batch_rows: Vec<u32>,
+    /// The groups with a row in `batch_rows`
+    batch_groups: Vec<usize>,
 }
+
+/// A group whose min/max the batch being updated does not change (yet)
+const NO_ROW: u32 = u32::MAX;
 
 /// Implement the MinMaxBytesAccumulator with a comparison function
 /// for comparing strings
@@ -422,6 +349,8 @@ impl MinMaxBytesState {
             data_type,
             total_data_bytes: 0,
             total_data_capacity: 0,
+            batch_rows: vec![],
+            batch_groups: vec![],
         }
     }
 
@@ -446,56 +375,60 @@ impl MinMaxBytesState {
         }
     }
 
-    /// Updates the min/max values for the given string values
+    /// Updates the min/max values for the values of `array`, read by `value`
     ///
-    /// `cmp` is the  comparison function to use, called like `cmp(new_val, existing_val)`
+    /// `cmp` is the comparison function to use, called like `cmp(new_val, existing_val)`
     /// returns true if the `new_val` should replace `existing_val`
-    fn update_batch<'a, F, I>(
+    ///
+    /// The new min/max of each group is found first, as a row of the batch, so
+    /// that the owned value of a group is copied at most once per batch.
+    fn update_batch<'a, A, F>(
         &mut self,
-        iter: I,
+        array: &A,
+        value: impl Fn(usize) -> &'a [u8],
         group_indices: &[usize],
         total_num_groups: usize,
         mut cmp: F,
     ) -> Result<()>
     where
-        F: FnMut(&[u8], &[u8]) -> bool + Send + Sync,
-        I: IntoIterator<Item = Option<&'a [u8]>>,
+        A: Array + ?Sized,
+        F: FnMut(&[u8], &[u8]) -> bool,
     {
+        if array.len() > NO_ROW as usize {
+            return internal_err!("MinMaxBytesAccumulator batch of {} rows", array.len());
+        }
         self.min_max.resize(total_num_groups, None);
-        // Minimize value copies by calculating the new min/maxes for each group
-        // in this batch (either the existing min/max or the new input value)
-        // and updating the owned values in `self.min_maxes` at most once
-        let mut locations = HashMap::<usize, &[u8]>::with_capacity(group_indices.len());
-
-        // Figure out the new min value for each group
-        for (new_val, group_index) in iter.into_iter().zip(group_indices.iter()) {
-            let group_index = *group_index;
-            let Some(new_val) = new_val else {
-                continue; // skip nulls
+        self.batch_rows.resize(total_num_groups, NO_ROW);
+        let nulls = array.logical_nulls();
+        for (row, &group_index) in group_indices.iter().enumerate() {
+            if nulls.as_ref().is_some_and(|nulls| nulls.is_null(row)) {
+                continue;
+            }
+            let new_val = value(row);
+            let best = self.batch_rows[group_index];
+            let replaces = if best != NO_ROW {
+                cmp(new_val, value(best as usize))
+            } else {
+                match &self.min_max[group_index] {
+                    Some(existing_val) => cmp(new_val, existing_val),
+                    None => true,
+                }
             };
-
-            match locations.entry(group_index) {
-                Entry::Occupied(mut occupied_entry) => {
-                    if cmp(new_val, occupied_entry.get()) {
-                        occupied_entry.insert(new_val);
-                    }
+            if replaces {
+                if best == NO_ROW {
+                    self.batch_groups.push(group_index);
                 }
-                Entry::Vacant(vacant_entry) => {
-                    if let Some(old_val) = self.min_max[group_index].as_ref() {
-                        if cmp(new_val, old_val) {
-                            vacant_entry.insert(new_val);
-                        }
-                    } else {
-                        vacant_entry.insert(new_val);
-                    }
-                }
+                self.batch_rows[group_index] = row as u32;
             }
         }
 
-        // Update self.min_max with any new min/max values we found in the input
-        for (group_index, location) in locations.iter() {
-            self.set_value(*group_index, location);
+        let mut batch_groups = std::mem::take(&mut self.batch_groups);
+        for &group_index in &batch_groups {
+            let row = std::mem::replace(&mut self.batch_rows[group_index], NO_ROW);
+            self.set_value(group_index, value(row as usize));
         }
+        batch_groups.clear();
+        self.batch_groups = batch_groups;
 
         Ok(())
     }
@@ -507,6 +440,8 @@ impl MinMaxBytesState {
     /// - `data_bytes`: the total byte length of the emitted values,
     /// - `min_maxes`: the actual min/max values for each group
     fn emit_to(&mut self, emit_to: EmitTo) -> (usize, Vec<Option<Vec<u8>>>) {
+        // Between batches every group is NO_ROW, so the rows need no shifting
+        self.batch_rows.clear();
         match emit_to {
             EmitTo::All => {
                 self.total_data_capacity = 0;
@@ -533,17 +468,22 @@ impl MinMaxBytesState {
     fn size(&self) -> usize {
         // Only retained heap allocations: the outer slots already include the
         // inline Option<Vec<u8>> descriptors.
-        self.total_data_capacity + self.min_max.capacity() * size_of::<Option<Vec<u8>>>()
+        self.total_data_capacity
+            + self.min_max.capacity() * size_of::<Option<Vec<u8>>>()
+            + self.batch_rows.capacity() * size_of::<u32>()
+            + self.batch_groups.capacity() * size_of::<usize>()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow::array::StringArray;
+    use arrow::array::{BinaryArray, StringArray};
 
     fn expected_size(state: &MinMaxBytesState) -> usize {
         state.min_max.capacity() * size_of::<Option<Vec<u8>>>()
+            + state.batch_rows.capacity() * size_of::<u32>()
+            + state.batch_groups.capacity() * size_of::<usize>()
             + state
                 .min_max
                 .iter()
@@ -595,7 +535,8 @@ mod tests {
         assert_eq!(state.size(), 0);
         assert_eq!(state.total_data_bytes, 0);
 
-        state.update_batch([Some(b"x".as_slice())], &[0], 1, |a, b| a < b)?;
+        let array = BinaryArray::from(vec![Some(b"x".as_slice())]);
+        state.update_batch(&array, |row| array.value(row), &[0], 1, |a, b| a < b)?;
         assert_eq!(state.min_max[0].as_deref(), Some(b"x".as_slice()));
         assert_eq!(state.total_data_bytes, 1);
         assert_eq!(state.size(), expected_size(&state));

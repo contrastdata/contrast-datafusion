@@ -549,7 +549,7 @@ mod tests {
     #[tokio::test]
     async fn spill_replay_with_another_ordered_partition() -> Result<()> {
         for input_batches in [28, 36, 55, 63] {
-            run_shared_pool_case(input_batches, 600 * 1024, Finish::Collect).await?;
+            run_shared_pool_case(input_batches, 640 * 1024, Finish::Collect).await?;
         }
         // The same input also produces the reference results without spilling.
         run_shared_pool_case(63, 10 * 1024 * 1024, Finish::Collect).await
@@ -557,13 +557,13 @@ mod tests {
 
     #[tokio::test]
     async fn spill_replay_releases_memory_on_drop() -> Result<()> {
-        run_shared_pool_case(36, 600 * 1024, Finish::DropDuringMerge).await?;
-        run_shared_pool_case(36, 600 * 1024, Finish::DropDuringReplay).await
+        run_shared_pool_case(36, 640 * 1024, Finish::DropDuringMerge).await?;
+        run_shared_pool_case(36, 640 * 1024, Finish::DropDuringReplay).await
     }
 
     #[tokio::test]
     async fn ordered_spill_releases_memory_on_input_error() -> Result<()> {
-        run_shared_pool_case(36, 600 * 1024, Finish::InputError).await
+        run_shared_pool_case(36, 640 * 1024, Finish::InputError).await
     }
 
     async fn run_shared_pool_case(
@@ -717,7 +717,7 @@ mod tests {
                 .unwrap();
             assert!(first.next().now_or_never().is_none());
         }
-        if limit == 600 * 1024 {
+        if limit == 640 * 1024 {
             assert!(aggregate.metrics().unwrap().spill_count().unwrap() > 0);
         }
         match finish {
@@ -763,7 +763,7 @@ mod tests {
                 assert_eq!(actual, expected);
                 assert_eq!(
                     aggregate.metrics().unwrap().spill_count().unwrap() > 0,
-                    limit == 600 * 1024
+                    limit == 640 * 1024
                 );
             }
             Finish::DropDuringMerge => {
