@@ -927,7 +927,8 @@ impl HashJoinExec {
                 Partitioning::Hash(_, left_partition_count),
                 Partitioning::Hash(_, right_partition_count),
             ) => left_partition_count == right_partition_count,
-            (Partitioning::Range(_), Partitioning::Range(_)) => {
+            (Partitioning::Range(_), Partitioning::Range(_))
+            | (Partitioning::KeyGrouped(_), Partitioning::KeyGrouped(_)) => {
                 let children = [self.left.as_ref(), self.right.as_ref()];
                 matches!(
                     self.input_distribution_requirements()
