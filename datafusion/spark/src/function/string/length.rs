@@ -17,7 +17,8 @@
 
 use arrow::array::{
     Array, ArrayRef, AsArray, BinaryArrayType, ByteView, GenericStringArray,
-    MAX_INLINE_VIEW_LEN, OffsetSizeTrait, PrimitiveArray, StringArrayType, StringViewArray,
+    MAX_INLINE_VIEW_LEN, OffsetSizeTrait, PrimitiveArray, StringArrayType,
+    StringViewArray,
 };
 use arrow::datatypes::{DataType, Field, FieldRef, Int32Type};
 use datafusion_common::exec_err;
