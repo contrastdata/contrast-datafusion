@@ -901,10 +901,12 @@ impl ParquetMorselizer {
         // A projection that names the file is the file's own.
         let shares_plan =
             projection == before_file_name && partitioned_file.arrow_schema.is_none();
-        // A range of the whole file, as repartitioning gives every file it
-        // does not split, is the file's only part.
+        // A range from the first page, which follows the 4-byte magic, to the
+        // end of the file holds every row group: repartitioning gives such a
+        // range to every file it does not split, and it is the file's only
+        // part.
         let part_of_file = file_range.as_ref().is_some_and(|range| {
-            range.start > 0
+            range.start > 4
                 || u64::try_from(range.end)
                     .is_ok_and(|end| end < partitioned_file.object_meta.size)
         });
@@ -4145,7 +4147,7 @@ mod test {
             .with_schema(Arc::clone(&schema))
             .build();
         let whole = PartitionedFile::new("1.parquet".to_string(), sizes[0])
-            .with_range(0, sizes[0] as i64);
+            .with_range(4, sizes[0] as i64);
         let stream = open_file(&morselizer, whole).await.unwrap();
         assert_eq!(count_batches_and_rows(stream).await.1, 3);
         assert_eq!(morselizer.file_plans.files_in_parts(), 0);
