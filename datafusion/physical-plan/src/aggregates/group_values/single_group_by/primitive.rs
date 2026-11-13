@@ -198,9 +198,8 @@ where
     }
 
     fn reserve_groups(&mut self, groups: usize) {
-        if self.values.is_empty() {
+        if self.values.is_empty() && self.values.try_reserve(groups).is_ok() {
             self.map.reserve(groups, |&(_, hash)| hash);
-            self.values.reserve(groups);
         }
     }
 
