@@ -86,9 +86,21 @@ impl GroupsAccumulator for MinMaxBytesAccumulator {
                 let array = $array;
                 let value = move |row: usize| AsRef::<[u8]>::as_ref(array.value(row));
                 if is_min {
-                    state.update_batch(array, value, group_indices, total_num_groups, |a, b| a < b)
+                    state.update_batch(
+                        array,
+                        value,
+                        group_indices,
+                        total_num_groups,
+                        |a, b| a < b,
+                    )
                 } else {
-                    state.update_batch(array, value, group_indices, total_num_groups, |a, b| a > b)
+                    state.update_batch(
+                        array,
+                        value,
+                        group_indices,
+                        total_num_groups,
+                        |a, b| a > b,
+                    )
                 }
             }};
         }
