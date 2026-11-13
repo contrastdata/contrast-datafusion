@@ -1385,7 +1385,7 @@ mod tests {
             .zip(&routes)
             .map(|(key, route)| {
                 Some(match route % 3 {
-                    0 => key % 2 == 0,
+                    0 => cfg!(feature = "force_hash_collisions") || key % 2 == 0,
                     1 => false,
                     _ => true,
                 })
@@ -1441,13 +1441,19 @@ mod tests {
         let batch = RecordBatch::try_new(test_probe_schema(), vec![probe_array])?;
         let result = expr.evaluate(&batch)?.into_array(batch.num_rows())?;
         let kept = result.as_any().downcast_ref::<BooleanArray>().unwrap();
-        // Every build key passes, and few others do.
         assert!(
             probe
                 .iter()
                 .all(|key| key % 100 != 0 || kept.value(*key as usize))
         );
-        assert!(kept.true_count() < 300 + 100, "{}", kept.true_count());
+        if cfg!(feature = "force_hash_collisions") {
+            for (row, key) in probe.iter().enumerate() {
+                assert_eq!(kept.value(row), (0..=29_900).contains(key), "{key}");
+            }
+        } else {
+            // Every build key passes, and few others do.
+            assert!(kept.true_count() < 300 + 100, "{}", kept.true_count());
+        }
         Ok(())
     }
 
