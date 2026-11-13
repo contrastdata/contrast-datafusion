@@ -65,7 +65,7 @@ use datafusion_physical_plan::filter_pushdown::{
 };
 use datafusion_physical_plan::metrics::Count;
 use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
-use datafusion_physical_plan::metrics::{MetricBuilder, MetricCategory};
+use datafusion_physical_plan::metrics::{MetricBuilder, MetricCategory, MetricType};
 use log::warn;
 
 #[cfg(feature = "parquet_encryption")]
@@ -740,6 +740,9 @@ impl FileSource for ParquetSource {
             virtual_state,
             file_plans,
             predicate_creation_errors,
+            files_ranges_pruned_statistics: MetricBuilder::new(self.metrics())
+                .with_type(MetricType::Summary)
+                .pruning_metrics("files_ranges_pruned_statistics", partition),
             files_in_parts: Arc::default(),
             condition_cache,
             condition_rows,
