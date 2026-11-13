@@ -201,6 +201,14 @@ where
     ///
     /// Note that `make_payload_fn` and `observe_payload_fn` are only invoked
     /// with valid values from `values`, not for the `NULL` value.
+    /// Makes room for `groups` distinct values before any is inserted.
+    pub fn reserve(&mut self, groups: usize) {
+        if self.is_empty() {
+            self.map = GroupHashTable::with_capacity(groups);
+            self.views.reserve(groups);
+        }
+    }
+
     pub fn insert_if_new<MP, OP>(
         &mut self,
         values: &ArrayRef,

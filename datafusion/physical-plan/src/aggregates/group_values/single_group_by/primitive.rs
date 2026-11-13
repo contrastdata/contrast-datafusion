@@ -189,6 +189,13 @@ where
                 * size_of::<T::Native>()
     }
 
+    fn reserve_groups(&mut self, groups: usize) {
+        if self.values.is_empty() {
+            self.map.reserve(groups, |&(_, hash)| hash);
+            self.values.reserve(groups);
+        }
+    }
+
     fn is_empty(&self) -> bool {
         self.values.is_empty()
     }
