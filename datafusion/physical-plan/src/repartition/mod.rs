@@ -1935,8 +1935,9 @@ impl ExecutionPlan for RepartitionExec {
         new_properties.partitioning = match new_properties.partitioning {
             RoundRobinBatch(_) => RoundRobinBatch(target_partitions),
             Hash(hash, _) => Hash(hash, target_partitions),
-            Range(_) => {
-                // Number of partitions is constrained by the split points and cannot be changed
+            Range(_) | KeyGrouped(_) => {
+                // Number of partitions is constrained by the split points or the
+                // source's key groups and cannot be changed
                 return Ok(None);
             }
             UnknownPartitioning(_) => UnknownPartitioning(target_partitions),
@@ -2025,6 +2026,11 @@ impl RepartitionExec {
         input: Arc<dyn ExecutionPlan>,
         partitioning: Partitioning,
     ) -> Result<Self> {
+        if let Partitioning::KeyGrouped(grouped) = &partitioning {
+            return not_impl_err!(
+                "Cannot repartition into a source-declared key grouping: {grouped}"
+            );
+        }
         let preserve_order = false;
         let cache = Self::compute_properties(&input, partitioning, preserve_order);
         Ok(RepartitionExec {

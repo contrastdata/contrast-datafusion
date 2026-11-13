@@ -338,6 +338,9 @@ pub(crate) struct SharedBuildAccumulator {
     probe_schema: Arc<Schema>,
     /// Probe-side Range routing metadata for partitioned dynamic filters.
     probe_range_partitioning: Option<RangePartitioning>,
+    /// Whether the probe side's partitions are source-declared key groups, which no
+    /// expression routes a row to: its filter checks every partition's keys.
+    probe_key_grouped: bool,
     /// Null equality of the join. Under `NullEqualsNull` a probe-side NULL can match a
     /// build-side NULL, so the pushed filter must keep NULL rows here too.
     null_equality: NullEquality,
@@ -395,8 +398,6 @@ enum AccumulatedBuildData {
     },
     CollectLeft {
         data: PartitionStatus,
-        reported_count: usize,
-        expected_reports: usize,
     },
 }
 
@@ -434,10 +435,10 @@ impl SharedBuildAccumulator {
     /// ## Partition Mode Execution Patterns
     ///
     /// - **CollectLeft**: Build side is collected ONCE from partition 0 and shared via `OnceFut`
-    ///   across all output partitions. Each output partition calls `collect_build_side` to access the shared build data.
-    ///   Although this results in multiple invocations, the  `report_partition_bounds` function contains deduplication logic to handle them safely.
-    ///   Expected calls = number of output partitions.
-    ///
+    ///   across all output partitions, so the first report already holds the whole build side
+    ///   and completes the filter. Waiting for every output partition instead would strand the
+    ///   reported ones whenever a sibling is dropped or never polled, as an output partition of
+    ///   a parent join whose own build side is empty is.
     ///
     /// - **Partitioned**: Each partition independently builds its own hash table by calling
     ///   `collect_build_side` once. Expected calls = number of build partitions.
@@ -449,7 +450,7 @@ impl SharedBuildAccumulator {
     ///
     /// We cannot build a partial filter from some partitions - it would incorrectly eliminate
     /// valid join results. We must wait until we have complete information from ALL
-    /// relevant partitions before updating the dynamic filter.
+    /// build partitions before updating the dynamic filter.
     #[expect(clippy::too_many_arguments)]
     pub(crate) fn new_from_partition_mode(
         partition_mode: PartitionMode,
@@ -463,23 +464,6 @@ impl SharedBuildAccumulator {
         bloom_max_size: usize,
         bloom_reservation: MemoryReservation,
     ) -> Self {
-        // Troubleshooting: If partition counts are incorrect, verify this logic matches
-        // the actual execution pattern in collect_build_side()
-        let expected_calls = match partition_mode {
-            // Each output partition accesses shared build data
-            PartitionMode::CollectLeft => {
-                right_child.output_partitioning().partition_count()
-            }
-            // Each partition builds its own data
-            PartitionMode::Partitioned => {
-                left_child.output_partitioning().partition_count()
-            }
-            // Default value, will be resolved during optimization (does not exist once `execute()` is called; will be replaced by one of the other two)
-            PartitionMode::Auto => unreachable!(
-                "PartitionMode::Auto should not be present at execution time. This is a bug in DataFusion, please report it!"
-            ),
-        };
-
         let mode_data = match partition_mode {
             PartitionMode::Partitioned => AccumulatedBuildData::Partitioned {
                 partitions: vec![
@@ -490,8 +474,6 @@ impl SharedBuildAccumulator {
             },
             PartitionMode::CollectLeft => AccumulatedBuildData::CollectLeft {
                 data: PartitionStatus::Pending,
-                reported_count: 0,
-                expected_reports: expected_calls,
             },
             PartitionMode::Auto => unreachable!(
                 "PartitionMode::Auto should not be present at execution time. This is a bug in DataFusion, please report it!"
@@ -505,6 +487,11 @@ impl SharedBuildAccumulator {
                 }
                 _ => None,
             };
+        let probe_key_grouped = partition_mode == PartitionMode::Partitioned
+            && matches!(
+                right_child.output_partitioning(),
+                Partitioning::KeyGrouped(_)
+            );
 
         Self {
             inner: Mutex::new(AccumulatorState {
@@ -517,6 +504,7 @@ impl SharedBuildAccumulator {
             repartition_random_state,
             probe_schema: right_child.schema(),
             probe_range_partitioning,
+            probe_key_grouped,
             null_equality,
             null_aware,
             bloom_max_size,
@@ -595,11 +583,7 @@ impl SharedBuildAccumulator {
                     bounds,
                     keys_have_null,
                 },
-                AccumulatedBuildData::CollectLeft {
-                    data,
-                    reported_count,
-                    ..
-                },
+                AccumulatedBuildData::CollectLeft { data },
             ) => {
                 if matches!(data, PartitionStatus::Pending) {
                     *data = PartitionStatus::Reported(PartitionData {
@@ -608,7 +592,6 @@ impl SharedBuildAccumulator {
                         keys_have_null,
                     });
                 }
-                *reported_count += 1;
             }
             _ => {
                 return datafusion_common::internal_err!(
@@ -651,12 +634,8 @@ impl SharedBuildAccumulator {
                 Some(FinalizeInput::Partitioned(partitions.clone()))
             }
             AccumulatedBuildData::CollectLeft {
-                data,
-                reported_count,
-                expected_reports,
-            } if *reported_count == *expected_reports => {
-                Some(FinalizeInput::CollectLeft(data.clone()))
-            }
+                data: data @ PartitionStatus::Reported(_),
+            } => Some(FinalizeInput::CollectLeft(data.clone())),
             _ => None,
         }?;
 
@@ -795,6 +774,9 @@ impl SharedBuildAccumulator {
                     && empty_partition_ids.len() + 1 == num_partitions
                 {
                     Arc::clone(&partition_filters[real_partition_ids[0]])
+                } else if self.probe_key_grouped {
+                    self.unrouted_filter(&partitions)?
+                        .unwrap_or_else(|| lit(true))
                 } else if let Some(range_partitioning) = &self.probe_range_partitioning {
                     // Range partitioning
                     assert_or_internal_err!(
@@ -886,6 +868,55 @@ impl SharedBuildAccumulator {
         }
 
         Ok(())
+    }
+
+    /// A check of each probe row against the keys of every partition, for a probe
+    /// side whose partitioning no expression can route a row by: a bloom filter
+    /// over all of their keys if one fits, else one IN list of all of their
+    /// values if every partition has one, within the range of all of their keys.
+    /// `None` if a partition's keys are unknown or nothing bounds them.
+    fn unrouted_filter(
+        &self,
+        partitions: &[PartitionStatus],
+    ) -> Result<Option<Arc<dyn PhysicalExpr>>> {
+        if partitions
+            .iter()
+            .any(|partition| !matches!(partition, PartitionStatus::Reported(_)))
+        {
+            return Ok(None);
+        }
+        let membership = match self.partitioned_bloom(partitions) {
+            Some(bloom) => Some(bloom),
+            None => {
+                let mut lists = Vec::with_capacity(partitions.len());
+                for partition in partitions {
+                    if let PartitionStatus::Reported(data) = partition {
+                        match &data.pushdown {
+                            PushdownStrategy::InList(list) => lists.push(list.as_ref()),
+                            PushdownStrategy::Empty => {}
+                            PushdownStrategy::Map(_) => {
+                                lists.clear();
+                                break;
+                            }
+                        }
+                    }
+                }
+                if lists.is_empty() {
+                    None
+                } else {
+                    create_membership_predicate(
+                        &self.on_right,
+                        PushdownStrategy::InList(arrow::compute::concat(&lists)?),
+                        &HASH_JOIN_SEED,
+                        self.probe_schema.as_ref(),
+                    )?
+                }
+            }
+        };
+        Ok(combine_membership_and_bounds(
+            membership,
+            create_bounds_predicate(&self.on_right, &merged_bounds(partitions)),
+        ))
     }
 
     /// A check of each probe row against the partitions' hash tables, within the
@@ -1080,6 +1111,7 @@ pub(super) fn make_partitioned_accumulator_for_test(
         repartition_random_state: SeededRandomState::with_seed(1),
         probe_schema,
         probe_range_partitioning: None,
+        probe_key_grouped: false,
         null_equality: NullEquality::NullEqualsNothing,
         null_aware: false,
         bloom_max_size: 0,
@@ -1147,6 +1179,7 @@ mod tests {
             repartition_random_state: SeededRandomState::with_seed(1),
             probe_schema: test_probe_schema(),
             probe_range_partitioning: None,
+            probe_key_grouped: false,
             null_equality: NullEquality::NullEqualsNothing,
             null_aware: false,
             bloom_max_size: 0,
@@ -1158,8 +1191,6 @@ mod tests {
         make_accumulator_for_test(
             AccumulatedBuildData::CollectLeft {
                 data: PartitionStatus::Pending,
-                reported_count: 0,
-                expected_reports: 1,
             },
             test_on_right(),
         )
@@ -1507,6 +1538,46 @@ mod tests {
         );
     }
 
+    /// The filter of a probe side in key groups, which no expression routes rows by, checked
+    /// against each probe key: whatever partition a key is in, it passes if any partition holds it.
+    fn unrouted_filter_results(partitions: Vec<PartitionStatus>) -> Result<Vec<bool>> {
+        let mut acc = make_partitioned_expr_accumulator_for_test(partitions.len());
+        acc.probe_key_grouped = true;
+        acc.build_filter(FinalizeInput::Partitioned(partitions))?;
+        let expr = current_expr(&acc);
+        assert!(expr.downcast_ref::<CaseExpr>().is_none(), "{expr}");
+        let batch = RecordBatch::try_new(
+            test_probe_schema(),
+            vec![Arc::new(Int32Array::from(vec![1, 5, 7, 20, 25, 30, 40]))],
+        )?;
+        let result = expr.evaluate(&batch)?.into_array(batch.num_rows())?;
+        let result = result.as_any().downcast_ref::<BooleanArray>().unwrap();
+        Ok(result.iter().map(|value| value == Some(true)).collect())
+    }
+
+    #[test]
+    fn key_grouped_dynamic_filter_checks_the_keys_of_every_partition() -> Result<()> {
+        // IN lists of each partition: one list of all of their values.
+        assert_eq!(
+            unrouted_filter_results(vec![
+                reported(in_list(&[5, 7]), bounds(5, 7)),
+                reported(PushdownStrategy::Empty, no_bounds()),
+                reported(in_list(&[25]), bounds(25, 25)),
+            ])?,
+            [false, true, true, false, true, false, false]
+        );
+        // A partition whose keys are unknown keeps every row.
+        assert_eq!(
+            unrouted_filter_results(vec![
+                reported(in_list(&[5]), bounds(5, 5)),
+                PartitionStatus::CanceledUnknown,
+                reported(in_list(&[25]), bounds(25, 25)),
+            ])?,
+            [true; 7]
+        );
+        Ok(())
+    }
+
     #[test]
     fn partitioned_range_dynamic_filter_routes_with_range_expr() -> Result<()> {
         let mut acc = make_partitioned_expr_accumulator_for_test(4);
@@ -1777,6 +1848,7 @@ mod tests {
             repartition_random_state: SeededRandomState::with_seed(1),
             probe_schema,
             probe_range_partitioning: None,
+            probe_key_grouped: false,
             null_equality,
             null_aware,
             bloom_max_size: 0,
