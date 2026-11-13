@@ -371,8 +371,9 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
         &self.group_by_metrics
     }
 
-    /// Allocates the groups an earlier run of `agg` reached ahead, if
-    /// `reservation` takes their memory, before the table aggregates its input.
+    /// Allocates the groups an earlier run of `agg` reached ahead, once
+    /// `reservation` grew by the memory that takes, before the table
+    /// aggregates its input; if it may not grow, the table grows as it goes.
     pub(in crate::aggregates) fn reserve_expected_groups(
         &mut self,
         agg: &AggregateExec,
@@ -381,12 +382,13 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
         let Some(groups) = agg.group_counts.expected(agg) else {
             return;
         };
-        self.state.building_mut().group_values.reserve_groups(groups);
-        if reservation.try_resize(self.memory_size()).is_err() {
-            self.state.building_mut().group_values.clear_shrink(0);
+        let group_values = &mut self.state.building_mut().group_values;
+        let size = group_values.size_to_reserve(groups);
+        if size == 0 || reservation.try_grow(size).is_err() {
+            return;
         }
+        group_values.reserve_groups(groups);
     }
-
 
     /// Returns the number of distinct groups accumulated so far.
     pub(in crate::aggregates) fn building_group_count(&self) -> usize {

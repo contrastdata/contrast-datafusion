@@ -90,6 +90,10 @@ impl GroupValues for GroupValuesBytesView {
         Ok(false)
     }
 
+    fn size_to_reserve(&self, groups: usize) -> usize {
+        self.map.size_to_reserve(groups)
+    }
+
     fn reserve_groups(&mut self, groups: usize) {
         self.map.reserve(groups);
     }

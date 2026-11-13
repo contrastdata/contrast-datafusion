@@ -314,6 +314,10 @@ where
             + self.dense.as_ref().map_or(0, DenseIndex::size_to_widen)
     }
 
+    fn size_to_reserve(&self, groups: usize) -> usize {
+        GroupHashTable::<(T::Native, u32)>::size_for_capacity(groups)
+    }
+
     fn reserve_groups(&mut self, groups: usize) {
         self.expected_groups = groups;
     }

@@ -374,17 +374,21 @@ impl<T: Copy> GroupHashTable<T> {
         match &self.inner {
             Inner::Cached(table) if len <= table.capacity() => table.allocation_size(),
             Inner::Cached(table) => {
-                let size_for = |capacity| {
-                    let size = PrefetchingTable::<T>::size_for(capacity);
-                    if size <= PREFETCH_ABOVE_BYTES {
-                        size + MAX_CACHED_GROUP_WIDTH - GROUP_WIDTH
-                    } else {
-                        size
-                    }
-                };
-                size_for(len) + size_for(len.div_ceil(2)).max(table.allocation_size())
+                Self::size_for_capacity(len)
+                    + Self::size_for_capacity(len.div_ceil(2)).max(table.allocation_size())
             }
             Inner::Prefetching(table) => table.size_to_hold(len),
+        }
+    }
+
+    /// The bytes a table that holds `capacity` entries takes, as
+    /// [`Self::with_capacity`] allocates it.
+    pub fn size_for_capacity(capacity: usize) -> usize {
+        let size = PrefetchingTable::<T>::size_for(capacity);
+        if size <= PREFETCH_ABOVE_BYTES {
+            size + MAX_CACHED_GROUP_WIDTH - GROUP_WIDTH
+        } else {
+            size
         }
     }
 

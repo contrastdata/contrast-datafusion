@@ -175,6 +175,23 @@ where
         new_self
     }
 
+    /// The bytes [`Self::reserve`] allocates for `groups` distinct values.
+    pub fn size_to_reserve(&self, groups: usize) -> usize {
+        if !self.is_empty() {
+            return 0;
+        }
+        GroupHashTable::<Entry<V>>::size_for_capacity(groups)
+            + groups * size_of::<u128>()
+    }
+
+    /// Makes room for `groups` distinct values before any is inserted.
+    pub fn reserve(&mut self, groups: usize) {
+        if self.is_empty() {
+            self.map = GroupHashTable::with_capacity(groups);
+            self.views.reserve(groups);
+        }
+    }
+
     /// Inserts each value from `values` into the map, invoking `payload_fn` for
     /// each value if *not* already present, deferring the allocation of the
     /// payload until it is needed.
@@ -201,14 +218,6 @@ where
     ///
     /// Note that `make_payload_fn` and `observe_payload_fn` are only invoked
     /// with valid values from `values`, not for the `NULL` value.
-    /// Makes room for `groups` distinct values before any is inserted.
-    pub fn reserve(&mut self, groups: usize) {
-        if self.is_empty() {
-            self.map = GroupHashTable::with_capacity(groups);
-            self.views.reserve(groups);
-        }
-    }
-
     pub fn insert_if_new<MP, OP>(
         &mut self,
         values: &ArrayRef,

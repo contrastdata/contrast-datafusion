@@ -125,6 +125,12 @@ pub trait GroupValues: Send {
         self.size()
     }
 
+    /// The bytes [`Self::reserve_groups`] allocates for `groups` groups, to
+    /// reserve before it does; 0 if it allocates nothing, as by default.
+    fn size_to_reserve(&self, _groups: usize) -> usize {
+        0
+    }
+
     /// Makes room for `groups` groups before they are interned, so that a
     /// table whose final size is known ahead does not grow to it step by step.
     /// Does nothing by default.
@@ -249,5 +255,42 @@ pub fn new_group_values(
         }
     } else {
         Ok(Box::new(GroupValuesRows::try_new(schema)?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow::datatypes::{DataType, Field, Schema};
+
+    use super::*;
+
+    #[test]
+    fn reserving_groups_allocates_no_more_than_was_reserved() {
+        let groups = 1 << 20;
+        for fields in [
+            vec![Field::new("a", DataType::Int64, false)],
+            vec![Field::new("a", DataType::Utf8View, false)],
+            vec![
+                Field::new("a", DataType::Int32, true),
+                Field::new("b", DataType::Int64, false),
+            ],
+            vec![
+                Field::new("a", DataType::Utf8View, true),
+                Field::new("b", DataType::Int64, false),
+            ],
+        ] {
+            let schema = Arc::new(Schema::new(fields));
+            let mut values = new_group_values(Arc::clone(&schema), &GroupOrdering::None).unwrap();
+            let before = values.size();
+            let reserved = values.size_to_reserve(groups);
+            values.reserve_groups(groups);
+            assert!(
+                values.size() <= before + reserved,
+                "{schema:?}: {} bytes after reserving {reserved} over {before}",
+                values.size()
+            );
+        }
     }
 }
