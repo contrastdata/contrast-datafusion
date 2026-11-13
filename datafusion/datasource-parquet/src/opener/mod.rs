@@ -55,7 +55,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::mem;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use arrow::datatypes::{FieldRef, Schema, SchemaRef, TimeUnit};
 use condition::{ConditionRecorder, ConditionRows, RecordingPredicate};
@@ -338,6 +338,10 @@ pub(super) struct ParquetMorselizer {
     pub(crate) file_plans: Arc<ScanFileSchemaPlans>,
     /// Counts the predicates that could not be built for pruning.
     pub(crate) predicate_creation_errors: Count,
+    /// The metrics of the files and parts that their statistics ruled out before
+    /// they were prepared to open, and the counter of the bytes they finish:
+    /// those of the first, which the others count in.
+    pub(crate) pruned_file_metrics: OnceLock<(ParquetFileMetrics, Count)>,
     /// The files this partition opened parts of.
     pub(crate) files_in_parts: Arc<FilesInParts>,
     /// The granules that the scan's static filter matches no row of in its
@@ -1008,7 +1012,11 @@ impl fmt::Debug for ParquetMorselPlanner {
 
 impl ParquetMorselPlanner {
     fn try_new(morselizer: &ParquetMorselizer, file: PartitionedFile) -> Result<Self> {
-        let prepared = morselizer.prepare_open_file(file)?;
+        let Some(prepared) = morselizer.prepare_open_file(file)? else {
+            return Ok(Self {
+                state: ParquetOpenState::Done,
+            });
+        };
         #[cfg(feature = "parquet_encryption")]
         let state = ParquetOpenState::Start {
             prepared: Box::new(prepared),
@@ -1093,26 +1101,9 @@ impl ParquetMorselizer {
     fn prepare_open_file(
         &self,
         partitioned_file: PartitionedFile,
-    ) -> Result<PreparedParquetOpen> {
+    ) -> Result<Option<PreparedParquetOpen>> {
         let file_range = partitioned_file.range.clone();
         let extensions = partitioned_file.extensions.clone();
-        let file_name = partitioned_file.object_meta.location.to_string();
-        let file_metrics =
-            ParquetFileMetrics::new(self.partition_index, &file_name, &self.metrics);
-        let baseline_metrics = BaselineMetrics::new(&self.metrics, self.partition_index);
-
-        let metadata_size_hint = partitioned_file
-            .metadata_size_hint
-            .or(self.metadata_size_hint);
-
-        let async_file_reader: Box<dyn AsyncFileReader> =
-            self.parquet_file_reader_factory.create_reader(
-                self.partition_index,
-                partitioned_file.clone(),
-                metadata_size_hint,
-                &self.metrics,
-            )?;
-
         // The output schema comes from the original projection (before literal replacement)
         // so we get correct field names from column references
         let logical_file_schema = Arc::clone(self.table_schema.file_schema());
@@ -1184,18 +1175,10 @@ impl ParquetMorselizer {
         };
         literal_columns.extend(stats_constants);
 
-        let mut projection = self.projection.clone();
         let mut predicate = self.predicate.clone();
         if !literal_columns.is_empty() {
             // Keep the field metadata of the replaced columns, such as extension types
             let table_schema = self.table_schema.table_schema();
-            projection = projection.try_map_exprs(|expr| {
-                replace_columns_with_literals_keeping_metadata(
-                    Arc::clone(&expr),
-                    &literal_columns,
-                    table_schema,
-                )
-            })?;
             predicate = predicate
                 .map(|p| {
                     replace_columns_with_literals_keeping_metadata(
@@ -1205,6 +1188,86 @@ impl ParquetMorselizer {
                     )
                 })
                 .transpose()?;
+        }
+        let predicate_creation_errors = self.predicate_creation_errors.clone();
+
+        // `FilePruner::try_new` decides whether a pruner is worthwhile (it needs
+        // a statistics struct, and either real column statistics or a dynamic
+        // filter that can prune via partition-value folding) and returns `None`
+        // otherwise. For a static predicate the pruner's tracker reports no
+        // changes, so it runs once and adds no ongoing cost.
+        let mut file_pruner = predicate.as_ref().and_then(|p| {
+            let pruner = FilePruner::try_new(
+                Arc::clone(p),
+                &logical_file_schema,
+                &partitioned_file,
+                predicate_creation_errors.clone(),
+            )?;
+            // The files whose predicate no literal changed prune alike.
+            Some(match &self.predicate {
+                Some(scan) if Arc::ptr_eq(scan, p) => pruner
+                    .with_shared_predicate(Arc::clone(&self.file_plans.file_pruning)),
+                _ => pruner,
+            })
+        });
+        // A file or part that its statistics rule out needs nothing more: most
+        // parts of a top-N scan are ruled out as its filter tightens.
+        if let Some(file_pruner) = &mut file_pruner
+            && file_pruner.should_prune()?
+        {
+            let (file_metrics, bytes_processed) =
+                self.pruned_file_metrics.get_or_init(|| {
+                    let file_name = partitioned_file.object_meta.location.as_ref();
+                    (
+                        ParquetFileMetrics::new(
+                            self.partition_index,
+                            file_name,
+                            &self.metrics,
+                        ),
+                        ParquetFileMetrics::bytes_processed_counter(
+                            &self.metrics,
+                            self.partition_index,
+                            file_name,
+                        ),
+                    )
+                });
+            file_metrics.files_ranges_pruned_statistics.add_pruned(1);
+            // The scan is done with every byte of the range without having
+            // read any.
+            drop(ByteProgress::new(
+                partitioned_file.effective_size(),
+                bytes_processed.clone(),
+            ));
+            return Ok(None);
+        }
+
+        let file_name = partitioned_file.object_meta.location.to_string();
+        let file_metrics =
+            ParquetFileMetrics::new(self.partition_index, &file_name, &self.metrics);
+        let baseline_metrics = BaselineMetrics::new(&self.metrics, self.partition_index);
+
+        let metadata_size_hint = partitioned_file
+            .metadata_size_hint
+            .or(self.metadata_size_hint);
+
+        let async_file_reader: Box<dyn AsyncFileReader> =
+            self.parquet_file_reader_factory.create_reader(
+                self.partition_index,
+                partitioned_file.clone(),
+                metadata_size_hint,
+                &self.metrics,
+            )?;
+
+        let mut projection = self.projection.clone();
+        if !literal_columns.is_empty() {
+            let table_schema = self.table_schema.table_schema();
+            projection = projection.try_map_exprs(|expr| {
+                replace_columns_with_literals_keeping_metadata(
+                    Arc::clone(&expr),
+                    &literal_columns,
+                    table_schema,
+                )
+            })?;
         }
 
         // Replace any `input_file_name()` UDFs in the projection with a literal for this file.
@@ -1227,27 +1290,6 @@ impl ParquetMorselizer {
             || extensions.get::<ParquetAccessPlan>().is_some()
             || extensions.get::<ParquetRowSelection>().is_some();
         let files_in_parts = opened_in_parts.then(|| Arc::clone(&self.files_in_parts));
-        let predicate_creation_errors = self.predicate_creation_errors.clone();
-
-        // `FilePruner::try_new` decides whether a pruner is worthwhile (it needs
-        // a statistics struct, and either real column statistics or a dynamic
-        // filter that can prune via partition-value folding) and returns `None`
-        // otherwise. For a static predicate the pruner's tracker reports no
-        // changes, so it runs once and adds no ongoing cost.
-        let file_pruner = predicate.as_ref().and_then(|p| {
-            let pruner = FilePruner::try_new(
-                Arc::clone(p),
-                &logical_file_schema,
-                &partitioned_file,
-                predicate_creation_errors.clone(),
-            )?;
-            // The files whose predicate no literal changed prune alike.
-            Some(match &self.predicate {
-                Some(scan) if Arc::ptr_eq(scan, p) => pruner
-                    .with_shared_predicate(Arc::clone(&self.file_plans.file_pruning)),
-                _ => pruner,
-            })
-        });
 
         let byte_progress = ByteProgress::new(
             partitioned_file.effective_size(),
@@ -1258,7 +1300,7 @@ impl ParquetMorselizer {
             ),
         );
 
-        Ok(PreparedParquetOpen {
+        Ok(Some(PreparedParquetOpen {
             partition_index: self.partition_index,
             byte_progress,
             partitioned_file,
@@ -1311,7 +1353,7 @@ impl ParquetMorselizer {
             condition_cache: self.condition_cache.clone(),
             condition_rows: self.condition_rows.clone(),
             condition_scan: self.condition_scan,
-        })
+        }))
     }
 }
 
@@ -3107,7 +3149,7 @@ mod test {
         }
         let morselizer = builder.build();
         let file = PartitionedFile::new("test.parquet".to_string(), 100);
-        let prepared = morselizer.prepare_open_file(file).unwrap();
+        let prepared = morselizer.prepare_open_file(file).unwrap().unwrap();
         let options = ArrowReaderOptions::new();
         let reader_metadata =
             ArrowReaderMetadata::try_new(Arc::new(metadata), options.clone()).unwrap();
@@ -3415,6 +3457,7 @@ mod test {
                 virtual_state,
                 file_plans: Arc::default(),
                 predicate_creation_errors: Count::new(),
+                pruned_file_metrics: OnceLock::new(),
                 files_in_parts: Arc::default(),
                 condition_cache: self.condition_cache,
                 condition_rows,
@@ -5302,6 +5345,61 @@ mod test {
     }
 
     #[tokio::test]
+    async fn test_file_ruled_out_by_its_statistics_is_not_prepared() {
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let batch = record_batch!(("a", Int32, vec![Some(1), Some(2), Some(3)])).unwrap();
+        let data_size =
+            write_parquet(Arc::clone(&store), "file.parquet", batch.clone()).await;
+        let schema = batch.schema();
+        let mut file = PartitionedFile::new(
+            "file.parquet".to_string(),
+            u64::try_from(data_size).unwrap(),
+        );
+        file.statistics = Some(Arc::new(
+            Statistics::new_unknown(&Schema::empty())
+                .with_num_rows(Precision::Exact(3))
+                .add_column_statistics(
+                    ColumnStatistics::new_unknown()
+                        .with_min_value(Precision::Exact(ScalarValue::Int32(Some(1))))
+                        .with_max_value(Precision::Exact(ScalarValue::Int32(Some(3)))),
+                ),
+        ));
+
+        for (bound, rows, pruning, file_metrics) in [
+            (5, 0, "2 total → 0 matched", 1),
+            // An opened file's reader registers metrics of the file too.
+            (0, 3, "2 total → 2 matched", 4),
+        ] {
+            let metrics = ExecutionPlanMetricsSet::new();
+            let expr = col("a").gt(lit(bound));
+            let morselizer = ParquetMorselizerBuilder::new()
+                .with_store(Arc::clone(&store))
+                .with_schema(Arc::clone(&schema))
+                .with_projection_indices(&[0])
+                .with_predicate(make_dynamic_expr(logical2physical(&expr, &schema)))
+                .with_metrics(metrics.clone())
+                .build();
+            for _ in 0..2 {
+                let stream = open_file(&morselizer, file.clone()).await.unwrap();
+                assert_eq!(count_batches_and_rows(stream).await.1, rows);
+            }
+            let metrics = metrics.clone_inner();
+            let pruned = metrics
+                .sum_by_name("files_ranges_pruned_statistics")
+                .unwrap();
+            assert_contains!(pruned.to_string(), pruning);
+            // The files ruled out share the metrics of one file, which still
+            // show how they were pruned.
+            let bytes_scanned = metrics
+                .iter()
+                .filter(|metric| metric.value().name() == "bytes_scanned")
+                .count();
+            assert_eq!(bytes_scanned, file_metrics);
+            assert!(metrics.sum_by_name("predicate_evaluation_errors").is_some());
+        }
+    }
+
+    #[tokio::test]
     async fn test_prune_on_partition_values_and_file_statistics() {
         let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
 
@@ -6126,6 +6224,7 @@ mod test {
             opener
                 .prepare_open_file(file.clone())
                 .unwrap()
+                .unwrap()
                 .load()
                 .await
                 .is_err()
@@ -6134,6 +6233,7 @@ mod test {
         for _ in 0..2 {
             let loaded = opener
                 .prepare_open_file(file.clone())
+                .unwrap()
                 .unwrap()
                 .load()
                 .await
@@ -6165,6 +6265,7 @@ mod test {
         let err = opener
             .prepare_open_file(file.clone())
             .unwrap()
+            .unwrap()
             .load()
             .await
             .err()
@@ -6173,6 +6274,7 @@ mod test {
         // Explicit schemas skip the provider, but still undergo Arrow validation.
         let loaded = opener
             .prepare_open_file(file.clone().with_arrow_schema(Arc::clone(&schema)))
+            .unwrap()
             .unwrap()
             .load()
             .await
@@ -6184,6 +6286,7 @@ mod test {
         ]));
         let err = opener
             .prepare_open_file(file.clone().with_arrow_schema(Arc::clone(&incompatible)))
+            .unwrap()
             .unwrap()
             .load()
             .await
@@ -6201,6 +6304,7 @@ mod test {
         opener.schema_provider = Some(Arc::new(FixedSchema(incompatible)));
         let err = opener
             .prepare_open_file(file)
+            .unwrap()
             .unwrap()
             .load()
             .await
@@ -6995,6 +7099,7 @@ mod test {
         let file = PartitionedFile::new("test.parquet".to_string(), data_len as u64);
         let mut loaded = opener
             .prepare_open_file(file)
+            .unwrap()
             .unwrap()
             .load()
             .await

@@ -5,7 +5,7 @@
 //! ParquetSource implementation for reading parquet files
 use std::fmt::Debug;
 use std::fmt::Formatter;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::DefaultParquetFileReaderFactory;
 use crate::ParquetFileReaderFactory;
@@ -727,6 +727,7 @@ impl FileSource for ParquetSource {
             virtual_state,
             file_plans,
             predicate_creation_errors,
+            pruned_file_metrics: OnceLock::new(),
             files_in_parts: Arc::default(),
             condition_cache,
             condition_rows,
