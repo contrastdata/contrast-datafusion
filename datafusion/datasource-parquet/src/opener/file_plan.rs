@@ -489,7 +489,10 @@ impl ScanFileSchemaPlans {
             .iter()
             .map(|plan| {
                 let files = plan.in_parts.lock();
-                files.values().filter(|file| file.strong_count() > 0).count()
+                files
+                    .values()
+                    .filter(|file| file.strong_count() > 0)
+                    .count()
             })
             .sum()
     }
