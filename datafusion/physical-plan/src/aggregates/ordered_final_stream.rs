@@ -80,8 +80,6 @@ struct OrderedFinalSpillContext {
     agg: AggregateExec,
     /// Task context
     context: Arc<TaskContext>,
-    /// Original partition index
-    partition: usize,
     /// Target batch size from configuration
     batch_size: usize,
     /// Full group-key ordering, such ordering with be kept in: a) individual spill
@@ -129,7 +127,6 @@ impl OrderedFinalSpillContext {
     fn new(
         agg: &AggregateExec,
         context: &Arc<TaskContext>,
-        partition: usize,
         batch_size: usize,
         input_order_mode: &InputOrderMode,
         spill_schema: &SchemaRef,
@@ -165,7 +162,6 @@ impl OrderedFinalSpillContext {
         Ok(Self {
             agg: agg.clone(),
             context: Arc::clone(context),
-            partition,
             batch_size,
             spill_expr,
             spill_manager,
@@ -222,7 +218,6 @@ impl OrderedFinalSpillContext {
         let Self {
             agg,
             context,
-            partition,
             batch_size,
             spill_expr,
             spill_manager,
@@ -230,28 +225,20 @@ impl OrderedFinalSpillContext {
         } = self;
 
         let spill_schema = Arc::clone(spill_manager.schema());
-        // The merge and replay table are two components of the same aggregate
-        // operator. Keep them under one consumer registration so a fair memory
-        // pool does not divide this operator's quota between its own phases.
-        let merge_reservation = reservation.new_empty();
-        let merged = StreamingMergeBuilder::new()
-            .with_schema(spill_schema)
+        let merge = StreamingMergeBuilder::new()
+            .with_schema(Arc::clone(&spill_schema))
             .with_spill_manager(spill_manager)
             .with_sorted_spill_files(spills)
             .with_expressions(&spill_expr)
             .with_metrics(baseline_metrics.intermediate())
-            .with_batch_size(batch_size)
-            .with_reservation(merge_reservation)
-            .build()?;
-        let replay = OrderedFinalAggregateStream::new_with_input_and_metrics(
+            .with_batch_size(batch_size);
+        let replay = OrderedFinalAggregateStream::new_replay(
             &agg,
             &context,
-            partition,
-            merged,
-            &InputOrderMode::Sorted,
+            &spill_schema,
+            merge,
             baseline_metrics.clone(),
             group_by_metrics,
-            None,
             reservation,
         )?;
         Ok(Box::pin(replay))
@@ -281,6 +268,12 @@ impl OrderedFinalAggregateStream {
         input: SendableRecordBatchStream,
         input_order_mode: &InputOrderMode,
     ) -> Result<Self> {
+        debug_assert!(matches!(
+            agg.mode,
+            AggregateMode::Final | AggregateMode::FinalPartitioned
+        ));
+        debug_assert_ne!(*input_order_mode, InputOrderMode::Linear);
+
         let baseline_metrics = BaselineMetrics::new(&agg.metrics, partition);
         let group_by_metrics = GroupByMetrics::new(&agg.metrics, partition);
         let spill_metrics = SpillMetrics::new(&agg.metrics, partition);
@@ -293,42 +286,6 @@ impl OrderedFinalAggregateStream {
                 // Bug issue: https://github.com/apache/datafusion/issues/17334
                 .with_can_spill(true)
                 .register(context.memory_pool());
-        Self::new_with_input_and_metrics(
-            agg,
-            context,
-            partition,
-            input,
-            input_order_mode,
-            baseline_metrics,
-            group_by_metrics,
-            Some(spill_metrics),
-            reservation,
-        )
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "keeps replay metric reuse explicit"
-    )]
-    /// Builds the stream with the reservation of its logical aggregate operator.
-    /// Replay callers pass a sibling of the reservation used by the merge input,
-    /// keeping both components under one memory-consumer registration.
-    pub(in crate::aggregates) fn new_with_input_and_metrics(
-        agg: &AggregateExec,
-        context: &Arc<TaskContext>,
-        partition: usize,
-        input: SendableRecordBatchStream,
-        input_order_mode: &InputOrderMode,
-        baseline_metrics: BaselineMetrics,
-        group_by_metrics: GroupByMetrics,
-        spill_metrics: Option<SpillMetrics>,
-        reservation: MemoryReservation,
-    ) -> Result<Self> {
-        debug_assert!(matches!(
-            agg.mode,
-            AggregateMode::Final | AggregateMode::FinalPartitioned
-        ));
-        debug_assert_ne!(*input_order_mode, InputOrderMode::Linear);
 
         let schema = Arc::clone(&agg.schema);
         let input_schema = input.schema();
@@ -337,13 +294,9 @@ impl OrderedFinalAggregateStream {
         let can_spill = matches!(input_order_mode, InputOrderMode::PartiallySorted(_))
             && context.runtime_env().disk_manager.tmp_files_enabled();
         let spill_context = if can_spill {
-            let Some(spill_metrics) = spill_metrics else {
-                return internal_err!("Spillable ordered final stream requires metrics");
-            };
             Some(Box::new(OrderedFinalSpillContext::new(
                 agg,
                 context,
-                partition,
                 batch_size,
                 input_order_mode,
                 &input_schema,
@@ -373,6 +326,52 @@ impl OrderedFinalAggregateStream {
         })
     }
 
+    /// Builds the stream that finalizes the sorted spill runs of an aggregate,
+    /// read by `merge`, with `reservation`: the memory the aggregate held.
+    ///
+    /// The merge and the replay table are two components of the same aggregate
+    /// operator, so they share its consumer registration, and a fair memory pool
+    /// does not divide the operator's quota between its own phases. The table,
+    /// which cannot spill, first keeps what it needs for a batch, and the merge
+    /// reads the runs with the rest.
+    pub(in crate::aggregates) fn new_replay(
+        agg: &AggregateExec,
+        context: &Arc<TaskContext>,
+        spill_schema: &SchemaRef,
+        merge: StreamingMergeBuilder<'_>,
+        baseline_metrics: BaselineMetrics,
+        group_by_metrics: GroupByMetrics,
+        reservation: MemoryReservation,
+    ) -> Result<Self> {
+        let schema = Arc::clone(&agg.schema);
+        let batch_size = context.session_config().batch_size();
+        let table = OrderedAggregateTable::<FinalMarker>::new_with_input_order(
+            agg,
+            spill_schema,
+            Arc::clone(&schema),
+            batch_size,
+            &InputOrderMode::Sorted,
+            group_by_metrics,
+        )?;
+
+        let table_size = table.memory_size_for_next_batch(batch_size);
+        let merge_reservation =
+            reservation.split(reservation.size().saturating_sub(table_size));
+        let _ = reservation.try_resize(table_size);
+        let input = merge.with_reservation(merge_reservation).build()?;
+
+        Ok(Self {
+            schema,
+            input,
+            reservation,
+            baseline_metrics,
+            state: Some(OrderedFinalAggregateState::ReadingInput {
+                table,
+                spill_context: None,
+            }),
+        })
+    }
+
     fn close_input(&mut self) {
         let input_schema = self.input.schema();
         self.input = Box::pin(EmptyRecordBatchStream::new(input_schema));
@@ -387,6 +386,7 @@ impl OrderedFinalAggregateStream {
 
     /// Reserve memory for the current aggregate table.
     fn reservation_size_for_table(
+        &self,
         table: &OrderedAggregateTable<FinalMarker>,
         spill_context: Option<&OrderedFinalSpillContext>,
     ) -> usize {
@@ -395,7 +395,9 @@ impl OrderedFinalAggregateStream {
             // See `OrderedFinalAggregateStream` comments for how is it estimated
             table_size.saturating_add(table.num_groups().saturating_mul(size_of::<u32>()))
         } else {
-            table_size
+            // Unable to spill, keep what is held while reading: a sibling could
+            // take memory given back, and the table fail to get it again.
+            table_size.max(self.reservation.size())
         }
     }
 
@@ -446,12 +448,9 @@ impl OrderedFinalAggregateStream {
 
                 // Check memory reservation, and potentially spill.
                 let timer = elapsed_compute.timer();
-                let resize_result =
-                    self.reservation
-                        .try_resize(Self::reservation_size_for_table(
-                            &table,
-                            spill_context.as_deref(),
-                        ));
+                let resize_result = self.reservation.try_resize(
+                    self.reservation_size_for_table(&table, spill_context.as_deref()),
+                );
                 timer.done();
                 match resize_result {
                     Ok(()) => {}
@@ -504,11 +503,10 @@ impl OrderedFinalAggregateStream {
                     // continue aggregating input in the current state.
                     Ok(Some(batch)) => {
                         if let Err(e) =
-                            self.reservation
-                                .try_resize(Self::reservation_size_for_table(
-                                    &table,
-                                    spill_context.as_deref(),
-                                ))
+                            self.reservation.try_resize(self.reservation_size_for_table(
+                                &table,
+                                spill_context.as_deref(),
+                            ))
                         {
                             return ControlFlow::Break((
                                 Poll::Ready(Some(Err(e))),
@@ -603,14 +601,15 @@ impl OrderedFinalAggregateStream {
 
         let elapsed_compute = self.baseline_metrics.elapsed_compute().clone();
         let timer = elapsed_compute.timer();
-        let mut result = spill_context.spill_table(&mut table);
+        let result = spill_context.spill_table(&mut table);
 
-        // Spilling shrinks the aggregate table and releases its accumulated
-        // memory. Update the reservation accordingly.
-        if let Err(e) = self.reservation.try_resize(table.memory_size()) {
-            result =
-                Err(e.context("Decreasing allocation after spilling should succeed"));
-        }
+        // Spilling empties the aggregate table and releases its accumulated
+        // memory. Only shrink the reservation: the emptied table can keep
+        // capacity that the refused batch added, and growing could fail at the
+        // memory limit.
+        let held = self.reservation.size();
+        self.reservation
+            .shrink(held.saturating_sub(table.memory_size()));
 
         timer.done();
 
@@ -656,14 +655,13 @@ impl OrderedFinalAggregateStream {
             Ok(()) => {
                 let group_by_metrics = table.group_by_metrics();
                 drop(table);
-                match self.reservation.try_resize(0) {
-                    Ok(()) => (*spill_context).into_replay_stream(
-                        &self.baseline_metrics,
-                        group_by_metrics,
-                        self.reservation.new_empty(),
-                    ),
-                    Err(e) => Err(e),
-                }
+                // Hand the memory over to the replay: given back to the pool,
+                // a sibling could take it before the replay asks for it.
+                (*spill_context).into_replay_stream(
+                    &self.baseline_metrics,
+                    group_by_metrics,
+                    self.reservation.take(),
+                )
             }
             Err(e) => Err(e),
         };

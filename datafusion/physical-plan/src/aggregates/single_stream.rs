@@ -39,6 +39,7 @@ use futures::stream::{Stream, StreamExt};
 use super::aggregate_hash_table::{AggregateHashTable, SingleMarker};
 use super::group_values::GroupByMetrics;
 use super::ordered_final_stream::OrderedFinalAggregateStream;
+use super::pool_share::PoolShare;
 use super::{AggregateExec, create_schema};
 use crate::aggregates::AggregateMode;
 use crate::metrics::{BaselineMetrics, RecordOutput, SpillMetrics};
@@ -98,6 +99,9 @@ pub(crate) struct SingleHashAggregateStream {
     /// Memory reservation for group keys, accumulators, and spill sorting.
     reservation: MemoryReservation,
 
+    /// Limits the memory reserved ahead for the table's growth.
+    pool_share: PoolShare,
+
     /// Tracks the high-level stream lifecycle. The hash table owns the lower-level
     /// state for emitting output batches.
     state: Option<SingleHashAggregateState>,
@@ -120,8 +124,6 @@ struct SingleSpillContext {
     final_agg: AggregateExec,
     /// Task context.
     context: Arc<TaskContext>,
-    /// Original partition index.
-    partition: usize,
     /// Target batch size from configuration.
     batch_size: usize,
     /// Full group-key ordering kept by every spill file and the merged input.
@@ -169,7 +171,6 @@ impl SingleSpillContext {
     fn new(
         agg: &AggregateExec,
         context: &Arc<TaskContext>,
-        partition: usize,
         batch_size: usize,
         spill_schema: &SchemaRef,
         spill_metrics: SpillMetrics,
@@ -216,7 +217,6 @@ impl SingleSpillContext {
         Ok(Self {
             final_agg,
             context: Arc::clone(context),
-            partition,
             batch_size,
             spill_expr,
             spill_manager,
@@ -274,7 +274,6 @@ impl SingleSpillContext {
         let Self {
             final_agg,
             context,
-            partition,
             batch_size,
             spill_expr,
             spill_manager,
@@ -282,28 +281,20 @@ impl SingleSpillContext {
         } = self;
 
         let spill_schema = Arc::clone(spill_manager.schema());
-        // The merge and replay table are two components of the same aggregate
-        // operator. Keep them under one consumer registration so a fair memory
-        // pool does not divide this operator's quota between its own phases.
-        let merge_reservation = reservation.new_empty();
-        let merged = StreamingMergeBuilder::new()
-            .with_schema(spill_schema)
+        let merge = StreamingMergeBuilder::new()
+            .with_schema(Arc::clone(&spill_schema))
             .with_spill_manager(spill_manager)
             .with_sorted_spill_files(spills)
             .with_expressions(&spill_expr)
             .with_metrics(baseline_metrics.intermediate())
-            .with_batch_size(batch_size)
-            .with_reservation(merge_reservation)
-            .build()?;
-        let replay = OrderedFinalAggregateStream::new_with_input_and_metrics(
+            .with_batch_size(batch_size);
+        let replay = OrderedFinalAggregateStream::new_replay(
             &final_agg,
             &context,
-            partition,
-            merged,
-            &InputOrderMode::Sorted,
+            &spill_schema,
+            merge,
             baseline_metrics.clone(),
             group_by_metrics,
-            None,
             reservation,
         )?;
         Ok(Box::pin(replay))
@@ -348,7 +339,6 @@ impl SingleHashAggregateStream {
             Some(Box::new(SingleSpillContext::new(
                 agg,
                 context,
-                partition,
                 batch_size,
                 &state_schema,
                 spill_metrics,
@@ -367,6 +357,10 @@ impl SingleHashAggregateStream {
             input,
             baseline_metrics,
             reservation,
+            pool_share: PoolShare::new(
+                context.memory_pool(),
+                agg.cache.output_partitioning().partition_count(),
+            ),
             state: Some(SingleHashAggregateState::ReadingInput {
                 hash_table,
                 spill_context,
@@ -392,23 +386,25 @@ impl SingleHashAggregateStream {
 
     /// Reserve memory for the current aggregate table and, if it can spill, for
     /// its growth over a next batch of `num_rows` rows, so that it spills first.
-    fn reservation_size_for_table(
+    fn reserve_for_table(
+        &self,
         hash_table: &AggregateHashTable<SingleMarker>,
         spill_context: Option<&SingleSpillContext>,
         num_rows: usize,
-    ) -> usize {
-        if spill_context.is_some() {
-            // See `SingleHashAggregateStream` comments for how this is estimated.
-            hash_table
-                .memory_size_for_next_batch(num_rows)
-                .saturating_add(
-                    hash_table
-                        .building_group_count()
-                        .saturating_mul(size_of::<u32>()),
-                )
-        } else {
-            hash_table.memory_size()
+    ) -> Result<()> {
+        if spill_context.is_none() {
+            return self.reservation.try_resize(hash_table.memory_size());
         }
+        let size = hash_table.memory_size_for_next_batch(num_rows);
+        // See `SingleHashAggregateStream` comments for how this is estimated.
+        let sort_size = hash_table
+            .building_group_count()
+            .saturating_mul(size_of::<u32>());
+        self.pool_share.try_reserve_ahead(
+            &self.reservation,
+            size.saturating_add(sort_size),
+            size.saturating_sub(hash_table.memory_size()),
+        )
     }
 
     /// Consumes one raw input batch and updates the single-stage hash table.
@@ -451,13 +447,11 @@ impl SingleHashAggregateStream {
 
                 // Check memory reservation, and potentially spill.
                 let timer = elapsed_compute.timer();
-                let resize_result =
-                    self.reservation
-                        .try_resize(Self::reservation_size_for_table(
-                            &hash_table,
-                            spill_context.as_deref(),
-                            batch.num_rows(),
-                        ));
+                let resize_result = self.reserve_for_table(
+                    &hash_table,
+                    spill_context.as_deref(),
+                    batch.num_rows(),
+                );
                 timer.done();
                 match resize_result {
                     Ok(()) => {}
@@ -548,14 +542,15 @@ impl SingleHashAggregateStream {
 
         let elapsed_compute = self.baseline_metrics.elapsed_compute().clone();
         let timer = elapsed_compute.timer();
-        let mut result = spill_context.spill_table(&mut hash_table);
+        let result = spill_context.spill_table(&mut hash_table);
 
-        // Spilling shrinks the aggregate table and releases its accumulated
-        // memory. Update the reservation accordingly.
-        if let Err(e) = self.reservation.try_resize(hash_table.memory_size()) {
-            result =
-                Err(e.context("Decreasing allocation after spilling should succeed"));
-        }
+        // Spilling empties the aggregate table and releases its accumulated
+        // memory. Only shrink the reservation: the emptied table can keep
+        // capacity that the refused batch added, and growing could fail at the
+        // memory limit.
+        let held = self.reservation.size();
+        self.reservation
+            .shrink(held.saturating_sub(hash_table.memory_size()));
 
         timer.done();
 
@@ -598,14 +593,13 @@ impl SingleHashAggregateStream {
             Ok(()) => {
                 let group_by_metrics = hash_table.group_by_metrics().clone();
                 drop(hash_table);
-                match self.reservation.try_resize(0) {
-                    Ok(()) => (*spill_context).into_replay_stream(
-                        &self.baseline_metrics,
-                        group_by_metrics,
-                        self.reservation.new_empty(),
-                    ),
-                    Err(e) => Err(e),
-                }
+                // Hand the memory over to the replay: given back to the pool,
+                // a sibling could take it before the replay asks for it.
+                (*spill_context).into_replay_stream(
+                    &self.baseline_metrics,
+                    group_by_metrics,
+                    self.reservation.take(),
+                )
             }
             Err(e) => Err(e),
         };

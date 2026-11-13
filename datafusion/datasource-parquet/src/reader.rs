@@ -231,7 +231,7 @@ impl ParquetFileReader {
     /// [`Self::with_metadata_cache`] to read and populate a cache (as
     /// [`CachedParquetFileReaderFactory`] does), and
     /// [`Self::with_metadata_hint`] to set the size hint.
-    pub(crate) fn new(
+    pub fn new(
         file_metrics: ParquetFileMetrics,
         store: Arc<dyn ObjectStore>,
         partitioned_file: PartitionedFile,

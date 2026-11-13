@@ -214,6 +214,7 @@ pub mod order;
 mod ordered_final_stream;
 mod ordered_partial_stream;
 mod partial_reduce_stream;
+mod pool_share;
 mod single_stream;
 mod skip_partial;
 mod topk;

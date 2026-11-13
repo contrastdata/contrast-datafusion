@@ -250,6 +250,12 @@ pub trait GroupsAccumulator: Send + std::any::Any {
     fn size_for_groups(&self, _total_num_groups: usize) -> usize {
         self.size()
     }
+
+    /// Returns the most memory held while merging states into `total_num_groups`
+    /// groups. Defaults to the growth estimate for updating groups.
+    fn size_for_merge(&self, total_num_groups: usize) -> usize {
+        self.size_for_groups(total_num_groups)
+    }
 }
 
 #[cfg(test)]

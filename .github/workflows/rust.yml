@@ -401,6 +401,9 @@ jobs:
   linux-test-example:
     name: cargo examples (amd64)
     needs: linux-build-lib
+    env:
+      CARGO_PROFILE_CI_OPT_LEVEL: s
+      CARGO_PROFILE_CI_STRIP: "true"
     runs-on: ${{ vars.USE_RUNS_ON == 'true' && format('runs-on={0},family=m8a+m7a+c8a,cpu=16,image=ubuntu24-full-x64,extras=s3-cache,disk=large,tag=datafusion', github.run_id) || 'ubuntu-latest' }}
     container:
       image: amd64/rust
