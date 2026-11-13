@@ -16,7 +16,8 @@
 // under the License.
 
 use arrow::array::BooleanArray;
-use arrow::array::{ArrayRef, Datum, make_comparator};
+use arrow::array::{Array, ArrayRef, AsArray, Datum, make_comparator, make_view};
+use arrow::datatypes::DataType;
 use arrow::buffer::{BooleanBuffer, NullBuffer};
 use arrow::compute::kernels::cmp::{
     distinct, eq, gt, gt_eq, lt, lt_eq, neq, not_distinct,
@@ -64,6 +65,8 @@ pub fn apply_cmp(
 ) -> Result<ColumnarValue> {
     if lhs.data_type().is_nested() {
         apply_cmp_for_nested(op, lhs, rhs)
+    } else if let Some(result) = eq_inline_view_scalar(op, lhs, rhs) {
+        Ok(ColumnarValue::Array(Arc::new(result)))
     } else {
         let f = match op {
             Operator::Eq => eq,
@@ -93,6 +96,41 @@ pub fn apply_cmp(
         let rhs = normalize_cmp_input(rhs);
         apply(&lhs, &rhs, |l, r| Ok(Arc::new(f(l, r)?)))
     }
+}
+
+/// `=` and `<>` between a view array and a non-null scalar of at most 12 bytes, such as
+/// `col <> ''`. Such a scalar is inlined in its view, and inline views are zero padded, so a
+/// value equals it exactly when the two views are equal.
+fn eq_inline_view_scalar(
+    op: Operator,
+    lhs: &ColumnarValue,
+    rhs: &ColumnarValue,
+) -> Option<BooleanArray> {
+    let not = match op {
+        Operator::Eq => false,
+        Operator::NotEq => true,
+        _ => return None,
+    };
+    let (ColumnarValue::Array(array), ColumnarValue::Scalar(scalar))
+    | (ColumnarValue::Scalar(scalar), ColumnarValue::Array(array)) = (lhs, rhs)
+    else {
+        return None;
+    };
+    let (views, bytes) = match (array.data_type(), scalar) {
+        (DataType::Utf8View, ScalarValue::Utf8View(Some(s))) => {
+            (array.as_string_view().views(), s.as_bytes())
+        }
+        (DataType::BinaryView, ScalarValue::BinaryView(Some(b))) => {
+            (array.as_binary_view().views(), b.as_slice())
+        }
+        _ => return None,
+    };
+    if bytes.len() > 12 {
+        return None;
+    }
+    let target = make_view(bytes, 0, 0);
+    let values = BooleanBuffer::collect_bool(views.len(), |i| (views[i] == target) != not);
+    Some(BooleanArray::new(values, array.nulls().cloned()))
 }
 
 fn normalize_cmp_input(cv: &ColumnarValue) -> ColumnarValue {
@@ -219,5 +257,62 @@ pub fn compare_op_for_nested(
             }
         };
         Ok(BooleanArray::new(values, nulls))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow::array::{BinaryViewArray, StringViewArray};
+
+    #[test]
+    fn eq_inline_view_scalar_matches_kernels() -> Result<()> {
+        let values = [
+            Some(""),
+            None,
+            Some("a"),
+            Some("abcdefghijkl"),
+            Some("abcdefghijklm"),
+            Some("abcdefghijkl but longer than twelve bytes"),
+            Some("ab"),
+            Some(""),
+        ];
+        let strings: ArrayRef = Arc::new(StringViewArray::from(values.to_vec()));
+        let binaries: ArrayRef = Arc::new(BinaryViewArray::from(
+            values
+                .iter()
+                .map(|v| v.map(str::as_bytes))
+                .collect::<Vec<_>>(),
+        ));
+        let scalars = ["", "a", "ab", "abcdefghijkl", "abcdefghijklm"];
+        for (array, binary) in [(strings, false), (binaries, true)] {
+            for array in [Arc::clone(&array), array.slice(1, 6)] {
+                for s in scalars {
+                    let scalar = if binary {
+                        ScalarValue::BinaryView(Some(s.as_bytes().to_vec()))
+                    } else {
+                        ScalarValue::Utf8View(Some(s.to_owned()))
+                    };
+                    for op in [Operator::Eq, Operator::NotEq] {
+                        let lhs = ColumnarValue::Array(Arc::clone(&array));
+                        let rhs = ColumnarValue::Scalar(scalar.clone());
+                        let expected = if op == Operator::Eq {
+                            eq(&array, &scalar.to_scalar()?)?
+                        } else {
+                            neq(&array, &scalar.to_scalar()?)?
+                        };
+                        let fast = eq_inline_view_scalar(op, &lhs, &rhs);
+                        assert_eq!(fast.is_some(), s.len() <= 12);
+                        for (l, r) in [(&lhs, &rhs), (&rhs, &lhs)] {
+                            let ColumnarValue::Array(result) = apply_cmp(op, l, r)? else {
+                                unreachable!()
+                            };
+                            assert_eq!(result.as_boolean(), &expected, "{op} {scalar:?}");
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
