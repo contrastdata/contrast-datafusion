@@ -1235,12 +1235,18 @@ impl ParquetMorselizer {
         // otherwise. For a static predicate the pruner's tracker reports no
         // changes, so it runs once and adds no ongoing cost.
         let file_pruner = predicate.as_ref().and_then(|p| {
-            FilePruner::try_new(
+            let pruner = FilePruner::try_new(
                 Arc::clone(p),
                 &logical_file_schema,
                 &partitioned_file,
                 predicate_creation_errors.clone(),
-            )
+            )?;
+            // The files whose predicate no literal changed prune alike.
+            Some(match &self.predicate {
+                Some(scan) if Arc::ptr_eq(scan, p) => pruner
+                    .with_shared_predicate(Arc::clone(&self.file_plans.file_pruning)),
+                _ => pruner,
+            })
         });
 
         let byte_progress = ByteProgress::new(
