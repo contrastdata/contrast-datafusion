@@ -1193,6 +1193,12 @@ impl<const STREAMING: bool> GroupValues for GroupValuesColumn<STREAMING> {
                 * size_of::<u64>()
     }
 
+    fn reserve_groups(&mut self, groups: usize) {
+        if self.map.is_empty() {
+            self.map = GroupHashTable::with_capacity(groups);
+        }
+    }
+
     fn is_empty(&self) -> bool {
         self.len() == 0
     }

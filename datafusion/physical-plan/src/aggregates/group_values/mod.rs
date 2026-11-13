@@ -125,6 +125,11 @@ pub trait GroupValues: Send {
         self.size()
     }
 
+    /// Makes room for `groups` groups before they are interned, so that a
+    /// table whose final size is known ahead does not grow to it step by step.
+    /// Does nothing by default.
+    fn reserve_groups(&mut self, _groups: usize) {}
+
     /// Returns true if this [`GroupValues`] is empty
     fn is_empty(&self) -> bool;
 

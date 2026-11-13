@@ -212,6 +212,18 @@ impl GroupValues for PackedGroupValues {
         Ok(())
     }
 
+    fn reserve_groups(&mut self, groups: usize) {
+        if self.is_empty()
+            && self.with_nulls.is_some()
+            && self.wide
+            && groups > MAX_WIDE_GROUPS
+            && self.group_by_columns().is_err()
+        {
+            return;
+        }
+        self.values.reserve_groups(groups);
+    }
+
     fn size(&self) -> usize {
         self.values.size()
     }
@@ -286,6 +298,12 @@ impl<K: TableKey> GroupValues for GroupValuesPacked<K> {
             groups.push(group);
         }
         Ok(())
+    }
+
+    fn reserve_groups(&mut self, groups: usize) {
+        if self.len == 0 {
+            self.map = GroupHashTable::with_capacity(groups);
+        }
     }
 
     fn size(&self) -> usize {

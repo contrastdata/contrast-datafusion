@@ -207,6 +207,7 @@ use topk::heap::is_supported_heap_type;
 mod aggregate_hash_table;
 mod aggregate_stream;
 pub mod group_values;
+mod group_counts;
 mod grouped_hash_stream;
 mod grouped_topk_stream;
 mod hash_stream;
@@ -868,6 +869,9 @@ pub struct AggregateExec {
     /// it remains `Some(..)` to enable dynamic filtering during aggregate execution;
     /// otherwise, it is cleared to `None`.
     dynamic_filter: Option<Arc<AggrDynFilter>>,
+    /// The groups its partitions reach, for later runs of the same plan to
+    /// allocate ahead.
+    group_counts: Arc<group_counts::GroupCounts>,
 }
 
 impl AggregateExec {
@@ -893,6 +897,7 @@ impl AggregateExec {
             schema: Arc::clone(&self.schema),
             input_schema: Arc::clone(&self.input_schema),
             dynamic_filter: self.dynamic_filter.clone(),
+            group_counts: Default::default(),
         }
     }
 
@@ -913,6 +918,7 @@ impl AggregateExec {
             schema: Arc::clone(&self.schema),
             input_schema: Arc::clone(&self.input_schema),
             dynamic_filter: self.dynamic_filter.clone(),
+            group_counts: Default::default(),
         }
     }
 
@@ -1048,6 +1054,7 @@ impl AggregateExec {
             input_order_mode,
             cache: Arc::new(cache),
             dynamic_filter: None,
+            group_counts: Default::default(),
         };
 
         exec.init_dynamic_filter();
@@ -2275,6 +2282,8 @@ impl ExecutionPlan for AggregateExec {
             // Derived at construction by `Self::compute_properties`.
             cache: _,
             dynamic_filter,
+            // Runtime execution state, rebuilt empty on decode.
+            group_counts: _,
         } = self;
 
         let input = ctx.encode_child(input)?;
