@@ -133,8 +133,10 @@ mod spill_pool_deadlock {
     use datafusion_physical_plan::collect;
 
     /// Memory limit that puts `RepartitionExec` into its spilling path for this
-    /// query without failing the aggregation outright.
-    const MEMORY_LIMIT: usize = 4 * 1024 * 1024;
+    /// query without failing the aggregation outright. Upstream uses 4 MB; in
+    /// this fork the aggregation runs out of memory at 4 MB before the
+    /// repartition spills, while at 6 MB nearly every attempt spills.
+    const MEMORY_LIMIT: usize = 6 * 1024 * 1024;
 
     /// Number of attempts. On an unfixed tree the first attempt deadlocks; the
     /// budget is only there so a fix cannot pass by luck.
