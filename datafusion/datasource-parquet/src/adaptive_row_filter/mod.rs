@@ -453,9 +453,9 @@ impl PlacedConjuncts {
 
     /// Places the dynamic conjuncts, after the static ones: while decoding
     /// those that pay in runs the decoder can skip and, before they are
-    /// measured, those that check something and promise to save behind static
-    /// filters evaluated there; the others still checking or pending on the
-    /// decoded batches.
+    /// measured, those that check something and promise to save behind or
+    /// ahead of static filters evaluated there; the others still checking or
+    /// pending on the decoded batches.
     fn place_dynamic(
         &mut self,
         dynamic: Vec<(&Arc<dyn PhysicalExpr>, &DynamicFilterPhysicalExpr)>,
@@ -493,16 +493,24 @@ impl PlacedConjuncts {
                     // every decoded row, and a file does not decode in two
                     // passes for a filter that may keep them all. The scan
                     // outputs its columns, so checking them first decodes
-                    // nothing twice, and the other columns are large enough
-                    // to be worth sparing.
+                    // nothing twice, and either the other columns are large
+                    // enough to be worth sparing or it costs less than a
+                    // static filter it then goes ahead of, which it spares
+                    // the rows it rejects: one that keeps every row costs
+                    // only its check, until its sample shows that.
                     let saved: Vec<usize> = projected
                         .iter()
                         .copied()
                         .filter(|index| !read.contains(index))
                         .collect();
+                    let cost = counts.nanos_per_rejected_row(bytes);
                     !self.static_row_filters.is_empty()
                         && read.iter().all(|index| projected.contains(index))
-                        && column_bytes(&saved) >= bytes * PROMISING_RATIO
+                        && (column_bytes(&saved) >= bytes * PROMISING_RATIO
+                            || self
+                                .static_row_filters
+                                .iter()
+                                .any(|filter| filter.cost > cost))
                 } else {
                     counts.keeps_runs()
                 };
@@ -1087,6 +1095,44 @@ mod tests {
         assert_eq!(file.static_row_filters.len(), 1);
         assert_eq!(file.dynamic_row_filters.len(), 1);
         assert!(file.after_decoding.is_empty());
+    }
+
+    #[test]
+    fn dynamic_filter_ahead_of_costlier_static_filter() {
+        let schema = schema();
+        let filter: Arc<dyn PhysicalExpr> = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![col("a", &schema).unwrap()],
+            lit(true),
+        ));
+        filter
+            .downcast_ref::<DynamicFilterPhysicalExpr>()
+            .unwrap()
+            .update(compare(&schema, Operator::Lt, 10))
+            .unwrap();
+        // A selective static filter on the larger column, which the scan does
+        // not output, as a TopK over the rows that match a string filter.
+        let rows = SAMPLE_ROWS as i32;
+        let fixed: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            col("b", &schema).unwrap(),
+            Operator::Gt,
+            lit(rows - 100),
+        ));
+        let predicate = conjunction([fixed, Arc::clone(&filter)]);
+        let filters = AdaptiveRowFilters::default();
+        // The static filter is measured on decoded batches first.
+        let mut file = filters.place_conjuncts(&predicate, &[0], sizes);
+        assert!(file.static_row_filters.is_empty());
+        let fixed = file.after_decoding.remove(0);
+        assert_eq!(true_count(kept(&fixed, &batch(&schema, rows)), rows as usize), 99);
+        set_cost_per_row(&filters, 2);
+        // Then both are evaluated while decoding, the dynamic filter first:
+        // it costs less than the static filter, which it spares the rows it
+        // rejects.
+        let file = filters.place_conjuncts(&predicate, &[0], sizes);
+        assert_eq!(file.static_row_filters.len(), 1);
+        assert_eq!(file.dynamic_row_filters.len(), 1);
+        let order = cheapest_first(&file.static_row_filters, file.dynamic_row_filters);
+        assert!(format!("{}", order[0]).contains("DynamicFilter"));
     }
 
     #[test]
