@@ -977,18 +977,16 @@ fn regexp_replace_static_pattern_replace<T: OffsetSizeTrait>(
                     views.push(make_view(result.as_bytes(), 0, 0));
                     continue;
                 }
-                match result {
-                    Cow::Borrowed(result) if let Some(start) = start_in(result, val) => {
-                        append_view(&mut views, view, result, start as u32);
-                    }
-                    result => {
-                        let offset = u32::try_from(replaced.len()).map_err(|_| {
-                            exec_datafusion_err!("replaced strings too long")
-                        })?;
-                        replaced.extend_from_slice(result.as_bytes());
-                        views.push(make_view(result.as_bytes(), replaced_buffer, offset));
-                    }
+                if let Cow::Borrowed(result) = &result
+                    && let Some(start) = start_in(result, val)
+                {
+                    append_view(&mut views, view, result, start as u32);
+                    continue;
                 }
+                let offset = u32::try_from(replaced.len())
+                    .map_err(|_| exec_datafusion_err!("replaced strings too long"))?;
+                replaced.extend_from_slice(result.as_bytes());
+                views.push(make_view(result.as_bytes(), replaced_buffer, offset));
             }
             let mut buffers = input_buffers.to_vec();
             if !replaced.is_empty() {
