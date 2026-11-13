@@ -3,8 +3,9 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use arrow::array::{
-    Array, ArrayRef, AsArray, BinaryArrayType, GenericStringArray, OffsetSizeTrait,
-    PrimitiveArray, StringArrayType,
+    Array, ArrayRef, AsArray, BinaryArrayType, ByteView, GenericStringArray,
+    MAX_INLINE_VIEW_LEN, OffsetSizeTrait, PrimitiveArray, StringArrayType,
+    StringViewArray,
 };
 use arrow::datatypes::{DataType, Field, FieldRef, Int32Type};
 use datafusion_common::exec_err;
@@ -93,10 +94,7 @@ fn spark_length(args: &[ArrayRef]) -> datafusion_common::Result<ArrayRef> {
     match args[0].data_type() {
         DataType::Utf8 => offset_character_length(args[0].as_string::<i32>()),
         DataType::LargeUtf8 => offset_character_length(args[0].as_string::<i64>()),
-        DataType::Utf8View => {
-            let string_array = args[0].as_string_view();
-            character_length::<_>(&string_array)
-        }
+        DataType::Utf8View => view_character_length(args[0].as_string_view()),
         DataType::Binary => {
             let binary_array = args[0].as_binary::<i32>();
             byte_length::<_>(&binary_array)
@@ -134,6 +132,43 @@ where
 /// The number of characters of each value of `array`, whose values share one
 /// buffer: checking that buffer for ASCII, where a value's characters are its
 /// bytes, costs little next to counting them.
+fn view_character_length(array: &StringViewArray) -> datafusion_common::Result<ArrayRef> {
+    let buffers = array.data_buffers();
+    let length = |view: u128| {
+        let len = view as u32 as usize;
+        let continuation = if len <= MAX_INLINE_VIEW_LEN as usize {
+            word_continuation_bytes((view >> 32) as u64)
+                + word_continuation_bytes((view >> 96) as u64)
+        } else {
+            let view = ByteView::from(view);
+            let start = view.offset as usize;
+            // SAFETY: the view of a valid slot of a valid array addresses bytes of its data
+            // buffers; null slots never reach here.
+            let value = unsafe {
+                buffers
+                    .get_unchecked(view.buffer_index as usize)
+                    .get_unchecked(start..start + len)
+            };
+            continuation_bytes(value)
+        };
+        (len - continuation) as i32
+    };
+    let views = array.views();
+    // The view of a null slot may hold anything, so it is never read.
+    let values: Vec<i32> = match array.nulls().filter(|nulls| nulls.null_count() > 0) {
+        None => views.iter().map(|&view| length(view)).collect(),
+        Some(nulls) => views
+            .iter()
+            .zip(nulls.iter())
+            .map(|(&view, valid)| if valid { length(view) } else { 0 })
+            .collect(),
+    };
+    Ok(Arc::new(PrimitiveArray::<Int32Type>::new(
+        values.into(),
+        array.nulls().cloned(),
+    )))
+}
+
 fn offset_character_length<O: OffsetSizeTrait>(
     array: &GenericStringArray<O>,
 ) -> datafusion_common::Result<ArrayRef> {
@@ -157,6 +192,10 @@ fn offset_character_length<O: OffsetSizeTrait>(
 /// chunks the compiler vectorizes, then in words, the last one ending with the
 /// bytes, so that no byte is counted one at a time past the first eight.
 fn continuation_bytes(bytes: &[u8]) -> usize {
+    #[cfg(target_arch = "aarch64")]
+    if bytes.len() >= 16 {
+        return neon_continuation_bytes(bytes);
+    }
     let is_continuation = |byte: &u8| (*byte as i8) < -0x40;
     if bytes.len() < 8 {
         return bytes.iter().filter(|byte| is_continuation(byte)).count();
@@ -184,6 +223,45 @@ fn continuation_bytes(bytes: &[u8]) -> usize {
 }
 
 /// The 8 `bytes` as a little-endian word.
+/// Counts continuation bytes 16 at a time in per-lane counters, summed once at the end, and
+/// covers a partial last block with an overlapping load whose already counted lanes are masked.
+#[cfg(target_arch = "aarch64")]
+fn neon_continuation_bytes(bytes: &[u8]) -> usize {
+    use std::arch::aarch64::*;
+    const LANES: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+    debug_assert!(bytes.len() >= 16);
+    // SAFETY: NEON is part of the aarch64 baseline, and each load reads 16 bytes that lie
+    // within `bytes`, which holds at least 16.
+    unsafe {
+        let p = bytes.as_ptr();
+        let threshold = vdupq_n_s8(-0x40);
+        let mut count = 0;
+        let mut counts = vdupq_n_u8(0);
+        let mut blocks = 0;
+        let mut i = 0;
+        while i + 16 <= bytes.len() {
+            let is_continuation = vcltq_s8(vld1q_s8(p.add(i).cast()), threshold);
+            counts = vsubq_u8(counts, is_continuation);
+            i += 16;
+            blocks += 1;
+            if blocks == u8::MAX {
+                count += vaddlvq_u8(counts) as usize;
+                counts = vdupq_n_u8(0);
+                blocks = 0;
+            }
+        }
+        if i < bytes.len() {
+            let new = vcgeq_u8(
+                vld1q_u8(LANES.as_ptr()),
+                vdupq_n_u8((16 - (bytes.len() - i)) as u8),
+            );
+            let last = vld1q_s8(p.add(bytes.len() - 16).cast());
+            counts = vsubq_u8(counts, vandq_u8(vcltq_s8(last, threshold), new));
+        }
+        count + vaddlvq_u8(counts) as usize
+    }
+}
+
 fn word(bytes: &[u8]) -> u64 {
     let mut word = [0; 8];
     word.copy_from_slice(bytes);
@@ -319,7 +397,7 @@ mod tests {
                         .collect::<String>()
                 })
             })
-            .chain(["a".repeat(40)])
+            .chain(["a".repeat(40), "é".repeat(3000) + "a"])
             .collect();
         let expected: Vec<i32> =
             values.iter().map(|v| v.chars().count() as i32).collect();
@@ -339,6 +417,34 @@ mod tests {
             };
             assert_eq!(lengths.values().to_vec(), expected, "{}", array.data_type());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn view_lengths_ignore_null_views() -> Result<()> {
+        let valid =
+            StringViewArray::from(vec!["héllo", "a value longer than twelve bytes, é"]);
+        let mut views = valid.views().to_vec();
+        // A null slot whose view claims a long value in a buffer that does not exist.
+        views.insert(1, u128::from_le_bytes([0xff; 16]));
+        let nulls = arrow::buffer::NullBuffer::from(vec![true, false, true]);
+        // SAFETY: the valid slots' views address the array's buffer; the null slot's view is
+        // garbage on purpose, which Arrow allows.
+        let array = unsafe {
+            StringViewArray::new_unchecked(
+                views.into(),
+                Arc::clone(valid.data_buffers()),
+                Some(nulls),
+            )
+        };
+        let lengths = spark_length(&[Arc::new(array)])?;
+        assert_eq!(
+            lengths
+                .as_primitive::<Int32Type>()
+                .iter()
+                .collect::<Vec<_>>(),
+            vec![Some(5), None, Some(35)]
+        );
         Ok(())
     }
 
