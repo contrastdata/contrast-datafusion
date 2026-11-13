@@ -618,6 +618,118 @@ mod tests {
         }
     }
 
+    fn assert_narrow_decimal_fallback(data_type: DataType, overflow_null_bits: bool) {
+        use arrow::array::{Decimal32Array, Decimal64Array};
+
+        let narrow = matches!(data_type, DataType::Decimal32(_, _));
+        let mut fields = vec![
+            Field::new("decimal", data_type.clone(), true),
+            Field::new("long", DataType::Int64, false),
+        ];
+        if narrow {
+            fields.push(Field::new("int", DataType::Int32, false));
+        }
+        let schema = Arc::new(Schema::new(fields));
+        let with_nulls = vec![false; schema.fields().len()];
+        let (values, wide) = packed_values(&schema, &with_nulls).unwrap();
+        assert!(wide);
+        let mut values = PackedGroupValues {
+            schema,
+            with_nulls: Some(with_nulls),
+            wide,
+            values,
+        };
+        let columns = |decimals: Vec<Option<i64>>, ids: Vec<i64>| {
+            let len = decimals.len();
+            let decimal: ArrayRef = match data_type {
+                DataType::Decimal32(precision, scale) => Arc::new(
+                    Decimal32Array::from(
+                        decimals
+                            .into_iter()
+                            .map(|v| v.map(|v| v as i32))
+                            .collect::<Vec<_>>(),
+                    )
+                    .with_precision_and_scale(precision, scale)
+                    .unwrap(),
+                ),
+                DataType::Decimal64(precision, scale) => Arc::new(
+                    Decimal64Array::from(decimals)
+                        .with_precision_and_scale(precision, scale)
+                        .unwrap(),
+                ),
+                _ => unreachable!(),
+            };
+            let mut columns = vec![decimal, Arc::new(Int64Array::from(ids)) as ArrayRef];
+            if narrow {
+                columns.push(Arc::new(Int32Array::from(vec![8; len])));
+            }
+            columns
+        };
+        let boundary = MAX_WIDE_GROUPS as i64;
+        let (first, first_groups, second, second_groups, expected) = if overflow_null_bits
+        {
+            (
+                columns(vec![Some(1), Some(2), Some(1)], vec![7; 3]),
+                vec![0, 1, 0],
+                columns(vec![Some(2), None, Some(1), None], vec![7; 4]),
+                vec![1, 2, 0, 2],
+                columns(vec![Some(1), Some(2), None], vec![7; 3]),
+            )
+        } else {
+            (
+                columns(vec![Some(1); MAX_WIDE_GROUPS], (0..boundary).collect()),
+                (0..MAX_WIDE_GROUPS).collect(),
+                columns(vec![Some(1); 3], vec![boundary - 1, boundary, 0]),
+                vec![MAX_WIDE_GROUPS - 1, MAX_WIDE_GROUPS, 0],
+                columns(vec![Some(1); MAX_WIDE_GROUPS + 1], (0..=boundary).collect()),
+            )
+        };
+        let mut groups = vec![];
+        values.intern(&first, &mut groups).unwrap();
+        assert_eq!(groups, first_groups);
+        assert!(values.with_nulls.is_some());
+        values.intern(&second, &mut groups).unwrap();
+        assert_eq!(groups, second_groups);
+        assert!(values.with_nulls.is_none());
+        values.intern(&first, &mut groups).unwrap();
+        assert_eq!(groups, first_groups);
+        let first_emitted = values.emit(EmitTo::First(1)).unwrap();
+        let remaining = values.emit(EmitTo::All).unwrap();
+        for ((first, rest), expected) in
+            first_emitted.iter().zip(&remaining).zip(&expected)
+        {
+            assert_eq!(first.to_data(), expected.slice(0, 1).to_data());
+            assert_eq!(
+                rest.to_data(),
+                expected.slice(1, expected.len() - 1).to_data()
+            );
+        }
+    }
+
+    #[test]
+    fn decimal32_null_bits_overflow_packed_keys() {
+        assert_narrow_decimal_fallback(DataType::Decimal32(1, -22), true);
+        assert_narrow_decimal_fallback(DataType::Decimal32(9, 2), true);
+    }
+
+    #[test]
+    fn decimal64_null_bits_overflow_packed_keys() {
+        assert_narrow_decimal_fallback(DataType::Decimal64(1, -22), true);
+        assert_narrow_decimal_fallback(DataType::Decimal64(18, 2), true);
+    }
+
+    #[test]
+    fn decimal32_wide_groups_overflow_packed_keys() {
+        assert_narrow_decimal_fallback(DataType::Decimal32(1, -22), false);
+        assert_narrow_decimal_fallback(DataType::Decimal32(9, 2), false);
+    }
+
+    #[test]
+    fn decimal64_wide_groups_overflow_packed_keys() {
+        assert_narrow_decimal_fallback(DataType::Decimal64(1, -22), false);
+        assert_narrow_decimal_fallback(DataType::Decimal64(18, 2), false);
+    }
+
     #[test]
     fn single_floats_or_wide_columns_do_not_pack() {
         let one = Schema::new(vec![Field::new("a", DataType::Int32, true)]);
