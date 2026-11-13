@@ -11,7 +11,7 @@ use datafusion_physical_expr_common::binary_view_map::{
     ArrowBytesViewMap, INITIAL_MAP_CAPACITY,
 };
 use datafusion_physical_expr_common::distinct_views::{
-    DistinctViewsGate, distinct_views,
+    DistinctViewsGate, distinct_view_counts, distinct_views,
 };
 use std::mem::size_of;
 
@@ -59,6 +59,28 @@ impl GroupValuesBytesView {
 }
 
 impl GroupValues for GroupValuesBytesView {
+    fn intern_counted(
+        &mut self,
+        cols: &[ArrayRef],
+        groups: &mut Vec<usize>,
+        counts: &mut Vec<i64>,
+    ) -> Result<bool> {
+        assert_eq!(cols.len(), 1);
+        groups.clear();
+        counts.clear();
+        if self.distinct.look() {
+            let values = distinct_view_counts(cols[0].as_ref(), counts)?;
+            self.distinct.record(values.is_some());
+            if let Some(values) = values {
+                self.intern_rows(&values, groups);
+                return Ok(true);
+            }
+        }
+        counts.clear();
+        self.intern_rows(&cols[0], groups);
+        Ok(false)
+    }
+
     fn intern(&mut self, cols: &[ArrayRef], groups: &mut Vec<usize>) -> Result<()> {
         assert_eq!(cols.len(), 1);
 
@@ -318,5 +340,49 @@ mod tests {
         values.intern(&[batch], &mut groups).unwrap();
         // "y" and "z" moved to 0 and 1; "x" is new again.
         assert_eq!(groups, [2, 0, 1, 2]);
+    }
+
+    #[test]
+    fn counted_groups_match_row_groups_across_batches_and_emission() {
+        let mut counted = GroupValuesBytesView::new(OutputType::Utf8View);
+        let mut ordinary = GroupValuesBytesView::new(OutputType::Utf8View);
+        let mut groups = Vec::new();
+        let mut counts = Vec::new();
+        let mut row_groups = Vec::new();
+        for round in 0..3 {
+            let batches: Vec<ArrayRef> = vec![
+                Arc::new(StringViewArray::from_iter((0..1024).map(|i| {
+                    [Some("a"), None, Some(""), Some("b")][(i + round) % 4]
+                }))),
+                Arc::new(StringViewArray::from_iter_values(
+                    (0..1024).map(|i| format!("{round}:{i}")),
+                )),
+                Arc::new(StringViewArray::from(vec!["a"; 1024])),
+            ];
+            for batch in batches {
+                ordinary
+                    .intern(&[Arc::clone(&batch)], &mut row_groups)
+                    .unwrap();
+                let compact = counted
+                    .intern_counted(&[batch], &mut groups, &mut counts)
+                    .unwrap();
+                assert_eq!(counted.len(), ordinary.len());
+                let mut expected = vec![0i64; ordinary.len()];
+                for &group in &row_groups {
+                    expected[group] += 1;
+                }
+                let mut actual = vec![0i64; counted.len()];
+                for (i, &group) in groups.iter().enumerate() {
+                    actual[group] += if compact { counts[i] } else { 1 };
+                }
+                assert_eq!(actual, expected);
+            }
+            let emit = if round == 0 {
+                EmitTo::First(2)
+            } else {
+                EmitTo::All
+            };
+            assert_eq!(counted.emit(emit).unwrap(), ordinary.emit(emit).unwrap());
+        }
     }
 }

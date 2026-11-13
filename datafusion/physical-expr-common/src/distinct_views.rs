@@ -87,6 +87,55 @@ pub fn distinct_views(array: &dyn Array) -> Result<Option<DistinctViews>> {
     Ok(Some(DistinctViews { keys, values }))
 }
 
+/// Returns representative views and their row multiplicities without expanding row keys.
+/// Representatives can repeat when table slots collide; their counts remain disjoint.
+pub fn distinct_view_counts(
+    array: &dyn Array,
+    counts: &mut Vec<i64>,
+) -> Result<Option<ArrayRef>> {
+    counts.clear();
+    let views = match array.data_type() {
+        DataType::Utf8View => array.as_string_view().views(),
+        DataType::BinaryView => array.as_binary_view().views(),
+        _ => return Ok(None),
+    };
+    if views.len() < 2 {
+        return Ok(None);
+    }
+    let mut table = ViewTable::new(views.len());
+    let nulls = array.nulls().filter(|nulls| nulls.null_count() > 0);
+    let mut null_key = None;
+    let mut row = 0;
+    while row < views.len() {
+        let start = row;
+        let view = views[row];
+        let key = if nulls.is_some_and(|nulls| nulls.is_null(row)) {
+            null_key.or_else(|| {
+                null_key = table.add(row);
+                null_key
+            })
+        } else {
+            table.key(row, view)
+        };
+        let Some(key) = key else {
+            return Ok(None);
+        };
+        row += 1;
+        if nulls.is_none() {
+            while row < views.len() && views[row] == view {
+                row += 1;
+            }
+        }
+        let count = (row - start) as i64;
+        if key as usize == counts.len() {
+            counts.push(count);
+        } else {
+            counts[key as usize] += count;
+        }
+    }
+    Ok(Some(take(array, &UInt32Array::from(table.rows), None)?))
+}
+
 /// A direct-mapped table from views to the keys of their values.
 struct ViewTable {
     views: Vec<u128>,
@@ -201,6 +250,90 @@ mod tests {
                 values.is_valid(key).then(|| values.value(key))
             })
             .collect()
+    }
+
+    #[test]
+    fn compact_counts_preserve_nulls_runs_slices_and_slot_collisions() {
+        use std::collections::HashMap;
+
+        let candidates =
+            StringViewArray::from_iter_values((0..MAX_SLOTS * 2).map(|i| i.to_string()));
+        let table = ViewTable::new(2048);
+        let mut slots = HashMap::new();
+        let (a, b) = candidates
+            .views()
+            .iter()
+            .enumerate()
+            .find_map(|(i, &view)| {
+                let folded = (view as u64) ^ ((view >> 64) as u64);
+                let slot = (folded.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> table.shift)
+                    as usize
+                    & (table.keys.len() - 1);
+                slots.insert(slot, i).map(|previous| (previous, i))
+            })
+            .unwrap();
+        let collisions = StringViewArray::from_iter_values(
+            (0..2048).map(|i| candidates.value(if (i / 64) % 2 == 0 { a } else { b })),
+        );
+        let dictionary = StringViewArray::from(vec![
+            Some("a shared value longer than twelve bytes"),
+            None,
+            Some(""),
+            Some("x"),
+        ]);
+        let keys = UInt32Array::from_iter_values((0..2048).map(|i| (i / 17) % 4));
+        let repeated = take(&dictionary, &keys, None).unwrap();
+        let arrays: Vec<ArrayRef> = vec![
+            Arc::new(collisions),
+            Arc::clone(&repeated),
+            repeated.slice(13, 1024),
+            Arc::new(StringViewArray::from(vec![None::<&str>; 1024])),
+            Arc::new(StringViewArray::from(vec!["x"; 1024])),
+        ];
+        let mut counts = vec![123];
+        for array in arrays {
+            let values = distinct_view_counts(array.as_ref(), &mut counts)
+                .unwrap()
+                .unwrap();
+            assert_eq!(values.len(), counts.len());
+            assert_eq!(counts.iter().sum::<i64>(), array.len() as i64);
+            let mut expected = HashMap::new();
+            for value in array.as_string_view().iter() {
+                *expected.entry(value).or_insert(0i64) += 1;
+            }
+            let mut actual = HashMap::new();
+            for (value, count) in values.as_string_view().iter().zip(&counts) {
+                *actual.entry(value).or_insert(0i64) += count;
+            }
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn compact_counts_handle_binary_and_reject_high_cardinality() {
+        let mut counts = Vec::new();
+        let binary = BinaryViewArray::from_iter_values(
+            (0..512).map(|i| if i % 2 == 0 { &b"a"[..] } else { &b"b"[..] }),
+        );
+        let values = distinct_view_counts(&binary, &mut counts).unwrap().unwrap();
+        assert_eq!(values.len(), 2);
+        assert_eq!(counts, [256, 256]);
+        let distinct =
+            StringViewArray::from_iter_values((0..1024).map(|i| i.to_string()));
+        assert!(
+            distinct_view_counts(&distinct, &mut counts)
+                .unwrap()
+                .is_none()
+        );
+        let empty = StringViewArray::from(Vec::<&str>::new());
+        assert!(distinct_view_counts(&empty, &mut counts).unwrap().is_none());
+        assert!(counts.is_empty());
+        let single = StringViewArray::from(vec!["x"]);
+        assert!(
+            distinct_view_counts(&single, &mut counts)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

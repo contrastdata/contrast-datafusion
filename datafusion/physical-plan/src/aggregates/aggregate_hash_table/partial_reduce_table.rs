@@ -52,7 +52,7 @@ impl AggregateHashTable<PartialReduceMarker> {
         &mut self,
         batch: &RecordBatch,
     ) -> Result<()> {
-        self.aggregate_batch_inner(
+        self.aggregate_batch_inner::<false>(
             batch,
             HashAggregateAccumulator::merge_batch,
             AccumulatorPhase::Merge,

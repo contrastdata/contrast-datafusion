@@ -8,10 +8,10 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use arrow::array::{
-    Array, ArrayRef, AsArray, BooleanArray, new_empty_array, new_null_array,
+    Array, ArrayRef, AsArray, BooleanArray, Int64Array, new_empty_array, new_null_array,
 };
 use arrow::compute::{filter_record_batch, prep_null_mask_filter};
-use arrow::datatypes::SchemaRef;
+use arrow::datatypes::{DataType, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use datafusion_common::utils::memory::estimate_peak_capacity;
 use datafusion_common::{Result, internal_err};
@@ -29,8 +29,8 @@ use crate::aggregates::group_values::{
 };
 use crate::aggregates::order::GroupClustering;
 use crate::aggregates::{
-    AggregateExec, PhysicalGroupBy, aggregate_expressions, evaluate_group_by,
-    group_id_array, max_duplicate_ordinal,
+    AggregateExec, AggregateInputMode, PhysicalGroupBy, aggregate_expressions,
+    evaluate_group_by, group_id_array, max_duplicate_ordinal,
 };
 
 use super::AggregateTableMetrics;
@@ -169,6 +169,18 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
             .collect::<Result<_>>()?;
 
         let group_schema = agg.group_by().group_schema(&input_schema)?;
+        let count_rows = agg.mode.input_mode() == AggregateInputMode::Raw
+            && agg.group_by().is_single()
+            && !agg.group_by().has_grouping_set()
+            && group_schema.fields().len() == 1
+            && matches!(
+                group_schema.field(0).data_type(),
+                DataType::Utf8View | DataType::BinaryView
+            )
+            && accumulators.len() == 1
+            && accumulators[0].accumulator.supports_grouped_row_counts()
+            && accumulators[0].filter.is_none()
+            && accumulators[0].arguments.len() == 1;
         let group_values = new_group_values(group_schema, &GroupClustering::None)?;
 
         Ok(Self {
@@ -184,6 +196,8 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
                 group_by: Arc::clone(agg.group_by()),
                 group_values,
                 batch_group_indices: Default::default(),
+                batch_group_counts: Default::default(),
+                count_rows,
                 accumulators,
             }),
             _mode: PhantomData,
@@ -226,7 +240,7 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
     /// Each aggregation mode chooses a different `aggregate_fn` according to its
     /// semantics. For example, partial aggregation takes raw inputs, and update them
     /// into stored partial states, so [`GroupsAccumulator::update_batch`] is used.
-    pub(super) fn aggregate_batch_inner(
+    pub(super) fn aggregate_batch_inner<const RAW: bool>(
         &mut self,
         batch: &RecordBatch,
         aggregate_fn: AggregateBatchFn,
@@ -238,16 +252,45 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
         let state = self.state.building_mut();
 
         for group_values in &evaluated_batch.grouping_set_args {
-            group_by_metrics.time_group_key_preparation(|| {
-                state
-                    .group_values
-                    .intern(group_values, &mut state.batch_group_indices)
+            let counted = RAW
+                && state.count_rows
+                && evaluated_batch.accumulator_args[0].arguments[0].logical_null_count()
+                    == 0;
+            let compact = group_by_metrics.time_group_key_preparation(|| {
+                if counted {
+                    state.group_values.intern_counted(
+                        group_values,
+                        &mut state.batch_group_indices,
+                        &mut state.batch_group_counts,
+                    )
+                } else {
+                    state
+                        .group_values
+                        .intern(group_values, &mut state.batch_group_indices)
+                        .map(|()| false)
+                }
             })?;
 
             // Register groups from the full input. Each filtered aggregate compacts
             // this row-aligned vector independently immediately before its update.
             let group_indices = &state.batch_group_indices;
             let total_num_groups = state.group_values.len();
+
+            if compact {
+                // One row per distinct key with its row count: merge the counts.
+                let counts = Arc::new(Int64Array::from(state.batch_group_counts.clone()));
+                group_by_metrics.time_aggregation(|| {
+                    accumulator_metrics.time(0, accumulator_phase, || {
+                        state.accumulators[0].accumulator.merge_batch(
+                            &[counts],
+                            group_indices,
+                            total_num_groups,
+                        )
+                    })
+                })?;
+                continue;
+            }
+
             group_by_metrics.time_aggregation(|| {
                 for (idx, (acc, values)) in state
                     .accumulators
@@ -340,6 +383,7 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
 
                 acc + state.group_values.size()
                     + state.batch_group_indices.allocated_size()
+                    + state.batch_group_counts.allocated_size()
             }
             AggregateHashTableState::OutputtingMaterialized(output) => {
                 output.memory_size()
@@ -377,6 +421,13 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
         acc + state.group_values.size_to_intern(interned)
             + estimate_peak_capacity(state.batch_group_indices.capacity(), num_rows)
                 * size_of::<usize>()
+            + if state.count_rows {
+                estimate_peak_capacity(state.batch_group_counts.capacity(), num_rows)
+                    * size_of::<i64>()
+                    + num_rows * size_of::<i64>()
+            } else {
+                0
+            }
     }
 
     /// Returns the number of distinct groups accumulated so far.
@@ -425,6 +476,8 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
         for acc in &mut state.accumulators {
             acc.shrink_to_fit();
         }
+        state.batch_group_counts.clear();
+        state.batch_group_counts.shrink_to_fit();
 
         Ok(Some(batch))
     }
@@ -441,6 +494,7 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
         };
 
         state.batch_group_indices = Vec::new();
+        state.batch_group_counts = Vec::new();
         self.state = AggregateHashTableState::Outputting(state);
     }
 
@@ -637,6 +691,8 @@ pub(super) struct AggregateHashTableBuffer {
     /// Each value indexes into `group_values`, and the same index is used by every
     /// accumulator to update that group's aggregate state.
     pub(super) batch_group_indices: Vec<usize>,
+    pub(super) batch_group_counts: Vec<i64>,
+    pub(super) count_rows: bool,
 
     /// One item per aggregate expression.
     ///
@@ -969,6 +1025,144 @@ mod tests {
     use crate::expressions::col;
     use crate::metrics::ExecutionPlanMetricsSet;
     use crate::test::TestMemoryExec;
+
+    #[test]
+    fn compact_count_growth_is_reserved_before_the_first_eligible_batch() -> Result<()> {
+        use arrow::array::StringViewArray;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Utf8View, false),
+            Field::new("v", DataType::Int32, true),
+        ]));
+        let aggregates = vec![Arc::new(
+            AggregateExprBuilder::new(count_udaf(), vec![col("v", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("n")
+                .build()?,
+        )];
+        let agg = AggregateExec::try_new(
+            AggregateMode::Partial,
+            PhysicalGroupBy::new_single(vec![(col("k", &schema)?, "k".to_string())]),
+            aggregates,
+            vec![None],
+            TestMemoryExec::try_new_exec(&[vec![]], Arc::clone(&schema), None)?,
+            Arc::clone(&schema),
+        )?;
+        let mut table = AggregateHashTable::<PartialMarker>::new(
+            &agg,
+            0,
+            Arc::clone(&agg.schema),
+            512,
+        )?;
+        for range in [0..4096, 4096..4097] {
+            let len = range.len();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(StringViewArray::from_iter_values(
+                        range.map(|i| format!("k{i}")),
+                    )),
+                    Arc::new(Int32Array::new_null(len)),
+                ],
+            )?;
+            table.aggregate_batch(&batch)?;
+        }
+        assert_eq!(table.state.building().batch_group_counts.capacity(), 0);
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringViewArray::from_iter_values(
+                    (0..512).map(|i| ["k0", "k1", "k2", "k3"][i % 4]),
+                )),
+                Arc::new(Int32Array::from_value(1, 512)),
+            ],
+        )?;
+        let reserved = table.memory_size_for_next_batch(batch.num_rows());
+        table.aggregate_batch(&batch)?;
+        assert_eq!(table.state.building().batch_group_counts, [128; 4]);
+        assert!(table.memory_size() <= reserved);
+        Ok(())
+    }
+
+    #[test]
+    fn compact_count_states_survive_emission_reset_and_final_merge() -> Result<()> {
+        use arrow::array::StringViewArray;
+        use arrow::compute::concat_batches;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Utf8View, false),
+            Field::new("v", DataType::Int32, false),
+        ]));
+        let aggregates = vec![Arc::new(
+            AggregateExprBuilder::new(count_udaf(), vec![col("v", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("n")
+                .build()?,
+        )];
+        let group_by =
+            PhysicalGroupBy::new_single(vec![(col("k", &schema)?, "k".to_string())]);
+        let partial = AggregateExec::try_new(
+            AggregateMode::Partial,
+            group_by.clone(),
+            aggregates.clone(),
+            vec![None],
+            TestMemoryExec::try_new_exec(&[vec![]], Arc::clone(&schema), None)?,
+            Arc::clone(&schema),
+        )?;
+        let mut table = AggregateHashTable::<PartialMarker>::new(
+            &partial,
+            0,
+            Arc::clone(&partial.schema),
+            512,
+        )?;
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringViewArray::from_iter_values(
+                    (0..512).map(|i| if i % 2 == 0 { "x" } else { "y" }),
+                )),
+                Arc::new(Int32Array::from_value(1, 512)),
+            ],
+        )?;
+        let mut states = Vec::new();
+        for repeats in [1, 2] {
+            for _ in 0..repeats {
+                table.aggregate_batch(&batch)?;
+            }
+            assert_eq!(table.state.building().batch_group_indices.len(), 2);
+            assert_eq!(table.state.building().batch_group_counts, [256, 256]);
+            states.push(table.take_state_batch()?.unwrap());
+            assert_eq!(table.state.building().batch_group_counts.capacity(), 0);
+            assert_eq!(table.building_group_count(), 0);
+        }
+        let combined = concat_batches(&partial.schema, &states)?;
+        let final_agg = AggregateExec::try_new(
+            AggregateMode::Final,
+            group_by,
+            aggregates,
+            vec![None],
+            TestMemoryExec::try_new_exec(&[vec![]], Arc::clone(&partial.schema), None)?,
+            schema,
+        )?;
+        let mut merged = AggregateHashTable::<FinalMarker>::new(
+            &final_agg,
+            0,
+            Arc::clone(&final_agg.schema),
+            512,
+        )?;
+        merged.aggregate_batch(&combined)?;
+        assert!(merged.state.building().batch_group_counts.is_empty());
+        merged.start_outputting();
+        let result = merged.next_output_batch()?.unwrap();
+        let counts = result
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(counts.values().as_ref(), &[768, 768]);
+        assert!(merged.next_output_batch()?.is_none());
+        Ok(())
+    }
 
     #[test]
     fn compact_group_indices_uses_filter_bitmap() {

@@ -315,8 +315,12 @@ mod tests {
                 .iter()
                 .filter(|&&hash| bloom.contains(hash))
                 .count();
-            // 16 bits per key while in cache: well under 1%.
-            assert!(false_positives < 500, "{false_positives} of 100000");
+            if cfg!(feature = "force_hash_collisions") {
+                assert_eq!(false_positives, hashes.len() - 10_000);
+            } else {
+                // 16 bits per key while in cache: well under 1%.
+                assert!(false_positives < 500, "{false_positives} of 100000");
+            }
             assert_eq!(bloom.size(), JoinBloomFilter::size_for(10_000));
         }
     }

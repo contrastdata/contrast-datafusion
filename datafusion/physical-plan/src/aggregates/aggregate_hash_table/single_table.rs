@@ -57,7 +57,7 @@ impl AggregateHashTable<SingleMarker> {
         &mut self,
         batch: &RecordBatch,
     ) -> Result<()> {
-        self.aggregate_batch_inner(
+        self.aggregate_batch_inner::<true>(
             batch,
             HashAggregateAccumulator::update_batch,
             AccumulatorPhase::Update,

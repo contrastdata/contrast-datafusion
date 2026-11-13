@@ -85,6 +85,19 @@ pub trait GroupValues: Send {
     /// assigned.
     fn intern(&mut self, cols: &[ArrayRef], groups: &mut Vec<usize>) -> Result<()>;
 
+    /// Interns rows, optionally returning compact groups and their multiplicities.
+    /// False means `groups` contains the ordinary per-row indices instead.
+    fn intern_counted(
+        &mut self,
+        cols: &[ArrayRef],
+        groups: &mut Vec<usize>,
+        counts: &mut Vec<i64>,
+    ) -> Result<bool> {
+        counts.clear();
+        self.intern(cols, groups)?;
+        Ok(false)
+    }
+
     /// Returns the number of bytes of memory used by this [`GroupValues`].
     ///
     /// May be expensive; check the implementation before calling on hot paths.

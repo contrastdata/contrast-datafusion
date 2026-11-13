@@ -9,6 +9,91 @@ use datafusion_common::ScalarValue;
 use insta::assert_snapshot;
 
 #[tokio::test]
+async fn compact_count_matches_legacy_for_raw_partial_and_fallback_inputs() -> Result<()>
+{
+    use arrow::array::StringViewArray;
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("g", DataType::Utf8View, true),
+        Field::new("h", DataType::Utf8View, false),
+        Field::new("v", DataType::Int32, true),
+    ]));
+    let mut partitions = Vec::new();
+    for partition in 0..3 {
+        let mut batches = Vec::new();
+        for batch in 0..4 {
+            let groups = StringViewArray::from_iter((0..1024).map(|i| {
+                [
+                    Some(""),
+                    Some("short"),
+                    None,
+                    Some("a value longer than twelve bytes"),
+                ][(i / 8 + batch + partition) % 4]
+            }));
+            let high_cardinality = StringViewArray::from_iter_values(
+                (0..1024).map(|i| format!("{partition}:{batch}:{i}")),
+            );
+            let values = Int32Array::from_iter((0..1024).map(|i| {
+                if batch % 2 == 1 && i % 7 == 0 {
+                    None
+                } else {
+                    Some(i % 13)
+                }
+            }));
+            batches.push(RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(groups),
+                    Arc::new(high_cardinality),
+                    Arc::new(values),
+                ],
+            )?);
+        }
+        batches.push(RecordBatch::new_empty(Arc::clone(&schema)));
+        partitions.push(batches);
+    }
+    let queries = [
+        "SELECT g, count(*) AS n FROM t GROUP BY g ORDER BY g NULLS FIRST",
+        "SELECT g, count(v) AS n FROM t GROUP BY g ORDER BY g NULLS FIRST",
+        "SELECT g, count(g) AS n FROM t GROUP BY g ORDER BY g NULLS FIRST",
+        "SELECT g, count(v, g) AS n FROM t GROUP BY g ORDER BY g NULLS FIRST",
+        "SELECT g, count(v) FILTER (WHERE v > 5) AS n FROM t GROUP BY g ORDER BY g NULLS FIRST",
+        "SELECT g, count(DISTINCT v) AS n FROM t GROUP BY g ORDER BY g NULLS FIRST",
+        "SELECT g, count(*), sum(v) FROM t GROUP BY g ORDER BY g NULLS FIRST",
+        "SELECT h, count(*) FROM t GROUP BY h ORDER BY h",
+        "SELECT g, h, count(*) FROM t GROUP BY g, h ORDER BY g NULLS FIRST, h",
+        "SELECT g, count(*) AS n FROM t GROUP BY GROUPING SETS ((g), ()) ORDER BY g NULLS FIRST, n",
+    ];
+    for target_partitions in [1, 3] {
+        let mut expected = Vec::new();
+        for migrated in [false, true] {
+            let mut config = SessionConfig::new()
+                .with_target_partitions(target_partitions)
+                .with_batch_size(512);
+            config.options_mut().execution.enable_migration_aggregate = migrated;
+            let ctx = SessionContext::new_with_config(config);
+            ctx.register_table(
+                "t",
+                Arc::new(MemTable::try_new(Arc::clone(&schema), partitions.clone())?),
+            )?;
+            for (i, query) in queries.iter().enumerate() {
+                let result = ctx.sql(query).await?.collect().await?;
+                let actual = batches_to_string(&result);
+                if migrated {
+                    assert_eq!(
+                        actual, expected[i],
+                        "{query}; partitions={target_partitions}"
+                    );
+                } else {
+                    expected.push(actual);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn csv_query_array_agg_distinct() -> Result<()> {
     let ctx = SessionContext::new();
     register_aggregate_csv(&ctx).await?;

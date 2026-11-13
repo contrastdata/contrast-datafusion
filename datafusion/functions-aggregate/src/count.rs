@@ -687,6 +687,10 @@ impl CountGroupsAccumulator {
 }
 
 impl GroupsAccumulator for CountGroupsAccumulator {
+    fn supports_grouped_row_counts(&self) -> bool {
+        true
+    }
+
     fn update_batch(
         &mut self,
         values: &[ArrayRef],

@@ -185,6 +185,12 @@ pub trait GroupsAccumulator: Send + std::any::Any {
     /// compatibility for accumulators without internal submetrics.
     fn set_metrics(&mut self, _metrics: Arc<dyn AggregateMetrics>) {}
 
+    /// Whether merging non-null Int64 row counts is equivalent to updating
+    /// with non-null input rows and no filter. Only row-count accumulators opt in.
+    fn supports_grouped_row_counts(&self) -> bool {
+        false
+    }
+
     /// Updates the accumulator's state from its arguments, encoded as
     /// a vector of [`ArrayRef`]s.
     ///
