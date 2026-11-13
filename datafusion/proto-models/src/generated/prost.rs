@@ -2338,7 +2338,7 @@ pub struct PhysicalRangePartitioning {
     pub split_point: ::prost::alloc::vec::Vec<PhysicalRangeSplitPoint>,
 }
 /// Rows grouped by a source-declared function of their keys: the scheme of each
-/// key is an opaque identity of that function, such as iceberg.bucket[16](long).
+/// key is an opaque identity of that function, such as `iceberg.bucket(long)\[16\]`.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PhysicalKeyGroupedPartitioning {
     #[prost(message, repeated, tag = "1")]

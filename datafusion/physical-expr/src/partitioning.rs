@@ -160,7 +160,7 @@ impl Display for Partitioning {
 /// into partitions by a function of its key values, such as the buckets of a
 /// bucket-partitioned table. Each key has a scheme: an opaque identity of the
 /// function that maps its values to groups, for example
-/// `iceberg.bucket[16](long)`. The source guarantees that:
+/// `iceberg.bucket(long)[16]`. The source guarantees that:
 ///
 /// - rows whose keys map to the same groups under their schemes are in the
 ///   same partition, and

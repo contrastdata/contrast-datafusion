@@ -1547,7 +1547,7 @@ message PhysicalRangePartitioning {
 }
 
 // Rows grouped by a source-declared function of their keys: the scheme of each
-// key is an opaque identity of that function, such as iceberg.bucket[16](long).
+// key is an opaque identity of that function, such as `iceberg.bucket(long)[16]`.
 message PhysicalKeyGroupedPartitioning {
   repeated PhysicalExprNode expr = 1;
   repeated string scheme = 2;
