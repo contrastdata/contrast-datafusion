@@ -819,6 +819,18 @@ impl SharedBuildAccumulator {
                 } else if let Some(expr) = self.partitioned_membership(&partitions) {
                     // Hash partitioning, with hash tables and no IN lists
                     expr
+                } else if let Some(membership) = self.union_in_list(&partitions)? {
+                    // Hash partitioning, with IN lists only: a key in one partition's
+                    // list is routed to that partition, so checking all of them at once
+                    // admits the rows the routed check does, without routing each row.
+                    combine_membership_and_bounds(
+                        Some(Arc::clone(&membership)),
+                        create_bounds_predicate(
+                            &self.on_right,
+                            &merged_bounds(&partitions),
+                        ),
+                    )
+                    .unwrap_or(membership)
                 } else {
                     // Hash partitioning
                     let routing_hash_expr = Arc::new(HashExpr::new(
@@ -887,36 +899,42 @@ impl SharedBuildAccumulator {
         }
         let membership = match self.partitioned_bloom(partitions) {
             Some(bloom) => Some(bloom),
-            None => {
-                let mut lists = Vec::with_capacity(partitions.len());
-                for partition in partitions {
-                    if let PartitionStatus::Reported(data) = partition {
-                        match &data.pushdown {
-                            PushdownStrategy::InList(list) => lists.push(list.as_ref()),
-                            PushdownStrategy::Empty => {}
-                            PushdownStrategy::Map(_) => {
-                                lists.clear();
-                                break;
-                            }
-                        }
-                    }
-                }
-                if lists.is_empty() {
-                    None
-                } else {
-                    create_membership_predicate(
-                        &self.on_right,
-                        PushdownStrategy::InList(arrow::compute::concat(&lists)?),
-                        &HASH_JOIN_SEED,
-                        self.probe_schema.as_ref(),
-                    )?
-                }
-            }
+            None => self.union_in_list(partitions)?,
         };
         Ok(combine_membership_and_bounds(
             membership,
             create_bounds_predicate(&self.on_right, &merged_bounds(partitions)),
         ))
+    }
+
+    /// One IN list of the values of every partition, when every partition reported
+    /// and each with rows has an IN list; `None` otherwise.
+    fn union_in_list(
+        &self,
+        partitions: &[PartitionStatus],
+    ) -> Result<Option<Arc<dyn PhysicalExpr>>> {
+        let mut lists = Vec::with_capacity(partitions.len());
+        for partition in partitions {
+            match partition {
+                PartitionStatus::Reported(data) => match &data.pushdown {
+                    PushdownStrategy::InList(list) => lists.push(list.as_ref()),
+                    PushdownStrategy::Empty => {}
+                    PushdownStrategy::Map(_) => return Ok(None),
+                },
+                PartitionStatus::CanceledUnknown | PartitionStatus::Pending => {
+                    return Ok(None);
+                }
+            }
+        }
+        if lists.is_empty() {
+            return Ok(None);
+        }
+        create_membership_predicate(
+            &self.on_right,
+            PushdownStrategy::InList(arrow::compute::concat(&lists)?),
+            &HASH_JOIN_SEED,
+            self.probe_schema.as_ref(),
+        )
     }
 
     /// A check of each probe row against the partitions' hash tables, within the
@@ -1536,6 +1554,32 @@ mod tests {
             case.else_expr().expect("expected permissive fallback"),
             true,
         );
+    }
+
+    /// Hash partitions with IN lists only: one list of all of their values, within the range of
+    /// all of their keys, with no routing of rows to partitions.
+    #[test]
+    fn partitioned_in_lists_check_one_list_of_all_values() -> Result<()> {
+        let acc = make_partitioned_expr_accumulator_for_test(3);
+        acc.build_filter(FinalizeInput::Partitioned(vec![
+            reported(in_list(&[1, 5]), bounds(1, 5)),
+            reported(PushdownStrategy::Empty, no_bounds()),
+            reported(in_list(&[20, 30]), bounds(20, 30)),
+        ]))?;
+        let expr = current_expr(&acc);
+        assert!(expr.downcast_ref::<CaseExpr>().is_none(), "{expr}");
+        assert!(!expr.to_string().contains("hash_repartition"), "{expr}");
+        let batch = RecordBatch::try_new(
+            test_probe_schema(),
+            vec![Arc::new(Int32Array::from(vec![1, 5, 7, 20, 25, 30, 40]))],
+        )?;
+        let result = expr.evaluate(&batch)?.into_array(batch.num_rows())?;
+        let result = result.as_any().downcast_ref::<BooleanArray>().unwrap();
+        assert_eq!(
+            result.iter().collect::<Vec<_>>(),
+            [true, true, false, true, false, true, false].map(Some)
+        );
+        Ok(())
     }
 
     /// The filter of a probe side in key groups, which no expression routes rows by, checked

@@ -106,6 +106,15 @@ pub(crate) const HASH_JOIN_SEED: SeededRandomState =
 
 const ARRAY_MAP_CREATED_COUNT_METRIC_NAME: &str = "array_map_created_count";
 
+/// The least density of the keys of one partition of a hash-partitioned build
+/// side for an [`ArrayMap`] to index them: at most 16 of its 4-byte slots per
+/// row.
+const MIN_PARTITIONED_KEY_DENSITY: f64 = 1.0 / 16.0;
+
+/// The partitions of a hash-partitioned build side each hold about an equal
+/// share of its keys, spread over the whole range of them: one with
+/// `build_partitions` partitions needs that many times less density of its
+/// keys than a whole build side does, down to [`MIN_PARTITIONED_KEY_DENSITY`].
 #[expect(clippy::too_many_arguments)]
 fn try_create_array_map(
     bounds: &Option<PartitionBounds>,
@@ -116,6 +125,7 @@ fn try_create_array_map(
     perfect_hash_join_small_build_threshold: usize,
     perfect_hash_join_min_key_density: f64,
     null_equality: NullEquality,
+    build_partitions: usize,
 ) -> Result<Option<(ArrayMap, RecordBatch, Vec<ArrayRef>)>> {
     if on_left.len() != 1 {
         return Ok(None);
@@ -171,9 +181,15 @@ fn try_create_array_map(
     }
 
     let dense_ratio = (num_row as f64) / ((range + 1) as f64);
+    let min_key_density = if build_partitions > 1 {
+        (perfect_hash_join_min_key_density / build_partitions as f64)
+            .max(MIN_PARTITIONED_KEY_DENSITY)
+    } else {
+        perfect_hash_join_min_key_density
+    };
 
     if range >= perfect_hash_join_small_build_threshold as u64
-        && dense_ratio <= perfect_hash_join_min_key_density
+        && dense_ratio <= min_key_density
     {
         return Ok(None);
     }
@@ -1536,6 +1552,7 @@ impl ExecutionPlan for HashJoinExec {
                     Arc::clone(context.session_config().options()),
                     self.null_equality,
                     array_map_created_count,
+                    1,
                 ))
             })?,
             PartitionMode::Partitioned => {
@@ -1556,6 +1573,7 @@ impl ExecutionPlan for HashJoinExec {
                     Arc::clone(context.session_config().options()),
                     self.null_equality,
                     array_map_created_count,
+                    self.left.output_partitioning().partition_count(),
                 ))
             }
             PartitionMode::Auto => {
@@ -2280,6 +2298,7 @@ async fn collect_left_input(
     config: Arc<ConfigOptions>,
     null_equality: NullEquality,
     array_map_created_count: Count,
+    build_partitions: usize,
 ) -> Result<JoinLeftData> {
     let schema = left_stream.schema();
 
@@ -2358,6 +2377,7 @@ async fn collect_left_input(
             config.execution.perfect_hash_join_small_build_threshold,
             config.execution.perfect_hash_join_min_key_density,
             null_equality,
+            build_partitions,
         )? {
             array_map_created_count.add(1);
             metrics.build_mem_used.add(array_map.size());

@@ -17,12 +17,15 @@
 
 use std::collections::HashMap;
 use std::marker::PhantomData;
+use std::ops::Range;
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, BooleanArray, new_null_array};
+use arrow::array::{ArrayRef, BooleanArray, UInt64Array, new_null_array};
+use arrow::compute::{partition, take};
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use datafusion_common::{Result, assert_eq_or_internal_err};
+use datafusion_expr::EmitTo;
 
 use crate::aggregates::group_values::new_group_values;
 use crate::aggregates::order::GroupOrdering;
@@ -205,6 +208,33 @@ impl AggregateHashTable<PartialSkipMarker> {
             .unwrap_or_default();
 
         let state = self.state.building_mut();
+        if let Some(runs) = runs_of_equal_keys(&output, batch.num_rows()) {
+            let groups = runs
+                .iter()
+                .enumerate()
+                .flat_map(|(group, run)| std::iter::repeat_n(group, run.len()))
+                .collect::<Vec<_>>();
+            let starts = runs
+                .iter()
+                .map(|run| run.start as u64)
+                .collect::<UInt64Array>();
+            let mut output = output
+                .iter()
+                .map(|keys| take(keys.as_ref(), &starts, None))
+                .collect::<Result<Vec<_>, _>>()?;
+            for (acc, values) in state
+                .accumulators
+                .iter_mut()
+                .zip(evaluated_batch.accumulator_args.iter())
+            {
+                acc.update_batch(values, &groups, runs.len())?;
+                output.extend(acc.state(EmitTo::All)?);
+            }
+            return Ok(RecordBatch::try_new(
+                Arc::clone(&self.output_schema),
+                output,
+            )?);
+        }
         for (acc, values) in state
             .accumulators
             .iter_mut()
@@ -218,4 +248,12 @@ impl AggregateHashTable<PartialSkipMarker> {
             output,
         )?)
     }
+}
+
+/// The runs of consecutive rows with equal group keys among `rows` rows, when
+/// merging each into one state leaves at most three quarters of the rows: the
+/// rows of a group then come together, as in input clustered by its keys.
+fn runs_of_equal_keys(keys: &[ArrayRef], rows: usize) -> Option<Vec<Range<usize>>> {
+    let runs = partition(keys).ok()?.ranges();
+    (runs.len() * 4 <= rows * 3).then_some(runs)
 }

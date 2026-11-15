@@ -50,6 +50,8 @@ use datafusion_physical_expr::{PhysicalExprRef, expressions as phys_expr};
 use datafusion_physical_expr_common::physical_expr::snapshot_physical_expr_opt;
 use datafusion_physical_plan::{ColumnarValue, PhysicalExpr};
 
+use crate::in_list_range::InListRangeExpr;
+
 /// Used to prove that arbitrary predicates (boolean expression) can not
 /// possibly evaluate to `true` given information about a column provided by
 /// [`PruningStatistics`].
@@ -414,6 +416,7 @@ pub struct PruningPredicateBuilder<'a> {
     file_schema: Option<SchemaRef>,
     error_counter: Option<&'a Count>,
     max_in_list_size: usize,
+    in_list_ranges: bool,
 }
 
 impl<'a> PruningPredicateBuilder<'a> {
@@ -423,6 +426,7 @@ impl<'a> PruningPredicateBuilder<'a> {
             file_schema: None,
             error_counter: None,
             max_in_list_size: MAX_IN_LIST_SIZE,
+            in_list_ranges: false,
         }
     }
 
@@ -449,6 +453,14 @@ impl<'a> PruningPredicateBuilder<'a> {
     /// `datafusion.execution.parquet.max_in_list_size` here.
     pub fn with_max_in_list_size(mut self, max_in_list_size: usize) -> Self {
         self.max_in_list_size = max_in_list_size;
+        self
+    }
+
+    /// Whether an `IN (...)` list of literals on a column longer than the cap
+    /// keeps only the containers whose min/max range holds one of its values,
+    /// instead of every container.
+    pub fn with_in_list_ranges(mut self, in_list_ranges: bool) -> Self {
+        self.in_list_ranges = in_list_ranges;
         self
     }
 
@@ -516,6 +528,7 @@ impl<'a> PruningPredicateBuilder<'a> {
             &mut required_columns,
             &unhandled_hook,
             self.max_in_list_size,
+            self.in_list_ranges,
         );
         let predicate_schema = required_columns.schema();
         // Simplify the newly created predicate to get rid of redundant casts, comparisons, etc.
@@ -1532,6 +1545,7 @@ impl PredicateRewriter {
             &mut required_columns,
             &self.unhandled_hook,
             self.max_in_list_size,
+            false,
         )
     }
 }
@@ -1553,6 +1567,7 @@ fn build_predicate_expression(
     required_columns: &mut RequiredColumns,
     unhandled_hook: &Arc<dyn UnhandledPredicateHook>,
     max_in_list_size: usize,
+    in_list_ranges: bool,
 ) -> Arc<dyn PhysicalExpr> {
     if is_always_false(expr) {
         // Shouldn't return `unhandled_hook.handle(expr)`
@@ -1616,7 +1631,14 @@ fn build_predicate_expression(
                 required_columns,
                 unhandled_hook,
                 max_in_list_size,
+                in_list_ranges,
             );
+        } else if in_list_ranges
+            && !in_list.negated()
+            && let Some(range) =
+                build_in_list_range_expr(in_list, schema, required_columns)
+        {
+            return range;
         } else {
             return unhandled_hook.handle(expr);
         }
@@ -1656,6 +1678,7 @@ fn build_predicate_expression(
             required_columns,
             unhandled_hook,
             max_in_list_size,
+            in_list_ranges,
         );
         let right_expr = build_predicate_expression(
             &right,
@@ -1663,6 +1686,7 @@ fn build_predicate_expression(
             required_columns,
             unhandled_hook,
             max_in_list_size,
+            in_list_ranges,
         );
         // simplify boolean expression if applicable
         let expr = match (&left_expr, op, &right_expr) {
@@ -1709,6 +1733,39 @@ fn build_predicate_expression(
 
     build_statistics_expr(&mut expr_builder)
         .unwrap_or_else(|_| unhandled_hook.handle(expr))
+}
+
+/// Prunes the containers of a column by a list of literals too long to check
+/// value by value: those whose range holds none of the values.
+fn build_in_list_range_expr(
+    in_list: &phys_expr::InListExpr,
+    schema: &SchemaRef,
+    required_columns: &mut RequiredColumns,
+) -> Option<Arc<dyn PhysicalExpr>> {
+    let column = in_list.expr().downcast_ref::<phys_expr::Column>()?;
+    let field = schema.field_with_name(column.name()).ok()?;
+    let values = ScalarValue::iter_to_array(
+        in_list
+            .list()
+            .iter()
+            .map(|item| {
+                item.downcast_ref::<phys_expr::Literal>()
+                    .map(|literal| literal.value().clone())
+            })
+            .collect::<Option<Vec<_>>>()?,
+    )
+    .ok()?;
+    if values.data_type() != field.data_type() {
+        return None;
+    }
+    let min = required_columns
+        .min_column_expr(column, in_list.expr(), field)
+        .ok()?;
+    let max = required_columns
+        .max_column_expr(column, in_list.expr(), field)
+        .ok()?;
+    let range = InListRangeExpr::try_new(min, max, &values).ok()?;
+    Some(Arc::new(range))
 }
 
 /// Count of distinct column references in an expression.
@@ -4251,6 +4308,37 @@ mod tests {
     }
 
     #[test]
+    fn prune_by_ranges_of_a_long_in_list() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("i", DataType::Int32, true)]));
+        let statistics = TestStatistics::new().with(
+            "i",
+            ContainerStats::new_i32(
+                vec![Some(1), Some(11), Some(21), None, Some(31)],
+                vec![Some(10), Some(20), Some(30), None, Some(40)],
+            ),
+        );
+        let values = [15, 12, 15]
+            .into_iter()
+            .chain(50..73)
+            .map(lit)
+            .collect::<Vec<_>>();
+        let expr = logical2physical(&col("i").in_list(values, false), &schema);
+        let ranges = PruningPredicateBuilder::new()
+            .with_file_schema(Arc::clone(&schema))
+            .with_in_list_ranges(true)
+            .try_build(Arc::clone(&expr))?;
+        assert_eq!(
+            ranges.prune(&statistics)?,
+            vec![false, true, false, true, false]
+        );
+        let unchecked = PruningPredicateBuilder::new()
+            .with_file_schema(schema)
+            .try_build(expr)?;
+        assert_eq!(unchecked.prune(&statistics)?, vec![true; 5]);
+        Ok(())
+    }
+
+    #[test]
     fn prune_int32_col_lte_zero() {
         let (schema, statistics) = int32_setup();
 
@@ -6021,6 +6109,7 @@ mod tests {
             required_columns,
             &unhandled_hook,
             MAX_IN_LIST_SIZE,
+            false,
         )
     }
 
