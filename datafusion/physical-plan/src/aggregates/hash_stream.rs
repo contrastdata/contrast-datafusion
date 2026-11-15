@@ -1740,12 +1740,13 @@ mod tests {
     use crate::streaming::{PartitionStream, StreamingTableExec};
     use crate::test::TestMemoryExec;
 
-    use arrow::array::{Int32Array, Int64Array};
+    use arrow::array::{Int16Array, Int32Array, Int64Array};
     use arrow::datatypes::{DataType, Field, Schema};
     use datafusion_common::{Result, resources_datafusion_err};
     use datafusion_execution::config::SessionConfig;
     use datafusion_execution::memory_pool::MemoryPool;
     use datafusion_execution::runtime_env::RuntimeEnvBuilder;
+    use datafusion_functions_aggregate::approx_distinct::approx_distinct_udaf;
     use datafusion_functions_aggregate::count::count_udaf;
     use datafusion_physical_expr::aggregate::AggregateExprBuilder;
     use datafusion_physical_expr::expressions::col;
@@ -1889,6 +1890,64 @@ mod tests {
         assert!(counts.values().all(|&count| count == 4));
         assert!(output_rows < 2 * groups as usize, "{output_rows}");
         assert!(skipped_rows > 3 * groups as usize, "{skipped_rows}");
+        Ok(())
+    }
+
+    /// A partial aggregation that skips aggregating outputs the states of every
+    /// aggregate for an empty batch too, including those whose states come
+    /// from one accumulator per group.
+    #[tokio::test]
+    async fn test_partial_hash_stream_skips_empty_batches() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("group_col", DataType::Int64, false),
+            Field::new("value_col", DataType::Int16, false),
+        ]));
+        let batch = |rows: std::ops::Range<i64>| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from_iter_values(rows.clone().map(|r| r / 4))),
+                    Arc::new(Int16Array::from_iter_values(rows.map(|r| r as i16))),
+                ],
+            )
+        };
+        let input = vec![batch(0..64)?, batch(64..64)?, batch(64..128)?];
+        let exec = TestMemoryExec::try_new(&[input], Arc::clone(&schema), None)?;
+        let exec = Arc::new(TestMemoryExec::update_cache(&Arc::new(exec)));
+        let aggregate_exec = AggregateExec::try_new(
+            AggregateMode::Partial,
+            PhysicalGroupBy::new_single(vec![(
+                col("group_col", &schema)?,
+                "group_col".to_string(),
+            )]),
+            vec![Arc::new(
+                AggregateExprBuilder::new(
+                    approx_distinct_udaf(),
+                    vec![col("value_col", &schema)?],
+                )
+                .schema(Arc::clone(&schema))
+                .alias("distinct_values")
+                .build()?,
+            )],
+            vec![None],
+            exec,
+            Arc::clone(&schema),
+        )?;
+        let session_config = SessionConfig::new()
+            .set_usize(
+                "datafusion.execution.skip_partial_aggregation_probe_rows_threshold",
+                0,
+            )
+            .set(
+                "datafusion.execution.skip_partial_aggregation_probe_ratio_threshold",
+                &datafusion_common::ScalarValue::Float64(Some(0.0)),
+            );
+        let task_ctx =
+            Arc::new(TaskContext::default().with_session_config(session_config));
+        let stream = PartialHashAggregateStream::new(&aggregate_exec, &task_ctx, 0)?;
+        let results = collect(Box::pin(stream)).await?;
+        let output_rows = results.iter().map(RecordBatch::num_rows).sum::<usize>();
+        assert!((32..128).contains(&output_rows), "{output_rows}");
         Ok(())
     }
 

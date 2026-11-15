@@ -251,9 +251,13 @@ impl AggregateHashTable<PartialSkipMarker> {
 }
 
 /// The runs of consecutive rows with equal group keys among `rows` rows, when
-/// merging each into one state leaves at most three quarters of the rows: the
-/// rows of a group then come together, as in input clustered by its keys.
+/// there are rows and merging each run into one state leaves at most three
+/// quarters of them: the rows of a group then come together, as in input
+/// clustered by its keys.
 fn runs_of_equal_keys(keys: &[ArrayRef], rows: usize) -> Option<Vec<Range<usize>>> {
+    if rows == 0 {
+        return None;
+    }
     let runs = partition(keys).ok()?.ranges();
     (runs.len() * 4 <= rows * 3).then_some(runs)
 }
