@@ -201,6 +201,7 @@ impl RowGroupPruner {
                 .with_file_schema(Arc::clone(&self.arrow_schema))
                 .with_error_counter(&self.predicate_creation_errors)
                 .with_max_in_list_size(self.max_in_list_size)
+                .with_in_list_ranges(true)
                 .build(Arc::clone(&self.predicate));
             self.needs_initial_build = false;
         }

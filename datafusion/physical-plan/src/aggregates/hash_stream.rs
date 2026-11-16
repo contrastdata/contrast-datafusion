@@ -182,9 +182,100 @@ pub(crate) struct PartialHashAggregateStream {
     /// the table never held all of them.
     emitted_early: bool,
 
+    /// Whether the table emits its groups whenever it outgrows the cache.
+    cache_flush: CacheFlush,
+
     /// Tracks the high-level stream lifecycle. The hash table owns the lower-level
     /// state for emitting output batches.
     state: Option<PartialHashAggregateState>,
+}
+
+/// The groups a partial aggregation's table holds in about a core's cache.
+const CACHED_GROUPS: usize = 1 << 15;
+
+/// The fewest groups per row of clustered input at which partial aggregation
+/// stops: the final aggregation finds the rows of a group together as well, and
+/// merges a few rows per group more cheaply than the partial table does.
+const CLUSTERED_SKIP_RATE: f64 = 0.2;
+
+/// Whether a partial aggregation emits its groups each time its table holds
+/// more than [`CACHED_GROUPS`], so that its lookups stay in the cache.
+///
+/// Once the table first holds more, it grows on to twice as many groups. If
+/// the rows read meanwhile started new groups about as often as the rows
+/// before, a larger table reduces the rows no better than a cached one: the
+/// rows of a group come close together, as in input clustered by its keys.
+/// The table then emits its groups each time it outgrows the cache, and the
+/// final aggregation merges them; otherwise it grows as before. If it merges
+/// few rows per group, partial aggregation stops instead.
+#[derive(Debug, Default)]
+struct CacheFlush {
+    /// The rows aggregated into the table since it was last empty.
+    rows: usize,
+    state: CacheFlushState,
+}
+
+#[derive(Debug, Default)]
+enum CacheFlushState {
+    /// The table has yet to outgrow the cache.
+    #[default]
+    Measuring,
+    /// The table outgrew the cache with `groups` groups from `rows` rows.
+    Growing { groups: usize, rows: usize },
+    /// The table emits its groups each time it outgrows the cache, or stops
+    /// aggregating if it `skips`.
+    Emitting { skips: bool },
+    /// The table grows as it needs.
+    Growable,
+}
+
+impl CacheFlush {
+    /// Records `rows` more rows aggregated into a table of `groups` groups;
+    /// returns whether the table emits its groups now.
+    fn emits_after(&mut self, rows: usize, groups: usize) -> bool {
+        self.rows += rows;
+        match self.state {
+            CacheFlushState::Measuring if groups > CACHED_GROUPS => {
+                self.state = CacheFlushState::Growing {
+                    groups,
+                    rows: self.rows,
+                };
+                false
+            }
+            CacheFlushState::Growing {
+                groups: cached_groups,
+                rows: cached_rows,
+            } if groups >= 2 * cached_groups => {
+                let cached_rate = cached_groups as f64 / cached_rows as f64;
+                let growing_rate =
+                    (groups - cached_groups) as f64 / (self.rows - cached_rows) as f64;
+                if growing_rate >= 0.9 * cached_rate {
+                    self.state = CacheFlushState::Emitting {
+                        skips: cached_rate >= CLUSTERED_SKIP_RATE,
+                    };
+                    true
+                } else {
+                    self.state = CacheFlushState::Growable;
+                    false
+                }
+            }
+            CacheFlushState::Emitting { .. } => groups > CACHED_GROUPS,
+            _ => false,
+        }
+    }
+
+    /// Whether partial aggregation of the clustered input stops.
+    fn skips(&self) -> bool {
+        matches!(self.state, CacheFlushState::Emitting { skips: true })
+    }
+
+    /// Records that the table emitted all its groups.
+    fn emptied(&mut self) {
+        self.rows = 0;
+        if let CacheFlushState::Growing { .. } = self.state {
+            self.state = CacheFlushState::Measuring;
+        }
+    }
 }
 
 /// States for partial hash aggregation processing.
@@ -504,6 +595,7 @@ impl PartialHashAggregateStream {
             group_counts: Arc::clone(&agg.group_counts),
             partition,
             emitted_early: false,
+            cache_flush: CacheFlush::default(),
             state: Some(PartialHashAggregateState::ReadingInput { hash_table }),
         })
     }
@@ -630,33 +722,24 @@ impl PartialHashAggregateStream {
 
                 // True branch: a decision has been made to skip partial aggregation.
                 if self.should_skip_aggregation() {
-                    let timer = elapsed_compute.timer();
-                    let result = match hash_table.partial_skip_table() {
-                        Ok(skip_hash_table) => self
-                            .start_output(&mut hash_table, false)
-                            .map(|()| skip_hash_table),
-                        Err(e) => Err(e),
-                    };
-                    timer.done();
+                    return self.skip_aggregation(hash_table);
+                }
 
-                    match result {
-                        Ok(skip_hash_table) => {
-                            // Move to `ProducingOutput` first. Its `skip_hash_table`
-                            // field moves the stream to skip-partial aggregation after
-                            // the accumulated batches have been output.
-                            return ControlFlow::Continue(
-                                PartialHashAggregateState::ProducingOutput {
-                                    hash_table,
-                                    skip_hash_table: Some(skip_hash_table),
-                                },
-                            );
-                        }
-                        Err(e) => return Self::break_with_err(e),
+                // ------------------------------------------------
+                // Step 4: Clustered keys (early emit out of cache)
+                // ------------------------------------------------
+                if self
+                    .cache_flush
+                    .emits_after(input_rows, hash_table.building_group_count())
+                {
+                    if self.cache_flush.skips() && self.skip_aggregation_probe.is_some() {
+                        return self.skip_aggregation(hash_table);
                     }
+                    return self.emit_early(hash_table);
                 }
 
                 // -------------------------------------------------
-                // Step 4: Larger-than-memory execution (early emit)
+                // Step 5: Larger-than-memory execution (early emit)
                 // -------------------------------------------------
                 let timer = elapsed_compute.timer();
                 let size = hash_table.memory_size_for_next_batch(input_rows);
@@ -669,39 +752,7 @@ impl PartialHashAggregateStream {
                 match resize_result {
                     Ok(()) => {}
                     Err(DataFusionError::ResourcesExhausted(_)) => {
-                        self.emitted_early = true;
-                        let elapsed_compute =
-                            self.baseline_metrics.elapsed_compute().clone();
-                        // Stops on drop
-                        let _timer = elapsed_compute.timer();
-                        let state_batch_result = hash_table.take_state_batch();
-
-                        // TODO: DataFusion 56 reserves the empty table up front,
-                        // so the resize only shrinks (apache/datafusion#25900);
-                        // use upstream's on upgrade.
-                        // Emitting clears the aggregate table and releases its
-                        // accumulated memory. Update the reservation accordingly.
-                        // Only shrink it: growing could fail at the memory limit.
-                        let held = self.reservation.size();
-                        self.reservation
-                            .shrink(held.saturating_sub(hash_table.memory_size()));
-
-                        let materialized_group_states = match state_batch_result {
-                            Ok(Some(batch)) => batch,
-                            Ok(None) => {
-                                return Self::break_with_err(internal_datafusion_err!(
-                                    "Partial hash aggregate ran out of memory with no aggregated groups"
-                                ));
-                            }
-                            Err(e) => return Self::break_with_err(e),
-                        };
-
-                        return ControlFlow::Continue(
-                            PartialHashAggregateState::EmittingOnMemoryPressure {
-                                hash_table,
-                                remaining_groups: materialized_group_states,
-                            },
-                        );
+                        return self.emit_early(hash_table);
                     }
                     Err(e) => return Self::break_with_err(e),
                 }
@@ -732,6 +783,75 @@ impl PartialHashAggregateStream {
                 }
             }
         }
+    }
+
+    /// Outputs the groups aggregated so far, then converts the rest of the
+    /// input to partial states without aggregating it.
+    fn skip_aggregation(
+        &mut self,
+        mut hash_table: AggregateHashTable<PartialMarker>,
+    ) -> PartialHashAggregateStateTransition {
+        let elapsed_compute = self.baseline_metrics.elapsed_compute().clone();
+        let timer = elapsed_compute.timer();
+        let result = match hash_table.partial_skip_table() {
+            Ok(skip_hash_table) => self
+                .start_output(&mut hash_table, false)
+                .map(|()| skip_hash_table),
+            Err(e) => Err(e),
+        };
+        timer.done();
+
+        match result {
+            // Move to `ProducingOutput` first. Its `skip_hash_table` field moves
+            // the stream to skip-partial aggregation after the accumulated
+            // batches have been output.
+            Ok(skip_hash_table) => {
+                ControlFlow::Continue(PartialHashAggregateState::ProducingOutput {
+                    hash_table,
+                    skip_hash_table: Some(skip_hash_table),
+                })
+            }
+            Err(e) => Self::break_with_err(e),
+        }
+    }
+
+    /// Materializes the states of all groups to emit before the input ends, and
+    /// empties the table for the rest of the input.
+    fn emit_early(
+        &mut self,
+        mut hash_table: AggregateHashTable<PartialMarker>,
+    ) -> PartialHashAggregateStateTransition {
+        self.emitted_early = true;
+        self.cache_flush.emptied();
+        let elapsed_compute = self.baseline_metrics.elapsed_compute().clone();
+        // Stops on drop
+        let _timer = elapsed_compute.timer();
+        let state_batch_result = hash_table.take_state_batch();
+
+        // TODO: DataFusion 56 reserves the empty table up front,
+        // so the resize only shrinks (apache/datafusion#25900);
+        // use upstream's on upgrade.
+        // Emitting clears the aggregate table and releases its
+        // accumulated memory. Update the reservation accordingly.
+        // Only shrink it: growing could fail at the memory limit.
+        let held = self.reservation.size();
+        self.reservation
+            .shrink(held.saturating_sub(hash_table.memory_size()));
+
+        let materialized_group_states = match state_batch_result {
+            Ok(Some(batch)) => batch,
+            Ok(None) => {
+                return Self::break_with_err(internal_datafusion_err!(
+                    "Partial hash aggregate emitted early with no aggregated groups"
+                ));
+            }
+            Err(e) => return Self::break_with_err(e),
+        };
+
+        ControlFlow::Continue(PartialHashAggregateState::EmittingOnMemoryPressure {
+            hash_table,
+            remaining_groups: materialized_group_states,
+        })
     }
 
     /// Handle EmittingOnMemoryPressure state - emit a materialized partial-state
@@ -1620,18 +1740,216 @@ mod tests {
     use crate::streaming::{PartitionStream, StreamingTableExec};
     use crate::test::TestMemoryExec;
 
-    use arrow::array::{Int32Array, Int64Array};
+    use arrow::array::{Int16Array, Int32Array, Int64Array};
     use arrow::datatypes::{DataType, Field, Schema};
     use datafusion_common::{Result, resources_datafusion_err};
     use datafusion_execution::config::SessionConfig;
     use datafusion_execution::memory_pool::MemoryPool;
     use datafusion_execution::runtime_env::RuntimeEnvBuilder;
+    use datafusion_functions_aggregate::approx_distinct::approx_distinct_udaf;
     use datafusion_functions_aggregate::count::count_udaf;
     use datafusion_physical_expr::aggregate::AggregateExprBuilder;
     use datafusion_physical_expr::expressions::col;
     use futures::channel::mpsc::{UnboundedReceiver, unbounded};
     use futures::{FutureExt, StreamExt};
     use parking_lot::Mutex;
+
+    /// Rows of each group close together: once a larger table reduces them no
+    /// better, the table emits each time it outgrows the cache, or stops at a
+    /// few rows per group. Rows of a group spread out: a larger table reduces
+    /// them better and grows.
+    #[test]
+    fn cache_flush_emits_only_for_close_groups() {
+        let batch = 8192;
+        for (rows_per_group, skips) in [(8, false), (4, true)] {
+            let mut close = CacheFlush::default();
+            let mut emitted = 0;
+            let mut groups = 0;
+            for _ in 0..800 {
+                groups += batch / rows_per_group;
+                if close.emits_after(batch, groups) {
+                    emitted += 1;
+                    close.emptied();
+                    groups = 0;
+                }
+            }
+            assert!(matches!(close.state, CacheFlushState::Emitting { .. }));
+            assert_eq!(close.skips(), skips);
+            assert!(emitted > 10, "{emitted}");
+        }
+
+        let mut spread = CacheFlush::default();
+        let distinct = 200_000.0;
+        let mut rows = 0;
+        for _ in 0..100 {
+            rows += batch;
+            let groups = distinct * (1.0 - (-(rows as f64) / distinct).exp());
+            assert!(!spread.emits_after(batch, groups as usize));
+        }
+        assert!(matches!(spread.state, CacheFlushState::Growable));
+    }
+
+    /// Partially aggregates clustered input of `groups` groups of
+    /// `rows_per_group` rows each, and returns each group's count of rows and
+    /// the rows output.
+    async fn partial_counts_of_clustered_groups(
+        groups: i64,
+        rows_per_group: i64,
+    ) -> Result<(std::collections::HashMap<i64, i64>, usize, usize)> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("group_col", DataType::Int64, false),
+            Field::new("value_col", DataType::Int64, false),
+        ]));
+        let batches = (0..groups * rows_per_group)
+            .collect::<Vec<_>>()
+            .chunks(8192)
+            .map(|rows| {
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(Int64Array::from_iter_values(
+                            rows.iter().map(|r| r / rows_per_group),
+                        )),
+                        Arc::new(Int64Array::from_iter_values(rows.iter().copied())),
+                    ],
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let exec = TestMemoryExec::try_new(&[batches], Arc::clone(&schema), None)?;
+        let exec = Arc::new(TestMemoryExec::update_cache(&Arc::new(exec)));
+        let aggregate_exec = AggregateExec::try_new(
+            AggregateMode::Partial,
+            PhysicalGroupBy::new_single(vec![(
+                col("group_col", &schema)?,
+                "group_col".to_string(),
+            )]),
+            vec![Arc::new(
+                AggregateExprBuilder::new(count_udaf(), vec![col("value_col", &schema)?])
+                    .schema(Arc::clone(&schema))
+                    .alias("count_value")
+                    .build()?,
+            )],
+            vec![None],
+            exec,
+            Arc::clone(&schema),
+        )?;
+        let task_ctx = Arc::new(TaskContext::default());
+        let stream = PartialHashAggregateStream::new(&aggregate_exec, &task_ctx, 0)?;
+        assert!(matches!(
+            stream.cache_flush.state,
+            CacheFlushState::Measuring
+        ));
+        let results = collect(Box::pin(stream)).await?;
+        let mut counts = std::collections::HashMap::new();
+        for batch in &results {
+            let keys = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            let values = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            for (key, count) in keys.values().iter().zip(values.values()) {
+                *counts.entry(*key).or_insert(0) += count;
+            }
+        }
+        let output_rows = results.iter().map(RecordBatch::num_rows).sum();
+        let skipped_rows = aggregate_exec
+            .metrics()
+            .and_then(|metrics| metrics.sum_by_name("skipped_aggregation_rows"))
+            .map_or(0, |rows| rows.as_usize());
+        Ok((counts, output_rows, skipped_rows))
+    }
+
+    /// A partial aggregation that emits its groups out of the cache still
+    /// outputs every row's count, for the final aggregation to merge.
+    #[tokio::test]
+    async fn test_partial_hash_stream_emits_clustered_groups_from_cache() -> Result<()> {
+        let groups = 4 * CACHED_GROUPS as i64;
+        let (counts, output_rows, skipped_rows) =
+            partial_counts_of_clustered_groups(groups, 8).await?;
+        assert_eq!(counts.len(), groups as usize);
+        assert!(counts.values().all(|&count| count == 8));
+        assert!(output_rows < 2 * groups as usize, "{output_rows}");
+        assert_eq!(skipped_rows, 0);
+        Ok(())
+    }
+
+    /// A partial aggregation of clustered input with a few rows per group stops
+    /// aggregating in its table, and merges the rows of each group that come
+    /// together in a batch instead.
+    #[tokio::test]
+    async fn test_partial_hash_stream_skips_clustered_groups_of_few_rows() -> Result<()> {
+        let groups = 16 * CACHED_GROUPS as i64;
+        let (counts, output_rows, skipped_rows) =
+            partial_counts_of_clustered_groups(groups, 4).await?;
+        assert_eq!(counts.len(), groups as usize);
+        assert!(counts.values().all(|&count| count == 4));
+        assert!(output_rows < 2 * groups as usize, "{output_rows}");
+        assert!(skipped_rows > 3 * groups as usize, "{skipped_rows}");
+        Ok(())
+    }
+
+    /// A partial aggregation that skips aggregating outputs the states of every
+    /// aggregate for an empty batch too, including those whose states come
+    /// from one accumulator per group.
+    #[tokio::test]
+    async fn test_partial_hash_stream_skips_empty_batches() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("group_col", DataType::Int64, false),
+            Field::new("value_col", DataType::Int16, false),
+        ]));
+        let batch = |rows: std::ops::Range<i64>| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from_iter_values(rows.clone().map(|r| r / 4))),
+                    Arc::new(Int16Array::from_iter_values(rows.map(|r| r as i16))),
+                ],
+            )
+        };
+        let input = vec![batch(0..64)?, batch(64..64)?, batch(64..128)?];
+        let exec = TestMemoryExec::try_new(&[input], Arc::clone(&schema), None)?;
+        let exec = Arc::new(TestMemoryExec::update_cache(&Arc::new(exec)));
+        let aggregate_exec = AggregateExec::try_new(
+            AggregateMode::Partial,
+            PhysicalGroupBy::new_single(vec![(
+                col("group_col", &schema)?,
+                "group_col".to_string(),
+            )]),
+            vec![Arc::new(
+                AggregateExprBuilder::new(
+                    approx_distinct_udaf(),
+                    vec![col("value_col", &schema)?],
+                )
+                .schema(Arc::clone(&schema))
+                .alias("distinct_values")
+                .build()?,
+            )],
+            vec![None],
+            exec,
+            Arc::clone(&schema),
+        )?;
+        let session_config = SessionConfig::new()
+            .set_usize(
+                "datafusion.execution.skip_partial_aggregation_probe_rows_threshold",
+                0,
+            )
+            .set(
+                "datafusion.execution.skip_partial_aggregation_probe_ratio_threshold",
+                &datafusion_common::ScalarValue::Float64(Some(0.0)),
+            );
+        let task_ctx =
+            Arc::new(TaskContext::default().with_session_config(session_config));
+        let stream = PartialHashAggregateStream::new(&aggregate_exec, &task_ctx, 0)?;
+        let results = collect(Box::pin(stream)).await?;
+        let output_rows = results.iter().map(RecordBatch::num_rows).sum::<usize>();
+        assert!((32..128).contains(&output_rows), "{output_rows}");
+        Ok(())
+    }
 
     #[tokio::test]
     async fn test_partial_hash_stream_double_emission_race_condition_bug() -> Result<()> {

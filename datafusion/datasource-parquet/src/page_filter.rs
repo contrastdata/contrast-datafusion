@@ -147,6 +147,7 @@ impl PagePruningAccessPlanFilter {
             .filter_map(|predicate| {
                 let pp = match PruningPredicateBuilder::new()
                     .with_file_schema(Arc::clone(&schema))
+                    .with_in_list_ranges(true)
                     .try_build(Arc::clone(predicate))
                 {
                     Ok(pp) => pp,
