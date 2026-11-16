@@ -6,6 +6,7 @@
 
 mod file_pruner;
 mod in_list;
+mod in_list_range;
 mod key_range_bitmap_expr;
 mod primitive_in_list;
 mod pruning_predicate;

@@ -1852,6 +1852,32 @@ mod tests {
         );
     }
 
+    /// Hash partitions with IN lists only: one list of all of their values, within the range of
+    /// all of their keys, with no routing of rows to partitions.
+    #[test]
+    fn partitioned_in_lists_check_one_list_of_all_values() -> Result<()> {
+        let acc = make_partitioned_expr_accumulator_for_test(3);
+        acc.build_filter(FinalizeInput::Partitioned(vec![
+            reported(in_list(&[1, 5]), bounds(1, 5)),
+            reported(PushdownStrategy::Empty, no_bounds()),
+            reported(in_list(&[20, 30]), bounds(20, 30)),
+        ]))?;
+        let expr = current_expr(&acc);
+        assert!(expr.downcast_ref::<CaseExpr>().is_none(), "{expr}");
+        assert!(!expr.to_string().contains("hash_repartition"), "{expr}");
+        let batch = RecordBatch::try_new(
+            test_probe_schema(),
+            vec![Arc::new(Int32Array::from(vec![1, 5, 7, 20, 25, 30, 40]))],
+        )?;
+        let result = expr.evaluate(&batch)?.into_array(batch.num_rows())?;
+        let result = result.as_any().downcast_ref::<BooleanArray>().unwrap();
+        assert_eq!(
+            result.iter().collect::<Vec<_>>(),
+            [true, true, false, true, false, true, false].map(Some)
+        );
+        Ok(())
+    }
+
     /// The filter of a probe side in key groups, which no expression routes rows by, checked
     /// against each probe key: whatever partition a key is in, it passes if any partition holds it.
     fn unrouted_filter_results(partitions: Vec<PartitionStatus>) -> Result<Vec<bool>> {

@@ -102,7 +102,8 @@ group_key!(
 /// A [`GroupValues`] storing a single column of integers.
 ///
 /// While the values span a small range, it finds the group of each by its
-/// distance above the smallest; once they span more, by hashing.
+/// distance above the smallest; once they span more, by hashing, which a
+/// value equal to the one before it skips.
 pub(crate) struct GroupValuesDense<T: ArrowPrimitiveType> {
     /// The data type of the output array
     data_type: DataType,
@@ -253,41 +254,57 @@ where
             Table::Small(table) => {
                 // Room for every row to start a group.
                 table.reserve(array.len(), state);
+                let mut last: Option<(T::Native, usize)> = None;
                 for (row, value) in array.iter().enumerate() {
-                    groups[row] = match value {
-                        None => null_group(null, values),
-                        Some(value) => {
+                    groups[row] = match (value, last) {
+                        (None, _) => null_group(null, values),
+                        (Some(value), Some((previous, group)))
+                            if previous.is_eq(value) =>
+                        {
+                            group
+                        }
+                        (Some(value), _) => {
                             let next_group = values.len();
                             let group =
                                 table.find_or_insert(value, hashes[row], next_group);
                             if group == next_group {
                                 values.push(value);
                             }
+                            last = Some((value, group));
                             group
                         }
                     };
                 }
             }
             Table::Large(table) => {
+                let mut last: Option<(T::Native, usize)> = None;
                 for (row, value) in array.iter().enumerate() {
                     table.prefetch_ahead(hashes, row);
-                    groups[row] = match value {
-                        None => null_group(null, values),
-                        Some(value) => {
+                    groups[row] = match (value, last) {
+                        (None, _) => null_group(null, values),
+                        (Some(value), Some((previous, group)))
+                            if previous.is_eq(value) =>
+                        {
+                            group
+                        }
+                        (Some(value), _) => {
                             let hash = hashes[row];
-                            match table.find(hash, |(found, _)| found.is_eq(value)) {
-                                Some(&(_, group)) => group as usize,
-                                None => {
-                                    let group = values.len();
-                                    values.push(value);
-                                    table.insert(
-                                        hash,
-                                        (value, group as u32),
-                                        |(value, _)| value.hash(state),
-                                    );
-                                    group
-                                }
-                            }
+                            let group =
+                                match table.find(hash, |(found, _)| found.is_eq(value)) {
+                                    Some(&(_, group)) => group as usize,
+                                    None => {
+                                        let group = values.len();
+                                        values.push(value);
+                                        table.insert(
+                                            hash,
+                                            (value, group as u32),
+                                            |(value, _)| value.hash(state),
+                                        );
+                                        group
+                                    }
+                                };
+                            last = Some((value, group));
+                            group
                         }
                     };
                 }
@@ -949,6 +966,40 @@ mod tests {
         let arr: ArrayRef = Arc::new(Int32Array::from(vec![Some(3), Some(7), None]));
         gv.intern(&[arr], &mut groups)?;
         assert_eq!(groups, vec![2, 0, 1]);
+        Ok(())
+    }
+
+    /// Runs of equal values keep the group of their first value, across NULLs
+    /// and batches, in the small and in the large table.
+    #[test]
+    fn runs_of_equal_values() -> Result<()> {
+        for distinct in [1_000, 200_000] {
+            let mut rows = vec![None];
+            let mut expected = vec![0];
+            for i in 0..distinct {
+                let value = Some(i as i64 * 7919 % 1_000_003);
+                for _ in 0..i % 4 + 1 {
+                    rows.push(value);
+                    expected.push(i + 1);
+                }
+                if i % 5 == 0 {
+                    rows.extend([None, value]);
+                    expected.extend([0, i + 1]);
+                }
+            }
+            let mut gv = GroupValuesDense::<Int64Type>::new(DataType::Int64);
+            let mut groups = vec![];
+            let mut actual = vec![];
+            for chunk in rows.chunks(8192) {
+                let array: ArrayRef = Arc::new(Int64Array::from(chunk.to_vec()));
+                gv.intern(&[array], &mut groups)?;
+                actual.extend_from_slice(&groups);
+            }
+            assert_eq!(actual, expected);
+            assert_eq!(gv.len(), distinct + 1);
+            assert!(gv.dense.is_none());
+            assert_eq!(matches!(gv.table, Table::Large(_)), distinct > 100_000);
+        }
         Ok(())
     }
 

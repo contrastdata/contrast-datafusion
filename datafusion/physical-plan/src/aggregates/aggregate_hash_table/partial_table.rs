@@ -3,14 +3,18 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use std::marker::PhantomData;
+use std::ops::Range;
 use std::sync::Arc;
 
 use crate::aggregates::group_values::{AccumulatorPhase, new_group_values};
 use crate::aggregates::order::GroupClustering;
 use crate::aggregates::{AggregateExec, evaluate_group_by};
+use arrow::array::{ArrayRef, UInt64Array};
+use arrow::compute::{partition, take};
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use datafusion_common::{Result, assert_eq_or_internal_err};
+use datafusion_expr::EmitTo;
 
 use super::common::{
     AggregateHashTable, AggregateHashTableBuffer, AggregateHashTableState,
@@ -132,6 +136,39 @@ impl AggregateHashTable<PartialSkipMarker> {
         let mut output = grouping_set_args.into_iter().next().unwrap_or_default();
 
         let accumulator_metrics = Arc::clone(&self.aggregate_accumulator_metrics);
+        if let Some(runs) = runs_of_equal_keys(&output, batch.num_rows()) {
+            let groups = runs
+                .iter()
+                .enumerate()
+                .flat_map(|(group, run)| std::iter::repeat_n(group, run.len()))
+                .collect::<Vec<_>>();
+            let starts = runs
+                .iter()
+                .map(|run| run.start as u64)
+                .collect::<UInt64Array>();
+            let mut output = output
+                .iter()
+                .map(|keys| take(keys.as_ref(), &starts, None))
+                .collect::<Result<Vec<_>, _>>()?;
+            for (idx, acc) in state.accumulators.iter_mut().enumerate() {
+                let values = self.group_by_metrics.time_aggregate_arguments(|| {
+                    self.aggregate_argument_metrics
+                        .time(idx, || acc.evaluate_compacted_args(batch))
+                })?;
+                accumulator_metrics.time(idx, AccumulatorPhase::Update, || {
+                    acc.update_batch(&values, &groups, runs.len())
+                })?;
+                output.extend(accumulator_metrics.time(
+                    idx,
+                    AccumulatorPhase::State,
+                    || acc.state(EmitTo::All),
+                )?);
+            }
+            return Ok(RecordBatch::try_new(
+                Arc::clone(&self.output_schema),
+                output,
+            )?);
+        }
         for (idx, acc) in state.accumulators.iter_mut().enumerate() {
             let values = self.group_by_metrics.time_aggregate_arguments(|| {
                 self.aggregate_argument_metrics
@@ -150,4 +187,16 @@ impl AggregateHashTable<PartialSkipMarker> {
             output,
         )?)
     }
+}
+
+/// The runs of consecutive rows with equal group keys among `rows` rows, when
+/// there are rows and merging each run into one state leaves at most three
+/// quarters of them: the rows of a group then come together, as in input
+/// clustered by its keys.
+fn runs_of_equal_keys(keys: &[ArrayRef], rows: usize) -> Option<Vec<Range<usize>>> {
+    if rows == 0 {
+        return None;
+    }
+    let runs = partition(keys).ok()?.ranges();
+    (runs.len() * 4 <= rows * 3).then_some(runs)
 }

@@ -390,14 +390,20 @@ async fn check_string_in_list_pruning(page_pruning: bool) {
         assert_eq!(output.counter("output_rows"), MATCHING_ROWS);
     }
 
-    // The default remains 20: enabling the compact representation must not
-    // silently change the public cap's meaning.
+    // The default cap remains 20, but Parquet scans prune by the ranges of the
+    // values of a longer `IN` list (`in_list_ranges`), through the compact form.
     let default = scan(&file, 21, None, page_pruning, false).await;
     default.assert_results();
-    assert!(!default.plan.contains("IN_SET_INTERSECTS"));
-    assert_eq!(default.pruned("row_groups_pruned_statistics"), 0);
-    assert_eq!(default.pruned("page_index_rows_pruned"), 0);
-    assert_eq!(default.counter("output_rows"), TOTAL_ROWS);
+    assert!(default.plan.contains("IN_SET_INTERSECTS"));
+    assert_eq!(
+        default.pruned("row_groups_pruned_statistics"),
+        if page_pruning { 0 } else { 2 }
+    );
+    assert_eq!(
+        default.pruned("page_index_rows_pruned"),
+        if page_pruning { MATCHING_ROWS } else { 0 }
+    );
+    assert_eq!(default.counter("output_rows"), MATCHING_ROWS);
 }
 
 /// The compact `NOT IN` form must prune exactly the units whose single repeated

@@ -3,11 +3,15 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use crate::PhysicalExpr;
+use crate::expressions::Literal;
+use arrow::array::{Array, ArrayRef, AsArray, BooleanArray, StringArrayType};
+use arrow::buffer::BooleanBuffer;
 use arrow::datatypes::{DataType, Schema};
 use arrow::record_batch::RecordBatch;
 use datafusion_common::{Result, assert_or_internal_err};
 use datafusion_expr::{ColumnarValue, Operator};
 use datafusion_physical_expr_common::datum::apply_cmp;
+use memchr::memmem::Finder;
 use std::hash::Hash;
 use std::sync::Arc;
 
@@ -18,6 +22,97 @@ pub struct LikeExpr {
     case_insensitive: bool,
     expr: Arc<dyn PhysicalExpr>,
     pattern: Arc<dyn PhysicalExpr>,
+    /// The segments of a literal pattern that match by substring search.
+    segments: Option<LikeSegments>,
+}
+
+/// A case-sensitive `LIKE` pattern of at least two literal segments between
+/// `%` wildcards, without `_` or escapes, which a value matches if it starts
+/// with the first segment unless the pattern starts with `%`, ends with the
+/// last unless the pattern ends with `%`, and holds the others in order
+/// between them.
+#[derive(Debug)]
+struct LikeSegments {
+    prefix: Option<String>,
+    inner: Vec<Finder<'static>>,
+    suffix: Option<String>,
+}
+
+impl PartialEq for LikeSegments {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for LikeSegments {}
+
+impl LikeSegments {
+    /// The segments of `pattern` when it has the form they match.
+    fn try_new(pattern: &str) -> Option<Self> {
+        if pattern.contains(['_', '\\']) {
+            return None;
+        }
+        let parts = pattern.split('%').collect::<Vec<_>>();
+        let (first, rest) = parts.split_first()?;
+        let (last, middle) = rest.split_last()?;
+        let inner = middle
+            .iter()
+            .filter(|part| !part.is_empty())
+            .map(|part| Finder::new(part.as_bytes()).into_owned())
+            .collect::<Vec<_>>();
+        let prefix = (!first.is_empty()).then(|| first.to_string());
+        let suffix = (!last.is_empty()).then(|| last.to_string());
+        let literals =
+            inner.len() + usize::from(prefix.is_some()) + usize::from(suffix.is_some());
+        (literals >= 2).then_some(Self {
+            prefix,
+            inner,
+            suffix,
+        })
+    }
+
+    fn matches(&self, value: &[u8]) -> bool {
+        let mut end = value.len();
+        if let Some(suffix) = &self.suffix {
+            if !value.ends_with(suffix.as_bytes()) {
+                return false;
+            }
+            end -= suffix.len();
+        }
+        let mut start = 0;
+        if let Some(prefix) = &self.prefix {
+            if !value[..end].starts_with(prefix.as_bytes()) {
+                return false;
+            }
+            start = prefix.len();
+        }
+        for finder in &self.inner {
+            match finder.find(&value[start..end]) {
+                Some(at) => start += at + finder.needle().len(),
+                None => return false,
+            }
+        }
+        true
+    }
+
+    /// Whether each string of `array` matches, or does not if `negated`;
+    /// `None` if `array` holds no strings.
+    fn evaluate(&self, array: &ArrayRef, negated: bool) -> Option<BooleanArray> {
+        let matches = match array.data_type() {
+            DataType::Utf8 => self.matches_all(&array.as_string::<i32>()),
+            DataType::LargeUtf8 => self.matches_all(&array.as_string::<i64>()),
+            DataType::Utf8View => self.matches_all(&array.as_string_view()),
+            _ => return None,
+        };
+        let values = if negated { !&matches } else { matches };
+        Some(BooleanArray::new(values, array.nulls().cloned()))
+    }
+
+    fn matches_all<'a>(&self, array: &impl StringArrayType<'a>) -> BooleanBuffer {
+        BooleanBuffer::collect_bool(array.len(), |row| {
+            self.matches(array.value(row).as_bytes())
+        })
+    }
 }
 
 // Manually derive PartialEq and Hash to work around https://github.com/rust-lang/rust/issues/78808
@@ -46,11 +141,17 @@ impl LikeExpr {
         expr: Arc<dyn PhysicalExpr>,
         pattern: Arc<dyn PhysicalExpr>,
     ) -> Self {
+        let segments = pattern
+            .downcast_ref::<Literal>()
+            .filter(|_| !case_insensitive)
+            .and_then(|literal| literal.value().try_as_str().flatten())
+            .and_then(LikeSegments::try_new);
         Self {
             negated,
             case_insensitive,
             expr,
             pattern,
+            segments,
         }
     }
 
@@ -102,6 +203,11 @@ impl PhysicalExpr for LikeExpr {
 
     fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
         let lhs = self.expr.evaluate(batch)?;
+        if let (Some(segments), ColumnarValue::Array(array)) = (&self.segments, &lhs)
+            && let Some(result) = segments.evaluate(array, self.negated)
+        {
+            return Ok(ColumnarValue::Array(Arc::new(result)));
+        }
         let rhs = self.pattern.evaluate(batch)?;
         match (self.negated, self.case_insensitive) {
             (false, false) => apply_cmp(Operator::LikeMatch, &lhs, &rhs),
@@ -145,6 +251,7 @@ impl PhysicalExpr for LikeExpr {
             case_insensitive,
             expr,
             pattern,
+            segments: _, // Derived from the pattern.
         } = self;
 
         Ok(Some(protobuf::PhysicalExprNode {
@@ -232,11 +339,84 @@ pub fn like(
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::expressions::col;
+
+    use crate::expressions::{col, lit};
     use arrow::array::*;
     use arrow::datatypes::Field;
+    use datafusion_common::ScalarValue;
     use datafusion_common::cast::as_boolean_array;
     use datafusion_physical_expr_common::physical_expr::fmt_sql;
+
+    #[test]
+    fn segment_patterns_match_as_the_like_kernel_does() -> Result<()> {
+        let values: Vec<Option<&str>> = vec![
+            Some(""),
+            Some("ab"),
+            Some("aab"),
+            Some("abab"),
+            Some("a special b requests c"),
+            Some("requests special"),
+            Some("specialrequests"),
+            Some("special requests"),
+            Some("x special y"),
+            Some("ünï special cödé requests"),
+            None,
+        ];
+        let patterns = [
+            "%special%requests%",
+            "special%requests",
+            "%special%requests",
+            "special%requests%",
+            "a%b",
+            "ab%b",
+            "a%a%b",
+            "%a%%b%",
+            "ünï%requests",
+        ];
+        let arrays: Vec<ArrayRef> = vec![
+            Arc::new(StringArray::from(values.clone())),
+            Arc::new(LargeStringArray::from(values.clone())),
+            Arc::new(StringViewArray::from(values.clone())),
+        ];
+        for pattern in patterns {
+            for array in &arrays {
+                let schema =
+                    Schema::new(vec![Field::new("a", array.data_type().clone(), true)]);
+                let batch = RecordBatch::try_new(
+                    Arc::new(schema.clone()),
+                    vec![Arc::clone(array)],
+                )?;
+                for negated in [false, true] {
+                    let literal = lit(ScalarValue::try_from_string(
+                        pattern.to_string(),
+                        array.data_type(),
+                    )?);
+                    let expr = LikeExpr::new(negated, false, col("a", &schema)?, literal);
+                    assert!(expr.segments.is_some(), "{pattern}");
+                    let found = expr.evaluate(&batch)?.into_array(batch.num_rows())?;
+                    let op = if negated {
+                        Operator::NotLikeMatch
+                    } else {
+                        Operator::LikeMatch
+                    };
+                    let expected = apply_cmp(
+                        op,
+                        &ColumnarValue::Array(Arc::clone(array)),
+                        &ColumnarValue::Scalar(ScalarValue::try_from_string(
+                            pattern.to_string(),
+                            array.data_type(),
+                        )?),
+                    )?
+                    .into_array(batch.num_rows())?;
+                    assert_eq!(found.as_ref(), expected.as_ref(), "{pattern} {negated}");
+                }
+            }
+        }
+        for pattern in ["%special%", "special%", "%special", "special", "a_b%c", "%"] {
+            assert!(LikeSegments::try_new(pattern).is_none(), "{pattern}");
+        }
+        Ok(())
+    }
 
     macro_rules! test_like {
         ($A_VEC:expr, $B_VEC:expr, $VEC:expr, $NULLABLE: expr, $NEGATED:expr, $CASE_INSENSITIVE:expr,) => {{

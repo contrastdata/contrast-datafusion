@@ -103,12 +103,22 @@ pub(crate) const HASH_JOIN_SEED: SeededRandomState =
 
 const ARRAY_MAP_CREATED_COUNT_METRIC_NAME: &str = "array_map_created_count";
 
+/// The least density of the keys of one partition of a hash-partitioned build
+/// side for an [`ArrayMap`] to index them: at most 16 of its 4-byte slots per
+/// row.
+const MIN_PARTITIONED_KEY_DENSITY: f64 = 1.0 / 16.0;
+
 /// Decides whether the build side should be joined with an [`ArrayMap`]
 /// (perfect hash join), returning the `(min, max)` key range to build it over.
 ///
 /// On `Some`, the memory of the [`ArrayMap`] has already been added to
 /// `reservation`; the caller concatenates the build batches and creates the map
 /// with [`ArrayMap::try_new`].
+///
+/// The partitions of a hash-partitioned build side each hold about an equal
+/// share of its keys, spread over the whole range of them: one with
+/// `build_partitions` partitions needs that many times less density of its
+/// keys than a whole build side does, down to [`MIN_PARTITIONED_KEY_DENSITY`].
 #[expect(clippy::too_many_arguments)]
 fn array_map_key_range(
     bounds: Option<&PartitionBounds>,
@@ -119,6 +129,7 @@ fn array_map_key_range(
     perfect_hash_join_small_build_threshold: usize,
     perfect_hash_join_min_key_density: f64,
     null_equality: NullEquality,
+    build_partitions: usize,
 ) -> Result<Option<(u64, u64)>> {
     // `bounds` are also collected for dynamic filters, on any key type, so the
     // key type cannot be inferred from their presence.
@@ -176,9 +187,15 @@ fn array_map_key_range(
     }
 
     let dense_ratio = (num_row as f64) / ((range + 1) as f64);
+    let min_key_density = if build_partitions > 1 {
+        (perfect_hash_join_min_key_density / build_partitions as f64)
+            .max(MIN_PARTITIONED_KEY_DENSITY)
+    } else {
+        perfect_hash_join_min_key_density
+    };
 
     if range >= perfect_hash_join_small_build_threshold as u64
-        && dense_ratio <= perfect_hash_join_min_key_density
+        && dense_ratio <= min_key_density
     {
         return Ok(None);
     }
@@ -1754,6 +1771,7 @@ impl ExecutionPlan for HashJoinExec {
                     not_in,
                     array_map_created_count,
                     BuildMode::Ordinary,
+                    1,
                 ))
             })?,
             (None, PartitionMode::Partitioned) => {
@@ -1776,6 +1794,7 @@ impl ExecutionPlan for HashJoinExec {
                     not_in,
                     array_map_created_count,
                     BuildMode::Ordinary,
+                    self.left.output_partitioning().partition_count(),
                 ))
             }
             (None, PartitionMode::Auto) => {
@@ -3079,6 +3098,7 @@ async fn collect_left_input(
     not_in: Option<NotIn>,
     array_map_created_count: Count,
     mode: BuildMode,
+    build_partitions: usize,
 ) -> Result<JoinLeftData> {
     let schema = left_stream.schema();
     let prepared = mode == BuildMode::Prepared;
@@ -3172,6 +3192,7 @@ async fn collect_left_input(
         not_in,
         &array_map_created_count,
         prepared,
+        build_partitions,
     )
 }
 
@@ -3203,6 +3224,7 @@ fn build_in_memory(
     not_in: Option<NotIn>,
     array_map_created_count: &Count,
     prepared: bool,
+    build_partitions: usize,
 ) -> Result<JoinLeftData> {
     let is_phj_candidate = is_perfect_hash_join_candidate(on_left, schema)?;
 
@@ -3216,6 +3238,7 @@ fn build_in_memory(
             config.execution.perfect_hash_join_small_build_threshold,
             config.execution.perfect_hash_join_min_key_density,
             null_equality,
+            build_partitions,
         )? {
         let batch = if prepared {
             concat_batches(schema, batches.iter())?
@@ -4292,6 +4315,7 @@ mod tests {
             None,
             Count::new(),
             BuildMode::Ordinary,
+            1,
         )
         .await?;
         Ok((left_data, metrics))

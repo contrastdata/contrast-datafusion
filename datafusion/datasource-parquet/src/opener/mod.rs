@@ -2842,6 +2842,7 @@ pub(crate) fn build_pruning_predicates(
         .with_file_schema(Arc::clone(file_schema))
         .with_error_counter(predicate_creation_errors)
         .with_max_in_list_size(max_in_list_size)
+        .with_in_list_ranges(true)
         .build(Arc::clone(predicate))
 }
 
