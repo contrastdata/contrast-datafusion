@@ -33,7 +33,7 @@ runs:
         api=https://api.github.com/repos/$REPO/releases/tags/arrow-rs-fork
         asset=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" "$api" \
           | grep -o '"url": *"[^"]*/releases/assets/[0-9]*"' | head -1 | sed 's/.*"\(http[^"]*\)"/\1/')
-        cd "${{ github.workspace }}/.."
+        cd "$GITHUB_WORKSPACE/.."
         curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/octet-stream" "$asset" \
           | tar -xzf -
         ls -d arrow-rs/parquet

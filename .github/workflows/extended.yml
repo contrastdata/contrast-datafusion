@@ -149,6 +149,8 @@ jobs:
           - name: Install protobuf compiler
             run: |
               apt-get update && apt-get install -y protobuf-compiler
+      - name: Fetch the arrow-rs fork
+        uses: ./.github/actions/fetch-arrow-rs
       - name: Run sqllogictest
         run: |
           cargo test --features backtrace,parquet_encryption --profile ci-optimized --test sqllogictests -- --include-sqlite

@@ -785,6 +785,9 @@ jobs:
             with:
               node-version: '18'
 
+      - name: Fetch the arrow-rs fork
+        uses: ./.github/actions/fetch-arrow-rs
+
       - name: Run examples docs check script
         run: |
           bash ci/scripts/check_examples_docs.sh
