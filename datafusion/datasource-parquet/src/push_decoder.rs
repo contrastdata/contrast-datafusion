@@ -55,6 +55,7 @@ use parquet::arrow::arrow_reader::{
 use parquet::arrow::async_reader::AsyncFileReader;
 use parquet::arrow::push_decoder::{ParquetPushDecoder, ParquetPushDecoderBuilder};
 use parquet::file::metadata::ParquetMetaData;
+use parquet::file::page_cache::PageCache;
 
 use datafusion_common::{DataFusionError, Result, internal_err};
 use datafusion_physical_expr::expressions::DynamicFilterTracking;
@@ -79,6 +80,8 @@ pub(crate) struct DecoderBuilderConfig<'a> {
     pub(crate) arrow_reader_metrics: &'a ArrowReaderMetrics,
     pub(crate) force_filter_selections: bool,
     pub(crate) decoder_limit: Option<usize>,
+    /// The decompressed pages of the file, if the reader factory keeps them.
+    pub(crate) page_cache: Option<Arc<dyn PageCache>>,
 }
 
 impl DecoderBuilderConfig<'_> {
@@ -95,7 +98,8 @@ impl DecoderBuilderConfig<'_> {
         let mut builder = ParquetPushDecoderBuilder::new_with_metadata(metadata)
             .with_projection(self.projection_mask.clone())
             .with_batch_size(self.batch_size)
-            .with_metrics(self.arrow_reader_metrics.clone());
+            .with_metrics(self.arrow_reader_metrics.clone())
+            .with_page_cache(self.page_cache.clone());
         if self.force_filter_selections {
             builder = builder.with_row_selection_policy(RowSelectionPolicy::Selectors);
         }
