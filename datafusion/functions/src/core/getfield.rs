@@ -839,6 +839,25 @@ mod tests {
     }
 
     #[test]
+    fn test_get_field_of_null_struct_is_null() -> Result<()> {
+        // The child holds values under the null struct rows, as a CASE or IF that builds
+        // the struct leaves them.
+        let a_values = Int32Array::from(vec![Some(1), Some(2), None, Some(4)]);
+        let fields: Fields = vec![Field::new("a", DataType::Int32, true)].into();
+        let struct_array = StructArray::new(
+            fields,
+            vec![Arc::new(a_values) as ArrayRef],
+            Some(NullBuffer::from(vec![true, false, true, false])),
+        );
+        let base = ColumnarValue::Array(Arc::new(struct_array));
+        let key = ScalarValue::Utf8(Some("a".to_string()));
+        let result = extract_single_field(base, key)?.into_array(4)?;
+        let expected = Int32Array::from(vec![Some(1), None, None, None]);
+        assert_eq!(result.as_ref(), &expected as &dyn Array);
+        Ok(())
+    }
+
+    #[test]
     fn test_get_field_dict_encoded_struct() -> Result<()> {
         use arrow::array::{DictionaryArray, StringArray, UInt32Array};
         use arrow::datatypes::UInt32Type;
