@@ -66,6 +66,8 @@ jobs:
           ref: ${{ github.event.inputs.pr_head_sha }} # otherwise use the event's commit, including the merge group
           submodules: true
           fetch-depth: 1
+      - name: Fetch the arrow-rs fork
+        uses: ./.github/actions/fetch-arrow-rs
       - name: Free Disk Space (Ubuntu)
         run: |
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
@@ -138,5 +140,7 @@ jobs:
           - name: Install protobuf compiler
             run: |
               apt-get update && apt-get install -y protobuf-compiler
+      - name: Fetch the arrow-rs fork
+        uses: ./.github/actions/fetch-arrow-rs
       - name: Run sqllogictest
         run: cargo xtask ci step test sqlite

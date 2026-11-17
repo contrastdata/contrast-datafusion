@@ -63,6 +63,8 @@ jobs:
         with:
           fetch-depth: 2
 
+      - name: Fetch the arrow-rs fork
+        uses: ./.github/actions/fetch-arrow-rs
       # Compare against the base branch commit the PR was merged into, not the
       # base branch's current tip, which may include changes the PR is not
       # built on.

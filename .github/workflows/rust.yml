@@ -509,6 +509,8 @@ jobs:
         with:
           submodules: true
           fetch-depth: 1
+      - name: Fetch the arrow-rs fork
+        uses: ./.github/actions/fetch-arrow-rs
       - name: Setup Rust toolchain
         run: rustup toolchain install stable
       - name: Rust Dependency Cache
@@ -622,6 +624,8 @@ jobs:
       CXX_wasm32_unknown_unknown: clang++-18
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Fetch the arrow-rs fork
+        uses: ./.github/actions/fetch-arrow-rs
       - parallel:
           - name: Setup for wasm32
             run: |
@@ -922,6 +926,9 @@ jobs:
             uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
             with:
               node-version: '18'
+
+      - name: Fetch the arrow-rs fork
+        uses: ./.github/actions/fetch-arrow-rs
 
       - name: Run examples docs check script
         run: |

@@ -20,6 +20,8 @@ description: 'Install rustup and the toolchain from rust-toolchain.toml on a run
 runs:
   using: "composite"
   steps:
+    - name: Fetch the arrow-rs fork
+      uses: ./.github/actions/fetch-arrow-rs
     - name: Install rustup and the toolchain
       shell: bash
       run: |
