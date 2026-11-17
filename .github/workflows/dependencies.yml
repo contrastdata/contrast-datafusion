@@ -65,7 +65,7 @@ jobs:
       - name: Fetch the arrow-rs fork
         uses: ./.github/actions/fetch-arrow-rs
       - name: Install cargo-machete
-        uses: taiki-e/install-action@6c6fd71fe4fb72c3697d269963d0e15df8adedad  # v2.85.10
+        uses: taiki-e/install-action@4a76afe23f9e08d2d9550fb56e556444e8611d21  # v2.90.4
         with:
           tool: cargo-machete@0.9
       - name: Detect unused dependencies
