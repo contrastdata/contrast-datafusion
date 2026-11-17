@@ -59,6 +59,8 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Fetch the arrow-rs fork
+        uses: ./.github/actions/fetch-arrow-rs
       # `origin` may point at a fork (when a contributor runs this locally) or
       # at a stale ref. Fetch the base branch from the PR's upstream repo into
       # a dedicated `apache/<base>` ref so the baseline is unambiguous and the
