@@ -16,7 +16,9 @@ use datafusion_common::{Result, exec_datafusion_err, internal_err};
 use datafusion_execution::memory_pool::proxy::VecAllocExt;
 use datafusion_expr::EmitTo;
 use datafusion_physical_expr_common::group_hash_table::GroupHashTable;
-use datafusion_physical_expr_common::packed_keys::{Key128, KeyPacking, PackedKey};
+use datafusion_physical_expr_common::packed_keys::{
+    Key128, KeyPacking, PackedKey, is_short_string,
+};
 
 use crate::aggregates::group_values::GroupValues;
 use crate::aggregates::group_values::multi_group_by::GroupValuesColumn;
@@ -99,20 +101,36 @@ pub(crate) fn packed_group_values(schema: &Schema) -> Option<Box<dyn GroupValues
         return None;
     }
     let with_nulls = vec![false; schema.fields().len()];
-    let (values, wide) = packed_values(schema, &with_nulls)?;
+    // Strings start at the narrowest width, which widens as they need.
+    let widths = schema
+        .fields()
+        .iter()
+        .map(|field| {
+            if is_short_string(field.data_type()) {
+                2
+            } else {
+                0
+            }
+        })
+        .collect::<Vec<_>>();
+    let (values, wide) = packed_values(schema, &with_nulls, &widths)?;
+    let string_widths = widths.iter().any(|&w| w > 0).then_some(widths);
     Some(Box::new(PackedGroupValues {
         schema: Arc::new(schema.clone()),
         with_nulls: Some(with_nulls),
         wide,
+        string_widths,
         values,
     }))
 }
 
 /// The groups of packed keys of `schema`'s columns, with null bits for those
-/// of `with_nulls`, if they pack, and whether the keys take more than 64 bits.
+/// of `with_nulls` and strings of the bytes of `string_widths`, if they pack,
+/// and whether the keys take more than 64 bits.
 fn packed_values(
     schema: &Schema,
     with_nulls: &[bool],
+    string_widths: &[usize],
 ) -> Option<(Box<dyn GroupValues>, bool)> {
     let fields: Vec<Field> = schema
         .fields()
@@ -120,7 +138,7 @@ fn packed_values(
         .zip(with_nulls)
         .map(|(field, &nulls)| field.as_ref().clone().with_nullable(nulls))
         .collect();
-    let packing = KeyPacking::try_new(&fields)?;
+    let packing = KeyPacking::try_new_with_strings(&fields, string_widths)?;
     Some(if packing.bits() <= u64::BITS {
         (Box::new(GroupValuesPacked::<u64>::new(packing)), false)
     } else {
@@ -139,6 +157,10 @@ struct PackedGroupValues {
     with_nulls: Option<Vec<bool>>,
     /// Whether the packed keys take more than 64 bits.
     wide: bool,
+    /// The bytes each string column takes in a key, while the keys are packed
+    /// and hold strings: a batch of longer strings widens them, and one with a
+    /// string longer than any key holds moves the groups by columns.
+    string_widths: Option<Vec<usize>>,
     values: Box<dyn GroupValues>,
 }
 
@@ -159,7 +181,8 @@ impl PackedGroupValues {
     /// Moves the groups to keys with null bits for the columns of `with_nulls`,
     /// or by columns if those do not pack.
     fn take_nulls(&mut self, with_nulls: Vec<bool>) -> Result<()> {
-        match packed_values(&self.schema, &with_nulls) {
+        let widths = self.widths();
+        match packed_values(&self.schema, &with_nulls, &widths) {
             Some((values, wide)) => {
                 self.move_to(values)?;
                 self.with_nulls = Some(with_nulls);
@@ -168,6 +191,46 @@ impl PackedGroupValues {
             None => self.group_by_columns()?,
         }
         Ok(())
+    }
+
+    /// The bytes each column's strings take in the keys, zero for others.
+    fn widths(&self) -> Vec<usize> {
+        self.string_widths
+            .clone()
+            .unwrap_or_else(|| vec![0; self.schema.fields().len()])
+    }
+
+    /// Widens the strings of the keys to hold those of `cols`, or moves the
+    /// groups by columns if they do not pack.
+    fn fit_strings(&mut self, cols: &[ArrayRef]) -> Result<()> {
+        let Some(widths) = &self.string_widths else {
+            return Ok(());
+        };
+        let Some(needed) = KeyPacking::string_widths(cols) else {
+            return self.group_by_columns();
+        };
+        if needed
+            .iter()
+            .zip(widths)
+            .all(|(needed, width)| needed <= width)
+        {
+            return Ok(());
+        }
+        let wider = needed
+            .iter()
+            .zip(widths)
+            .map(|(&needed, &width)| needed.max(width))
+            .collect::<Vec<_>>();
+        let with_nulls = self.with_nulls.clone().unwrap_or_default();
+        match packed_values(&self.schema, &with_nulls, &wider) {
+            Some((values, wide)) => {
+                self.move_to(values)?;
+                self.wide = wide;
+                self.string_widths = Some(wider);
+                Ok(())
+            }
+            None => self.group_by_columns(),
+        }
     }
 
     /// Whether `groups` groups would outgrow the packed keys, which then move
@@ -183,6 +246,7 @@ impl PackedGroupValues {
         let schema = Arc::clone(&self.schema);
         self.move_to(Box::new(GroupValuesColumn::<false>::try_new(schema)?))?;
         self.with_nulls = None;
+        self.string_widths = None;
         Ok(())
     }
 }
@@ -200,6 +264,9 @@ impl GroupValues for PackedGroupValues {
                     .collect();
                 self.take_nulls(with_nulls)?;
             }
+        }
+        if self.with_nulls.is_some() {
+            self.fit_strings(cols)?;
         }
         self.values.intern(cols, groups)?;
         if self.with_nulls.is_some() && self.wide && self.values.len() > MAX_WIDE_GROUPS {
@@ -471,6 +538,72 @@ mod tests {
         }
     }
 
+    /// Asserts that `batches` group by packed keys as by columns.
+    fn assert_groups_as_columns(
+        schema: Arc<Schema>,
+        batches: &[RecordBatch],
+        emit_first: usize,
+    ) {
+        let [packed, columns] = groups_both_ways(schema, batches, emit_first);
+        assert_eq!(packed.0, columns.0);
+        for (packed, columns) in packed
+            .1
+            .iter()
+            .chain(&packed.2)
+            .zip(columns.1.iter().chain(&columns.2))
+        {
+            assert_eq!(packed.to_data(), columns.to_data());
+        }
+    }
+
+    #[test]
+    fn short_strings_group_as_their_columns_do() {
+        use arrow::array::{BinaryViewArray, StringViewArray};
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("flag", DataType::Utf8View, true),
+            Field::new("status", DataType::BinaryView, false),
+        ]));
+        let batch = |flag: Vec<Option<&str>>, status: Vec<&[u8]>| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(StringViewArray::from(flag)),
+                    Arc::new(BinaryViewArray::from(status)),
+                ],
+            )
+            .unwrap()
+        };
+        let flags = ["A", "N", "R", "", "TRUCK", "REG AIR", "\u{e9}t\u{e9}"];
+        let statuses: [&[u8]; 3] = [b"F", b"O", b"1234567"];
+        let short = [
+            batch(
+                vec![Some("A"), None, Some("A"), Some(""), Some("N"), None],
+                vec![b"F", b"F", b"F", b"", b"O\0", b"O"],
+            ),
+            batch(
+                (0..1000)
+                    .map(|row| (row % 9 != 0).then_some(flags[row % 7]))
+                    .collect(),
+                (0..1000).map(|row| statuses[row % 3]).collect(),
+            ),
+        ];
+        assert_groups_as_columns(Arc::clone(&schema), &short, 3);
+
+        // A string longer than a key holds moves the groups by columns, which
+        // keep their numbers.
+        let mut batches = short.to_vec();
+        batches.push(batch(
+            vec![
+                Some("A"),
+                Some("a string of more than seven bytes"),
+                Some("N"),
+            ],
+            vec![b"F", b"O", b"12345678"],
+        ));
+        batches.push(short[1].clone());
+        assert_groups_as_columns(Arc::clone(&schema), &batches, 5);
+    }
+
     #[test]
     fn keys_past_64_bits_group_as_128_bit_keys() {
         let schema = Arc::new(Schema::new(vec![
@@ -659,12 +792,14 @@ mod tests {
         }
         let schema = Arc::new(Schema::new(fields));
         let with_nulls = vec![false; schema.fields().len()];
-        let (values, wide) = packed_values(&schema, &with_nulls).unwrap();
+        let widths = vec![0; with_nulls.len()];
+        let (values, wide) = packed_values(&schema, &with_nulls, &widths).unwrap();
         assert!(wide);
         let mut values = PackedGroupValues {
             schema,
             with_nulls: Some(with_nulls),
             wide,
+            string_widths: None,
             values,
         };
         let columns = |decimals: Vec<Option<i64>>, ids: Vec<i64>| {

@@ -9,9 +9,12 @@
 //! Each column takes the bytes of its values, and a nullable column one more
 //! bit, set for a null row whose value bits are zero. Equal keys are equal
 //! rows: the columns hold integers, dates, times or decimals, whose values are
-//! equal exactly when their bytes are.
+//! equal exactly when their bytes are, or short strings, which take their
+//! length and bytes as ClickHouse packs short fixed strings.
 
-use arrow::array::{Array, ArrayData, ArrayRef, make_array};
+use arrow::array::{
+    Array, ArrayData, ArrayRef, AsArray, BinaryViewArray, StringViewArray, make_array,
+};
 use arrow::buffer::{BooleanBuffer, Buffer, NullBuffer};
 use arrow::datatypes::{DataType, Field};
 use datafusion_common::{Result, internal_err};
@@ -94,6 +97,16 @@ impl PackedKey for Key128 {
     }
 }
 
+/// The most bytes of a string a packed key holds: with its length, it takes a
+/// word. Longer strings do not pack: [`KeyPacking::string_widths`].
+pub const MAX_PACKED_STRING_BYTES: usize = 7;
+
+/// Whether a column of `data_type` packs as strings of up to
+/// [`MAX_PACKED_STRING_BYTES`] bytes.
+pub fn is_short_string(data_type: &DataType) -> bool {
+    matches!(data_type, DataType::Utf8View | DataType::BinaryView)
+}
+
 /// Where a column's values sit in a packed key.
 #[derive(Debug, Clone)]
 struct PackedColumn {
@@ -117,11 +130,34 @@ impl KeyPacking {
     /// duration, interval or decimal of at most 8 bytes, and their keys fit in
     /// 128 bits.
     pub fn try_new<'a>(fields: impl IntoIterator<Item = &'a Field>) -> Option<Self> {
+        Self::try_new_with(fields, None)
+    }
+
+    /// As [`Self::try_new`], with string and binary views too, each taking
+    /// the bytes `string_widths` gives it, by field: its length and up to one
+    /// byte less of the string. A caller packs only columns whose strings fit
+    /// those widths: [`Self::string_widths`].
+    pub fn try_new_with_strings<'a>(
+        fields: impl IntoIterator<Item = &'a Field>,
+        string_widths: &[usize],
+    ) -> Option<Self> {
+        Self::try_new_with(fields, Some(string_widths))
+    }
+
+    fn try_new_with<'a>(
+        fields: impl IntoIterator<Item = &'a Field>,
+        string_widths: Option<&[usize]>,
+    ) -> Option<Self> {
         let mut columns = vec![];
         let mut bits = 0;
-        for field in fields {
+        for (index, field) in fields.into_iter().enumerate() {
             let data_type = field.data_type();
-            let width = data_type.primitive_width()?;
+            let width = match string_widths {
+                Some(widths) if is_short_string(data_type) => {
+                    *widths.get(index).filter(|&&w| matches!(w, 2 | 4 | 8))?
+                }
+                _ => data_type.primitive_width()?,
+            };
             if data_type.is_floating() || width > 8 {
                 return None;
             }
@@ -146,6 +182,30 @@ impl KeyPacking {
         self.bits
     }
 
+    /// The bytes each column of `columns` needs in a key: for a string or
+    /// binary view, its longest value's and its length's, as 2, 4 or 8;
+    /// `None` if a value is longer than [`MAX_PACKED_STRING_BYTES`]. Other
+    /// columns need none.
+    pub fn string_widths(columns: &[ArrayRef]) -> Option<Vec<usize>> {
+        columns
+            .iter()
+            .map(|column| {
+                let views = match column.data_type() {
+                    DataType::Utf8View => column.as_string_view().views(),
+                    DataType::BinaryView => column.as_binary_view().views(),
+                    _ => return Some(0),
+                };
+                let longest = views.iter().map(|&view| view as u32).max().unwrap_or(0);
+                match longest as usize {
+                    0..=1 => Some(2),
+                    2..=3 => Some(4),
+                    4..=MAX_PACKED_STRING_BYTES => Some(8),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
     /// Sets `keys` to the keys of the rows of `columns`, of the packed fields.
     pub fn pack<K: PackedKey>(
         &self,
@@ -158,6 +218,10 @@ impl KeyPacking {
         keys.clear();
         keys.resize(rows, K::default());
         for (packed, column) in self.columns.iter().zip(columns) {
+            if is_short_string(&packed.data_type) {
+                pack_strings(keys, column, packed)?;
+                continue;
+            }
             let data = column.to_data();
             let start = data.offset() * packed.width;
             let bytes = &data.buffers()[0].as_slice()[start..start + rows * packed.width];
@@ -189,13 +253,16 @@ impl KeyPacking {
         self.columns
             .iter()
             .map(|packed| {
-                let values = unpack_values(keys, packed.width, packed.shift);
                 let nulls = packed.null_bit.and_then(|null_bit| {
                     let valid = BooleanBuffer::collect_bool(keys.len(), |row| {
                         keys[row].at(null_bit) & 1 == 0
                     });
                     Some(NullBuffer::new(valid)).filter(|nulls| nulls.null_count() > 0)
                 });
+                if is_short_string(&packed.data_type) {
+                    return Ok(unpack_strings(keys, packed, nulls));
+                }
+                let values = unpack_values(keys, packed.width, packed.shift);
                 let data = ArrayData::builder(packed.data_type.clone())
                     .len(keys.len())
                     .add_buffer(values)
@@ -204,6 +271,95 @@ impl KeyPacking {
                 Ok(make_array(data))
             })
             .collect()
+    }
+}
+
+/// A word holding the length of a short string view and its bytes after it.
+#[inline]
+fn short_string_word(view: u128) -> u64 {
+    // An inline view holds the length in its first 4 bytes and the string
+    // from the fifth on; the bytes past the length are masked off, so that
+    // equal strings take equal words however their views are padded.
+    let len = (view as u32 as u64).min(MAX_PACKED_STRING_BYTES as u64);
+    let bytes = ((view >> 32) as u64) & ((1_u64 << (len * 8)) - 1);
+    len | (bytes << 8)
+}
+
+/// The low `width` bytes of a word.
+#[inline]
+fn low_bytes(word: u64, width: usize) -> u64 {
+    if width >= 8 {
+        word
+    } else {
+        word & ((1_u64 << (width * 8)) - 1)
+    }
+}
+
+/// Adds the strings of the view `column` to `keys`, at the column's place.
+fn pack_strings<K: PackedKey>(
+    keys: &mut [K],
+    column: &ArrayRef,
+    packed: &PackedColumn,
+) -> Result<()> {
+    let views = match packed.data_type {
+        DataType::Utf8View => column.as_string_view().views(),
+        _ => column.as_binary_view().views(),
+    };
+    match column.nulls().filter(|nulls| nulls.null_count() > 0) {
+        None => {
+            for (key, &view) in keys.iter_mut().zip(views.iter()) {
+                *key = key.with(short_string_word(view), packed.shift);
+            }
+        }
+        Some(nulls) => {
+            let Some(null_bit) = packed.null_bit else {
+                return internal_err!(
+                    "null values in non-nullable group key {:?}",
+                    packed.data_type
+                );
+            };
+            for (row, (key, &view)) in keys.iter_mut().zip(views.iter()).enumerate() {
+                *key = if nulls.is_valid(row) {
+                    key.with(short_string_word(view), packed.shift)
+                } else {
+                    key.with(1, null_bit)
+                };
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The view column of the strings at the column's place in `keys`.
+fn unpack_strings<K: PackedKey>(
+    keys: &[K],
+    packed: &PackedColumn,
+    nulls: Option<NullBuffer>,
+) -> ArrayRef {
+    let views = keys
+        .iter()
+        .map(|key| {
+            let word = low_bytes(key.at(packed.shift), packed.width);
+            let len = word & 0xff;
+            // Bytes past the length are zero, as an inline view needs them.
+            len as u128 | (((word >> 8) as u128) << 32)
+        })
+        .collect::<Vec<u128>>();
+    // SAFETY: each view is inline, of at most 7 bytes, which are those of a
+    // value of a column of this type, so valid UTF-8 for strings.
+    unsafe {
+        match packed.data_type {
+            DataType::Utf8View => std::sync::Arc::new(StringViewArray::new_unchecked(
+                views.into(),
+                Vec::new().into(),
+                nulls,
+            )),
+            _ => std::sync::Arc::new(BinaryViewArray::new_unchecked(
+                views.into(),
+                Vec::new().into(),
+                nulls,
+            )),
+        }
     }
 }
 
@@ -299,6 +455,46 @@ mod tests {
         ];
         let keys: Vec<u64> = round_trip(&fields, zero_or_null);
         assert_ne!(keys[0], keys[1]);
+    }
+
+    #[test]
+    fn short_strings_pack_by_length_and_bytes() {
+        use arrow::array::StringViewArray;
+        let fields = [
+            Field::new("a", DataType::Utf8View, true),
+            Field::new("b", DataType::Int16, false),
+        ];
+        assert!(KeyPacking::try_new(&fields).is_none());
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(StringViewArray::from(vec![
+                Some(""),
+                Some("\0"),
+                None,
+                Some("abc"),
+                Some("ab"),
+                Some(""),
+            ])),
+            Arc::new(Int16Array::from(vec![1, 1, 1, 1, 1, 1])),
+        ];
+        assert_eq!(KeyPacking::string_widths(&columns), Some(vec![4, 0]));
+        for width in [4, 8] {
+            let packing = KeyPacking::try_new_with_strings(&fields, &[width, 0]).unwrap();
+            // A width of 8 and the null bit take more than 64 bits.
+            let mut keys: Vec<Key128> = vec![];
+            packing.pack(&columns, &mut keys).unwrap();
+            // The empty string, a zero byte and null are three values.
+            assert_ne!(keys[0], keys[1]);
+            assert_ne!(keys[0], keys[2]);
+            assert_ne!(keys[1], keys[2]);
+            assert_eq!(keys[0], keys[5]);
+            let unpacked = packing.unpack(&keys).unwrap();
+            assert_eq!(unpacked[0].to_data(), columns[0].to_data());
+            assert_eq!(unpacked[1].to_data(), columns[1].to_data());
+        }
+        let flags: Vec<ArrayRef> = vec![Arc::new(StringViewArray::from(vec!["A", "N"]))];
+        assert_eq!(KeyPacking::string_widths(&flags), Some(vec![2]));
+        let long: Vec<ArrayRef> = vec![Arc::new(StringViewArray::from(vec!["abcdefgh"]))];
+        assert_eq!(KeyPacking::string_widths(&long), None);
     }
 
     #[test]
