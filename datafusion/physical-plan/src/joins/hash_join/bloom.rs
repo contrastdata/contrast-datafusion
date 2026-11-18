@@ -38,6 +38,7 @@ use datafusion_physical_expr_common::physical_expr::{
 };
 use datafusion_physical_expr_common::utils::evaluate_expressions_to_arrays;
 
+use crate::joins::hash_join::build_lookup::BuildLookup;
 use crate::joins::hash_join::partitioned_hash_eval::SeededRandomState;
 
 /// The largest filter that stays in a core's L2 cache.
@@ -154,14 +155,15 @@ pub(crate) struct BloomLookupExpr {
     on_columns: Vec<PhysicalExprRef>,
     /// Random state the build side hashed its keys with
     random_state: SeededRandomState,
-    bloom: Arc<JoinBloomFilter>,
+    /// The filter, which the join lets go once its probe side is done
+    bloom: Arc<BuildLookup<JoinBloomFilter>>,
 }
 
 impl BloomLookupExpr {
     pub(crate) fn new(
         on_columns: Vec<PhysicalExprRef>,
         random_state: SeededRandomState,
-        bloom: Arc<JoinBloomFilter>,
+        bloom: Arc<BuildLookup<JoinBloomFilter>>,
     ) -> Self {
         Self {
             on_columns,
@@ -179,7 +181,8 @@ impl std::fmt::Debug for BloomLookupExpr {
             .map(|e| e.to_string())
             .collect::<Vec<_>>()
             .join(", ");
-        write!(f, "{self}({columns}; {} bytes)", self.bloom.size())
+        let bytes = self.bloom.get().map_or(0, |bloom| bloom.size());
+        write!(f, "{self}({columns}; {bytes} bytes)")
     }
 }
 
@@ -233,10 +236,17 @@ impl PhysicalExpr for BloomLookupExpr {
     }
 
     fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
+        let Some(bloom) = self.bloom.get() else {
+            // The join's probe side is done: let every row through.
+            return Ok(ColumnarValue::Array(Arc::new(BooleanArray::from(vec![
+                true;
+                batch.num_rows()
+            ]))));
+        };
         let keys = evaluate_expressions_to_arrays(&self.on_columns, batch)?;
         let mut matched =
             with_hashes(&keys, self.random_state.random_state(), |hashes| {
-                Ok(self.bloom.contains_each(hashes))
+                Ok(bloom.contains_each(hashes))
             })?;
         for key in &keys {
             if let Some(nulls) = key.logical_nulls() {

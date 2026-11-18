@@ -20,6 +20,7 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicIsize, Ordering};
 
 use crate::ExecutionPlan;
 use crate::ExecutionPlanProperties;
@@ -27,6 +28,7 @@ use crate::Partitioning;
 use crate::joins::Map;
 use crate::joins::PartitionMode;
 use crate::joins::hash_join::bloom::{BloomLookupExpr, JoinBloomFilter};
+use crate::joins::hash_join::build_lookup::BuildLookup;
 use crate::joins::hash_join::exec::HASH_JOIN_SEED;
 use crate::joins::hash_join::inlist_builder::build_struct_fields;
 use crate::joins::hash_join::partitioned_hash_eval::{
@@ -141,12 +143,14 @@ fn create_membership_predicate(
             )?)))
         }
         // Use hash table lookup for large build sides
-        PushdownStrategy::Map(hash_map) => Ok(Some(Arc::new(HashTableLookupExpr::new(
-            on_right.to_vec(),
-            random_state.clone(),
-            hash_map,
-            "hash_lookup".to_string(),
-        )) as Arc<dyn PhysicalExpr>)),
+        PushdownStrategy::Map(hash_map) => {
+            Ok(Some(Arc::new(HashTableLookupExpr::shared(
+                on_right.to_vec(),
+                random_state.clone(),
+                hash_map,
+                "hash_lookup".to_string(),
+            )) as Arc<dyn PhysicalExpr>))
+        }
         // Empty partition - should not create a filter for this
         PushdownStrategy::Empty => Ok(None),
     }
@@ -352,6 +356,11 @@ pub(crate) struct SharedBuildAccumulator {
     bloom_max_size: usize,
     /// The memory of the published bloom filter.
     bloom_reservation: MemoryReservation,
+    /// The published bloom filter, let go with the build side's maps.
+    bloom: Mutex<Option<Arc<BuildLookup<JoinBloomFilter>>>>,
+    /// The probe-side streams that may still evaluate the filter: once the last has ended,
+    /// the lookups the filter holds are let go.
+    probing: AtomicIsize,
 }
 
 /// Strategy for filter pushdown (decided at collection time)
@@ -359,8 +368,9 @@ pub(crate) struct SharedBuildAccumulator {
 pub(crate) enum PushdownStrategy {
     /// Use InList for small build sides (< 128MB)
     InList(ArrayRef),
-    /// Use map lookup for large build sides
-    Map(Arc<Map>),
+    /// Use map lookup for large build sides; the join lets the map go once its probe side
+    /// is done
+    Map(Arc<BuildLookup<Map>>),
     /// There was no data in this partition, do not build a dynamic filter for it
     Empty,
 }
@@ -509,6 +519,10 @@ impl SharedBuildAccumulator {
             null_aware,
             bloom_max_size,
             bloom_reservation,
+            bloom: Mutex::new(None),
+            probing: AtomicIsize::new(
+                right_child.output_partitioning().partition_count() as isize,
+            ),
         }
     }
 
@@ -653,6 +667,37 @@ impl SharedBuildAccumulator {
         self.completion_notify.notify_waiters();
     }
 
+    /// Counts a probe-side stream of the join that has ended. Once the last has, nothing
+    /// evaluates the filter for the join: the build side's maps and bloom filter that it holds
+    /// are let go, freeing them wherever the filter is still held.
+    pub(crate) fn probe_finished(&self) {
+        // Only the last: a stream more, of a plan run again unreset, counts below zero.
+        if self.probing.fetch_sub(1, Ordering::AcqRel) != 1 {
+            return;
+        }
+        let guard = self.inner.lock();
+        let reported = match &guard.data {
+            AccumulatedBuildData::Partitioned { partitions, .. } => {
+                partitions.iter().collect()
+            }
+            AccumulatedBuildData::CollectLeft { data } => vec![data],
+        };
+        for partition in reported {
+            if let PartitionStatus::Reported(PartitionData {
+                pushdown: PushdownStrategy::Map(map),
+                ..
+            }) = partition
+            {
+                map.release();
+            }
+        }
+        drop(guard);
+        if let Some(bloom) = self.bloom.lock().take() {
+            bloom.release();
+        }
+        self.bloom_reservation.free();
+    }
+
     async fn wait_for_completion(&self) -> Result<()> {
         loop {
             let notified = {
@@ -676,7 +721,9 @@ impl SharedBuildAccumulator {
             FinalizeInput::CollectLeft(partition) => match partition {
                 PartitionStatus::Reported(partition_data) => {
                     let bloom = match &partition_data.pushdown {
-                        PushdownStrategy::Map(map) => self.bloom_lookup(&[map.as_ref()]),
+                        PushdownStrategy::Map(map) => {
+                            map.get().and_then(|map| self.bloom_lookup(&[map.as_ref()]))
+                        }
                         _ => None,
                     };
                     let membership_expr = match bloom {
@@ -977,10 +1024,12 @@ impl SharedBuildAccumulator {
                 map.for_each_hash(&mut |hash| filter.insert(hash));
             }
         }
+        let bloom = BuildLookup::new(Arc::new(filter));
+        *self.bloom.lock() = Some(Arc::clone(&bloom));
         Some(Arc::new(BloomLookupExpr::new(
             self.on_right.clone(),
             HASH_JOIN_SEED,
-            Arc::new(filter),
+            bloom,
         )))
     }
 
@@ -994,7 +1043,7 @@ impl SharedBuildAccumulator {
         for partition in partitions {
             match partition {
                 PartitionStatus::Reported(data) => match &data.pushdown {
-                    PushdownStrategy::Map(map) => maps.push(map.as_ref()),
+                    PushdownStrategy::Map(map) => maps.push(map.get()?),
                     PushdownStrategy::Empty => {}
                     PushdownStrategy::InList(_) => return None,
                 },
@@ -1003,7 +1052,7 @@ impl SharedBuildAccumulator {
                 }
             }
         }
-        self.bloom_lookup(&maps)
+        self.bloom_lookup(&maps.iter().map(Arc::as_ref).collect::<Vec<_>>())
     }
 
     /// A [`PartitionedLookupExpr`] over the partitions' hash tables, if some
@@ -1134,6 +1183,8 @@ pub(super) fn make_partitioned_accumulator_for_test(
         null_aware: false,
         bloom_max_size: 0,
         bloom_reservation: test_bloom_reservation(),
+        bloom: Mutex::new(None),
+        probing: AtomicIsize::new(1),
     }
 }
 
@@ -1202,6 +1253,8 @@ mod tests {
             null_aware: false,
             bloom_max_size: 0,
             bloom_reservation: test_bloom_reservation(),
+            bloom: Mutex::new(None),
+            probing: AtomicIsize::new(1),
         }
     }
 
@@ -1418,7 +1471,9 @@ mod tests {
         map.update_from_iter(Box::new(held.into_iter()), 0);
         acc.build_filter(FinalizeInput::Partitioned(vec![
             reported(
-                PushdownStrategy::Map(Arc::new(Map::HashMap(Box::new(map)))),
+                PushdownStrategy::Map(BuildLookup::new(Arc::new(Map::HashMap(
+                    Box::new(map),
+                )))),
                 bounds(0, 62),
             ),
             reported(PushdownStrategy::Empty, no_bounds()),
@@ -1475,7 +1530,9 @@ mod tests {
                 .collect();
             map.update_from_iter(Box::new(rows.into_iter()), 0);
             reported(
-                PushdownStrategy::Map(Arc::new(Map::HashMap(Box::new(map)))),
+                PushdownStrategy::Map(BuildLookup::new(Arc::new(Map::HashMap(
+                    Box::new(map),
+                )))),
                 bounds(0, 29_900),
             )
         };
@@ -1897,6 +1954,8 @@ mod tests {
             null_aware,
             bloom_max_size: 0,
             bloom_reservation: test_bloom_reservation(),
+            bloom: Mutex::new(None),
+            probing: AtomicIsize::new(1),
         }
     }
 
