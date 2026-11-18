@@ -515,8 +515,14 @@ impl Accumulator for SlidingDistinctCountAccumulator {
         let arr = &values[0];
         for i in 0..arr.len() {
             let v = ScalarValue::try_from_array(arr, i)?;
-            if !v.is_null() {
-                *self.counts.entry(v).or_default() += 1;
+            if v.is_null() {
+                continue;
+            }
+            match self.counts.get_mut(&v) {
+                Some(cnt) => *cnt += 1,
+                None => {
+                    self.counts.insert(v.compacted(), 1);
+                }
             }
         }
         Ok(())
@@ -543,7 +549,12 @@ impl Accumulator for SlidingDistinctCountAccumulator {
         for inner in list_arr.iter().flatten() {
             for j in 0..inner.len() {
                 let v = ScalarValue::try_from_array(&*inner, j)?;
-                *self.counts.entry(v).or_default() += 1;
+                match self.counts.get_mut(&v) {
+                    Some(cnt) => *cnt += 1,
+                    None => {
+                        self.counts.insert(v.compacted(), 1);
+                    }
+                }
             }
         }
         Ok(())
@@ -909,8 +920,8 @@ impl Accumulator for DistinctCountAccumulator {
 
         (0..arr.len()).try_for_each(|index| {
             let scalar = ScalarValue::try_from_array(arr, index)?;
-            if !scalar.is_null() {
-                self.values.insert(scalar);
+            if !scalar.is_null() && !self.values.contains(&scalar) {
+                self.values.insert(scalar.compacted());
             }
             Ok(())
         })
@@ -957,7 +968,7 @@ mod tests {
 
     use super::*;
     use arrow::{
-        array::{DictionaryArray, Int32Array, NullArray, StringArray},
+        array::{DictionaryArray, Int32Array, NullArray, StringArray, StructArray},
         datatypes::{DataType, Field, Int32Type, Schema},
     };
     use datafusion_expr::function::AccumulatorArgs;
@@ -1223,6 +1234,58 @@ mod tests {
         merged.merge_batch(&state_arr2)?;
         // Expect distinct {1,2,3} → count = 3
         assert_eq!(merged.evaluate()?, ScalarValue::Int64(Some(3)));
+        Ok(())
+    }
+
+    /// A batch of 10,000 structs holding three distinct values.
+    fn structs_with_three_distinct_values() -> ArrayRef {
+        let ids: ArrayRef =
+            Arc::new(Int32Array::from_iter_values((0..10_000).map(|i| i % 3)));
+        let names: ArrayRef = Arc::new(StringArray::from_iter_values(
+            (0..10_000).map(|i| format!("name-{}", i % 3)),
+        ));
+        Arc::new(StructArray::from(vec![
+            (Arc::new(Field::new("id", DataType::Int32, false)), ids),
+            (Arc::new(Field::new("name", DataType::Utf8, false)), names),
+        ]))
+    }
+
+    #[test]
+    fn distinct_count_of_structs_does_not_keep_the_batch() -> Result<()> {
+        let batch = structs_with_three_distinct_values();
+        let mut acc = DistinctCountAccumulator {
+            values: HashSet::default(),
+            state_data_type: batch.data_type().clone(),
+        };
+        acc.update_batch(&[Arc::clone(&batch)])?;
+        acc.update_batch(&[Arc::clone(&batch)])?;
+        assert_eq!(acc.evaluate()?, ScalarValue::Int64(Some(3)));
+        assert!(acc.size() < batch.get_array_memory_size() / 10);
+
+        let mut merged = DistinctCountAccumulator {
+            values: HashSet::default(),
+            state_data_type: batch.data_type().clone(),
+        };
+        let state = acc
+            .state()?
+            .into_iter()
+            .map(|sv| sv.to_array())
+            .collect::<Result<Vec<_>>>()?;
+        merged.merge_batch(&state)?;
+        assert_eq!(merged.evaluate()?, ScalarValue::Int64(Some(3)));
+        assert!(merged.size() < batch.get_array_memory_size() / 10);
+        Ok(())
+    }
+
+    #[test]
+    fn sliding_distinct_count_of_structs_does_not_keep_the_batch() -> Result<()> {
+        let batch = structs_with_three_distinct_values();
+        let mut acc = SlidingDistinctCountAccumulator::try_new(batch.data_type())?;
+        acc.update_batch(&[Arc::clone(&batch)])?;
+        assert_eq!(acc.evaluate()?, ScalarValue::Int64(Some(3)));
+        assert!(acc.size() < batch.get_array_memory_size() / 10);
+        acc.retract_batch(&[Arc::clone(&batch)])?;
+        assert_eq!(acc.evaluate()?, ScalarValue::Int64(Some(0)));
         Ok(())
     }
 }
