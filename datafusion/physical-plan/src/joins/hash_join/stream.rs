@@ -281,6 +281,10 @@ impl BuildReportHandle {
 impl Drop for BuildReportHandle {
     fn drop(&mut self) {
         self.cancel_pending();
+        // The partition's probe side no longer evaluates the join's filter.
+        if let Some(build_accumulator) = &self.build_accumulator {
+            build_accumulator.probe_finished();
+        }
     }
 }
 

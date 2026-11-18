@@ -21,6 +21,7 @@ pub use exec::{HashJoinExec, HashJoinExecBuilder};
 pub use partitioned_hash_eval::{HashExpr, HashTableLookupExpr, SeededRandomState};
 
 mod bloom;
+mod build_lookup;
 mod exec;
 mod inlist_builder;
 mod null_aware;
