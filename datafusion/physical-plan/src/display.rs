@@ -1602,6 +1602,14 @@ mod tests {
     use datafusion_execution::{SendableRecordBatchStream, TaskContext};
     use datafusion_physical_expr::PhysicalExpr;
 
+    use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion_common::stats::Precision;
+
+    use crate::empty::EmptyExec;
+    use crate::operator_statistics::{
+        ClosureStatisticsProvider, ExtendedStatistics, StatisticsRegistry,
+        StatisticsResult,
+    };
     use crate::statistics::StatisticsArgs;
     use crate::{
         ChildrenPropertiesMode, DisplayAs, ExecutionPlan, PlanProperties,
@@ -1752,6 +1760,30 @@ mod tests {
     #[test]
     fn test_display_when_stats_ok_with_show_stats() {
         test_stats_display(TestStatsExecPlan::Ok, false);
+    }
+
+    #[test]
+    fn test_display_shows_the_statistics_of_a_registry() {
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+        let plan = EmptyExec::new(schema);
+        let registry = StatisticsRegistry::with_providers(vec![Arc::new(
+            ClosureStatisticsProvider::new(|plan, _| {
+                Ok(StatisticsResult::Computed(ExtendedStatistics::from(
+                    Statistics {
+                        num_rows: Precision::Inexact(42),
+                        ..Statistics::new_unknown(plan.schema().as_ref())
+                    },
+                )))
+            }),
+        )]);
+        let display = DisplayableExecutionPlan::new(&plan).set_show_statistics(true);
+        let own = display.one_line().to_string();
+        assert!(own.contains("Rows=Exact(0)"), "{own}");
+        let estimated = display
+            .set_statistics_registry(registry)
+            .indent(false)
+            .to_string();
+        assert!(estimated.contains("Rows=Inexact(42)"), "{estimated}");
     }
 
     mod pgjson {
