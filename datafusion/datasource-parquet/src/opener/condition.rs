@@ -45,6 +45,7 @@ use datafusion_execution::cache::condition_cache::{
 };
 use datafusion_physical_expr::ScalarFunctionExpr;
 use datafusion_physical_expr::expressions::DynamicFilterPhysicalExpr;
+use datafusion_physical_expr::higher_order_function::HigherOrderFunctionExpr;
 use datafusion_physical_expr::utils::{collect_columns, split_conjunction};
 use datafusion_physical_expr_common::physical_expr::{PhysicalExpr, is_volatile};
 use futures::Stream;
@@ -176,9 +177,17 @@ pub(super) fn condition_hashes(
 }
 
 /// The hash of a static conjunct over `schema`, as [`condition_hashes`] takes
-/// it; `None` if it is volatile or holds a dynamic filter.
+/// it; `None` if it is volatile, holds a dynamic filter, or a higher-order
+/// function, whose lambda reads its batch by position and so cannot run on the
+/// recording file's batch with its row numbers.
 fn conjunct_hash(conjunct: &Arc<dyn PhysicalExpr>, schema: &Schema) -> Option<u64> {
     if is_volatile(conjunct) {
+        return None;
+    }
+    let higher_order = conjunct
+        .exists(|node| Ok(node.downcast_ref::<HigherOrderFunctionExpr>().is_some()))
+        .unwrap_or(true);
+    if higher_order {
         return None;
     }
     let mut hasher = DefaultHasher::new();
