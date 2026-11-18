@@ -66,6 +66,18 @@ impl Centroid {
         new_sum
     }
 
+    /// Adds `sum` and `weight` of values, keeping the mean exactly when every value added
+    /// equals it (`same_mean`): a run of equal values stays exactly that value, where computing
+    /// the mean from sums would drift.
+    fn merge(&mut self, sum: f64, weight: f64, same_mean: bool) -> f64 {
+        if same_mean {
+            self.weight += weight;
+            self.weight * self.mean
+        } else {
+            self.add(sum, weight)
+        }
+    }
+
     pub fn cmp_mean(&self, other: &Self) -> Ordering {
         self.mean.total_cmp(&other.mean)
     }
@@ -252,6 +264,7 @@ impl TDigest {
 
         let mut sums_to_merge = 0_f64;
         let mut weights_to_merge = 0_f64;
+        let mut same_mean = true;
 
         while iter_centroids.peek().is_some() || iter_sorted_values.peek().is_some() {
             let next: Centroid = if let Some(c) = iter_centroids.peek() {
@@ -272,10 +285,12 @@ impl TDigest {
             if weight_so_far <= q_limit_times_count {
                 sums_to_merge += next_sum;
                 weights_to_merge += next.weight();
+                same_mean &= next.mean() == curr.mean();
             } else {
-                result.sum += curr.add(sums_to_merge, weights_to_merge);
+                result.sum += curr.merge(sums_to_merge, weights_to_merge, same_mean);
                 sums_to_merge = 0_f64;
                 weights_to_merge = 0_f64;
+                same_mean = true;
 
                 compressed.push(curr.clone());
                 q_limit_times_count =
@@ -285,7 +300,7 @@ impl TDigest {
             }
         }
 
-        result.sum += curr.add(sums_to_merge, weights_to_merge);
+        result.sum += curr.merge(sums_to_merge, weights_to_merge, same_mean);
         compressed.push(curr);
         compressed.shrink_to_fit();
         compressed.sort_by(|a, b| a.cmp_mean(b));
@@ -415,6 +430,7 @@ impl TDigest {
         let mut weight_so_far = curr.weight();
         let mut sums_to_merge = 0_f64;
         let mut weights_to_merge = 0_f64;
+        let mut same_mean = true;
 
         for centroid in iter_centroids {
             weight_so_far += centroid.weight();
@@ -422,10 +438,12 @@ impl TDigest {
             if weight_so_far <= q_limit_times_count {
                 sums_to_merge += centroid.mean() * centroid.weight();
                 weights_to_merge += centroid.weight();
+                same_mean &= centroid.mean() == curr.mean();
             } else {
-                result.sum += curr.add(sums_to_merge, weights_to_merge);
+                result.sum += curr.merge(sums_to_merge, weights_to_merge, same_mean);
                 sums_to_merge = 0_f64;
                 weights_to_merge = 0_f64;
+                same_mean = true;
                 compressed.push(curr.clone());
                 q_limit_times_count = Self::k_to_q(k_limit, max_size) * count;
                 k_limit += 1;
@@ -433,7 +451,7 @@ impl TDigest {
             }
         }
 
-        result.sum += curr.add(sums_to_merge, weights_to_merge);
+        result.sum += curr.merge(sums_to_merge, weights_to_merge, same_mean);
         compressed.push(curr.clone());
         compressed.shrink_to_fit();
         compressed.sort_by(|a, b| a.cmp_mean(b));
@@ -739,6 +757,38 @@ mod tests {
             let other = TDigest::from_scalar_state(&state);
             assert_eq!($t, other);
         };
+    }
+
+    /// A digest of `values`, merged in sorted batches and then across digests, as aggregates
+    /// build theirs.
+    fn digest_of_batches(values: &[f64]) -> TDigest {
+        let mut digests = vec![];
+        for part in values.chunks(250_000) {
+            let mut digest = TDigest::new(100);
+            for batch in part.chunks(65_536) {
+                let mut batch = batch.to_vec();
+                batch.sort_by(f64::total_cmp);
+                digest = digest.merge_sorted_f64(&batch);
+            }
+            digests.push(digest);
+        }
+        TDigest::merge_digests(&digests)
+    }
+
+    #[test]
+    fn test_runs_of_equal_values_keep_their_value() {
+        // Values not exact in binary: a centroid of one of them is exactly that value, where its
+        // mean computed from sums drifts (0.05 became 0.04999999999999882).
+        let digest = digest_of_batches(&[0.05; 1_000_000]);
+        assert!(digest.centroids().iter().all(|c| c.mean() == 0.05));
+        for q in [0.0, 0.01, 0.5, 0.99, 1.0] {
+            assert_eq!(digest.estimate_quantile(q), 0.05, "quantile {q}");
+        }
+        // Eleven discounts: the median falls amid the centroids of 0.05.
+        let values: Vec<f64> = (0..1_000_000_u64)
+            .map(|i| ((i * 7_919) % 11) as f64 / 100.0)
+            .collect();
+        assert_eq!(digest_of_batches(&values).estimate_quantile(0.5), 0.05);
     }
 
     #[test]
