@@ -1752,7 +1752,7 @@ config_namespace! {
         /// Maximum size in bytes of a bloom filter over the build side's join keys to
         /// push down for dynamic filtering instead of hash table lookups. Set to 0 to
         /// always use hash table lookups.
-        pub hash_join_bloom_filter_pushdown_max_size: usize, default = 8 * 1024 * 1024
+        pub hash_join_bloom_filter_pushdown_max_size: usize, default = 32 * 1024 * 1024
 
         /// The default filter selectivity used by Filter Statistics
         /// when an exact selectivity cannot be determined. Valid values are
