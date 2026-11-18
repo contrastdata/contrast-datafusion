@@ -28,6 +28,7 @@ use crate::optimizer::{ConfigOnlyContext, PhysicalOptimizerContext};
 use datafusion_common::Statistics;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::error::Result;
+use datafusion_common::stats::Precision;
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion_common::{JoinSide, JoinType, internal_err};
 use datafusion_expr_common::sort_properties::SortProperties;
@@ -77,8 +78,8 @@ fn get_stats(
 /// It follows these steps:
 /// 1. If a [`StatisticsRegistry`] is provided, use it for cross-operator estimates
 ///    (e.g., intermediate join outputs that would otherwise have `Absent` statistics).
-/// 2. Compare the in-memory sizes of both sides, and place the smaller side on
-///    the left (build) side.
+/// 2. Compare the in-memory sizes of both sides with the hash table each would
+///    need as the build side, and place the smaller side on the left (build) side.
 /// 3. If in-memory byte sizes are unavailable, fall back to row counts.
 /// 4. Do not reorder the join if neither statistic is available, or if
 ///    `datafusion.optimizer.join_reordering` is disabled.
@@ -98,11 +99,11 @@ pub(crate) fn should_swap_join_order(
     let left_stats = get_stats(left, registry)?;
     let right_stats = get_stats(right, registry)?;
 
-    // First compare total_byte_size, then fall back to num_rows if byte
-    // sizes are unavailable.
+    // First compare what each side would take as the build side, then fall back
+    // to num_rows if byte sizes are unavailable.
     match (
-        left_stats.total_byte_size.get_value(),
-        right_stats.total_byte_size.get_value(),
+        build_size(&left_stats.total_byte_size, &left_stats.num_rows),
+        build_size(&right_stats.total_byte_size, &right_stats.num_rows),
     ) {
         (Some(l), Some(r)) => Ok(l > r),
         _ => match (
@@ -113,6 +114,20 @@ pub(crate) fn should_swap_join_order(
             _ => Ok(false),
         },
     }
+}
+
+/// The bytes a hash table takes for each build row beyond the row's own: its
+/// slot, tag and chain link, which are built and probed at random.
+const HASH_TABLE_ROW_BYTES: usize = 32;
+
+/// The bytes a hash join's build side takes, its rows' and its hash table's,
+/// if the rows' bytes are known.
+fn build_size(bytes: &Precision<usize>, rows: &Precision<usize>) -> Option<usize> {
+    let bytes = *bytes.get_value()?;
+    let entries = rows
+        .get_value()
+        .map_or(0, |rows| rows * HASH_TABLE_ROW_BYTES);
+    Some(bytes.saturating_add(entries))
 }
 
 fn supports_collect_by_thresholds(

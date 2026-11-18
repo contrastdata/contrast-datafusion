@@ -619,6 +619,52 @@ async fn test_join_no_swap() {
     );
 }
 
+/// A narrow side of many rows takes more as the build side than a wider one of
+/// fewer, by the hash table's entries for its rows, and is probed instead.
+#[tokio::test]
+async fn test_join_builds_the_side_with_fewer_rows_and_entries() {
+    let side = |name: &str, rows: usize, row_bytes: usize| {
+        Arc::new(StatisticsExec::new(
+            Statistics {
+                num_rows: Precision::Inexact(rows),
+                total_byte_size: Precision::Inexact(rows * row_bytes),
+                column_statistics: vec![ColumnStatistics::new_unknown()],
+            },
+            Schema::new(vec![Field::new(name, DataType::Int64, false)]),
+        ))
+    };
+    let narrow = side("narrow", 10_000_000, 12);
+    let wide = side("wide", 2_000_000, 80);
+    let join = Arc::new(
+        HashJoinExec::try_new(
+            Arc::clone(&narrow) as _,
+            Arc::clone(&wide) as _,
+            vec![(
+                Arc::new(Column::new_with_schema("narrow", &narrow.schema()).unwrap()),
+                Arc::new(Column::new_with_schema("wide", &wide.schema()).unwrap()),
+            )],
+            None,
+            &JoinType::Inner,
+            None,
+            PartitionMode::Partitioned,
+            NullEquality::NullEqualsNothing,
+            false,
+        )
+        .unwrap(),
+    );
+
+    let optimized = JoinSelection::new()
+        .optimize(join, &ConfigOptions::new())
+        .unwrap();
+    let join = optimized
+        .downcast_ref::<ProjectionExec>()
+        .expect("A swapped join is projected back to its columns' order")
+        .input()
+        .downcast_ref::<HashJoinExec>()
+        .expect("The join stays a hash join");
+    assert_eq!(join.left().schema().field(0).name(), "wide");
+}
+
 #[rstest(
     join_type,
     case::inner(JoinType::Inner),
