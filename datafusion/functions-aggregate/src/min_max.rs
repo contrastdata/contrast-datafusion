@@ -919,6 +919,48 @@ mod tests {
     use datafusion_expr::EmitTo;
     use std::sync::Arc;
 
+    /// Grouped MIN and MAX of floats order NaN above every other value, whatever the order of
+    /// the rows, and keep the infinities of groups that hold only them.
+    #[test]
+    fn grouped_float_min_max_order_nan_above_all() -> Result<()> {
+        use arrow::array::{AsArray, Float64Array};
+        use arrow::datatypes::Float64Type;
+        use datafusion_expr::{EmitTo, GroupsAccumulator};
+
+        let data_type = &DataType::Float64;
+        let values: ArrayRef = Arc::new(Float64Array::from(vec![
+            f64::NAN,
+            -0.5,
+            1.5,
+            2.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NAN,
+            f64::NEG_INFINITY,
+        ]));
+        let groups = [0, 0, 0, 1, 1, 2, 3, 4];
+        let run = |mut accumulator: Box<dyn GroupsAccumulator>| -> Result<Vec<f64>> {
+            accumulator.update_batch(&[Arc::clone(&values)], &groups, None, 5)?;
+            Ok(accumulator
+                .evaluate(EmitTo::All)?
+                .as_primitive::<Float64Type>()
+                .values()
+                .to_vec())
+        };
+        let max: Result<Box<dyn GroupsAccumulator>> =
+            primitive_max_accumulator!(Float64Type, data_type, total, u64);
+        let max = run(max?)?;
+        assert!(max[0].is_nan() && max[1].is_nan() && max[3].is_nan());
+        assert_eq!((max[2], max[4]), (f64::INFINITY, f64::NEG_INFINITY));
+        let min: Result<Box<dyn GroupsAccumulator>> =
+            primitive_min_accumulator!(Float64Type, data_type, total, u64);
+        let min = run(min?)?;
+        assert_eq!((min[0], min[1]), (-0.5, 2.0));
+        assert_eq!((min[2], min[4]), (f64::INFINITY, f64::NEG_INFINITY));
+        assert!(min[3].is_nan());
+        Ok(())
+    }
+
     #[test]
     fn grouped_float_min_max_total_order() -> Result<()> {
         fn grouped_float32_min() -> Result<Box<dyn GroupsAccumulator>> {
