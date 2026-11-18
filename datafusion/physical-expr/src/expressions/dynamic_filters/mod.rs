@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
+use std::sync::Weak;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{fmt::Display, hash::Hash, sync::Arc};
 use tokio::sync::watch;
@@ -26,6 +27,19 @@ pub use tracker::{DynamicFilterTracker, DynamicFilterTracking};
 /// Per-generation cache of the remapped current expression for
 /// [`DynamicFilterPhysicalExpr::current`]. See the field docs there.
 type CurrentExprCache = Arc<RwLock<Option<(u64, Arc<dyn PhysicalExpr>)>>>;
+
+/// The caches of a filter and of the filters derived from it, which
+/// [`DynamicFilterPhysicalExpr::update`] clears of the expression it replaces.
+type DerivedCaches = Arc<Mutex<Vec<Weak<RwLock<Option<(u64, Arc<dyn PhysicalExpr>)>>>>>>;
+
+/// A new cache, among `caches`.
+fn new_cache(caches: &DerivedCaches) -> CurrentExprCache {
+    let cache: CurrentExprCache = Arc::new(RwLock::new(None));
+    let mut caches = caches.lock();
+    caches.retain(|cache| cache.strong_count() > 0);
+    caches.push(Arc::downgrade(&cache));
+    cache
+}
 
 /// State of a dynamic filter, tracking both updates and completion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +87,8 @@ pub struct DynamicFilterPhysicalExpr {
     /// `update()` or `update_from()`, and populated with `None` on
     /// `with_new_children` (each derived filter owns its own cache).
     current_cache: CurrentExprCache,
+    /// The caches of this filter and of every filter derived from it.
+    caches: DerivedCaches,
     /// The source of dynamic filters.
     inner: Arc<RwLock<Inner>>,
     /// Broadcasts filter state (updates and completion) to all waiters.
@@ -219,11 +235,13 @@ impl DynamicFilterPhysicalExpr {
         inner: Arc<dyn PhysicalExpr>,
     ) -> Self {
         let (state_watch, _) = watch::channel(FilterState::InProgress { generation: 1 });
+        let caches = DerivedCaches::default();
         Self {
             children,
             remapped_children: None, // Initially no remapped children
             inner: Arc::new(RwLock::new(Inner::new(inner))),
-            current_cache: Arc::new(RwLock::new(None)),
+            current_cache: new_cache(&caches),
+            caches,
             state_watch,
             data_type: Arc::new(RwLock::new(None)),
             nullable: Arc::new(RwLock::new(None)),
@@ -303,7 +321,10 @@ impl DynamicFilterPhysicalExpr {
             let should_write = match cache.as_ref() {
                 Some((cached_gen, _)) => generation > *cached_gen,
                 None => true,
-            };
+            }
+                // An update since `generation` was read clears the caches after replacing
+                // the expression: one cached now would stay.
+                && self.inner.read().generation == generation;
             if should_write {
                 *cache = Some((generation, Arc::clone(&remapped)));
             }
@@ -331,11 +352,30 @@ impl DynamicFilterPhysicalExpr {
         let mut current = self.inner.write();
         current.generation += 1;
         current.expr = new_expr;
+        let generation = current.generation;
 
         // Publish while holding the lock so concurrent updates and completion
         // cannot reorder notifications. Retain the state for future subscribers.
         self.state_watch.send_replace(current.state());
+        drop(current);
+        self.clear_caches_before(generation);
         Ok(())
+    }
+
+    /// Clears what this filter and those derived from it cached of expressions before
+    /// `generation`. Those may hold much, such as a hash join's hash table, until their next
+    /// evaluation, which may never come. Called without holding `inner`, which
+    /// [`Self::current`] reads while holding a cache.
+    fn clear_caches_before(&self, generation: u64) {
+        for cache in self.caches.lock().iter().filter_map(Weak::upgrade) {
+            let mut cache = cache.write();
+            if cache
+                .as_ref()
+                .is_some_and(|(cached_generation, _)| *cached_generation < generation)
+            {
+                *cache = None;
+            }
+        }
     }
 
     /// Update the current expression from another [`DynamicFilterPhysicalExpr`]
@@ -368,7 +408,10 @@ impl DynamicFilterPhysicalExpr {
         current.generation += 1;
         current.expr = source_state.expr;
         current.is_complete = source_state.is_complete;
+        let generation = current.generation;
         self.state_watch.send_replace(current.state());
+        drop(current);
+        self.clear_caches_before(generation);
         Ok(())
     }
 
@@ -379,7 +422,10 @@ impl DynamicFilterPhysicalExpr {
         current.generation += 1;
         current.expr = lit(true);
         current.is_complete = false;
+        let generation = current.generation;
         self.state_watch.send_replace(current.state());
+        drop(current);
+        self.clear_caches_before(generation);
     }
 
     /// Mark this dynamic filter as complete and broadcast to all waiters.
@@ -525,12 +571,14 @@ impl DynamicFilterPhysicalExpr {
         inner: Inner,
     ) -> Self {
         let (state_watch, _) = watch::channel(inner.state());
+        let caches = DerivedCaches::default();
 
         Self {
             children,
             remapped_children,
             inner: Arc::new(RwLock::new(inner)),
-            current_cache: Arc::new(RwLock::new(None)),
+            current_cache: new_cache(&caches),
+            caches,
             state_watch,
             data_type: Arc::new(RwLock::new(None)),
             nullable: Arc::new(RwLock::new(None)),
@@ -558,7 +606,8 @@ impl PhysicalExpr for DynamicFilterPhysicalExpr {
             inner: Arc::clone(&self.inner),
             // Fresh cache per derived filter — remap depends on this
             // instance's `remapped_children`, which just changed.
-            current_cache: Arc::new(RwLock::new(None)),
+            current_cache: new_cache(&self.caches),
+            caches: Arc::clone(&self.caches),
             state_watch: self.state_watch.clone(),
             data_type: Arc::clone(&self.data_type),
             nullable: Arc::clone(&self.nullable),
@@ -654,6 +703,7 @@ impl PhysicalExpr for DynamicFilterPhysicalExpr {
             children,
             remapped_children,
             current_cache: _, // Runtime cache, repopulated by current().
+            caches: _,        // Runtime registry of the caches derived from this filter.
             inner,
             state_watch: _, // Runtime channel, recreated from inner state by from_parts().
             data_type: _,   // Cached test invariant, recomputed from the expression.
@@ -891,7 +941,8 @@ impl DynamicFilterPhysicalExpr {
             children: self.children.clone(),
             remapped_children: self.remapped_children.clone(),
             inner: Arc::clone(&self.inner),
-            current_cache: Arc::new(RwLock::new(None)),
+            current_cache: new_cache(&self.caches),
+            caches: Arc::clone(&self.caches),
             state_watch: self.state_watch.clone(),
             data_type: Arc::clone(&self.data_type),
             nullable: Arc::clone(&self.nullable),
@@ -1768,6 +1819,38 @@ mod test {
         assert!(Arc::ptr_eq(&d2_first, &d2.current().unwrap()));
     }
 
+    #[test]
+    fn test_update_clears_what_derived_filters_cached() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("b", DataType::Int32, false),
+        ]));
+        let col_a = col("a", &schema).unwrap();
+        // What the expression holds, as a hash join's hash table.
+        let held = lit(10) as Arc<dyn PhysicalExpr>;
+        let expr = Arc::new(BinaryExpr::new(
+            Arc::clone(&col_a),
+            Operator::Gt,
+            Arc::clone(&held),
+        ));
+        let filter = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![Arc::clone(&col_a)],
+            expr as Arc<dyn PhysicalExpr>,
+        ));
+        let derived = Arc::clone(&filter)
+            .with_new_children(vec![col("b", &schema).unwrap()])
+            .unwrap();
+        let derived = derived.downcast_ref::<DynamicFilterPhysicalExpr>().unwrap();
+        drop(derived.current().unwrap());
+        drop(filter.current().unwrap());
+        assert_eq!(Arc::strong_count(&held), 3);
+        // An update frees the expression it replaces in every filter's cache, without
+        // waiting for the next evaluation.
+        filter.update(lit(true) as Arc<dyn PhysicalExpr>).unwrap();
+        assert_eq!(Arc::strong_count(&held), 1);
+        assert_eq!(derived.current().unwrap().to_string(), "true");
+    }
+
     /// Stress-test the cache under concurrent readers and periodic writes.
     ///
     /// Motivation: prod scans run with tens/hundreds of partitions, each
@@ -1827,18 +1910,16 @@ mod test {
                     // formattable — proves it's a valid PhysicalExpr.
                     let _ = format!("{expr:?}");
                     // Cache generation observed by this reader must never
-                    // decrease across successive calls on the same filter.
-                    let cached = d
-                        .current_cache
-                        .read()
-                        .as_ref()
-                        .map(|(g, _)| *g)
-                        .unwrap_or(0);
-                    assert!(
-                        cached >= last_seen_gen,
-                        "cache generation regressed: {cached} < {last_seen_gen}",
-                    );
-                    last_seen_gen = cached;
+                    // decrease across successive calls on the same filter. An
+                    // update empties the cache, which the next call fills.
+                    let cached = d.current_cache.read().as_ref().map(|(g, _)| *g);
+                    if let Some(cached) = cached {
+                        assert!(
+                            cached >= last_seen_gen,
+                            "cache generation regressed: {cached} < {last_seen_gen}",
+                        );
+                        last_seen_gen = cached;
+                    }
                 }
             }));
         }

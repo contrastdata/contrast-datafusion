@@ -18,6 +18,7 @@ use crate::filter_pushdown::{
 };
 use crate::joins::Map;
 use crate::joins::array_map::ArrayMap;
+use crate::joins::hash_join::build_lookup::BuildLookup;
 use crate::joins::hash_join::inlist_builder::build_struct_inlist_values;
 use crate::joins::hash_join::not_in::{NotIn, NotInBuild};
 use crate::joins::hash_join::shared_bounds::{
@@ -3408,7 +3409,7 @@ fn build_in_memory(
                 }
                 ok
             });
-            PushdownStrategy::Map(Arc::clone(&map), pruning_bitmap)
+            PushdownStrategy::Map(BuildLookup::new(Arc::clone(&map)), pruning_bitmap)
         }
     };
 
@@ -8894,6 +8895,73 @@ mod tests {
             &batches
         );
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_dynamic_filter_lets_go_of_the_hash_table_once_the_probe_side_is_done()
+    -> Result<()> {
+        use datafusion_common::cast::as_boolean_array;
+        use futures::StreamExt;
+
+        let mut session_config = SessionConfig::default();
+        let optimizer = &mut session_config.options_mut().optimizer;
+        optimizer.enable_dynamic_filter_pushdown = true;
+        // No IN list fits: the filter looks keys up in the hash table.
+        optimizer.hash_join_inlist_pushdown_max_size = 0;
+        let task_ctx =
+            Arc::new(TaskContext::default().with_session_config(session_config));
+        let left = build_table(
+            ("a1", &vec![1, 2, 3]),
+            ("b1", &vec![4, 6, 8]),
+            ("c1", &vec![7, 8, 9]),
+        );
+        let right = build_table(
+            ("a2", &vec![10, 20, 30, 40, 50]),
+            ("b1", &vec![4, 5, 6, 7, 8]),
+            ("c2", &vec![70, 80, 90, 100, 110]),
+        );
+        let probe_schema = right.schema();
+        let on = vec![(
+            Arc::new(Column::new_with_schema("b1", &left.schema())?) as _,
+            Arc::new(Column::new_with_schema("b1", &probe_schema)?) as _,
+        )];
+        let (join, dynamic_filter) = hash_join_with_dynamic_filter_and_mode(
+            left,
+            right,
+            on,
+            JoinType::Inner,
+            PartitionMode::CollectLeft,
+        )?;
+        // Keys within the build side's bounds but not in it.
+        let missing = RecordBatch::try_new(
+            Arc::clone(&probe_schema),
+            vec![
+                Arc::new(Int32Array::from(vec![0, 0])),
+                Arc::new(Int32Array::from(vec![5, 7])),
+                Arc::new(Int32Array::from(vec![0, 0])),
+            ],
+        )?;
+        let kept = |filter: &DynamicFilterPhysicalExpr| -> Result<usize> {
+            let kept = filter
+                .current()?
+                .evaluate(&missing)?
+                .into_array(missing.num_rows())?;
+            Ok(as_boolean_array(&kept)?.true_count())
+        };
+
+        let mut stream = join.execute(0, Arc::clone(&task_ctx))?;
+        let mut rows = 0;
+        while let Some(batch) = stream.next().await {
+            rows += batch?.num_rows();
+            // While the probe side reads, the filter checks the hash table.
+            assert_eq!(kept(&dynamic_filter)?, 0);
+        }
+        assert_eq!(rows, 3);
+        drop(stream);
+        // The probe side is done: the hash table is let go, and the filter, which plans
+        // keep, lets every row through.
+        assert_eq!(kept(&dynamic_filter)?, 2);
         Ok(())
     }
 

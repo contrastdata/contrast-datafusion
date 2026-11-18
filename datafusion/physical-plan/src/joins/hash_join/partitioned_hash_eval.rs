@@ -18,6 +18,7 @@ use datafusion_expr::ColumnarValue;
 use datafusion_expr_common::dyn_eq::DynHash;
 use datafusion_physical_expr_common::physical_expr::{PhysicalExpr, PhysicalExprRef};
 
+use super::build_lookup::BuildLookup;
 use crate::joins::Map;
 use crate::joins::key_range_bitmap::KeyRangeBitmap;
 use crate::repartition::RangeExpr;
@@ -267,7 +268,7 @@ pub struct HashTableLookupExpr {
     on_columns: Vec<PhysicalExprRef>,
     /// Random state for hashing (with seeds preserved for serialization)
     random_state: SeededRandomState,
-    /// Map(s) to check against
+    /// Map(s) to check against, shared with the join that built them
     lookup: Lookup,
     /// Description for display
     description: String,
@@ -275,18 +276,20 @@ pub struct HashTableLookupExpr {
     pruning_bitmap: Option<Arc<KeyRangeBitmap>>,
 }
 
-/// The build side a [`HashTableLookupExpr`] checks probe keys against.
+/// The build side a [`HashTableLookupExpr`] checks probe keys against. The join
+/// lets its maps go once its probe side is done: from then on a released map
+/// lets every row through.
 #[derive(Clone)]
 enum Lookup {
     /// One map holding every build key, probed directly with no routing.
-    Single(Arc<Map>),
+    Single(Arc<BuildLookup<Map>>),
     /// One hash table per build partition of a `Partitioned` join, `None` where
     /// the partition is empty. A key is only ever built into the partition its
     /// key routes to, so each probe row is looked up in that partition's table
     /// alone: no `CASE` over per-partition filters, and no merged table.
     Routed {
         router: PartitionRouter,
-        maps: Arc<[Option<Arc<Map>>]>,
+        maps: Arc<[Option<Arc<BuildLookup<Map>>>]>,
     },
 }
 
@@ -367,6 +370,30 @@ impl HashTableLookupExpr {
         description: String,
         pruning_bitmap: Option<Arc<KeyRangeBitmap>>,
     ) -> Result<Self> {
+        let maps = maps
+            .into_iter()
+            .map(|map| map.map(BuildLookup::new))
+            .collect();
+        Self::shared(
+            on_columns,
+            random_state,
+            router,
+            maps,
+            description,
+            pruning_bitmap,
+        )
+    }
+
+    /// A lookup in `maps`, which the join that built them lets go once its probe
+    /// side is done. See [`Self::new`].
+    pub(crate) fn shared(
+        on_columns: Vec<PhysicalExprRef>,
+        random_state: SeededRandomState,
+        router: Option<PartitionRouter>,
+        maps: Vec<Option<Arc<BuildLookup<Map>>>>,
+        description: String,
+        pruning_bitmap: Option<Arc<KeyRangeBitmap>>,
+    ) -> Result<Self> {
         let lookup = match (router, maps.as_slice()) {
             // Every row routes to the only partition, so skip routing.
             (_, [Some(map)]) => Lookup::Single(Arc::clone(map)),
@@ -376,11 +403,10 @@ impl HashTableLookupExpr {
                 );
             }
             (Some(router), _) => {
-                if maps
-                    .iter()
-                    .flatten()
-                    .any(|map| !matches!(map.as_ref(), Map::HashMap(_)))
-                {
+                if maps.iter().flatten().any(|map| {
+                    map.get()
+                        .is_some_and(|map| !matches!(map.as_ref(), Map::HashMap(_)))
+                }) {
                     return internal_err!(
                         "routed lookups only support hash table partitions"
                     );
@@ -410,7 +436,7 @@ impl HashTableLookupExpr {
         &self,
         keys: &[ArrayRef],
         router: &PartitionRouter,
-        maps: &[Option<Arc<Map>>],
+        maps: &[Option<Arc<BuildLookup<Map>>>],
     ) -> Result<BooleanArray> {
         let num_rows = keys[0].len();
         let mut partition_ids = Vec::with_capacity(num_rows);
@@ -441,15 +467,22 @@ impl HashTableLookupExpr {
             for (partition, map) in maps.iter().enumerate() {
                 // An empty partition holds no key, so its rows stay unmatched.
                 let Some(map) = map else { continue };
+                let run = starts[partition]..starts[partition + 1];
+                if run.is_empty() {
+                    continue;
+                }
+                let Some(map) = map.get() else {
+                    // The join's probe side is done: let the partition's rows through.
+                    for &row in &rows[run] {
+                        matched.set_bit(row as usize, true);
+                    }
+                    continue;
+                };
                 let Map::HashMap(map) = map.as_ref() else {
                     return internal_err!(
                         "routed lookups only support hash table partitions"
                     );
                 };
-                let run = starts[partition]..starts[partition + 1];
-                if run.is_empty() {
-                    continue;
-                }
                 let hits = map.contain_hashes(&sorted_hashes[run.clone()]);
                 for hit in hits.values().set_indices() {
                     matched.set_bit(rows[run.start + hit] as usize, true);
@@ -512,10 +545,10 @@ impl Eq for HashTableLookupExpr {}
 impl Lookup {
     /// Identity of the immutable build-side maps. A routed lookup's router is
     /// created together with its maps, so the maps identify it as well.
-    fn identity(&self) -> *const () {
+    fn identity(&self) -> usize {
         match self {
-            Lookup::Single(map) => Arc::as_ptr(map).cast(),
-            Lookup::Routed { maps, .. } => Arc::as_ptr(maps).cast(),
+            Lookup::Single(map) => map.id(),
+            Lookup::Routed { maps, .. } => Arc::as_ptr(maps).cast::<()>().addr(),
         }
     }
 }
@@ -553,23 +586,32 @@ impl PhysicalExpr for HashTableLookupExpr {
     }
 
     fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
-        // Evaluate columns
-        let join_keys = evaluate_columns(&self.on_columns, batch)?;
-
         match &self.lookup {
-            Lookup::Single(map) => match map.as_ref() {
-                Map::HashMap(map) => {
-                    with_hashes(&join_keys, self.random_state.random_state(), |hashes| {
-                        let array = map.contain_hashes(hashes);
+            Lookup::Single(map) => {
+                let Some(map) = map.get() else {
+                    // The join's probe side is done: let every row through.
+                    return Ok(ColumnarValue::Array(Arc::new(BooleanArray::from(
+                        vec![true; batch.num_rows()],
+                    ))));
+                };
+                let join_keys = evaluate_columns(&self.on_columns, batch)?;
+                match map.as_ref() {
+                    Map::HashMap(map) => with_hashes(
+                        &join_keys,
+                        self.random_state.random_state(),
+                        |hashes| {
+                            let array = map.contain_hashes(hashes);
+                            Ok(ColumnarValue::Array(Arc::new(array)))
+                        },
+                    ),
+                    Map::ArrayMap(map) => {
+                        let array = map.contain_keys(&join_keys)?;
                         Ok(ColumnarValue::Array(Arc::new(array)))
-                    })
+                    }
                 }
-                Map::ArrayMap(map) => {
-                    let array = map.contain_keys(&join_keys)?;
-                    Ok(ColumnarValue::Array(Arc::new(array)))
-                }
-            },
+            }
             Lookup::Routed { router, maps } => {
+                let join_keys = evaluate_columns(&self.on_columns, batch)?;
                 let array = self.evaluate_routed(&join_keys, router, maps)?;
                 Ok(ColumnarValue::Array(Arc::new(array)))
             }

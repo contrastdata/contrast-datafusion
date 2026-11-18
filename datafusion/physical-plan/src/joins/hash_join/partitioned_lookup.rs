@@ -34,6 +34,7 @@ use datafusion_physical_expr_common::physical_expr::{PhysicalExpr, PhysicalExprR
 use datafusion_physical_expr_common::utils::evaluate_expressions_to_arrays;
 
 use crate::joins::Map;
+use crate::joins::hash_join::build_lookup::BuildLookup;
 use crate::joins::hash_join::partitioned_hash_eval::SeededRandomState;
 
 /// What one partition of a partitioned hash join's build side holds, for
@@ -45,8 +46,9 @@ pub(crate) enum PartitionMembership {
     /// The partition's build side is unknown, its build having been canceled:
     /// any probe row routed to it may match.
     Unknown,
-    /// The partition's build-side keys.
-    Map(Arc<Map>),
+    /// The partition's build-side keys, which the join lets go once its probe side
+    /// is done: from then on any probe row routed to the partition may match.
+    Map(Arc<BuildLookup<Map>>),
 }
 
 impl PartitionMembership {
@@ -61,29 +63,31 @@ impl PartitionMembership {
         gathered: &mut Vec<u64>,
         matched: &mut BooleanBufferBuilder,
     ) -> Result<()> {
-        let found = match self {
+        let map = match self {
             Self::Empty => return Ok(()),
-            Self::Unknown => {
-                for &row in routed {
-                    matched.set_bit(row as usize, true);
-                }
-                return Ok(());
+            Self::Unknown => None,
+            Self::Map(map) => map.get(),
+        };
+        let Some(map) = map else {
+            for &row in routed {
+                matched.set_bit(row as usize, true);
             }
-            Self::Map(map) => match map.as_ref() {
-                Map::HashMap(map) => {
-                    gathered.clear();
-                    gathered.extend(routed.iter().map(|&row| hashes[row as usize]));
-                    map.contain_hashes(gathered)
-                }
-                Map::ArrayMap(map) => {
-                    let indices = UInt32Array::from(routed.to_vec());
-                    let routed_keys = keys
-                        .iter()
-                        .map(|key| take(key.as_ref(), &indices, None))
-                        .collect::<std::result::Result<Vec<_>, _>>()?;
-                    map.contain_keys(&routed_keys)?
-                }
-            },
+            return Ok(());
+        };
+        let found = match map.as_ref() {
+            Map::HashMap(map) => {
+                gathered.clear();
+                gathered.extend(routed.iter().map(|&row| hashes[row as usize]));
+                map.contain_hashes(gathered)
+            }
+            Map::ArrayMap(map) => {
+                let indices = UInt32Array::from(routed.to_vec());
+                let routed_keys = keys
+                    .iter()
+                    .map(|key| take(key.as_ref(), &indices, None))
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                map.contain_keys(&routed_keys)?
+            }
         };
         for (i, &row) in routed.iter().enumerate() {
             if found.is_valid(i) && found.value(i) {
@@ -202,7 +206,9 @@ impl PhysicalExpr for PartitionedLookupExpr {
         let (starts, order) = rows_by_partition(&routing, self.partitions.len());
 
         let hashes = if self.partitions.iter().any(|p| {
-            matches!(p, PartitionMembership::Map(map) if matches!(**map, Map::HashMap(_)))
+            // A map released after this check lets its rows through without their hashes.
+            matches!(p, PartitionMembership::Map(map)
+                if map.get().is_some_and(|map| matches!(*map, Map::HashMap(_))))
         }) {
             let mut hashes = vec![0; rows];
             create_hashes(&keys, self.lookup.random_state(), &mut hashes)?;

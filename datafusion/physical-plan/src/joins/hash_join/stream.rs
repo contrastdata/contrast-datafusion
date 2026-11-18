@@ -344,6 +344,10 @@ impl BuildReportHandle {
 impl Drop for BuildReportHandle {
     fn drop(&mut self) {
         self.cancel_pending();
+        // The partition's probe side no longer evaluates the join's filter.
+        if let Some(build_accumulator) = &self.build_accumulator {
+            build_accumulator.probe_finished();
+        }
     }
 }
 
@@ -625,7 +629,7 @@ impl HashJoinStream {
             return Self::state_after_build_ready(self.join_type, left_data.as_ref());
         }
 
-        let pushdown = left_data.membership().clone();
+        let pushdown = left_data.membership().for_join();
         let bounds = left_data
             .bounds()
             .cloned()
