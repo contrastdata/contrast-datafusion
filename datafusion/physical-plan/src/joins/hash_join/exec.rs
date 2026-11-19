@@ -2408,7 +2408,10 @@ fn grow_into(
 ) -> Result<()> {
     let held = bytes.min(*headroom);
     *headroom -= held;
-    reservation.try_grow(bytes - held)
+    match bytes - held {
+        0 => Ok(()),
+        more => reservation.try_grow(more),
+    }
 }
 
 fn should_collect_min_max_for_perfect_hash(

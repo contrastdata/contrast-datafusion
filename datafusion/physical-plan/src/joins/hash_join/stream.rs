@@ -68,6 +68,9 @@ pub(super) enum BuildSide {
     Initial(BuildSideInitialState),
     /// Indicates that build-side data has been collected
     Ready(BuildSideReadyState),
+    /// The stream is done with the build side: a join that spills lets it go before it joins
+    /// the groups it spilled, which take the memory.
+    Released,
 }
 
 /// Container for BuildSide::Initial related data
@@ -653,6 +656,7 @@ impl HashJoinStream {
                     handle_state!(self.process_unmatched_build_batch())
                 }
                 HashJoinStreamState::Completed if self.spilled_groups.is_some() => {
+                    self.build_side = BuildSide::Released;
                     let Some(groups) = self.spilled_groups.as_mut() else {
                         continue;
                     };
@@ -668,6 +672,14 @@ impl HashJoinStream {
                         Some(Err(e)) => return Poll::Ready(Some(Err(e))),
                         None => self.spilled_groups = None,
                     }
+                    continue;
+                }
+                HashJoinStreamState::Completed
+                    if self.group_join.is_some()
+                        && matches!(self.build_side, BuildSide::Ready(_)) =>
+                {
+                    // The table of the groups kept in memory goes once every stream is done.
+                    self.build_side = BuildSide::Released;
                     continue;
                 }
                 HashJoinStreamState::Completed if !self.output_buffer.is_empty() => {

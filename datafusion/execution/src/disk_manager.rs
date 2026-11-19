@@ -800,10 +800,15 @@ mod tests {
         );
         let file = dm.create_tmp_file("Testing")?;
         let mut writer = file.open_writer()?;
-        writer.write_all(b"first").map_err(DataFusionError::IoError)?;
+        writer
+            .write_all(b"first")
+            .map_err(DataFusionError::IoError)?;
         assert!(writer.write_all(b"second").is_err());
         let path = file.path().map(Path::to_path_buf);
-        assert_eq!(path.map(std::fs::read).transpose()?, Some(b"first".to_vec()));
+        assert_eq!(
+            path.map(std::fs::read).transpose()?,
+            Some(b"first".to_vec())
+        );
         Ok(())
     }
 
