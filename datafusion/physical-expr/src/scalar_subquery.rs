@@ -11,7 +11,7 @@ use std::sync::Arc;
 use arrow::datatypes::{DataType, Field, FieldRef, Schema};
 use arrow::record_batch::RecordBatch;
 use datafusion_common::metadata::FieldMetadata;
-use datafusion_common::{Result, internal_datafusion_err};
+use datafusion_common::{Result, ScalarValue, internal_datafusion_err};
 use datafusion_expr::physical_planning_context::{ScalarSubqueryResults, SubqueryIndex};
 use datafusion_expr_common::columnar_value::ColumnarValue;
 use datafusion_expr_common::sort_properties::{ExprProperties, SortProperties};
@@ -64,6 +64,14 @@ impl ScalarSubqueryExpr {
 
     pub fn results(&self) -> &ScalarSubqueryResults {
         &self.results
+    }
+
+    /// Returns the value of the subquery if it has run, or else the estimate
+    /// of its value that planning made, for statistics.
+    pub fn value_or_estimate(&self) -> Option<ScalarValue> {
+        self.results
+            .get(self.index)
+            .or_else(|| self.results.estimate(self.index))
     }
 
     #[deprecated(
