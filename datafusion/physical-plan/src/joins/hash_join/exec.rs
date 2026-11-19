@@ -31,6 +31,7 @@ use crate::filter_pushdown::{
 };
 use crate::joins::Map;
 use crate::joins::array_map::ArrayMap;
+use crate::joins::hash_join::build_concat::concat_build_batches;
 use crate::joins::hash_join::build_lookup::BuildLookup;
 use crate::joins::hash_join::inlist_builder::build_struct_inlist_values;
 use crate::joins::hash_join::shared_bounds::{
@@ -69,8 +70,9 @@ use crate::{
     metrics::{ExecutionPlanMetricsSet, MetricsSet},
 };
 
-use arrow::array::{ArrayRef, BooleanBufferBuilder};
-use arrow::compute::concat_batches;
+use arrow::array::{ArrayRef, BooleanBufferBuilder, UInt32Array, UInt64Array};
+use arrow::compute::kernels::cmp::not_distinct;
+use arrow::compute::take;
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use arrow::util::bit_util;
@@ -198,12 +200,85 @@ fn try_create_array_map(
     let mem_size = ArrayMap::estimate_memory_size(min_val, max_val, num_row);
     reservation.try_grow(mem_size)?;
 
-    let batch = concat_batches(schema, batches)?;
+    let batch = concat_build_batches(schema, batches)?;
     let left_values = evaluate_expressions_to_arrays(on_left, &batch)?;
 
     let array_map = ArrayMap::try_new(&left_values[0], min_val, max_val)?;
 
     Ok(Some((array_map, batch, left_values)))
+}
+
+/// The build side's join key values with each distinct key once, from one row of
+/// each key the map holds; `None` if the map cannot tell its keys' rows, or if two
+/// keys share a hash, which the rows of each hash are checked for. Rows with a key
+/// the map omits, such as a NULL one that matches nothing, are left out.
+fn distinct_key_values(map: &Map, values: &[ArrayRef]) -> Result<Option<Vec<ArrayRef>>> {
+    let take_rows = |rows: Vec<u64>| -> Result<Vec<ArrayRef>> {
+        let rows = UInt64Array::from(rows);
+        Ok(values
+            .iter()
+            .map(|array| take(array.as_ref(), &rows, None))
+            .collect::<std::result::Result<_, _>>()?)
+    };
+    let rows = match map {
+        Map::ArrayMap(array_map) => return take_rows(array_map.first_rows()).map(Some),
+        Map::HashMap(hash_map) => match hash_map.rows_by_hash() {
+            Some(rows) => rows,
+            None => return Ok(None),
+        },
+    };
+    let distinct = take_rows(rows.first)?;
+    if !rows.others.is_empty() {
+        let others = UInt64Array::from(rows.others);
+        let owners = UInt32Array::from(rows.owners);
+        for (array, keys) in values.iter().zip(&distinct) {
+            let other = take(array.as_ref(), &others, None)?;
+            let owner = take(keys.as_ref(), &owners, None)?;
+            match not_distinct(&other, &owner) {
+                Ok(same) if same.true_count() == same.len() => {}
+                _ => return Ok(None),
+            }
+        }
+    }
+    Ok(Some(distinct))
+}
+
+#[cfg(test)]
+mod distinct_key_tests {
+    use super::*;
+    use crate::joins::join_hash_map::JoinHashMapU32;
+    use arrow::array::{AsArray, Int32Array};
+    use arrow::datatypes::Int32Type;
+
+    /// A map of rows with `hashes`, added as the hash join adds them.
+    fn map(hashes: &[u64]) -> Map {
+        let mut map = JoinHashMapU32::with_capacity(hashes.len());
+        map.update_from_iter(Box::new(hashes.iter().enumerate().rev()), 0);
+        Map::HashMap(Box::new(map))
+    }
+
+    #[test]
+    fn duplicate_keys_are_listed_once() {
+        let keys: ArrayRef = Arc::new(Int32Array::from(vec![3, 3, 8, 3, 8, 8, 8]));
+        let hashes: Vec<u64> = vec![30, 30, 80, 30, 80, 80, 80];
+        let listed = distinct_key_values(&map(&hashes), &[keys])
+            .unwrap()
+            .unwrap();
+        let mut values: Vec<i32> =
+            listed[0].as_primitive::<Int32Type>().values().to_vec();
+        values.sort_unstable();
+        assert_eq!(values, vec![3, 8]);
+    }
+
+    #[test]
+    fn keys_that_share_a_hash_are_not_listed() {
+        let keys: ArrayRef = Arc::new(Int32Array::from(vec![3, 4, 3]));
+        assert!(
+            distinct_key_values(&map(&[1, 1, 1]), &[keys])
+                .unwrap()
+                .is_none()
+        );
+    }
 }
 
 /// HashTable and input data for the left (build side) of a join
@@ -2415,7 +2490,7 @@ async fn collect_left_input(
             }
 
             // Merge all batches into a single batch, so we can directly index into the arrays
-            let batch = concat_batches(&schema, batches_iter.clone())?;
+            let batch = concat_build_batches(&schema, batches_iter.clone())?;
 
             let left_values = evaluate_expressions_to_arrays(&on_left, &batch)?;
 
@@ -2443,26 +2518,37 @@ async fn collect_left_input(
     let membership = if num_rows == 0 {
         PushdownStrategy::Empty
     } else {
-        // If the build side is small enough we can use IN list pushdown.
-        // If it's too big we fall back to pushing down a reference to the hash table.
-        // See `PushdownStrategy` for more details.
-        let estimated_size = left_values
-            .iter()
-            .map(|arr| arr.get_array_memory_size())
-            .sum::<usize>();
-        if left_values.is_empty()
+        // If the build side has few enough distinct keys, we can use IN list pushdown,
+        // listing each key once. If it's too big we fall back to pushing down a reference
+        // to the hash table. See `PushdownStrategy` for more details.
+        let listed = if left_values.is_empty()
             || left_values[0].is_empty()
-            || estimated_size > config.optimizer.hash_join_inlist_pushdown_max_size
             || map.num_of_distinct_key()
                 > config
                     .optimizer
                     .hash_join_inlist_pushdown_max_distinct_values
         {
-            PushdownStrategy::Map(BuildLookup::new(Arc::clone(&map)))
-        } else if let Some(in_list_values) = build_struct_inlist_values(&left_values)? {
-            PushdownStrategy::InList(in_list_values)
+            None
+        } else if map.num_of_distinct_key() < left_values[0].len() {
+            distinct_key_values(&map, &left_values)?
         } else {
-            PushdownStrategy::Map(BuildLookup::new(Arc::clone(&map)))
+            Some(left_values.clone())
+        };
+        let in_list_values = match listed {
+            Some(values)
+                if values
+                    .iter()
+                    .map(|arr| arr.get_array_memory_size())
+                    .sum::<usize>()
+                    <= config.optimizer.hash_join_inlist_pushdown_max_size =>
+            {
+                build_struct_inlist_values(&values)?
+            }
+            _ => None,
+        };
+        match in_list_values {
+            Some(in_list_values) => PushdownStrategy::InList(in_list_values),
+            None => PushdownStrategy::Map(BuildLookup::new(Arc::clone(&map))),
         }
     };
 

@@ -144,12 +144,23 @@ fn supports_collect_by_thresholds(
     // `Exact(0)` and `Inexact(0)` are both valid stats, and we should not treat
     // them as unknown, `Absent` will return None (this is in regards to why
     // `!=0` is not checked)
-    if let Some(byte_size) = stats.total_byte_size.get_value() {
-        *byte_size < threshold_byte_size
-    } else if let Some(num_rows) = stats.num_rows.get_value() {
-        *num_rows < threshold_num_rows
-    } else {
-        false
+    //
+    // A side is collected only if every size that is known is under its threshold:
+    // byte sizes from file statistics are often compressed sizes, which understate
+    // a side of many well-compressed rows, and collecting it builds one hash table
+    // of all of them in one thread.
+    let bytes = stats
+        .total_byte_size
+        .get_value()
+        .map(|byte_size| *byte_size < threshold_byte_size);
+    let rows = stats
+        .num_rows
+        .get_value()
+        .map(|num_rows| *num_rows < threshold_num_rows);
+    match (bytes, rows) {
+        (Some(bytes), Some(rows)) => bytes && rows,
+        (Some(small), None) | (None, Some(small)) => small,
+        (None, None) => false,
     }
 }
 
