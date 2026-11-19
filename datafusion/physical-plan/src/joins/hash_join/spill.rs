@@ -219,7 +219,11 @@ impl SpillingBuild {
                 return Ok(bytes);
             }
             if !self.spill_largest(reservation)? {
-                return Ok(0);
+                // Everything is on disk, and nothing is left to spill: the empty table's few
+                // bytes are reserved regardless.
+                let bytes = needed(0, 0);
+                reservation.grow(bytes);
+                return Ok(bytes);
             }
         }
     }
@@ -686,6 +690,22 @@ mod tests {
                 let (expected, _) = join(join_type, mode, false, usize::MAX).await?;
                 // 20 000 build rows need about 600 KiB with their table.
                 let (actual, spilled) = join(join_type, mode, true, 256 << 10).await?;
+                assert!(spilled > 0, "{join_type} {mode:?} did not spill");
+                assert_eq!(actual, expected, "{join_type} {mode:?}");
+            }
+        }
+        Ok(())
+    }
+
+    /// With too little memory for any group of the first level, the build side spills all of
+    /// them, and the empty table it leaves still gets its bytes.
+    #[tokio::test]
+    async fn a_join_that_spills_every_group_gives_the_rows_of_one_that_fits() -> Result<()>
+    {
+        for mode in [PartitionMode::Partitioned, PartitionMode::CollectLeft] {
+            for join_type in [JoinType::Inner, JoinType::Full, JoinType::LeftAnti] {
+                let (expected, _) = join(join_type, mode, false, usize::MAX).await?;
+                let (actual, spilled) = join(join_type, mode, true, 16 << 10).await?;
                 assert!(spilled > 0, "{join_type} {mode:?} did not spill");
                 assert_eq!(actual, expected, "{join_type} {mode:?}");
             }

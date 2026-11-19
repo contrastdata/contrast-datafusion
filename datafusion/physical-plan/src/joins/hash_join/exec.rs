@@ -80,7 +80,9 @@ use arrow::util::bit_util;
 use arrow_schema::{DataType, Schema};
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::TreeNodeRecursion;
-use datafusion_common::utils::memory::RecordBatchMemoryCounter;
+use datafusion_common::utils::memory::{
+    RecordBatchMemoryCounter, get_record_batch_memory_size,
+};
 use datafusion_common::{
     JoinSide, JoinType, NullEquality, Result, assert_or_internal_err, internal_err,
     plan_err, project_schema,
@@ -2594,8 +2596,12 @@ async fn collect_left_input(
     // Either map indexes one concatenated copy of the batches, which exists beside them until
     // they are dropped. Reserve the copy before it is made, so that the pool sees the build
     // side's peak and a build side that does not fit fails here instead of exceeding the pool.
-    // What the batches hold, not the room reserved ahead for their copy and table.
-    let collected = reservation.size() - headroom;
+    // What the batches hold, not the room reserved ahead for their copy and table. The
+    // reservation counts buffers that batches share once; it may not hold more than the
+    // batches, counted apart, do, as when the groups a spilling join kept are none.
+    let held = reservation.size().saturating_sub(headroom);
+    let collected = held.min(batches.iter().map(get_record_batch_memory_size).sum());
+    reservation.shrink(held - collected);
     grow_into(&mut reservation, &mut headroom, collected)?;
     // The bitmap is reserved before the map, so that an array map, which may take more than the
     // hash map the room was reserved for, cannot leave it without room.
