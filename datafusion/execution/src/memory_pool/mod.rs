@@ -264,6 +264,23 @@ pub struct MemoryConsumer {
     name: String,
     can_spill: bool,
     id: usize,
+    reclaimer: Option<Arc<dyn MemoryReclaimer>>,
+}
+
+/// What an operator holds that its pool may take back while the operator does something else, such
+/// as wait for input: the pool's arbiter asks it to spill state to free memory for others.
+///
+/// An operator that can only spill when it next runs cannot give memory back while it waits on a
+/// full channel or on its input; a reclaimer lets the pool take the state itself. Reclaiming must
+/// not wait for the operator: it takes the state only if the operator is not using it, and spills
+/// it on a task of its own; the bytes leave the pool once they are written.
+pub trait MemoryReclaimer: Send + Sync + std::fmt::Debug {
+    /// The bytes reclaiming could free now.
+    fn reclaimable(&self) -> usize;
+
+    /// Starts spilling at least `bytes` of what the operator holds, or all it holds if less,
+    /// unless the operator is using its state now; returns the bytes it will free.
+    fn reclaim(&self, bytes: usize) -> usize;
 }
 
 impl PartialEq for MemoryConsumer {
@@ -302,6 +319,7 @@ impl MemoryConsumer {
             name: name.into(),
             can_spill: false,
             id: Self::new_unique_id(),
+            reclaimer: None,
         }
     }
 
@@ -313,6 +331,7 @@ impl MemoryConsumer {
             name: self.name.clone(),
             can_spill: self.can_spill,
             id: Self::new_unique_id(),
+            reclaimer: self.reclaimer.clone(),
         }
     }
 
@@ -329,6 +348,21 @@ impl MemoryConsumer {
     /// Returns true if this allocation can spill to disk
     pub fn can_spill(&self) -> bool {
         self.can_spill
+    }
+
+    /// Lets the pool take back what this consumer holds through `reclaimer`; a consumer with a
+    /// reclaimer can spill.
+    pub fn with_reclaimer(self, reclaimer: Arc<dyn MemoryReclaimer>) -> Self {
+        Self {
+            can_spill: true,
+            reclaimer: Some(reclaimer),
+            ..self
+        }
+    }
+
+    /// What lets the pool take back what this consumer holds, if anything.
+    pub fn reclaimer(&self) -> Option<&Arc<dyn MemoryReclaimer>> {
+        self.reclaimer.as_ref()
     }
 
     /// Returns the name associated with this allocation
