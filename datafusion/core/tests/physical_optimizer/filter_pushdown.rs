@@ -58,7 +58,7 @@ use datafusion_physical_plan::{
     },
     filter::{FilterExec, FilterExecBuilder},
     joins::{HashJoinExec, NestedLoopJoinExec, PartitionMode},
-    projection::ProjectionExec,
+    projection::{ProjectionExec, ProjectionExpr},
     repartition::RepartitionExec,
     sorts::sort::SortExec,
 };
@@ -2001,6 +2001,120 @@ fn test_hashjoin_parent_filter_pushdown_semi_join_key_mapping() {
         assert_eq!(filters[0][0].predicate.to_string(), "left_key@0 = x");
         assert_eq!(filters[1][0].predicate.to_string(), "right_key@1 = x");
     }
+}
+
+/// A join of two sides that both have an `id`, below `node`, with a filter on
+/// the probe side's `id` (`id@2` in the join's output) above the node.
+fn same_column_names_join(
+    node: impl FnOnce(Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan>,
+    filter_column: usize,
+) -> Arc<dyn ExecutionPlan> {
+    let build_side_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Utf8, false),
+        Field::new("build_val", DataType::Utf8, false),
+    ]));
+    let build_scan = TestScanBuilder::new(Arc::clone(&build_side_schema))
+        .with_support(true)
+        .build();
+    let probe_side_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Utf8, false),
+        Field::new("probe_val", DataType::Utf8, false),
+    ]));
+    let probe_scan = TestScanBuilder::new(Arc::clone(&probe_side_schema))
+        .with_support(true)
+        .build();
+    let on = vec![(
+        col("build_val", &build_side_schema).unwrap(),
+        col("probe_val", &probe_side_schema).unwrap(),
+    )];
+    let join = Arc::new(
+        HashJoinExec::try_new(
+            build_scan,
+            probe_scan,
+            on,
+            None,
+            &JoinType::Inner,
+            None,
+            PartitionMode::Partitioned,
+            datafusion_common::NullEquality::NullEqualsNothing,
+            false,
+        )
+        .unwrap(),
+    );
+    let node = node(join);
+    let predicate = Arc::new(BinaryExpr::new(
+        Arc::new(Column::new("id", filter_column)),
+        Operator::Eq,
+        Arc::new(Literal::new(ScalarValue::from("aa"))),
+    ));
+    Arc::new(FilterExec::try_new(predicate, node).unwrap())
+}
+
+#[test]
+fn test_hashjoin_parent_filter_pushdown_same_column_names_through_repartition() {
+    // The filter on the probe side's `id@2` passes through the repartition
+    // as `id@2`, not as the first column named `id`, the build side's.
+    let plan = same_column_names_join(
+        |join| {
+            Arc::new(
+                RepartitionExec::try_new(join, Partitioning::RoundRobinBatch(1)).unwrap(),
+            )
+        },
+        2,
+    );
+    insta::assert_snapshot!(
+        OptimizationTest::new(plan, FilterPushdown::new(), true),
+        @r"
+    OptimizationTest:
+      input:
+        - FilterExec: id@2 = aa
+        -   RepartitionExec: partitioning=RoundRobinBatch(1), input_partitions=1
+        -     HashJoinExec: mode=Partitioned, join_type=Inner, on=[(build_val@1, probe_val@1)]
+        -       DataSourceExec: file_groups={1 group: [[test.parquet]]}, projection=[id, build_val], file_type=test, pushdown_supported=true
+        -       DataSourceExec: file_groups={1 group: [[test.parquet]]}, projection=[id, probe_val], file_type=test, pushdown_supported=true
+      output:
+        Ok:
+          - RepartitionExec: partitioning=RoundRobinBatch(1), input_partitions=1
+          -   HashJoinExec: mode=Partitioned, join_type=Inner, on=[(build_val@1, probe_val@1)]
+          -     DataSourceExec: file_groups={1 group: [[test.parquet]]}, projection=[id, build_val], file_type=test, pushdown_supported=true
+          -     DataSourceExec: file_groups={1 group: [[test.parquet]]}, projection=[id, probe_val], file_type=test, pushdown_supported=true, predicate=id@0 = aa
+    "
+    );
+}
+
+#[test]
+fn test_hashjoin_parent_filter_pushdown_same_column_names_through_projection() {
+    // The projection outputs two columns named `id`: the probe side's first. A
+    // filter on its first `id` is a filter on the probe side's.
+    let plan = same_column_names_join(
+        |join| {
+            let schema = join.schema();
+            let exprs = [2, 0].map(|index| ProjectionExpr {
+                expr: Arc::new(Column::new(schema.field(index).name(), index)) as _,
+                alias: "id".to_string(),
+            });
+            Arc::new(ProjectionExec::try_new(exprs, join).unwrap())
+        },
+        0,
+    );
+    insta::assert_snapshot!(
+        OptimizationTest::new(plan, FilterPushdown::new(), true),
+        @r"
+    OptimizationTest:
+      input:
+        - FilterExec: id@0 = aa
+        -   ProjectionExec: expr=[id@2 as id, id@0 as id]
+        -     HashJoinExec: mode=Partitioned, join_type=Inner, on=[(build_val@1, probe_val@1)]
+        -       DataSourceExec: file_groups={1 group: [[test.parquet]]}, projection=[id, build_val], file_type=test, pushdown_supported=true
+        -       DataSourceExec: file_groups={1 group: [[test.parquet]]}, projection=[id, probe_val], file_type=test, pushdown_supported=true
+      output:
+        Ok:
+          - ProjectionExec: expr=[id@2 as id, id@0 as id]
+          -   HashJoinExec: mode=Partitioned, join_type=Inner, on=[(build_val@1, probe_val@1)]
+          -     DataSourceExec: file_groups={1 group: [[test.parquet]]}, projection=[id, build_val], file_type=test, pushdown_supported=true
+          -     DataSourceExec: file_groups={1 group: [[test.parquet]]}, projection=[id, probe_val], file_type=test, pushdown_supported=true, predicate=id@0 = aa
+    "
+    );
 }
 
 #[test]
