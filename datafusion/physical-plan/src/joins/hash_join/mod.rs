@@ -4,14 +4,11 @@
 
 //! [`HashJoinExec`] Partitioned Hash Join Operator
 
-/// The bloom filter a hash join publishes as its dynamic filter.
-///
-/// This is not a public API and is for internal use only; see [API policy] for details.
-///
-/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
-#[doc(hidden)]
-pub use bloom::BloomLookupExpr;
-pub use exec::{HashJoinExec, HashJoinExecBuilder, PreparedHashJoinBuild};
+pub use bloom::{BloomLookupExpr, JoinBloomFilter};
+pub use build_lookup::BuildLookup;
+pub use exec::{
+    HASH_JOIN_SEED, HashJoinExec, HashJoinExecBuilder, PreparedHashJoinBuild,
+};
 /// # Public Only for Internal Use:
 ///
 /// This is not a public API and is for internal use only; see [API policy] for details.

@@ -62,13 +62,13 @@ const SALT: [u32; 8] = [
 struct Block([u32; 8]);
 
 /// A split-block bloom filter over 64-bit key hashes.
-pub(crate) struct JoinBloomFilter {
+pub struct JoinBloomFilter {
     blocks: Vec<Block>,
 }
 
 impl JoinBloomFilter {
     /// The bytes a filter for `keys` distinct keys takes.
-    pub(crate) fn size_for(keys: usize) -> usize {
+    pub fn size_for(keys: usize) -> usize {
         Self::blocks_for(keys) * size_of::<Block>()
     }
 
@@ -85,7 +85,7 @@ impl JoinBloomFilter {
     }
 
     /// A filter sized for `keys` distinct keys.
-    pub(crate) fn with_keys(keys: usize) -> Self {
+    pub fn with_keys(keys: usize) -> Self {
         Self {
             blocks: vec![Block::default(); Self::blocks_for(keys)],
         }
@@ -100,7 +100,7 @@ impl JoinBloomFilter {
         SALT.map(|salt| 1 << (key.wrapping_mul(salt) >> 27))
     }
 
-    pub(crate) fn insert(&mut self, hash: u64) {
+    pub fn insert(&mut self, hash: u64) {
         let index = self.block(hash);
         let block = &mut self.blocks[index].0;
         for (word, bit) in block.iter_mut().zip(Self::mask(hash)) {
@@ -111,7 +111,7 @@ impl JoinBloomFilter {
     /// Whether each of `hashes` may be in the filter. A filter larger than the
     /// cache prefetches the blocks of rows ahead, so that their memory accesses
     /// overlap.
-    pub(crate) fn contains_each(&self, hashes: &[u64]) -> BooleanBuffer {
+    pub fn contains_each(&self, hashes: &[u64]) -> BooleanBuffer {
         if self.size() <= IN_CACHE_BYTES {
             return BooleanBuffer::collect_bool(hashes.len(), |row| {
                 self.contains(hashes[row])
@@ -128,7 +128,7 @@ impl JoinBloomFilter {
     /// Whether `hash` may be in the filter. It checks every word without a
     /// branch: the filters worth checking reject most keys, on which an early
     /// exit would mispredict.
-    pub(crate) fn contains(&self, hash: u64) -> bool {
+    pub fn contains(&self, hash: u64) -> bool {
         let block = &self.blocks[self.block(hash)].0;
         let mask = Self::mask(hash);
         let mut missing = 0;
@@ -138,7 +138,7 @@ impl JoinBloomFilter {
         missing == 0
     }
 
-    pub(crate) fn size(&self) -> usize {
+    pub fn size(&self) -> usize {
         self.blocks.len() * size_of::<Block>()
     }
 }
@@ -159,7 +159,7 @@ pub struct BloomLookupExpr {
 }
 
 impl BloomLookupExpr {
-    pub(crate) fn new(
+    pub fn new(
         on_columns: Vec<PhysicalExprRef>,
         random_state: SeededRandomState,
         bloom: Arc<BuildLookup<JoinBloomFilter>>,
