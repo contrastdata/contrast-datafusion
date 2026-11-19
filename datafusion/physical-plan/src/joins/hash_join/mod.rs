@@ -22,6 +22,7 @@ pub use partitioned_hash_eval::HashTableLookupExpr;
 pub use partitioned_hash_eval::{HashExpr, SeededRandomState};
 
 mod bloom;
+mod build_concat;
 mod build_lookup;
 mod exec;
 mod inlist_builder;

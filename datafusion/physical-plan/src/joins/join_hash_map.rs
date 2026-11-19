@@ -150,6 +150,11 @@ pub trait JoinHashMapType: Send + Sync {
     /// Calls `f` with each distinct hash the map holds.
     fn for_each_hash(&self, f: &mut dyn FnMut(u64));
 
+    /// The map's rows grouped by hash, if the map can tell them.
+    fn rows_by_hash(&self) -> Option<RowsByHash> {
+        None
+    }
+
     /// Returns `true` if the join hash map contains no entries.
     fn is_empty(&self) -> bool;
 
@@ -224,6 +229,10 @@ impl JoinHashMapType for JoinHashMapU32 {
 
     fn for_each_hash(&self, f: &mut dyn FnMut(u64)) {
         self.table.for_each_hash(f);
+    }
+
+    fn rows_by_hash(&self) -> Option<RowsByHash> {
+        Some(self.table.rows_by_hash())
     }
 
     fn is_empty(&self) -> bool {
@@ -304,6 +313,10 @@ impl JoinHashMapType for JoinHashMapU64 {
         self.table.for_each_hash(f);
     }
 
+    fn rows_by_hash(&self) -> Option<RowsByHash> {
+        Some(self.table.rows_by_hash())
+    }
+
     fn is_empty(&self) -> bool {
         self.table.len() == 0
     }
@@ -316,6 +329,7 @@ impl JoinHashMapType for JoinHashMapU64 {
 use crate::joins::chain::traverse_chain;
 use crate::joins::join_hash_map::ProbeOffset::{AtRow, MidChain};
 use crate::joins::join_hash_table::JoinHashTable;
+pub use crate::joins::join_hash_table::RowsByHash;
 
 /// Inserts the rows of `iter` into `map` and `next`. Returns `true` if any row
 /// was chained onto an existing hash value.
