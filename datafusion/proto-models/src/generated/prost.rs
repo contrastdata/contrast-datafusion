@@ -2306,6 +2306,10 @@ pub struct NestedLoopJoinExecNode {
     pub filter: ::core::option::Option<JoinFilter>,
     #[prost(uint32, repeated, tag = "5")]
     pub projection: ::prost::alloc::vec::Vec<u32>,
+    /// Optional row limit pushed into the join by the `limit_pushdown` rule;
+    /// presence-tracked so that a message predating it decodes to no limit.
+    #[prost(uint64, optional, tag = "6")]
+    pub fetch: ::core::option::Option<u64>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CoalesceBatchesExecNode {
