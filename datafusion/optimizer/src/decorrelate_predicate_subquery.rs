@@ -20,7 +20,7 @@ use datafusion_common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
 };
 use datafusion_common::{
-    Column, DFSchema, NullEquality, Result, ScalarValue, assert_or_internal_err,
+    Column, DFSchema, NullEquality, Result, ScalarValue, Spans, assert_or_internal_err,
     internal_datafusion_err, internal_err, not_impl_err, plan_err,
 };
 use datafusion_expr::expr::{Exists, InSubquery, in_subquery_tuple_values};
@@ -261,6 +261,44 @@ fn rewrite_inner_subqueries(
             subquery: Subquery { subquery, .. },
             negated,
         }) => {
+            // IN is TRUE when a value equals `expr`, else NULL when a comparison
+            // is NULL, else FALSE.
+            let schema = cur_input.schema();
+            if let Some(matched) = exists_comparison(&expr, &subquery, schema, |eq| eq)?
+                && let Some(unknown) =
+                    exists_comparison(&expr, &subquery, schema, Expr::is_null)?
+                && let Some(MarkJoin {
+                    plan,
+                    mark: matched,
+                    ..
+                }) = mark_join(
+                    &cur_input,
+                    &matched.subquery,
+                    None,
+                    false,
+                    alias,
+                    needs_null_aware_mark,
+                )?
+                && let Some(MarkJoin {
+                    plan,
+                    mark: unknown,
+                    ..
+                }) = mark_join(
+                    &plan,
+                    &unknown.subquery,
+                    None,
+                    false,
+                    alias,
+                    needs_null_aware_mark,
+                )?
+            {
+                cur_input = plan;
+                return Ok(Transformed::yes(
+                    when(matched, lit(!negated))
+                        .when(unknown, lit(ScalarValue::Boolean(None)))
+                        .otherwise(lit(negated))?,
+                ));
+            }
             let rewritten = if materialize_in_value {
                 in_subquery_value_mark_join(
                     &cur_input,
@@ -530,6 +568,26 @@ fn build_join_top(
     alias: &Arc<AliasGenerator>,
 ) -> Result<Option<LogicalPlan>> {
     let where_in_expr_opt = &query_info.where_in_expr;
+    if let Some(where_in_expr) = where_in_expr_opt {
+        // A filter keeps a row whose NOT IN is TRUE: no value equals the row's
+        // value or compares with it as NULL.
+        let compare = |eq: Expr| {
+            if query_info.negated {
+                eq.is_not_false()
+            } else {
+                eq
+            }
+        };
+        if let Some(subquery) = exists_comparison(
+            where_in_expr,
+            &query_info.query.subquery,
+            left.schema(),
+            compare,
+        )? {
+            let exists = SubqueryInfo::new(subquery, query_info.negated);
+            return build_join_top(&exists, left, alias);
+        }
+    }
     let in_predicate_opt = where_in_expr_opt
         .clone()
         .map(|where_in_expr| {
@@ -558,6 +616,55 @@ fn build_join_top(
         true,
     )?
     .map(|join| join.plan))
+}
+
+/// Decorrelation pulls correlated filters up but not a projection that reads outer
+/// columns. For `expr IN (SELECT f FROM input)` whose `f` reads outer columns, this
+/// returns the EXISTS subquery of the rows of `input` that `compare(expr = f)` keeps,
+/// with `expr` read from the outer schema.
+fn exists_comparison(
+    expr: &Expr,
+    subquery: &LogicalPlan,
+    outer: &DFSchema,
+    compare: impl Fn(Expr) -> Expr,
+) -> Result<Option<Subquery>> {
+    let LogicalPlan::Projection(projection) = subquery else {
+        return Ok(None);
+    };
+    let [output] = projection.expr.as_slice() else {
+        return Ok(None);
+    };
+    if !output.contains_outer() || expr.contains_outer() {
+        return Ok(None);
+    }
+    let expr = expr
+        .clone()
+        .transform(|expr| match expr {
+            Expr::Column(column) => {
+                let (_, field) = outer.qualified_field_from_column(&column)?;
+                Ok(Transformed::yes(Expr::OuterReferenceColumn(
+                    Arc::clone(field),
+                    column,
+                )))
+            }
+            expr => Ok(Transformed::no(expr)),
+        })
+        .data()?;
+    let output = output.clone().unalias();
+    // Pull-up drops a correlated `x = x` as always TRUE, but it is NULL for a NULL `x`.
+    let eq = if expr == output {
+        expr.is_not_null().or(lit(ScalarValue::Boolean(None)))
+    } else {
+        expr.eq(output)
+    };
+    let plan = LogicalPlanBuilder::from(Arc::clone(&projection.input))
+        .filter(compare(eq))?
+        .build()?;
+    Ok(Some(Subquery {
+        outer_ref_columns: plan.all_out_ref_exprs(),
+        subquery: Arc::new(plan),
+        spans: Spans::new(),
+    }))
 }
 
 /// This is used to handle the case when the subquery is embedded in a more complex boolean
