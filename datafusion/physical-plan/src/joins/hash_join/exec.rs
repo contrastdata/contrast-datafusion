@@ -127,6 +127,7 @@ fn try_create_array_map(
     batches: &[RecordBatch],
     on_left: &[PhysicalExprRef],
     reservation: &mut MemoryReservation,
+    headroom: &mut usize,
     perfect_hash_join_small_build_threshold: usize,
     perfect_hash_join_min_key_density: f64,
     null_equality: NullEquality,
@@ -200,7 +201,10 @@ fn try_create_array_map(
     }
 
     let mem_size = ArrayMap::estimate_memory_size(min_val, max_val, num_row);
-    reservation.try_grow(mem_size)?;
+    // The array map only speeds the join up: without room for it, the join uses a hash map.
+    if grow_into(reservation, headroom, mem_size).is_err() {
+        return Ok(None);
+    }
 
     let batch = concat_build_batches(schema, batches)?;
     let left_values = evaluate_expressions_to_arrays(on_left, &batch)?;
@@ -2400,18 +2404,19 @@ impl BuildSideState {
     }
 }
 
-/// Grows `reservation` by `bytes`, first out of `headroom`, bytes it already holds for them.
+/// Grows `reservation` by `bytes`, first out of `headroom`, bytes it already holds for them;
+/// leaves both as they were if it cannot.
 fn grow_into(
     reservation: &mut MemoryReservation,
     headroom: &mut usize,
     bytes: usize,
 ) -> Result<()> {
     let held = bytes.min(*headroom);
-    *headroom -= held;
-    match bytes - held {
-        0 => Ok(()),
-        more => reservation.try_grow(more),
+    if bytes > held {
+        reservation.try_grow(bytes - held)?;
     }
+    *headroom -= held;
+    Ok(())
 }
 
 fn should_collect_min_max_for_perfect_hash(
@@ -2599,6 +2604,7 @@ async fn collect_left_input(
             &batches,
             &on_left,
             &mut reservation,
+            &mut headroom,
             config.execution.perfect_hash_join_small_build_threshold,
             config.execution.perfect_hash_join_min_key_density,
             null_equality,
@@ -2812,6 +2818,45 @@ mod tests {
     #[derive(Debug)]
     struct PartitionedTestExec {
         cache: Arc<PlanProperties>,
+    }
+
+    /// The array map only speeds a join up: a build side without room for one gets a hash map
+    /// instead of an error.
+    #[test]
+    fn a_build_side_without_room_for_an_array_map_gets_a_hash_map() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int32Array::from_iter_values(0..1000))],
+        )?;
+        let bounds = Some(PartitionBounds::new(vec![ColumnBounds::new(
+            ScalarValue::Int32(Some(0)),
+            ScalarValue::Int32(Some(999)),
+        )]));
+        let on: Vec<PhysicalExprRef> = vec![Arc::new(Column::new("k", 0))];
+        let array_map = |memory: usize| -> Result<bool> {
+            let pool: Arc<dyn datafusion_execution::memory_pool::MemoryPool> = Arc::new(
+                datafusion_execution::memory_pool::GreedyMemoryPool::new(memory),
+            );
+            let mut reservation = MemoryConsumer::new("build").register(&pool);
+            let mut headroom = 0;
+            let map = try_create_array_map(
+                &bounds,
+                &schema,
+                std::slice::from_ref(&batch),
+                &on,
+                &mut reservation,
+                &mut headroom,
+                1 << 20,
+                0.5,
+                NullEquality::NullEqualsNothing,
+                1,
+            )?;
+            Ok(map.is_some())
+        };
+        assert!(array_map(1 << 20)?);
+        assert!(!array_map(0)?);
+        Ok(())
     }
 
     impl PartitionedTestExec {
