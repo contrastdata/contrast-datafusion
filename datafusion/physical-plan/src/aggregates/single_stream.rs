@@ -471,8 +471,14 @@ impl SingleHashAggregateStream {
                             ));
                         };
                         if hash_table.building_group_count() == 0 {
-                            return Self::break_with_internal_err(
-                                "Single hash aggregate ran out of memory with no aggregated groups",
+                            // With nothing to spill, the batch's groups are counted: the next
+                            // refusal spills them.
+                            self.reservation.resize(hash_table.memory_size());
+                            return ControlFlow::Continue(
+                                SingleHashAggregateState::ReadingInput {
+                                    hash_table,
+                                    spill_context: Some(spill_context),
+                                },
                             );
                         }
                         return ControlFlow::Continue(
@@ -686,10 +692,9 @@ impl SingleHashAggregateStream {
                     }
                     SingleHashAggregateState::Done
                 } else {
-                    if let Err(e) = self.reservation.try_resize(hash_table.memory_size())
-                    {
-                        return Self::break_with_err(e);
-                    }
+                    // Emitting grows the table by at most the batch it materializes, which it
+                    // hands on at once: it is counted, not refused.
+                    self.reservation.resize(hash_table.memory_size());
                     SingleHashAggregateState::ProducingOutput { hash_table }
                 };
 

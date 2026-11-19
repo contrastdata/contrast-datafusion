@@ -464,10 +464,18 @@ impl OrderedFinalAggregateStream {
                             ));
                         };
                         if table.is_empty() {
-                            return ControlFlow::Break((
-                                Poll::Ready(Some(Err(e))),
-                                OrderedFinalAggregateState::Done,
+                            // With nothing to spill, the batch's groups are counted: the next
+                            // refusal spills them.
+                            self.reservation.resize(self.reservation_size_for_table(
+                                &table,
+                                Some(&spill_context),
                             ));
+                            return ControlFlow::Continue(
+                                OrderedFinalAggregateState::ReadingInput {
+                                    table,
+                                    spill_context: Some(spill_context),
+                                },
+                            );
                         }
                         return ControlFlow::Continue(
                             OrderedFinalAggregateState::Spilling {
@@ -502,17 +510,11 @@ impl OrderedFinalAggregateStream {
                     // Some finalized groups can be emitted. Yield them, then
                     // continue aggregating input in the current state.
                     Ok(Some(batch)) => {
-                        if let Err(e) =
-                            self.reservation.try_resize(self.reservation_size_for_table(
-                                &table,
-                                spill_context.as_deref(),
-                            ))
-                        {
-                            return ControlFlow::Break((
-                                Poll::Ready(Some(Err(e))),
-                                OrderedFinalAggregateState::Done,
-                            ));
-                        }
+                        // What emitting leaves is counted, not refused: it hands the batch on.
+                        self.reservation.resize(self.reservation_size_for_table(
+                            &table,
+                            spill_context.as_deref(),
+                        ));
                         let next_state = OrderedFinalAggregateState::ReadingInput {
                             table,
                             spill_context,
@@ -751,12 +753,9 @@ impl OrderedFinalAggregateStream {
                     }
                     OrderedFinalAggregateState::Done
                 } else {
-                    if let Err(e) = self.reservation.try_resize(table.memory_size()) {
-                        return ControlFlow::Break((
-                            Poll::Ready(Some(Err(e))),
-                            OrderedFinalAggregateState::ProducingOutput { table },
-                        ));
-                    }
+                    // Emitting grows the table by at most the batch it materializes, which it
+                    // hands on at once: it is counted, not refused.
+                    self.reservation.resize(table.memory_size());
                     OrderedFinalAggregateState::ProducingOutput { table }
                 };
 
