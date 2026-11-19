@@ -2668,3 +2668,91 @@ DROP TABLE nia_right_no_null;
 
 statement ok
 reset datafusion.optimizer.prefer_hash_join;
+
+# IN and NOT IN subqueries whose output reads the outer query's columns: `oref_u` has no
+# `owner_id`, so `SELECT oref_o.owner_id FROM oref_u` yields the outer row's value once per
+# row of `oref_u`. NOT IN is TRUE for an empty subquery and NULL for a NULL value.
+
+statement ok
+CREATE TABLE oref_o(id INT, owner_id VARCHAR) AS VALUES (1, 'u1'), (2, 'u2'), (3, NULL);
+
+statement ok
+CREATE TABLE oref_u(id VARCHAR) AS VALUES ('u1'), ('u2');
+
+statement ok
+CREATE TABLE oref_empty(id VARCHAR);
+
+statement ok
+CREATE TABLE oref_k(k INT) AS VALUES (0), (1), (NULL);
+
+query I
+SELECT id FROM oref_o WHERE owner_id IN (SELECT oref_o.owner_id FROM oref_u) ORDER BY id;
+----
+1
+2
+
+query I
+SELECT id FROM oref_o WHERE owner_id NOT IN (SELECT oref_o.owner_id FROM oref_u) ORDER BY id;
+----
+
+query I
+SELECT id FROM oref_o WHERE owner_id NOT IN (SELECT oref_o.owner_id FROM oref_empty) ORDER BY id;
+----
+1
+2
+3
+
+query IBBB
+SELECT id, owner_id IN (SELECT oref_o.owner_id FROM oref_u) AS a,
+  owner_id NOT IN (SELECT oref_o.owner_id FROM oref_u) AS b,
+  owner_id NOT IN (SELECT oref_o.owner_id FROM oref_empty) AS c
+FROM oref_o ORDER BY id;
+----
+1 true false true
+2 true false true
+3 NULL NULL true
+
+query II
+SELECT (SELECT COUNT(*) FROM oref_o WHERE NOT oref_o.owner_id IN (SELECT oref_o.owner_id FROM oref_u)) AS a,
+  (SELECT COUNT(*) FROM oref_o WHERE NOT oref_o.owner_id IN (SELECT oref_o.owner_id FROM oref_empty)) AS b;
+----
+0 3
+
+query IBBB
+SELECT id, id + 1 IN (SELECT oref_o.id + k FROM oref_k) AS a,
+  id + 5 NOT IN (SELECT oref_o.id + k FROM oref_k) AS b,
+  id + 5 NOT IN (SELECT oref_o.id + k FROM oref_k WHERE k IS NOT NULL) AS c
+FROM oref_o ORDER BY id;
+----
+1 true NULL true
+2 true NULL true
+3 true NULL true
+
+query I
+SELECT id FROM oref_o
+WHERE id + 5 NOT IN (SELECT oref_o.id + k FROM oref_k WHERE k IS NOT NULL)
+  AND id + 1 IN (SELECT oref_o.id + k FROM oref_k)
+ORDER BY id;
+----
+1
+2
+3
+
+# A correlated `x = x` is NULL for a NULL `x`.
+query I
+SELECT id FROM oref_o WHERE EXISTS (SELECT 1 FROM oref_u WHERE oref_o.owner_id = oref_o.owner_id) ORDER BY id;
+----
+1
+2
+
+statement ok
+DROP TABLE oref_o;
+
+statement ok
+DROP TABLE oref_u;
+
+statement ok
+DROP TABLE oref_empty;
+
+statement ok
+DROP TABLE oref_k;
