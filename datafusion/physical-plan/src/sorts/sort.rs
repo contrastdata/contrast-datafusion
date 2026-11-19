@@ -722,8 +722,7 @@ impl ExternalSorter {
             let batch = concat_batches(&self.schema, &self.in_mem_batches)?;
             self.in_mem_batches.clear();
             self.reservation
-                .try_resize(get_reserved_bytes_for_record_batch(&batch)?)
-                .map_err(Self::err_with_oom_context)?;
+                .resize(get_reserved_bytes_for_record_batch(&batch)?);
             let reservation = self.reservation.take();
             let sorted_stream = self.sort_batch_stream(batch, reservation)?;
             return Ok(self.observe_if_output(sorted_stream, is_output_stream));
@@ -812,9 +811,7 @@ impl ExternalSorter {
             .iter()
             .map(get_reserved_bytes_for_record_batch)
             .sum::<Result<usize>>()?;
-        self.reservation
-            .try_resize(total)
-            .map_err(Self::err_with_oom_context)?;
+        self.reservation.resize(total);
 
         Ok(runs)
     }
@@ -856,9 +853,7 @@ impl ExternalSorter {
                 .iter()
                 .map(get_record_batch_memory_size)
                 .sum();
-            reservation
-                .try_resize(total_sorted_size)
-                .map_err(Self::err_with_oom_context)?;
+            reservation.resize(total_sorted_size);
 
             // Wrap in ReservationStream to hold the reservation
             Result::<_, DataFusionError>::Ok(Box::pin(ReservationStream::new(
@@ -882,10 +877,10 @@ impl ExternalSorter {
         // Reserve headroom for next merge sort
         if self.runtime.disk_manager.tmp_files_enabled() {
             let size = self.sort_spill_reservation_bytes;
+            // The merge's working memory is a fixed few megabytes that every sort needs to
+            // finish: it is counted, not refused.
             if self.merge_reservation.size() != size {
-                self.merge_reservation
-                    .try_resize(size)
-                    .map_err(Self::err_with_oom_context)?;
+                self.merge_reservation.resize(size);
             }
         }
 
@@ -900,35 +895,22 @@ impl ExternalSorter {
     ) -> Result<()> {
         let size = get_reserved_bytes_for_record_batch(input)?;
 
-        match self.reservation.try_grow(size) {
-            Ok(_) => Ok(()),
-            Err(e) => {
-                if self.in_mem_batches.is_empty() {
-                    return Err(Self::err_with_oom_context(e));
-                }
-
-                // Spill and try again.
-                self.sort_and_spill_in_mem_batches().await?;
-                self.reservation
-                    .try_grow(size)
-                    .map_err(Self::err_with_oom_context)
+        if self.reservation.try_grow(size).is_ok() {
+            return Ok(());
+        }
+        // Spill and try again.
+        if !self.in_mem_batches.is_empty() {
+            self.sort_and_spill_in_mem_batches().await?;
+            if self.reservation.try_grow(size).is_ok() {
+                return Ok(());
             }
         }
+        // With nothing left to spill, the batch, which is in memory already, is counted: the
+        // next batch refused writes it out as a run of its own.
+        self.reservation.grow(size);
+        Ok(())
     }
 
-    /// Wraps the error with a context message suggesting settings to tweak.
-    /// This is meant to be used with DataFusionError::ResourcesExhausted only.
-    fn err_with_oom_context(e: DataFusionError) -> DataFusionError {
-        match e {
-            DataFusionError::ResourcesExhausted(_) => e.context(
-                "Not enough memory to continue external sort. \
-                    Consider increasing the memory limit config: 'datafusion.runtime.memory_limit', \
-                    or decreasing the config: 'datafusion.execution.sort_spill_reservation_bytes'."
-            ),
-            // This is not an OOM error, so just return it as is.
-            _ => e,
-        }
-    }
 
     fn observe_if_output(
         &self,
@@ -2369,7 +2351,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_batch_reservation_error() -> Result<()> {
+    async fn a_batch_the_pool_cannot_hold_is_sorted() -> Result<()> {
         // Pick a memory limit and sort_spill_reservation that make the first batch reservation fail.
         let merge_reservation: usize = 0; // Set to 0 for simplicity
 
@@ -2413,35 +2395,15 @@ mod tests {
             plan,
         ));
 
-        let result = collect(Arc::clone(&sort_exec) as _, Arc::clone(&task_ctx)).await;
-
-        let err = result.unwrap_err();
-        assert!(
-            matches!(err, DataFusionError::Context(..)),
-            "Assertion failed: expected a Context error, but got: {err:?}"
-        );
-
-        // Assert that the context error is wrapping a resources exhausted error.
-        assert!(
-            matches!(err.find_root(), DataFusionError::ResourcesExhausted(_)),
-            "Assertion failed: expected a ResourcesExhausted error, but got: {err:?}"
-        );
-
-        // Verify external sorter error message when resource is exhausted
-        let config_vector = vec![
-            "datafusion.runtime.memory_limit",
-            "datafusion.execution.sort_spill_reservation_bytes",
-        ];
-        let error_message = err.message().to_string();
-        for config in config_vector.into_iter() {
-            assert!(
-                error_message.as_str().contains(config),
-                "Config: '{}' should be contained in error message: {}.",
-                config,
-                error_message.as_str()
-            );
-        }
-
+        // A batch that the pool cannot hold, with nothing buffered to spill, is counted and
+        // sorted rather than failing the query.
+        let sorted = collect(Arc::clone(&sort_exec) as _, Arc::clone(&task_ctx)).await?;
+        let values: Vec<i32> = sorted
+            .iter()
+            .flat_map(|batch| batch.column(0).as_primitive::<Int32Type>().values().to_vec())
+            .collect();
+        assert!(!values.is_empty());
+        assert!(values.is_sorted());
         Ok(())
     }
 

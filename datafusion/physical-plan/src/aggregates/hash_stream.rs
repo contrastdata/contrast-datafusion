@@ -1611,10 +1611,12 @@ impl FinalHashAggregateStream {
                 };
                 let reservation = &mut self.reservation;
                 let Some(kept) = partition_spill
-                    .spill_state(&state, |bytes| reservation.try_grow(bytes).is_ok())?
+                    .spill_state(&state, |bytes| reservation.try_grow_ahead(bytes).is_ok())?
                 else {
                     return Ok(());
                 };
+                // The copy of the kept rows is made.
+                self.reservation.backed(usize::MAX);
                 drop(state);
                 hash_table.aggregate_batch(&kept)?;
                 let size = hash_table.memory_size();
@@ -1756,16 +1758,10 @@ impl FinalHashAggregateStream {
                 } else {
                     // With spilled partitions to aggregate next, the reservation keeps the bytes
                     // the table frees as it emits, for those aggregations.
+                    // Emitting grows the table by at most the batch it materializes, which it
+                    // cannot spill but hands on at once: it is counted, not refused.
                     let size = self.held_for(hash_table.memory_size());
-                    if let Err(e) = self.reservation.try_resize(size) {
-                        // Emitting can grow past the bytes held for the partitions to aggregate
-                        // next by the batch it materializes, which it cannot spill but hands on
-                        // at once.
-                        if !self.replays_partition && self.replay_stream.is_none() {
-                            return Self::break_with_err(e);
-                        }
-                        self.reservation.resize(size);
-                    }
+                    self.reservation.resize(size);
                     FinalHashAggregateState::ProducingOutput { hash_table }
                 };
 

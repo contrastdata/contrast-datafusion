@@ -55,6 +55,70 @@ use crate::stream::RecordBatchStreamAdapter;
 use crate::streaming::{PartitionStream, StreamingTableExec};
 use datafusion_physical_expr_common::utils::evaluate_expressions_to_arrays;
 
+/// The bytes a spilled join's table held, kept once the table is gone for the joins of its
+/// spilled groups, so that they do not ask the pool again for what it held: under pressure the
+/// pool refuses joins that can spill, and each would split again, down to the last level.
+#[derive(Debug)]
+pub(super) struct Room(Mutex<MemoryReservation>);
+
+impl Room {
+    /// An empty room counted as `reservation`'s consumer.
+    pub(super) fn new(reservation: MemoryReservation) -> Arc<Self> {
+        Arc::new(Self(Mutex::new(reservation)))
+    }
+
+    /// Moves what `reservation` holds into the room.
+    pub(super) fn keep(&self, reservation: &MemoryReservation) {
+        let bytes = reservation.size();
+        if bytes > 0 {
+            self.lock().grow(bytes);
+            reservation.shrink(bytes);
+        }
+    }
+
+    /// Moves `bytes` of what `reservation` holds into the room.
+    pub(super) fn keep_part(&self, reservation: &MemoryReservation, bytes: usize) {
+        let bytes = bytes.min(reservation.size());
+        if bytes > 0 {
+            self.lock().grow(bytes);
+            reservation.shrink(bytes);
+        }
+    }
+
+    /// Grows `reservation` by `bytes` out of the room, and from the pool for what the room does
+    /// not hold; returns whether it did.
+    pub(super) fn fund(&self, reservation: &MemoryReservation, bytes: usize) -> bool {
+        let room = self.lock();
+        let held = bytes.min(room.size());
+        if bytes > held && reservation.try_grow(bytes - held).is_err() {
+            return false;
+        }
+        reservation.grow(held);
+        room.shrink(held);
+        true
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, MemoryReservation> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Grows `reservation` by `bytes`, from the pool, ahead of their allocation if `ahead`, or else
+/// out of `room`; returns whether it did.
+pub(super) fn grow_or_fund(
+    reservation: &MemoryReservation,
+    room: Option<&Room>,
+    bytes: usize,
+    ahead: bool,
+) -> bool {
+    let grown = if ahead {
+        reservation.try_grow_ahead(bytes)
+    } else {
+        reservation.try_grow(bytes)
+    };
+    grown.is_ok() || room.is_some_and(|room| room.fund(reservation, bytes))
+}
+
 /// The groups a spilling join's sides are split into.
 pub(super) const GROUPS: usize = 16;
 const GROUP_BITS: usize = 4;
@@ -129,20 +193,24 @@ pub(super) struct SpillingBuild {
     spilled_bytes: Vec<usize>,
     spilled_rows: Vec<usize>,
     hashes: Vec<u64>,
+    /// What the join's build side may take its bytes from besides the pool, if a spilled parent
+    /// left it room.
+    room: Option<Arc<Room>>,
 }
 
 impl SpillingBuild {
-    /// A spilling build side of `batches`, which `reservation` holds: split by group, with the
-    /// reservation resized to what the groups hold. Splitting copies the rows it keeps while the
-    /// batches are still held, and what freeing them gives back need not come back to this
-    /// thread at once, so `reservation` is first asked for the bytes of the copy; if it cannot
-    /// grow, every group goes to disk and nothing is copied.
+    /// A spilling build side of `batches`, which `reservation` holds, split by group a batch
+    /// at a time. Each batch's bytes go back as it is split, and its rows are kept only as the
+    /// pool, or `room`, grants them again; the rest go to disk. So a build side short of a little
+    /// memory spills a few groups, and what freed batches give back late is spilled rather than
+    /// held twice.
     pub(super) fn split(
         spill: JoinSpill,
         keys: Vec<PhysicalExprRef>,
         random_state: RandomState,
         batches: Vec<RecordBatch>,
         reservation: &mut MemoryReservation,
+        room: Option<Arc<Room>>,
     ) -> Result<Self> {
         let mut build = Self {
             spill,
@@ -155,23 +223,13 @@ impl SpillingBuild {
             spilled_bytes: vec![0; GROUPS],
             spilled_rows: vec![0; GROUPS],
             hashes: vec![],
+            room,
         };
-        let bytes = batches.iter().map(get_record_batch_memory_size).sum();
-        if reservation.try_grow(bytes).is_err() {
-            for file in &mut build.files {
-                *file = Some(
-                    build
-                        .spill
-                        .build
-                        .create_in_progress_file("HashJoin build")?,
-                );
-            }
-        }
-        // A batch at a time, each dropped once split.
         for batch in batches {
-            build.keep(&batch)?;
+            let counted = get_record_batch_memory_size(&batch).min(reservation.size());
+            reservation.shrink(counted);
+            build.add(&batch, reservation)?;
         }
-        reservation.resize(build.kept_bytes.iter().sum());
         Ok(build)
     }
 
@@ -209,7 +267,7 @@ impl SpillingBuild {
         self.keep(batch)?;
         let after: usize = self.kept_bytes.iter().sum();
         let grown = after.saturating_sub(before);
-        while reservation.try_grow(grown).is_err() {
+        while !grow_or_fund(reservation, self.room.as_deref(), grown, false) {
             if !self.spill_largest(reservation)? {
                 // Everything is on disk: what this batch kept went with it.
                 return Ok(());
@@ -228,7 +286,7 @@ impl SpillingBuild {
     ) -> Result<usize> {
         loop {
             let bytes = needed(self.kept_bytes.iter().sum(), self.kept_rows.iter().sum());
-            if reservation.try_grow(bytes).is_ok() {
+            if grow_or_fund(reservation, self.room.as_deref(), bytes, true) {
                 return Ok(bytes);
             }
             if !self.spill_largest(reservation)? {
@@ -253,16 +311,24 @@ impl SpillingBuild {
         for batch in std::mem::take(&mut self.kept[group]) {
             file.append_batch(&batch)?;
         }
+        // What the group held goes back where the build side took it from.
         let bytes = std::mem::take(&mut self.kept_bytes[group]);
-        reservation.shrink(bytes.min(reservation.size()));
+        match &self.room {
+            Some(room) => room.keep_part(reservation, bytes),
+            None => reservation.shrink(bytes.min(reservation.size())),
+        }
         self.spilled_bytes[group] += bytes;
         self.spilled_rows[group] += std::mem::take(&mut self.kept_rows[group]);
         self.files[group] = Some(file);
         Ok(true)
     }
 
-    /// The batches kept in memory, and the groups on disk.
-    pub(super) fn finish(self) -> Result<(Vec<RecordBatch>, SpilledBuild)> {
+    /// The batches kept in memory, and the groups on disk, whose joins get the room of
+    /// `reservation`'s table once it is gone.
+    pub(super) fn finish(
+        self,
+        reservation: &MemoryReservation,
+    ) -> Result<(Vec<RecordBatch>, SpilledBuild)> {
         let Self {
             spill,
             kept,
@@ -293,6 +359,7 @@ impl SpillingBuild {
                 streams: AtomicUsize::new(0),
                 parallelism: 1,
                 sizes: spilled_bytes.into_iter().zip(spilled_rows).collect(),
+                room: Room::new(reservation.new_empty()),
             },
         ))
     }
@@ -319,6 +386,9 @@ pub(super) struct SpilledBuild {
     parallelism: usize,
     /// The bytes and rows in memory of each group.
     sizes: Vec<(usize, usize)>,
+    /// What the table of the kept groups held, once it is gone: the joins of the spilled groups
+    /// take their bytes from it.
+    pub(super) room: Arc<Room>,
 }
 
 impl SpilledBuild {
@@ -476,13 +546,15 @@ pub(super) struct GroupJoin {
 
 impl GroupJoin {
     /// The joins of `groups`, `parallelism` at once, each on a task of its own when more than
-    /// one, as one stream; each may spill again, at `level + 1`.
+    /// one, as one stream; each takes its build side's bytes from `room` before the pool, and
+    /// may spill again, at `level + 1`.
     pub(super) fn join_groups(
         self: Arc<Self>,
         groups: Vec<SpilledGroup>,
         spill: &JoinSpill,
         parallelism: usize,
         schema: SchemaRef,
+        room: Arc<Room>,
     ) -> SendableRecordBatchStream {
         let (build_manager, probe_manager) = (spill.build.clone(), spill.probe.clone());
         let level = spill.level + 1;
@@ -494,6 +566,7 @@ impl GroupJoin {
                     &build_manager,
                     &probe_manager,
                     level,
+                    Arc::clone(&room),
                 );
                 match joined {
                     Ok(stream) if parallelism > 1 => spawn_buffered(stream, 2).boxed(),
@@ -516,6 +589,7 @@ impl GroupJoin {
         build_manager: &SpillManager,
         probe_manager: &SpillManager,
         level: usize,
+        room: Arc<Room>,
     ) -> Result<SendableRecordBatchStream> {
         let build = files_exec(Arc::clone(&self.build_schema), build, build_manager)?;
         let probe = files_exec(Arc::clone(&self.probe_schema), probes, probe_manager)?;
@@ -526,6 +600,7 @@ impl GroupJoin {
                 .with_partition_mode(PartitionMode::Partitioned)
                 .with_null_equality(self.null_equality)
                 .with_spill_level((level < MAX_LEVEL).then_some(level))
+                .with_build_room(room)
                 .build()?;
         join.execute(0, Arc::clone(&self.context))
     }
@@ -602,6 +677,9 @@ mod tests {
     use datafusion_common::test_util::batches_to_sort_string;
     use datafusion_common::{JoinType, NullEquality, Result};
     use datafusion_execution::TaskContext;
+    use datafusion_execution::memory_pool::{
+        GreedyMemoryPool, MemoryConsumer, MemoryPool, MemoryReservation,
+    };
     use datafusion_execution::runtime_env::RuntimeEnvBuilder;
     use datafusion_physical_expr::PhysicalExprRef;
     use datafusion_physical_expr::expressions::Column;
@@ -653,6 +731,16 @@ mod tests {
         spill: bool,
         memory: usize,
     ) -> Result<(String, usize)> {
+        join_in(join_type, mode, spill, Arc::new(GreedyMemoryPool::new(memory))).await
+    }
+
+    /// The rows of the join in `pool`, sorted, and the bytes it spilled.
+    async fn join_in(
+        join_type: JoinType,
+        mode: PartitionMode,
+        spill: bool,
+        pool: Arc<dyn MemoryPool>,
+    ) -> Result<(String, usize)> {
         let (left, right) = match mode {
             PartitionMode::CollectLeft => {
                 (table("l", 20, 4000, 1), table("r", 30, 6000, 3))
@@ -668,9 +756,7 @@ mod tests {
             .with_null_equality(NullEquality::NullEqualsNothing)
             .with_spill_level(spill.then_some(0))
             .build()?;
-        let runtime = RuntimeEnvBuilder::new()
-            .with_memory_limit(memory, 1.0)
-            .build_arc()?;
+        let runtime = RuntimeEnvBuilder::new().with_memory_pool(pool).build_arc()?;
         let context = Arc::new(TaskContext::default().with_runtime(runtime));
         let mut batches = vec![];
         for partition in 0..join.properties().output_partitioning().partition_count() {
@@ -723,6 +809,110 @@ mod tests {
                 assert_eq!(actual, expected, "{join_type} {mode:?}");
             }
         }
+        Ok(())
+    }
+
+    /// A pool that refuses every join build side registered after the first.
+    #[derive(Debug)]
+    struct FirstConsumerPool {
+        inner: GreedyMemoryPool,
+        first: std::sync::OnceLock<usize>,
+    }
+
+    impl std::fmt::Display for FirstConsumerPool {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "FirstConsumerPool")
+        }
+    }
+
+    impl MemoryPool for FirstConsumerPool {
+        fn name(&self) -> &str {
+            "first consumer"
+        }
+
+        fn register(&self, consumer: &MemoryConsumer) {
+            if consumer.name().starts_with("HashJoinInput") {
+                let _ = self.first.set(consumer.id());
+            }
+        }
+
+        fn grow(&self, reservation: &MemoryReservation, additional: usize) {
+            self.inner.grow(reservation, additional);
+        }
+
+        fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
+            self.inner.shrink(reservation, shrink);
+        }
+
+        fn try_grow(&self, reservation: &MemoryReservation, additional: usize) -> Result<()> {
+            let consumer = reservation.consumer();
+            if consumer.name().starts_with("HashJoinInput")
+                && self.first.get() != Some(&consumer.id())
+            {
+                return Err(datafusion_common::DataFusionError::ResourcesExhausted(
+                    "refused".to_string(),
+                ));
+            }
+            self.inner.try_grow(reservation, additional)
+        }
+
+        fn reserved(&self) -> usize {
+            self.inner.reserved()
+        }
+    }
+
+    /// The joins of a join's spilled groups take their build sides' bytes from the room its
+    /// table left: they never ask the pool, which here refuses all but the first join.
+    #[tokio::test]
+    async fn the_joins_of_spilled_groups_take_the_room_of_their_parents_table() -> Result<()> {
+        for mode in [PartitionMode::Partitioned, PartitionMode::CollectLeft] {
+            for join_type in [JoinType::Inner, JoinType::Full, JoinType::RightAnti] {
+                let (expected, _) = join(join_type, mode, false, usize::MAX).await?;
+                let pool = Arc::new(FirstConsumerPool {
+                    inner: GreedyMemoryPool::new(256 << 10),
+                    first: std::sync::OnceLock::new(),
+                });
+                let (actual, spilled) = join_in(join_type, mode, true, pool).await?;
+                assert!(spilled > 0, "{join_type} {mode:?} did not spill");
+                assert_eq!(actual, expected, "{join_type} {mode:?}");
+            }
+        }
+        Ok(())
+    }
+
+    /// The last stream of a broadcast join that spills joins the groups it spilled with every
+    /// stream's probe rows, so the join does not keep its probe side's partitioning.
+    #[test]
+    fn a_broadcast_join_that_spills_does_not_keep_its_partitioning() -> Result<()> {
+        let on: Vec<(PhysicalExprRef, PhysicalExprRef)> = vec![(
+            Arc::new(Column::new("l_key", 0)),
+            Arc::new(Column::new("r_key", 0)),
+        )];
+        let join = |spill: bool| {
+            let key = Arc::new(Column::new("r_key", 0)) as PhysicalExprRef;
+            let probe = crate::repartition::RepartitionExec::try_new(
+                table("r", 3, 10, 3),
+                crate::Partitioning::Hash(vec![key], 3),
+            )?;
+            HashJoinExecBuilder::new(
+                table("l", 1, 10, 1),
+                Arc::new(probe),
+                on.clone(),
+                JoinType::Inner,
+            )
+            .with_partition_mode(PartitionMode::CollectLeft)
+            .with_spill_level(spill.then_some(0))
+            .build()
+        };
+        let partitioning = |join: &dyn ExecutionPlan| join.properties().output_partitioning().clone();
+        assert!(!matches!(
+            partitioning(&join(false)?),
+            crate::Partitioning::UnknownPartitioning(_)
+        ));
+        assert!(matches!(
+            partitioning(&join(true)?),
+            crate::Partitioning::UnknownPartitioning(3)
+        ));
         Ok(())
     }
 

@@ -1069,6 +1069,7 @@ impl HashJoinStream {
                 &spilled.spill,
                 spilled.parallelism(),
                 Arc::clone(&self.schema),
+                Arc::clone(&spilled.room),
             ));
         }
         Ok(())
