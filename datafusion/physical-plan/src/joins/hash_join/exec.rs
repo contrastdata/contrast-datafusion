@@ -2597,6 +2597,14 @@ async fn collect_left_input(
     // What the batches hold, not the room reserved ahead for their copy and table.
     let collected = reservation.size() - headroom;
     grow_into(&mut reservation, &mut headroom, collected)?;
+    // The bitmap is reserved before the map, so that an array map, which may take more than the
+    // hash map the room was reserved for, cannot leave it without room.
+    let bitmap_size = if with_visited_indices_bitmap {
+        bit_util::ceil(num_rows, 8)
+    } else {
+        0
+    };
+    grow_into(&mut reservation, &mut headroom, bitmap_size)?;
     let (join_hash_map, batch, left_values) =
         if let Some((array_map, batch, left_value)) = try_create_array_map(
             &bounds,
@@ -2664,10 +2672,8 @@ async fn collect_left_input(
     drop(batches);
     reservation.shrink(collected);
 
-    // Reserve additional memory for visited indices bitmap and create shared builder
+    // Create the visited indices bitmap, reserved above, and its shared builder
     let visited_indices_bitmap = if with_visited_indices_bitmap {
-        let bitmap_size = bit_util::ceil(batch.num_rows(), 8);
-        grow_into(&mut reservation, &mut headroom, bitmap_size)?;
         metrics.build_mem_used.add(bitmap_size);
 
         let mut bitmap_buffer = BooleanBufferBuilder::new(batch.num_rows());
