@@ -73,13 +73,9 @@ impl JoinBloomFilter {
     }
 
     /// The blocks of a filter for `keys` distinct keys: 16 bits per key while
-    /// the filter stays in cache, otherwise 10, rounded up to a power of two.
+    /// the filter stays in cache, otherwise 10.
     fn blocks_for(keys: usize) -> usize {
-        let blocks = |bits_per_key: usize| {
-            (keys.max(1) * bits_per_key)
-                .div_ceil(256)
-                .next_power_of_two()
-        };
+        let blocks = |bits_per_key: usize| (keys.max(1) * bits_per_key).div_ceil(256);
         let in_cache = blocks(BITS_PER_KEY_IN_CACHE);
         if in_cache * size_of::<Block>() <= IN_CACHE_BYTES {
             in_cache
