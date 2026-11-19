@@ -301,4 +301,49 @@ mod tests {
             );
         }
     }
+
+    /// `COUNT(DISTINCT)` beside another aggregate keeps an accumulator for each group: one that
+    /// saw a value or two holds about what they take, not a table sized for many.
+    #[test]
+    fn an_accumulator_of_a_few_values_holds_about_what_they_take() {
+        let accumulators: [(Box<dyn Accumulator>, ArrayRef); 3] = [
+            (
+                Box::new(BytesDistinctCountAccumulator::<i32>::new(OutputType::Utf8)),
+                Arc::new(StringArray::from(vec![
+                    "C00412304",
+                    "WC-C00412304-a-longer-value",
+                ])),
+            ),
+            (
+                Box::new(BytesDistinctCountAccumulator::<i64>::new(OutputType::Utf8)),
+                Arc::new(arrow::array::LargeStringArray::from(vec![
+                    "C00412304",
+                    "WC-C00412304-a-longer-value",
+                ])),
+            ),
+            (
+                Box::new(BytesViewDistinctCountAccumulator::new(OutputType::Utf8View)),
+                Arc::new(StringViewArray::from(vec![
+                    "C00412304",
+                    "WC-C00412304-a-longer-value",
+                ])),
+            ),
+        ];
+        for (mut accumulator, values) in accumulators {
+            assert!(accumulator.size() < 512, "empty: {}", accumulator.size());
+            accumulator.update_batch(&[values]).unwrap();
+            assert_eq!(accumulator.evaluate().unwrap(), ScalarValue::Int64(Some(2)));
+            assert!(
+                accumulator.size() < 1024,
+                "two values: {}",
+                accumulator.size()
+            );
+            accumulator.state().unwrap();
+            assert!(
+                accumulator.size() < 512,
+                "after its state: {}",
+                accumulator.size()
+            );
+        }
+    }
 }
