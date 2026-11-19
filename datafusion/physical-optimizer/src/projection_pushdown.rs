@@ -21,8 +21,8 @@ use datafusion_common::{JoinSide, JoinType, Result, internal_datafusion_err};
 use datafusion_physical_expr::expressions::{Column, LambdaExpr, LambdaVariable};
 use datafusion_physical_expr_common::physical_expr::{PhysicalExpr, is_volatile};
 use datafusion_physical_plan::ExecutionPlan;
-use datafusion_physical_plan::joins::NestedLoopJoinExec;
 use datafusion_physical_plan::joins::utils::{ColumnIndex, JoinFilter};
+use datafusion_physical_plan::joins::{NestedLoopJoinExec, NestedLoopJoinExecBuilder};
 use datafusion_physical_plan::projection::{
     ProjectionExec, remove_unnecessary_projections,
 };
@@ -159,13 +159,17 @@ fn try_push_down_join_filter(
         }
     };
 
-    Ok(Transformed::yes(Arc::new(NestedLoopJoinExec::try_new(
-        lhs_rewrite.data.0,
-        rhs_rewrite.data.0,
-        Some(join_filter),
-        join.join_type(),
-        Some(projections),
-    )?)))
+    Ok(Transformed::yes(Arc::new(
+        NestedLoopJoinExecBuilder::new(
+            lhs_rewrite.data.0,
+            rhs_rewrite.data.0,
+            *join.join_type(),
+        )
+        .with_filter(Some(join_filter))
+        .with_projection(Some(projections))
+        .with_fetch(join.fetch())
+        .build()?,
+    )))
 }
 
 /// Tries to push down parts of `expr` into the `join_side`.
@@ -497,6 +501,39 @@ mod test {
 
         assert_snapshot!(optimized_plan, @r"
         NestedLoopJoinExec: join_type=Inner, filter=join_proj_push_down_1@0 > join_proj_push_down_2@1, projection=[a@0, x@2]
+          ProjectionExec: expr=[a@0 as a, a@0 + 1 as join_proj_push_down_1]
+            EmptyExec
+          ProjectionExec: expr=[x@0 as x, x@0 + 1 as join_proj_push_down_2]
+            EmptyExec
+        ");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn push_down_keeps_the_fetch_of_the_join() -> Result<()> {
+        let (left_schema, right_schema) = create_simple_schemas();
+        let join_schema = Arc::new(Schema::new(vec![
+            left_schema.field(0).clone(),
+            right_schema.field(0).clone(),
+        ]));
+        let join = NestedLoopJoinExecBuilder::new(
+            Arc::new(EmptyExec::new(Arc::new(left_schema))),
+            Arc::new(EmptyExec::new(Arc::new(right_schema))),
+            JoinType::Inner,
+        )
+        .with_filter(Some(JoinFilter::new(
+            a_plus_one_greater_than_x_plus_one(&join_schema)?,
+            a_x(),
+            join_schema,
+        )))
+        .with_fetch(Some(12))
+        .build()?;
+
+        let optimized_plan =
+            ProjectionPushdown::new().optimize(Arc::new(join), &Default::default())?;
+
+        assert_snapshot!(displayable(optimized_plan.as_ref()).indent(false), @r"
+        NestedLoopJoinExec: join_type=Inner, filter=join_proj_push_down_1@0 > join_proj_push_down_2@1, projection=[a@0, x@2], fetch=12
           ProjectionExec: expr=[a@0 as a, a@0 + 1 as join_proj_push_down_1]
             EmptyExec
           ProjectionExec: expr=[x@0 as x, x@0 + 1 as join_proj_push_down_2]

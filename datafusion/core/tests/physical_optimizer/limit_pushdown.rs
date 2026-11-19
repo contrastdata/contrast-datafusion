@@ -783,10 +783,10 @@ fn preserves_nested_global_limit() -> Result<()> {
         optimized,
         @r"
     GlobalLimitExec: skip=1, fetch=1
-      NestedLoopJoinExec: join_type=Left
+      NestedLoopJoinExec: join_type=Left, fetch=2
         EmptyExec
         GlobalLimitExec: skip=2, fetch=1
-          NestedLoopJoinExec: join_type=Right
+          NestedLoopJoinExec: join_type=Right, fetch=3
             EmptyExec
             EmptyExec
     "

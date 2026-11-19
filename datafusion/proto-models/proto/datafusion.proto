@@ -1677,6 +1677,9 @@ message NestedLoopJoinExecNode {
   datafusion_common.JoinType join_type = 3;
   JoinFilter filter = 4;
   repeated uint32 projection = 5;
+  // Optional row limit pushed into the join by the `limit_pushdown` rule;
+  // presence-tracked so that a message predating it decodes to no limit.
+  optional uint64 fetch = 6;
 }
 
 message CoalesceBatchesExecNode {

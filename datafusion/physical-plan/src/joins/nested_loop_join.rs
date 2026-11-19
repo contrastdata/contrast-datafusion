@@ -50,6 +50,7 @@ use arrow::compute::{
     BatchCoalescer, filter, filter_record_batch, not, take, take_record_batch,
 };
 use arrow::datatypes::{Schema, SchemaRef};
+use arrow::error::ArrowError;
 use arrow::record_batch::RecordBatch;
 use arrow::util::bit_iterator::BitIndexIterator;
 use arrow_schema::DataType;
@@ -229,6 +230,9 @@ pub struct NestedLoopJoinExec {
     column_indices: Vec<ColumnIndex>,
     /// Projection to apply to the output of the join
     projection: Option<ProjectionRef>,
+    /// Maximum number of rows each output partition returns; it stops joining
+    /// once it has them
+    fetch: Option<usize>,
 
     /// Execution metrics
     metrics: ExecutionPlanMetricsSet,
@@ -243,6 +247,7 @@ pub struct NestedLoopJoinExecBuilder {
     join_type: JoinType,
     filter: Option<JoinFilter>,
     projection: Option<ProjectionRef>,
+    fetch: Option<usize>,
 }
 
 impl NestedLoopJoinExecBuilder {
@@ -258,6 +263,7 @@ impl NestedLoopJoinExecBuilder {
             join_type,
             filter: None,
             projection: None,
+            fetch: None,
         }
     }
 
@@ -278,6 +284,12 @@ impl NestedLoopJoinExecBuilder {
         self
     }
 
+    /// Set the maximum number of rows each output partition returns.
+    pub fn with_fetch(mut self, fetch: Option<usize>) -> Self {
+        self.fetch = fetch;
+        self
+    }
+
     /// Build resulting execution plan.
     pub fn build(self) -> Result<NestedLoopJoinExec> {
         let Self {
@@ -286,6 +298,7 @@ impl NestedLoopJoinExecBuilder {
             join_type,
             filter,
             projection,
+            fetch,
         } = self;
 
         let left_schema = left.schema();
@@ -314,6 +327,7 @@ impl NestedLoopJoinExecBuilder {
             left_chunk_barrier,
             column_indices,
             projection,
+            fetch,
             metrics: Default::default(),
             cache: Arc::new(cache),
         })
@@ -328,6 +342,7 @@ impl From<&NestedLoopJoinExec> for NestedLoopJoinExecBuilder {
             join_type: exec.join_type,
             filter: exec.filter.clone(),
             projection: exec.projection.clone(),
+            fetch: exec.fetch,
         }
     }
 }
@@ -493,6 +508,7 @@ impl NestedLoopJoinExec {
             self.projection.as_deref(),
             self.join_type(),
         ))
+        .with_fetch(self.fetch)
         .build()?;
 
         // For Semi/Anti joins, swap result will produce same output schema,
@@ -546,18 +562,23 @@ impl DisplayAs for NestedLoopJoinExec {
                 } else {
                     "".to_string()
                 };
+                let display_fetch = self
+                    .fetch
+                    .map_or_else(String::new, |f| format!(", fetch={f}"));
                 write!(
                     f,
-                    "NestedLoopJoinExec: join_type={:?}{}{}",
-                    self.join_type, display_filter, display_projections
+                    "NestedLoopJoinExec: join_type={:?}{}{}{}",
+                    self.join_type, display_filter, display_projections, display_fetch
                 )
             }
             DisplayFormatType::TreeRender => {
                 if *self.join_type() != JoinType::Inner {
-                    writeln!(f, "join_type={:?}", self.join_type)
-                } else {
-                    Ok(())
+                    writeln!(f, "join_type={:?}", self.join_type)?;
                 }
+                if let Some(fetch) = self.fetch {
+                    writeln!(f, "fetch={fetch}")?;
+                }
+                Ok(())
             }
         }
     }
@@ -629,6 +650,7 @@ impl ExecutionPlan for NestedLoopJoinExec {
                     join_schema: Arc::clone(&self.join_schema),
                     column_indices: self.column_indices.clone(),
                     projection: self.projection.clone(),
+                    fetch: self.fetch,
                 }))
             }
             ChildrenPropertiesMode::Recompute => Ok(Arc::new(
@@ -639,6 +661,7 @@ impl ExecutionPlan for NestedLoopJoinExec {
                 )
                 .with_filter(self.filter.clone())
                 .with_projection_ref(self.projection.clone())
+                .with_fetch(self.fetch)
                 .build()?,
             )),
         }
@@ -774,6 +797,7 @@ impl ExecutionPlan for NestedLoopJoinExec {
             metrics,
             batch_size,
             spill_state,
+            self.fetch,
         )))
     }
 
@@ -813,7 +837,23 @@ impl ExecutionPlan for NestedLoopJoinExec {
             &self.join_schema,
         )?;
 
-        Ok(Arc::new(stats.project(self.projection.as_ref())))
+        Ok(Arc::new(
+            stats
+                .project(self.projection.as_ref())
+                .with_fetch(self.fetch, 0, 1)?,
+        ))
+    }
+
+    fn fetch(&self) -> Option<usize> {
+        self.fetch
+    }
+
+    fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
+        NestedLoopJoinExecBuilder::from(self)
+            .with_fetch(limit)
+            .build()
+            .ok()
+            .map(|exec| Arc::new(exec) as _)
     }
 
     fn gather_filters_for_pushdown(
@@ -921,6 +961,7 @@ impl ExecutionPlan for NestedLoopJoinExec {
                     *self.join_type(),
                 )
                 .with_filter(join_filter)
+                .with_fetch(self.fetch)
                 .build()?,
             )))
         } else {
@@ -942,6 +983,7 @@ impl ExecutionPlan for NestedLoopJoinExec {
             filter,
             join_type,
             projection,
+            fetch,
             // derived from the children's schemas by `try_new` on decode
             join_schema: _,
             // runtime build-side state, not part of the plan
@@ -978,6 +1020,7 @@ impl ExecutionPlan for NestedLoopJoinExec {
                             Some(v) if v.is_empty() => vec![u32::MAX],
                             Some(v) => v.iter().map(|x| *x as u32).collect(),
                         },
+                        fetch: fetch.map(|f| f as u64),
                     },
                 )),
             ),
@@ -1007,6 +1050,7 @@ impl NestedLoopJoinExec {
             join_type,
             filter,
             projection,
+            fetch,
         } = &**join;
 
         let left =
@@ -1030,9 +1074,23 @@ impl NestedLoopJoinExec {
             indices => Some(indices.iter().map(|i| *i as usize).collect()),
         };
 
-        Ok(Arc::new(NestedLoopJoinExec::try_new(
-            left, right, filter, &join_type, projection,
-        )?))
+        let fetch = fetch
+            .map(|f| {
+                usize::try_from(f).map_err(|_| {
+                    datafusion_common::plan_datafusion_err!(
+                        "NestedLoopJoinExec: fetch value {f} cannot be represented as usize on this target"
+                    )
+                })
+            })
+            .transpose()?;
+
+        Ok(Arc::new(
+            NestedLoopJoinExecBuilder::new(left, right, join_type)
+                .with_filter(filter)
+                .with_projection(projection)
+                .with_fetch(fetch)
+                .build()?,
+        ))
     }
 }
 
@@ -1085,6 +1143,7 @@ mod proto_tests {
                         join_type: protobuf::JoinType::Inner.into(),
                         filter: None,
                         projection,
+                        fetch: None,
                     },
                 )),
             ),
@@ -2185,6 +2244,12 @@ pub(crate) struct NestedLoopJoinStream {
     /// Memory-limited spill fallback state. See [`SpillState`] for details.
     spill_state: SpillState,
 
+    /// Rows this stream may still output when the join has a fetch. Once none
+    /// are left it stops joining, without reporting its probe as completed, so
+    /// no stream emits unmatched rows that a match it skipped would have ruled
+    /// out.
+    fetch: Option<usize>,
+
     /// Whether this stream is the one responsible for emitting unmatched-left
     /// rows. Set in the [`NLJState::ProbeEnd`] state, which is entered exactly
     /// once per stream and owns the single probe-completion report (on
@@ -2271,6 +2336,15 @@ impl Stream for NestedLoopJoinStream {
         cx: &mut std::task::Context<'_>,
     ) -> Poll<Option<Self::Item>> {
         loop {
+            if self.fetch == Some(0) && !matches!(self.state, NLJState::Done) {
+                if let Err(e) = self.output_buffer.finish_buffered_batch() {
+                    return Poll::Ready(Some(arrow_err!(e)));
+                }
+                // It stops without reporting its probe as completed, so no stream
+                // emits unmatched rows that a match it skipped would rule out.
+                self.depart_unfinished();
+                self.state = NLJState::Done;
+            }
             match self.state {
                 // # NLJState transitions
                 // --> FetchingRight
@@ -2472,6 +2546,23 @@ impl RecordBatchStream for NestedLoopJoinStream {
     }
 }
 
+/// Buffers `batch` in `output_buffer`, cut to the rows `fetch` still allows.
+fn push_within_fetch(
+    output_buffer: &mut BatchCoalescer,
+    fetch: &mut Option<usize>,
+    batch: RecordBatch,
+) -> Result<(), ArrowError> {
+    let batch = match fetch.as_mut() {
+        Some(remaining) => {
+            let rows = batch.num_rows().min(*remaining);
+            *remaining -= rows;
+            batch.slice(0, rows)
+        }
+        None => batch,
+    };
+    output_buffer.push_batch(batch)
+}
+
 /// A stream that goes away before it has finished stops being waited for.
 ///
 /// The partitions of a memory-limited join move through the left chunks
@@ -2484,6 +2575,14 @@ impl RecordBatchStream for NestedLoopJoinStream {
 /// away rather than kept for as long as the plan.
 impl Drop for NestedLoopJoinStream {
     fn drop(&mut self) {
+        self.depart_unfinished();
+    }
+}
+
+impl NestedLoopJoinStream {
+    /// Stops being waited for by the other partitions, unless finished. See the
+    /// [`Drop`] implementation; a stream that has its fetch goes away the same way.
+    fn depart_unfinished(&mut self) {
         if matches!(self.state, NLJState::Done) {
             return;
         }
@@ -2515,6 +2614,7 @@ impl NestedLoopJoinStream {
         metrics: NestedLoopJoinMetrics,
         batch_size: usize,
         spill_state: SpillState,
+        fetch: Option<usize>,
     ) -> Self {
         Self {
             output_schema: Arc::clone(&schema),
@@ -2538,6 +2638,7 @@ impl NestedLoopJoinStream {
             handled_empty_output: false,
             should_track_unmatched_right: need_produce_right_in_final(join_type),
             spill_state,
+            fetch,
             is_unmatched_left_emitter: false,
         }
     }
@@ -2968,7 +3069,7 @@ impl NestedLoopJoinStream {
             "This state is yielding output for unmatched rows in the current right batch, so both the right batch and the bitmap must be present"
         );
         match self.process_right_unmatched() {
-            Ok(Some(batch)) => match self.output_buffer.push_batch(batch) {
+            Ok(Some(batch)) => match self.push_output(batch) {
                 Ok(()) => {
                     debug_assert!(self.current_right_batch.is_none());
                     self.state = NLJState::FetchingRight;
@@ -3134,7 +3235,11 @@ impl NestedLoopJoinStream {
                     self.join_type,
                     JoinSide::Left,
                 ) {
-                    Ok(Some(batch)) => match self.output_buffer.push_batch(batch) {
+                    Ok(Some(batch)) => match push_within_fetch(
+                        &mut self.output_buffer,
+                        &mut self.fetch,
+                        batch,
+                    ) {
                         Ok(()) => ControlFlow::Continue(()),
                         Err(e) => ControlFlow::Break(Poll::Ready(Some(arrow_err!(e)))),
                     },
@@ -3233,7 +3338,7 @@ impl NestedLoopJoinStream {
                     self.join_type,
                     JoinSide::Right,
                 ) {
-                    Ok(Some(batch)) => match self.output_buffer.push_batch(batch) {
+                    Ok(Some(batch)) => match self.push_output(batch) {
                         Ok(()) => ControlFlow::Continue(()),
                         Err(e) => ControlFlow::Break(Poll::Ready(Some(arrow_err!(e)))),
                     },
@@ -3357,7 +3462,7 @@ impl NestedLoopJoinStream {
             )?;
 
             if let Some(batch) = joined_batch {
-                self.output_buffer.push_batch(batch)?;
+                self.push_output(batch)?;
             }
 
             self.left_probe_idx += l_row_count;
@@ -3370,7 +3475,7 @@ impl NestedLoopJoinStream {
             self.process_single_left_row_join(&left_data, &right_batch, l_idx)?;
 
         if let Some(batch) = joined_batch {
-            self.output_buffer.push_batch(batch)?;
+            self.push_output(batch)?;
         }
 
         // ==== Prepare for the next iteration ====
@@ -3632,7 +3737,7 @@ impl NestedLoopJoinStream {
         if let Some(batch) =
             self.process_left_unmatched_range(left_data, start_idx, end_idx)?
         {
-            self.output_buffer.push_batch(batch)?;
+            self.push_output(batch)?;
         }
 
         // ==== Prepare for the next iteration ====
@@ -3737,6 +3842,11 @@ impl NestedLoopJoinStream {
         self.in_memory_probe_completion.as_ref().ok_or_else(|| {
             internal_datafusion_err!("In-memory probe completion should be available")
         })
+    }
+
+    /// Buffers `batch` for output, cut to the rows the fetch still allows.
+    fn push_output(&mut self, batch: RecordBatch) -> Result<(), ArrowError> {
+        push_within_fetch(&mut self.output_buffer, &mut self.fetch, batch)
     }
 
     /// Flush the `output_buffer` if there are batches ready to output
@@ -4803,6 +4913,7 @@ pub(crate) mod tests {
             metrics,
             1024,
             spill_state,
+            None,
         );
 
         let start = Instant::now();
@@ -5315,6 +5426,7 @@ pub(crate) mod tests {
             NestedLoopJoinMetrics::new(&ExecutionPlanMetricsSet::new(), 0),
             65,
             SpillState::Disabled,
+            None,
         );
         stream.buffered_left_data = Some(Arc::new(left_data));
         let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
@@ -6102,6 +6214,49 @@ pub(crate) mod tests {
         | 9  | 8  | 90  |    |    |    |
         +----+----+-----+----+----+----+
         "));
+        Ok(())
+    }
+
+    /// Under a memory limit the partitions move through the left chunks together. A
+    /// partition that has its fetch stops early, and the others go on without it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_nlj_memory_limited_multi_partition_fetch() -> Result<()> {
+        let context = task_ctx_with_memory_limit(50, 16)?;
+        let right = Arc::new(RepartitionExec::try_new(
+            build_right_table_one_batch_per_row(),
+            Partitioning::RoundRobinBatch(4),
+        )?) as Arc<dyn ExecutionPlan>;
+        let join = NestedLoopJoinExecBuilder::new(
+            build_left_table_multi_chunk(),
+            right,
+            JoinType::Inner,
+        )
+        .with_fetch(Some(1))
+        .build()?;
+        let mut handles = vec![];
+        for partition in 0..4 {
+            let stream = join.execute(partition, Arc::clone(&context))?;
+            handles.push(SpawnedTask::spawn(async move {
+                tokio::time::timeout(Duration::from_secs(30), common::collect(stream))
+                    .await
+            }));
+        }
+        let mut rows = 0;
+        for handle in handles {
+            let batches = handle
+                .join()
+                .await
+                .expect("partition task panicked")
+                .expect("a partition waited for one that had its fetch")?;
+            let partition_rows = batches.iter().map(RecordBatch::num_rows).sum::<usize>();
+            assert!(partition_rows <= 1, "{partition_rows}");
+            rows += partition_rows;
+        }
+        assert!(rows >= 1);
+        assert!(
+            join.metrics().unwrap().spill_count().unwrap_or(0) > 0,
+            "Expected spilling under tight memory limit"
+        );
         Ok(())
     }
 
@@ -6925,6 +7080,134 @@ pub(crate) mod tests {
                 "{join_type}: the opt-out must not disable the spill fallback for \
                  a join type that does not need left-bitmap coordination"
             );
+        }
+        Ok(())
+    }
+
+    /// Left and right tables of the given values, the right one in batches of
+    /// 10, and the filter `a1 <= a2`.
+    fn fetch_tables(
+        left: std::ops::Range<i32>,
+        right: std::ops::Range<i32>,
+    ) -> (Arc<dyn ExecutionPlan>, Arc<dyn ExecutionPlan>, JoinFilter) {
+        let left = left.collect::<Vec<_>>();
+        let left = build_table(("a1", &left), ("b1", &left), ("c1", &left), None, vec![]);
+        let right = right.collect::<Vec<_>>();
+        let right = build_table(
+            ("a2", &right),
+            ("b2", &right),
+            ("c2", &right),
+            Some(10),
+            vec![],
+        );
+        let filter = JoinFilter::new(
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("x", 0)),
+                Operator::LtEq,
+                Arc::new(Column::new("y", 1)),
+            )),
+            vec![
+                ColumnIndex {
+                    index: 0,
+                    side: JoinSide::Left,
+                },
+                ColumnIndex {
+                    index: 0,
+                    side: JoinSide::Right,
+                },
+            ],
+            Arc::new(Schema::new(vec![
+                Field::new("x", DataType::Int32, true),
+                Field::new("y", DataType::Int32, true),
+            ])),
+        );
+        (left, right, filter)
+    }
+
+    #[tokio::test]
+    async fn join_with_fetch_stops_once_it_has_its_rows() -> Result<()> {
+        let (left, right, filter) = fetch_tables(0..100, 0..100);
+        let join = NestedLoopJoinExec::try_new(
+            left,
+            right,
+            Some(filter),
+            &JoinType::Inner,
+            None,
+        )?
+        .with_fetch(Some(5))
+        .expect("a nested loop join takes a fetch");
+        assert_eq!(join.fetch(), Some(5));
+
+        let batches = common::collect(join.execute(0, new_task_ctx(8192))?).await?;
+        assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 5);
+        // The first right batch, of 10 rows, joins the first left row 10 times:
+        // the join reads no more of the right side.
+        let metrics = join.metrics().unwrap();
+        assert_eq!(metrics.sum_by_name("input_batches").unwrap().as_usize(), 1);
+        Ok(())
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn join_with_fetch_returns_rows_of_the_join(
+        #[values(
+            JoinType::Inner,
+            JoinType::Left,
+            JoinType::Right,
+            JoinType::Full,
+            JoinType::LeftSemi,
+            JoinType::LeftAnti,
+            JoinType::LeftMark,
+            JoinType::RightSemi,
+            JoinType::RightAnti,
+            JoinType::RightMark
+        )]
+        join_type: JoinType,
+        #[values(1, 3, 1000)] fetch: usize,
+    ) -> Result<()> {
+        fn rows(batches: &[RecordBatch]) -> Vec<String> {
+            let table = batches_to_sort_string(batches);
+            let lines = table.lines().collect::<Vec<_>>();
+            lines
+                .get(3..lines.len().saturating_sub(1))
+                .unwrap_or_default()
+                .iter()
+                .map(|line| line.split('|').map(str::trim).collect::<Vec<_>>().join("|"))
+                .collect()
+        }
+        let join = || -> Result<NestedLoopJoinExec> {
+            // Right rows 0..10 match no left row, and left rows 30..40 no right row.
+            let (left, right, filter) = fetch_tables(10..40, 0..30);
+            let right = Arc::new(RepartitionExec::try_new(
+                right,
+                Partitioning::RoundRobinBatch(3),
+            )?);
+            NestedLoopJoinExec::try_new(left, right, Some(filter), &join_type, None)
+        };
+        let task_ctx = new_task_ctx(4);
+
+        let whole = join()?;
+        let mut all = vec![];
+        for partition in 0..3 {
+            all.extend(
+                common::collect(whole.execute(partition, Arc::clone(&task_ctx))?).await?,
+            );
+        }
+        let mut remaining = rows(&all);
+
+        let fetched = join()?.with_fetch(Some(fetch)).unwrap();
+        for partition in 0..3 {
+            let batches =
+                common::collect(fetched.execute(partition, Arc::clone(&task_ctx))?)
+                    .await?;
+            let partition_rows = rows(&batches);
+            assert!(partition_rows.len() <= fetch, "{partition_rows:?}");
+            for row in partition_rows {
+                let at = remaining.iter().position(|r| *r == row).unwrap_or_else(|| {
+                    panic!("{join_type:?} with fetch {fetch} returned {row}, not a row of the join")
+                });
+                remaining.swap_remove(at);
+            }
         }
         Ok(())
     }
