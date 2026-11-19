@@ -39,6 +39,7 @@ use crate::{
     Statistics, WindowExpr, validate_child_count,
 };
 
+use crate::spill::get_record_batch_memory_size;
 use arrow::compute::concat_batches;
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
@@ -47,6 +48,7 @@ use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::utils::evaluate_partition_ranges;
 use datafusion_common::{Result, assert_eq_or_internal_err};
 use datafusion_execution::TaskContext;
+use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion_physical_expr_common::sort_expr::{
     OrderingRequirements, PhysicalSortExpr,
 };
@@ -306,6 +308,9 @@ impl ExecutionPlan for WindowAggExec {
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
         let batch_size = context.session_config().batch_size();
+        // The rows the window collects count in the memory pool; it cannot spill them.
+        let reservation = MemoryConsumer::new(format!("WindowAggStream[{partition}]"))
+            .register(context.memory_pool());
         let input = self.input.execute(partition, context)?;
         let stream = Box::pin(WindowAggStream::new(
             Arc::clone(&self.schema),
@@ -315,6 +320,7 @@ impl ExecutionPlan for WindowAggExec {
             self.partition_by_sort_keys()?,
             self.ordered_partition_by_indices.clone(),
             batch_size,
+            reservation,
         )?);
         Ok(stream)
     }
@@ -486,6 +492,8 @@ pub struct WindowAggStream {
     schema: SchemaRef,
     input: SendableRecordBatchStream,
     batches: Vec<RecordBatch>,
+    /// What `batches` hold, and their copy in one batch to compute the windows over.
+    reservation: MemoryReservation,
     finished: bool,
     window_expr: Vec<Arc<dyn WindowExpr>>,
     partition_by_sort_keys: Vec<PhysicalSortExpr>,
@@ -507,6 +515,7 @@ impl WindowAggStream {
         partition_by_sort_keys: Vec<PhysicalSortExpr>,
         ordered_partition_by_indices: Vec<usize>,
         batch_size: usize,
+        reservation: MemoryReservation,
     ) -> Result<Self> {
         // In WindowAggExec all partition by columns should be ordered.
         assert_eq_or_internal_err!(
@@ -518,6 +527,7 @@ impl WindowAggStream {
             schema,
             input,
             batches: vec![],
+            reservation,
             finished: false,
             window_expr,
             baseline_metrics,
@@ -591,6 +601,11 @@ impl WindowAggStream {
         loop {
             return Poll::Ready(Some(match ready!(self.input.poll_next_unpin(cx)) {
                 Some(Ok(batch)) => {
+                    // The batch and its part of the copy computed over.
+                    let bytes = 2 * get_record_batch_memory_size(&batch);
+                    if let Err(e) = self.reservation.try_grow(bytes) {
+                        return Poll::Ready(Some(Err(e)));
+                    }
                     self.batches.push(batch);
                     continue;
                 }
