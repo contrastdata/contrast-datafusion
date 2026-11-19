@@ -125,6 +125,9 @@ pub(super) struct SpillingBuild {
     kept_bytes: Vec<usize>,
     kept_rows: Vec<usize>,
     files: Vec<Option<InProgressSpillFile>>,
+    /// The bytes and rows in memory of what each group wrote to disk.
+    spilled_bytes: Vec<usize>,
+    spilled_rows: Vec<usize>,
     hashes: Vec<u64>,
 }
 
@@ -146,6 +149,8 @@ impl SpillingBuild {
             kept_bytes: vec![0; GROUPS],
             kept_rows: vec![0; GROUPS],
             files: (0..GROUPS).map(|_| None).collect(),
+            spilled_bytes: vec![0; GROUPS],
+            spilled_rows: vec![0; GROUPS],
             hashes: vec![],
         };
         // A batch at a time, each dropped once split, so that splitting holds at most one batch
@@ -167,6 +172,8 @@ impl SpillingBuild {
                 continue;
             };
             if let Some(file) = &mut self.files[group] {
+                self.spilled_bytes[group] += get_record_batch_memory_size(&part);
+                self.spilled_rows[group] += part.num_rows();
                 file.append_batch(&part)?;
             } else {
                 self.kept_bytes[group] += get_record_batch_memory_size(&part);
@@ -229,9 +236,10 @@ impl SpillingBuild {
         for batch in std::mem::take(&mut self.kept[group]) {
             file.append_batch(&batch)?;
         }
-        reservation
-            .shrink(std::mem::take(&mut self.kept_bytes[group]).min(reservation.size()));
-        self.kept_rows[group] = 0;
+        let bytes = std::mem::take(&mut self.kept_bytes[group]);
+        reservation.shrink(bytes.min(reservation.size()));
+        self.spilled_bytes[group] += bytes;
+        self.spilled_rows[group] += std::mem::take(&mut self.kept_rows[group]);
         self.files[group] = Some(file);
         Ok(true)
     }
@@ -239,7 +247,12 @@ impl SpillingBuild {
     /// The batches kept in memory, and the groups on disk.
     pub(super) fn finish(self) -> Result<(Vec<RecordBatch>, SpilledBuild)> {
         let Self {
-            spill, kept, files, ..
+            spill,
+            kept,
+            files,
+            spilled_bytes,
+            spilled_rows,
+            ..
         } = self;
         let mut spilled = vec![false; GROUPS];
         let mut build_files = Vec::with_capacity(GROUPS);
@@ -262,6 +275,7 @@ impl SpillingBuild {
                 probe_files: Mutex::new(vec![vec![]; GROUPS]),
                 streams: AtomicUsize::new(0),
                 parallelism: 1,
+                sizes: spilled_bytes.into_iter().zip(spilled_rows).collect(),
             },
         ))
     }
@@ -286,22 +300,30 @@ pub(super) struct SpilledBuild {
     streams: AtomicUsize,
     /// How many spilled groups are joined at once.
     parallelism: usize,
+    /// The bytes and rows in memory of each group.
+    sizes: Vec<(usize, usize)>,
 }
 
 impl SpilledBuild {
-    /// A build side that `streams` probe streams probe, the table of whose kept groups had
-    /// `room` bytes. The groups of a build side many streams probe are joined by the last of
-    /// them, as many at once as the largest of them fit in that room, up to one per stream, so
-    /// that joining them takes no more memory than the table did.
-    pub(super) fn with_streams(mut self, streams: usize, room: usize) -> Self {
+    /// A build side that `streams` probe streams probe, the kept groups of which held `room`
+    /// bytes with their table; `needed` says what the table of a group's bytes and rows takes.
+    /// The groups of a build side many streams probe are joined by the last of them, as many at
+    /// once as the largest of them, with its table, fit in that room, up to one per stream, so
+    /// that joining them takes no more memory than the kept groups did. A group's size is that of
+    /// its rows in memory, not of its file, which is compressed.
+    pub(super) fn with_streams(
+        mut self,
+        streams: usize,
+        room: usize,
+        needed: impl Fn(usize, usize) -> usize,
+    ) -> Self {
         self.streams.store(streams, Ordering::Relaxed);
         let largest = self
-            .build_files
+            .sizes
             .iter()
-            .flatten()
-            .filter_map(|file| file.size())
+            .map(|(bytes, rows)| bytes.saturating_add(needed(*bytes, *rows)))
             .max()
-            .unwrap_or(0) as usize;
+            .unwrap_or(0);
         self.parallelism = match largest {
             0 => streams,
             largest => (room / largest).clamp(1, streams.max(1)),

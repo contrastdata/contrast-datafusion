@@ -2557,7 +2557,7 @@ async fn collect_left_input(
             state.batches = batches;
             // What the kept groups' table may take, which their joins take once it is gone.
             let room = state.reservation.size();
-            Some(spilled.with_streams(probe_threads_count, room))
+            Some(spilled.with_streams(probe_threads_count, room, needed))
         }
         None => None,
     };
