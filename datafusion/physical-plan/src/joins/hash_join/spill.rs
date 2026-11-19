@@ -34,20 +34,26 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use arrow::array::{RecordBatch, UInt32Array};
+use arrow::compute::SortOptions;
 use arrow::compute::take_record_batch;
 use arrow::datatypes::SchemaRef;
 use datafusion_common::hash_utils::{RandomState, create_hashes};
-use datafusion_common::{JoinType, NullEquality, Result, internal_datafusion_err};
+use datafusion_common::{
+    DataFusionError, JoinType, NullEquality, Result, internal_datafusion_err,
+};
 use datafusion_execution::memory_pool::MemoryReservation;
 use datafusion_execution::{SendableRecordBatchStream, SpillFile, TaskContext};
-use datafusion_physical_expr::PhysicalExprRef;
+use datafusion_physical_expr::expressions::Column;
+use datafusion_physical_expr::{LexOrdering, PhysicalExprRef, PhysicalSortExpr};
 use futures::StreamExt;
 
 use crate::ExecutionPlan;
 use crate::common::spawn_buffered;
-use crate::joins::PartitionMode;
 use crate::joins::hash_join::exec::HashJoinExecBuilder;
 use crate::joins::utils::JoinFilter;
+use crate::joins::{PartitionMode, SortMergeJoinExec};
+use crate::projection::ProjectionExec;
+use crate::sorts::sort::SortExec;
 use crate::spill::get_record_batch_memory_size;
 use crate::spill::in_progress_spill_file::InProgressSpillFile;
 use crate::spill::spill_manager::SpillManager;
@@ -123,7 +129,8 @@ pub(super) fn grow_or_fund(
 pub(super) const GROUPS: usize = 16;
 const GROUP_BITS: usize = 4;
 /// Joins of spilled groups split again at most this deep: a group that still does not fit then
-/// holds one key's rows, which no split separates.
+/// holds few keys' rows, which no split separates, and its groups are joined by sorting both
+/// sides on the keys and merging them, which spills a key's rows too.
 pub(super) const MAX_LEVEL: usize = 3;
 
 /// The group of a row of join hash `hash` at `level`: middle bits of the hash, which neither the
@@ -593,15 +600,65 @@ impl GroupJoin {
     ) -> Result<SendableRecordBatchStream> {
         let build = files_exec(Arc::clone(&self.build_schema), build, build_manager)?;
         let probe = files_exec(Arc::clone(&self.probe_schema), probes, probe_manager)?;
+        if level >= MAX_LEVEL {
+            return self.merge_group(build, probe);
+        }
         let join =
             HashJoinExecBuilder::new(build, probe, self.on.clone(), self.join_type)
                 .with_filter(self.filter.clone())
                 .with_projection_ref(self.projection.clone())
                 .with_partition_mode(PartitionMode::Partitioned)
                 .with_null_equality(self.null_equality)
-                .with_spill_level((level < MAX_LEVEL).then_some(level))
+                .with_spill_level(Some(level))
                 .with_build_room(room)
                 .build()?;
+        join.execute(0, Arc::clone(&self.context))
+    }
+
+    /// The join of a group's `build` and `probe` sides by sorting both on the keys and merging
+    /// them: the sorts spill, and so does the merge's buffer of a key's build rows, however many.
+    /// It gives the rows the hash join would, in the hash join's columns.
+    fn merge_group(
+        &self,
+        build: Arc<dyn ExecutionPlan>,
+        probe: Arc<dyn ExecutionPlan>,
+    ) -> Result<SendableRecordBatchStream> {
+        let sorted = |plan: Arc<dyn ExecutionPlan>, keys: Vec<PhysicalExprRef>| {
+            let ordering =
+                LexOrdering::new(keys.into_iter().map(PhysicalSortExpr::new_default))
+                    .ok_or_else(|| internal_datafusion_err!("a join has keys"))?;
+            Ok::<_, DataFusionError>(
+                Arc::new(SortExec::new(ordering, plan)) as Arc<dyn ExecutionPlan>
+            )
+        };
+        let (build_keys, probe_keys): (Vec<_>, Vec<_>) = self.on.iter().cloned().unzip();
+        let join = Arc::new(SortMergeJoinExec::try_new(
+            sorted(build, build_keys)?,
+            sorted(probe, probe_keys)?,
+            self.on.clone(),
+            self.filter.clone(),
+            self.join_type,
+            vec![SortOptions::default(); self.on.len()],
+            self.null_equality,
+        )?) as Arc<dyn ExecutionPlan>;
+        let join = match &self.projection {
+            Some(projection) => {
+                let schema = join.schema();
+                let columns = projection
+                    .iter()
+                    .map(|index| {
+                        let name = schema.field(*index).name().to_string();
+                        (
+                            Arc::new(Column::new(&name, *index)) as PhysicalExprRef,
+                            name,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                Arc::new(ProjectionExec::try_new(columns, join)?)
+                    as Arc<dyn ExecutionPlan>
+            }
+            None => join,
+        };
         join.execute(0, Arc::clone(&self.context))
     }
 }
@@ -731,7 +788,13 @@ mod tests {
         spill: bool,
         memory: usize,
     ) -> Result<(String, usize)> {
-        join_in(join_type, mode, spill, Arc::new(GreedyMemoryPool::new(memory))).await
+        join_in(
+            join_type,
+            mode,
+            spill,
+            Arc::new(GreedyMemoryPool::new(memory)),
+        )
+        .await
     }
 
     /// The rows of the join in `pool`, sorted, and the bytes it spilled.
@@ -747,6 +810,18 @@ mod tests {
             }
             _ => (table("l", 20, 4000, 1), table("r", 30, 6000, 1)),
         };
+        join_of(left, right, join_type, mode, spill, pool).await
+    }
+
+    /// The rows of the join of `left` and `right` in `pool`, sorted, and the bytes it spilled.
+    async fn join_of(
+        left: Arc<dyn ExecutionPlan>,
+        right: Arc<dyn ExecutionPlan>,
+        join_type: JoinType,
+        mode: PartitionMode,
+        spill: bool,
+        pool: Arc<dyn MemoryPool>,
+    ) -> Result<(String, usize)> {
         let on: Vec<(PhysicalExprRef, PhysicalExprRef)> = vec![(
             Arc::new(Column::new("l_key", 0)),
             Arc::new(Column::new("r_key", 0)),
@@ -756,7 +831,9 @@ mod tests {
             .with_null_equality(NullEquality::NullEqualsNothing)
             .with_spill_level(spill.then_some(0))
             .build()?;
-        let runtime = RuntimeEnvBuilder::new().with_memory_pool(pool).build_arc()?;
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(pool)
+            .build_arc()?;
         let context = Arc::new(TaskContext::default().with_runtime(runtime));
         let mut batches = vec![];
         for partition in 0..join.properties().output_partitioning().partition_count() {
@@ -844,7 +921,11 @@ mod tests {
             self.inner.shrink(reservation, shrink);
         }
 
-        fn try_grow(&self, reservation: &MemoryReservation, additional: usize) -> Result<()> {
+        fn try_grow(
+            &self,
+            reservation: &MemoryReservation,
+            additional: usize,
+        ) -> Result<()> {
             let consumer = reservation.consumer();
             if consumer.name().starts_with("HashJoinInput")
                 && self.first.get() != Some(&consumer.id())
@@ -864,7 +945,8 @@ mod tests {
     /// The joins of a join's spilled groups take their build sides' bytes from the room its
     /// table left: they never ask the pool, which here refuses all but the first join.
     #[tokio::test]
-    async fn the_joins_of_spilled_groups_take_the_room_of_their_parents_table() -> Result<()> {
+    async fn the_joins_of_spilled_groups_take_the_room_of_their_parents_table()
+    -> Result<()> {
         for mode in [PartitionMode::Partitioned, PartitionMode::CollectLeft] {
             for join_type in [JoinType::Inner, JoinType::Full, JoinType::RightAnti] {
                 let (expected, _) = join(join_type, mode, false, usize::MAX).await?;
@@ -904,7 +986,8 @@ mod tests {
             .with_spill_level(spill.then_some(0))
             .build()
         };
-        let partitioning = |join: &dyn ExecutionPlan| join.properties().output_partitioning().clone();
+        let partitioning =
+            |join: &dyn ExecutionPlan| join.properties().output_partitioning().clone();
         assert!(!matches!(
             partitioning(&join(false)?),
             crate::Partitioning::UnknownPartitioning(_)
@@ -913,6 +996,51 @@ mod tests {
             partitioning(&join(true)?),
             crate::Partitioning::UnknownPartitioning(3)
         ));
+        Ok(())
+    }
+
+    /// A build side of one key: no split separates its rows, so at the last level its group is
+    /// joined by sorting and merging, which spills them.
+    #[tokio::test]
+    async fn a_group_of_one_key_is_joined_by_merging() -> Result<()> {
+        for join_type in [
+            JoinType::Inner,
+            JoinType::Left,
+            JoinType::Right,
+            JoinType::Full,
+            JoinType::LeftSemi,
+            JoinType::LeftAnti,
+            JoinType::RightSemi,
+            JoinType::RightAnti,
+            JoinType::LeftMark,
+            JoinType::RightMark,
+        ] {
+            let tables = || (table("l", 5, 1, 1), table("r", 30, 6000, 1));
+            let (left, right) = tables();
+            let unlimited = Arc::new(GreedyMemoryPool::new(usize::MAX));
+            let (expected, _) = join_of(
+                left,
+                right,
+                join_type,
+                PartitionMode::Partitioned,
+                false,
+                unlimited,
+            )
+            .await?;
+            let (left, right) = tables();
+            let pool = Arc::new(GreedyMemoryPool::new(48 << 10));
+            let (actual, spilled) = join_of(
+                left,
+                right,
+                join_type,
+                PartitionMode::Partitioned,
+                true,
+                pool,
+            )
+            .await?;
+            assert!(spilled > 0, "{join_type} did not spill");
+            assert_eq!(actual, expected, "{join_type}");
+        }
         Ok(())
     }
 
