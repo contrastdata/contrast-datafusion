@@ -212,6 +212,24 @@ pub trait MemoryPool: Any + Send + Sync + std::fmt::Debug + Display {
     /// On error the `allocation` will not be increased in size
     fn try_grow(&self, reservation: &MemoryReservation, additional: usize) -> Result<()>;
 
+    /// Attempt to grow the provided `reservation` by `additional` bytes that are not allocated
+    /// yet: room reserved ahead for a copy or a table that is about to be built. A pool that
+    /// compares reservations with the memory the process allocates counts these bytes on top of
+    /// what is allocated until [`Self::backed`] says they are.
+    ///
+    /// On error the `allocation` will not be increased in size
+    fn try_grow_ahead(
+        &self,
+        reservation: &MemoryReservation,
+        additional: usize,
+    ) -> Result<()> {
+        self.try_grow(reservation, additional)
+    }
+
+    /// Records that `bytes` of what `reservation` grew by ahead are allocated now, or no
+    /// longer will be.
+    fn backed(&self, _reservation: &MemoryReservation, _bytes: usize) {}
+
     /// Return the total amount of memory reserved
     fn reserved(&self) -> usize;
 
@@ -380,6 +398,7 @@ impl MemoryConsumer {
                 consumer: self,
             }),
             size: atomic::AtomicUsize::new(0),
+            ahead: atomic::AtomicUsize::new(0),
         }
     }
 }
@@ -409,6 +428,9 @@ impl Drop for SharedRegistration {
 pub struct MemoryReservation {
     registration: Arc<SharedRegistration>,
     size: atomic::AtomicUsize,
+    /// The bytes of `size` reserved ahead and not allocated yet; see
+    /// [`Self::try_grow_ahead`].
+    ahead: atomic::AtomicUsize,
 }
 
 impl MemoryReservation {
@@ -425,6 +447,7 @@ impl MemoryReservation {
     /// Frees all bytes from this reservation back to the underlying
     /// pool, returning the number of bytes freed.
     pub fn free(&self) -> usize {
+        self.backed(usize::MAX);
         let size = self.size.swap(0, atomic::Ordering::Relaxed);
         if size != 0 {
             self.registration.pool.shrink(self, size);
@@ -447,6 +470,7 @@ impl MemoryReservation {
             .unwrap_or_else(|prev| {
                 panic!("Cannot free the capacity {capacity} out of allocated size {prev}")
             });
+        self.keep_ahead_within_size();
         self.registration.pool.shrink(self, capacity);
     }
 
@@ -467,7 +491,7 @@ impl MemoryReservation {
                     "Cannot free the capacity {capacity} out of allocated size {prev}"
                 )
             })?;
-
+        self.keep_ahead_within_size();
         self.registration.pool.shrink(self, capacity);
         Ok(prev - capacity)
     }
@@ -510,6 +534,41 @@ impl MemoryReservation {
         Ok(())
     }
 
+    /// Try to increase the size of this reservation by `capacity` bytes that are not allocated
+    /// yet, as room for a copy or a table about to be built; [`Self::backed`] says when they
+    /// are. See [`MemoryPool::try_grow_ahead`].
+    pub fn try_grow_ahead(&self, capacity: usize) -> Result<()> {
+        self.registration.pool.try_grow_ahead(self, capacity)?;
+        self.size.fetch_add(capacity, atomic::Ordering::Relaxed);
+        self.ahead.fetch_add(capacity, atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Records that up to `bytes` of what this reservation grew by ahead are allocated now, or
+    /// no longer will be; returns the bytes it recorded.
+    pub fn backed(&self, bytes: usize) -> usize {
+        let prev = update(&self.ahead, |ahead| ahead - ahead.min(bytes));
+        let backed = prev.min(bytes);
+        if backed != 0 {
+            self.registration.pool.backed(self, backed);
+        }
+        backed
+    }
+
+    /// The bytes of this reservation reserved ahead and not allocated yet.
+    pub fn ahead(&self) -> usize {
+        self.ahead.load(atomic::Ordering::Relaxed)
+    }
+
+    /// A reservation shrunk below what it holds ahead holds no more ahead than its size.
+    fn keep_ahead_within_size(&self) {
+        let size = self.size.load(atomic::Ordering::Relaxed);
+        let ahead = self.ahead.load(atomic::Ordering::Relaxed);
+        if ahead > size {
+            self.backed(ahead - size);
+        }
+    }
+
     /// Splits off `capacity` bytes from this [`MemoryReservation`]
     /// into a new [`MemoryReservation`] with the same
     /// [`MemoryConsumer`].
@@ -528,8 +587,12 @@ impl MemoryReservation {
                 |prev| prev.checked_sub(capacity),
             )
             .unwrap();
+        // What this reservation can no longer hold ahead goes with the bytes split off.
+        let size = self.size.load(atomic::Ordering::Relaxed);
+        let moved = update(&self.ahead, |ahead| ahead.min(size)).saturating_sub(size);
         Self {
             size: atomic::AtomicUsize::new(capacity),
+            ahead: atomic::AtomicUsize::new(moved),
             registration: Arc::clone(&self.registration),
         }
     }
@@ -538,6 +601,7 @@ impl MemoryReservation {
     pub fn new_empty(&self) -> Self {
         Self {
             size: atomic::AtomicUsize::new(0),
+            ahead: atomic::AtomicUsize::new(0),
             registration: Arc::clone(&self.registration),
         }
     }
@@ -555,9 +619,98 @@ impl Drop for MemoryReservation {
     }
 }
 
+/// Sets `value` to `f` of it, atomically; returns what it was.
+fn update(value: &atomic::AtomicUsize, f: impl Fn(usize) -> usize) -> usize {
+    let mut current = value.load(atomic::Ordering::Relaxed);
+    loop {
+        match value.compare_exchange_weak(
+            current,
+            f(current),
+            atomic::Ordering::Relaxed,
+            atomic::Ordering::Relaxed,
+        ) {
+            Ok(prev) => return prev,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pool that counts what reservations hold ahead.
+    #[derive(Debug, Default)]
+    struct AheadPool {
+        reserved: atomic::AtomicUsize,
+        ahead: atomic::AtomicUsize,
+    }
+
+    impl Display for AheadPool {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "AheadPool")
+        }
+    }
+
+    impl MemoryPool for AheadPool {
+        fn name(&self) -> &str {
+            "ahead"
+        }
+
+        fn grow(&self, _reservation: &MemoryReservation, additional: usize) {
+            self.reserved.fetch_add(additional, atomic::Ordering::Relaxed);
+        }
+
+        fn shrink(&self, _reservation: &MemoryReservation, shrink: usize) {
+            self.reserved.fetch_sub(shrink, atomic::Ordering::Relaxed);
+        }
+
+        fn try_grow(&self, reservation: &MemoryReservation, additional: usize) -> Result<()> {
+            self.grow(reservation, additional);
+            Ok(())
+        }
+
+        fn try_grow_ahead(
+            &self,
+            reservation: &MemoryReservation,
+            additional: usize,
+        ) -> Result<()> {
+            self.ahead.fetch_add(additional, atomic::Ordering::Relaxed);
+            self.try_grow(reservation, additional)
+        }
+
+        fn backed(&self, _reservation: &MemoryReservation, bytes: usize) {
+            self.ahead.fetch_sub(bytes, atomic::Ordering::Relaxed);
+        }
+
+        fn reserved(&self) -> usize {
+            self.reserved.load(atomic::Ordering::Relaxed)
+        }
+    }
+
+    #[test]
+    fn what_a_reservation_holds_ahead_ends_with_it() {
+        let pool = Arc::new(AheadPool::default());
+        let dyn_pool = Arc::clone(&pool) as Arc<dyn MemoryPool>;
+        let ahead = |pool: &AheadPool| pool.ahead.load(atomic::Ordering::Relaxed);
+        let mut reservation = MemoryConsumer::new("r").register(&dyn_pool);
+        reservation.grow(100);
+        reservation.try_grow_ahead(50).unwrap();
+        assert_eq!((reservation.size(), reservation.ahead(), ahead(&pool)), (150, 50, 50));
+        assert_eq!(reservation.backed(20), 20);
+        assert_eq!(ahead(&pool), 30);
+        // Shrunk below what it holds ahead, it holds no more ahead than its size.
+        reservation.shrink(130);
+        assert_eq!((reservation.size(), reservation.ahead(), ahead(&pool)), (20, 20, 20));
+        // Split off, the bytes the rest cannot hold ahead go along.
+        let part = reservation.split(15);
+        assert_eq!((reservation.ahead(), part.ahead(), ahead(&pool)), (5, 15, 20));
+        drop(part);
+        assert_eq!(ahead(&pool), 5);
+        reservation.free();
+        assert_eq!((reservation.ahead(), ahead(&pool)), (0, 0));
+        let _ = reservation.take();
+    }
 
     #[test]
     fn test_id_uniqueness() {
