@@ -1609,7 +1609,10 @@ impl FinalHashAggregateStream {
                 let Some(state) = hash_table.take_state_batch()? else {
                     return Ok(());
                 };
-                let Some(kept) = partition_spill.spill_state(&state)? else {
+                let reservation = &mut self.reservation;
+                let Some(kept) = partition_spill
+                    .spill_state(&state, |bytes| reservation.try_grow(bytes).is_ok())?
+                else {
                     return Ok(());
                 };
                 drop(state);

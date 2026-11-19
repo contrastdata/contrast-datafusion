@@ -105,10 +105,13 @@ impl PartitionSpill {
     }
 
     /// Spills the largest partitions of `state`, the table's state rows, until at least half of
-    /// its rows are on disk; returns the rows kept, for the table to take back.
+    /// its rows are on disk; returns the rows kept, for the table to take back. The kept rows are
+    /// copied while `state` is still held, so `room` is asked for the bytes of the copy; if it
+    /// cannot make them, every partition spills and nothing is copied.
     pub(super) fn spill_state(
         &mut self,
         state: &RecordBatch,
+        room: impl FnOnce(usize) -> bool,
     ) -> Result<Option<RecordBatch>> {
         let partitions = self.partitions(state)?;
         let mut rows = [0usize; PARTITIONS];
@@ -127,6 +130,14 @@ impl PartitionSpill {
             }
             spilling[partition] = true;
             spilled += rows[partition];
+        }
+        let kept = state.num_rows() - spilled;
+        if kept > 0 {
+            let bytes = state.get_array_memory_size() as f64 * kept as f64
+                / state.num_rows() as f64;
+            if !room(bytes as usize) {
+                spilling = [true; PARTITIONS];
+            }
         }
         self.write(state, &partitions, |partition, files| {
             spilling[partition] || files[partition].is_some()
@@ -192,7 +203,7 @@ mod tests {
     use std::sync::Arc;
 
     use arrow::array::{Int64Array, RecordBatch};
-    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
     use datafusion_common::Result;
     use datafusion_common::test_util::batches_to_sort_string;
     use datafusion_execution::TaskContext;
@@ -205,9 +216,12 @@ mod tests {
     use datafusion_physical_expr::aggregate::AggregateExprBuilder;
     use datafusion_physical_expr::expressions::col;
 
+    use super::{PARTITIONS, PartitionSpill};
     use crate::ExecutionPlan;
     use crate::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
     use crate::common::collect;
+    use crate::metrics::{ExecutionPlanMetricsSet, SpillMetrics};
+    use crate::spill::spill_manager::SpillManager;
     use crate::test::TestMemoryExec;
 
     /// The final aggregation of 60 000 rows into 20 000 groups, sorted, and its spill count.
@@ -278,6 +292,51 @@ mod tests {
             .and_then(|metrics| metrics.spill_count())
             .unwrap_or(0);
         Ok((batches_to_sort_string(&result), spills))
+    }
+
+    fn state(rows: i64) -> Result<RecordBatch> {
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+        Ok(RecordBatch::try_new(
+            schema,
+            vec![Arc::new((0..rows).collect::<Int64Array>())],
+        )?)
+    }
+
+    fn partition_spill(schema: SchemaRef) -> Result<PartitionSpill> {
+        let metrics = SpillMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
+        let manager =
+            SpillManager::new(RuntimeEnvBuilder::new().build_arc()?, metrics, schema);
+        Ok(PartitionSpill::new(0, 1, manager))
+    }
+
+    #[test]
+    fn a_state_spill_asks_room_for_the_rows_it_keeps() -> Result<()> {
+        let state = state(10_000)?;
+        let mut spill = partition_spill(state.schema())?;
+        let mut asked = 0;
+        let kept = spill
+            .spill_state(&state, |bytes| {
+                asked = bytes;
+                true
+            })?
+            .map_or(0, |kept| kept.num_rows());
+        assert!(kept > 0 && kept * 2 <= state.num_rows(), "kept {kept} rows");
+        let expected = state.get_array_memory_size() * kept / state.num_rows();
+        assert!(
+            asked.abs_diff(expected) <= 1,
+            "asked {asked}, expected {expected}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_state_spill_without_room_spills_every_row() -> Result<()> {
+        let state = state(10_000)?;
+        let mut spill = partition_spill(state.schema())?;
+        assert!(spill.spill_state(&state, |_| false)?.is_none());
+        let files = spill.finish()?;
+        assert_eq!(files.len(), PARTITIONS);
+        Ok(())
     }
 
     #[tokio::test]
