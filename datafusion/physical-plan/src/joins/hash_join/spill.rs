@@ -133,7 +133,10 @@ pub(super) struct SpillingBuild {
 
 impl SpillingBuild {
     /// A spilling build side of `batches`, which `reservation` holds: split by group, with the
-    /// reservation resized to what the groups hold.
+    /// reservation resized to what the groups hold. Splitting copies the rows it keeps while the
+    /// batches are still held, and what freeing them gives back need not come back to this
+    /// thread at once, so `reservation` is first asked for the bytes of the copy; if it cannot
+    /// grow, every group goes to disk and nothing is copied.
     pub(super) fn split(
         spill: JoinSpill,
         keys: Vec<PhysicalExprRef>,
@@ -153,8 +156,18 @@ impl SpillingBuild {
             spilled_rows: vec![0; GROUPS],
             hashes: vec![],
         };
-        // A batch at a time, each dropped once split, so that splitting holds at most one batch
-        // more than the build side did.
+        let bytes = batches.iter().map(get_record_batch_memory_size).sum();
+        if reservation.try_grow(bytes).is_err() {
+            for file in &mut build.files {
+                *file = Some(
+                    build
+                        .spill
+                        .build
+                        .create_in_progress_file("HashJoin build")?,
+                );
+            }
+        }
+        // A batch at a time, each dropped once split.
         for batch in batches {
             build.keep(&batch)?;
         }
