@@ -499,7 +499,8 @@ where
     }
 }
 
-/// The rows of a hash table grouped by hash; see [`JoinHashTable::rows_by_hash`].
+/// The rows of a join hash table grouped by hash: one row of each distinct hash, and the others
+/// with the position of their hash's row.
 #[derive(Debug, Default)]
 pub struct RowsByHash {
     /// One row of each distinct hash.
