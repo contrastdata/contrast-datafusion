@@ -54,6 +54,31 @@ fn test_decimal_binary_comparison_coercion() -> Result<()> {
     Ok(())
 }
 
+/// A date with a timestamp is a timestamp of the timestamp's unit and time zone.
+#[test]
+fn test_date_timestamp_coercion() -> Result<()> {
+    let la: Option<Arc<str>> = Some("America/Los_Angeles".into());
+    for date in [DataType::Date32, DataType::Date64] {
+        for timestamp in [
+            DataType::Timestamp(Microsecond, la.clone()),
+            DataType::Timestamp(Microsecond, None),
+            DataType::Timestamp(Nanosecond, None),
+        ] {
+            test_coercion_binary_rule!(date, timestamp, Operator::Eq, timestamp);
+            test_coercion_binary_rule!(timestamp, date, Operator::Lt, timestamp);
+            assert_eq!(
+                type_union_resolution(&[date.clone(), timestamp.clone()]),
+                Some(timestamp.clone())
+            );
+            assert_eq!(
+                comparison_coercion(&date, &timestamp),
+                Some(timestamp.clone())
+            );
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn test_like_coercion() {
     // string coerce to strings
