@@ -41,6 +41,7 @@ use datafusion_functions_aggregate_common::aggregate::{
     count_distinct::DictionaryCountAccumulator,
     count_distinct::FloatDistinctCountAccumulator,
     count_distinct::PrimitiveDistinctCountAccumulator,
+    count_distinct::RowDistinctCountAccumulator,
     groups_accumulator::accumulate::accumulate_indices,
     groups_accumulator::lanes::{LANES, MAX_LANED_GROUPS, count_lanes, lanes_for},
 };
@@ -256,11 +257,19 @@ fn get_count_accumulator(data_type: &DataType) -> Box<dyn Accumulator> {
             OutputType::Binary,
         )),
 
-        // Use the generic accumulator based on `ScalarValue` for all other types
-        _ => Box::new(DistinctCountAccumulator {
-            values: HashSet::default(),
-            state_data_type: data_type.clone(),
-        }),
+        _ => match data_type
+            .is_nested()
+            .then(|| RowDistinctCountAccumulator::try_new(data_type))
+            .flatten()
+        {
+            // Nested values (structs, lists) are kept as rows of the row format
+            Some(accumulator) => Box::new(accumulator),
+            // Use the generic accumulator based on `ScalarValue` for all other types
+            None => Box::new(DistinctCountAccumulator {
+                values: HashSet::default(),
+                state_data_type: data_type.clone(),
+            }),
+        },
     }
 }
 
@@ -1017,9 +1026,11 @@ mod tests {
     use super::*;
     use arrow::{
         array::{
-            DictionaryArray, Int32Array, Int64Array, NullArray, StringArray, StructArray,
+            DictionaryArray, Int32Array, Int64Array, ListArray, NullArray, StringArray,
+            StringViewArray, StructArray,
         },
-        datatypes::{DataType, Field, Int32Type, Schema},
+        buffer::NullBuffer,
+        datatypes::{DataType, Field, Fields, Int32Type, Schema},
     };
     use datafusion_expr::function::AccumulatorArgs;
     use datafusion_physical_expr::{PhysicalExpr, expressions::Column};
@@ -1369,6 +1380,66 @@ mod tests {
         assert!(acc.size() < batch.get_array_memory_size() / 10);
         acc.retract_batch(&[Arc::clone(&batch)])?;
         assert_eq!(acc.evaluate()?, ScalarValue::Int64(Some(0)));
+        Ok(())
+    }
+
+    /// 4,000 structs of a string view and a list, each value twice, with nulls
+    /// in the struct, in its fields and in the list.
+    fn nested_values() -> ArrayRef {
+        let keys = (0..4_000).map(|i| i % 2_000);
+        let names: ArrayRef =
+            Arc::new(StringViewArray::from_iter(keys.clone().map(|k| {
+                (k % 7 != 0)
+                    .then(|| format!("a name longer than a view's prefix {}", k % 300))
+            })));
+        let tags: ArrayRef = Arc::new(ListArray::from_iter_primitive::<Int32Type, _, _>(
+            keys.clone().map(|k| {
+                (k % 11 != 0).then(|| vec![Some(k % 5), (k % 3 != 0).then_some(k)])
+            }),
+        ));
+        let fields = Fields::from(vec![
+            Field::new("name", names.data_type().clone(), true),
+            Field::new("tags", tags.data_type().clone(), true),
+        ]);
+        let nulls = NullBuffer::from_iter(keys.map(|k| k % 13 != 0));
+        Arc::new(StructArray::new(fields, vec![names, tags], Some(nulls)))
+    }
+
+    #[test]
+    fn distinct_count_of_nested_values_counts_rows() -> Result<()> {
+        let values = nested_values();
+        let mut expected = DistinctCountAccumulator {
+            values: HashSet::default(),
+            state_data_type: values.data_type().clone(),
+        };
+        expected.update_batch(&[Arc::clone(&values)])?;
+        let expected = expected.evaluate()?;
+
+        let mut acc = get_count_accumulator(values.data_type());
+        assert!(format!("{acc:?}").starts_with("RowDistinctCountAccumulator"));
+        acc.update_batch(&[Arc::clone(&values)])?;
+        assert_eq!(acc.evaluate()?, expected);
+
+        // Two partial aggregates of a half each, merged
+        let mut merged = get_count_accumulator(values.data_type());
+        for half in [values.slice(0, 2_500), values.slice(2_500, 1_500)] {
+            let mut partial = get_count_accumulator(values.data_type());
+            for start in (0..half.len()).step_by(512) {
+                partial
+                    .update_batch(&[half.slice(start, 512.min(half.len() - start))])?;
+            }
+            let state = partial
+                .state()?
+                .into_iter()
+                .map(|sv| sv.to_array())
+                .collect::<Result<Vec<_>>>()?;
+            assert_eq!(
+                state[0].data_type(),
+                &DataType::new_list(values.data_type().clone(), true)
+            );
+            merged.merge_batch(&state)?;
+        }
+        assert_eq!(merged.evaluate()?, expected);
         Ok(())
     }
 }
