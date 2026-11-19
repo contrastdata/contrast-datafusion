@@ -5,6 +5,7 @@
 //! Utilities for shared build-side information. Used in dynamic filter pushdown in Hash Joins.
 // TODO: include the link to the Dynamic Filter blog post.
 
+use std::cmp::Ordering as CmpOrdering;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -28,6 +29,7 @@ use crate::joins::hash_join::partitioned_lookup::{
 use crate::joins::join_hash_map::{JoinHashMapType, JoinHashMapU32};
 use crate::joins::key_range_bitmap::{KeyRangeBitmap, KeyRangePart};
 use crate::repartition::RangeExpr;
+use crate::statistics::{StatisticsArgs, StatisticsContext};
 use arrow::array::{ArrayRef, AsArray};
 use arrow::compute::concat;
 use arrow::datatypes::{DataType, Field, Schema};
@@ -40,7 +42,7 @@ use datafusion_common::{
 use datafusion_expr::Operator;
 use datafusion_functions::core::r#struct as struct_func;
 use datafusion_physical_expr::expressions::{
-    BinaryExpr, CaseExpr, DynamicFilterPhysicalExpr, InListExpr, IsNullExpr, lit,
+    BinaryExpr, CaseExpr, Column, DynamicFilterPhysicalExpr, InListExpr, IsNullExpr, lit,
 };
 use datafusion_physical_expr::{
     PhysicalExpr, PhysicalExprRef, RangePartitioning, ScalarFunctionExpr,
@@ -181,48 +183,100 @@ fn create_membership_predicate(
     }
 }
 
+/// The share of the probe side's range of a key that a build side bound must
+/// cut off for the dynamic filter to check it.
+const MIN_BOUND_CUT: f64 = 0.01;
+
 /// Creates a bounds predicate from partition bounds.
 ///
 /// Returns `None` if no column bounds are available.
-/// Returns a combined predicate (col >= min AND col <= max) for all columns with bounds.
+/// Returns a combined predicate (col >= min AND col <= max) for all columns with
+/// bounds, leaving out a bound that cuts off less than [`MIN_BOUND_CUT`] of the
+/// column's range in `probe_ranges`.
 fn create_bounds_predicate(
     on_right: &[PhysicalExprRef],
     bounds: &PartitionBounds,
+    probe_ranges: &[Option<ColumnBounds>],
 ) -> Option<Arc<dyn PhysicalExpr>> {
     let mut column_predicates = Vec::with_capacity(on_right.len());
 
     for (col_idx, right_expr) in on_right.iter().enumerate() {
-        if let Some(column_bounds) = bounds.get_column_bounds(col_idx) {
-            // Create predicate: col >= min AND col <= max
-            let min_expr = Arc::new(BinaryExpr::new(
+        let Some(column_bounds) = bounds.get_column_bounds(col_idx) else {
+            continue;
+        };
+        // A bound that cuts off none or a sliver of the probe side's own range
+        // rejects few rows and prunes few row groups: mostly its evaluation costs.
+        let probe = probe_ranges.get(col_idx).and_then(Option::as_ref);
+        let narrows = |bound: &ScalarValue, probe_bound: Option<&ScalarValue>, op| {
+            let Some(probe) = probe else {
+                return true;
+            };
+            let Some(probe_bound) = probe_bound else {
+                return true;
+            };
+            match bound.partial_cmp(probe_bound) {
+                Some(ordering) if ordering != op => false,
+                None => true,
+                Some(_) => {
+                    match (bound.distance(probe_bound), probe.max.distance(&probe.min)) {
+                        (Some(cut), Some(span)) => {
+                            cut as f64 >= span as f64 * MIN_BOUND_CUT
+                        }
+                        _ => true,
+                    }
+                }
+            }
+        };
+        let mut range = vec![];
+        if narrows(
+            &column_bounds.min,
+            probe.map(|p| &p.min),
+            CmpOrdering::Greater,
+        ) {
+            range.push(Arc::new(BinaryExpr::new(
                 Arc::clone(right_expr),
                 Operator::GtEq,
                 lit(column_bounds.min.clone()),
-            )) as Arc<dyn PhysicalExpr>;
-            let max_expr = Arc::new(BinaryExpr::new(
+            )) as Arc<dyn PhysicalExpr>);
+        }
+        if narrows(&column_bounds.max, probe.map(|p| &p.max), CmpOrdering::Less) {
+            range.push(Arc::new(BinaryExpr::new(
                 Arc::clone(right_expr),
                 Operator::LtEq,
                 lit(column_bounds.max.clone()),
-            )) as Arc<dyn PhysicalExpr>;
-            let range_expr = Arc::new(BinaryExpr::new(min_expr, Operator::And, max_expr))
-                as Arc<dyn PhysicalExpr>;
-            column_predicates.push(range_expr);
+            )) as Arc<dyn PhysicalExpr>);
         }
+        column_predicates.extend(range);
     }
 
-    if column_predicates.is_empty() {
-        None
-    } else {
-        Some(
-            column_predicates
-                .into_iter()
-                .reduce(|acc, pred| {
-                    Arc::new(BinaryExpr::new(acc, Operator::And, pred))
-                        as Arc<dyn PhysicalExpr>
-                })
-                .unwrap(),
-        )
-    }
+    column_predicates.into_iter().reduce(|acc, pred| {
+        Arc::new(BinaryExpr::new(acc, Operator::And, pred)) as Arc<dyn PhysicalExpr>
+    })
+}
+
+/// The range of each of `on_right`'s columns on the probe side, by `probe`'s
+/// statistics, where they tell it.
+fn probe_ranges(
+    probe: &dyn ExecutionPlan,
+    on_right: &[PhysicalExprRef],
+) -> Vec<Option<ColumnBounds>> {
+    let Ok(statistics) = StatisticsContext::new().compute(probe, &StatisticsArgs::new())
+    else {
+        return vec![None; on_right.len()];
+    };
+    on_right
+        .iter()
+        .map(|expr| {
+            let column = expr.downcast_ref::<Column>()?;
+            let column = statistics.column_statistics.get(column.index())?;
+            match (column.min_value.get_value(), column.max_value.get_value()) {
+                (Some(min), Some(max)) if !min.is_null() && !max.is_null() => {
+                    Some(ColumnBounds::new(min.clone(), max.clone()))
+                }
+                _ => None,
+            }
+        })
+        .collect()
 }
 
 /// Combines a membership predicate and a bounds predicate with logical AND.
@@ -296,6 +350,9 @@ pub(crate) struct SharedBuildAccumulator {
     repartition_random_state: SeededRandomState,
     /// Schema of the probe (right) side for evaluating filter expressions
     probe_schema: Arc<Schema>,
+    /// The range of each probe key column, by the probe side's statistics: see
+    /// [`create_bounds_predicate`].
+    probe_ranges: Vec<Option<ColumnBounds>>,
     /// Probe-side Range routing metadata for partitioned dynamic filters.
     probe_range_partitioning: Option<RangePartitioning>,
     /// Whether the probe side's partitions are source-declared key groups, which no
@@ -472,6 +529,7 @@ impl SharedBuildAccumulator {
             ),
         };
 
+        let probe_ranges = probe_ranges(right_child, &on_right);
         let probe_range_partitioning =
             match (partition_mode, right_child.output_partitioning()) {
                 (PartitionMode::Partitioned, Partitioning::Range(range)) => {
@@ -495,6 +553,7 @@ impl SharedBuildAccumulator {
             on_right,
             repartition_random_state,
             probe_schema: right_child.schema(),
+            probe_ranges,
             probe_range_partitioning,
             probe_key_grouped,
             null_equality,
@@ -812,7 +871,8 @@ impl SharedBuildAccumulator {
                         self.probe_schema.as_ref(),
                     )?,
                 };
-                let bounds_expr = create_bounds_predicate(&self.on_right, &bounds);
+                let bounds_expr =
+                    create_bounds_predicate(&self.on_right, &bounds, &self.probe_ranges);
 
                 if let Some(filter_expr) =
                     combine_membership_and_bounds(membership_expr, bounds_expr)
@@ -892,7 +952,11 @@ impl SharedBuildAccumulator {
                         &HASH_JOIN_SEED,
                         self.probe_schema.as_ref(),
                     )?;
-                    let bounds_expr = create_bounds_predicate(&self.on_right, &bounds);
+                    let bounds_expr = create_bounds_predicate(
+                        &self.on_right,
+                        &bounds,
+                        &self.probe_ranges,
+                    );
                     let then_expr =
                         combine_membership_and_bounds(membership_expr, bounds_expr)
                             .unwrap_or_else(|| lit(true));
@@ -945,9 +1009,9 @@ impl SharedBuildAccumulator {
             // Hash partitioning, every partition with a hash table: one check per
             // row in a bloom over all of their keys, within the range of all
             // build-side keys.
-            let bounds = merged_bounds
-                .as_ref()
-                .and_then(|bounds| create_bounds_predicate(&self.on_right, bounds));
+            let bounds = merged_bounds.as_ref().and_then(|bounds| {
+                create_bounds_predicate(&self.on_right, bounds, &self.probe_ranges)
+            });
             combine_membership_and_bounds(Some(bloom), bounds)
                 .unwrap_or_else(|| lit(true))
         } else if let Some(members) = members {
@@ -960,9 +1024,16 @@ impl SharedBuildAccumulator {
             // One lookup per row in the table of its partition, within the range
             // of all build-side keys, which pruning can use. Rows routed to a
             // canceled partition pass, so no range bounds them then.
-            let bounds = merged_bounds
-                .filter(|_| !has_canceled_unknown)
-                .and_then(|bounds| create_bounds_predicate(&self.on_right, &bounds));
+            let bounds =
+                merged_bounds
+                    .filter(|_| !has_canceled_unknown)
+                    .and_then(|bounds| {
+                        create_bounds_predicate(
+                            &self.on_right,
+                            &bounds,
+                            &self.probe_ranges,
+                        )
+                    });
             combine_membership_and_bounds(Some(lookup), bounds)
                 .unwrap_or_else(|| lit(true))
         } else {
@@ -1100,8 +1171,9 @@ impl SharedBuildAccumulator {
             )?)
         };
 
-        let bounds = merged_bounds
-            .and_then(|bounds| create_bounds_predicate(&self.on_right, &bounds));
+        let bounds = merged_bounds.and_then(|bounds| {
+            create_bounds_predicate(&self.on_right, &bounds, &self.probe_ranges)
+        });
         Ok(combine_membership_and_bounds(Some(membership), bounds)
             .expect("membership predicate is always present"))
     }
@@ -1154,8 +1226,9 @@ impl SharedBuildAccumulator {
                 }
             }
         };
-        let bounds = merged_bounds
-            .and_then(|bounds| create_bounds_predicate(&self.on_right, bounds));
+        let bounds = merged_bounds.and_then(|bounds| {
+            create_bounds_predicate(&self.on_right, bounds, &self.probe_ranges)
+        });
         Ok(combine_membership_and_bounds(membership, bounds))
     }
 
@@ -1372,6 +1445,7 @@ pub(super) fn make_partitioned_accumulator_for_test(
         on_right: vec![],
         repartition_random_state: SeededRandomState::with_seed(1),
         probe_schema,
+        probe_ranges: vec![],
         probe_range_partitioning: None,
         probe_key_grouped: false,
         null_equality: NullEquality::NullEqualsNothing,
@@ -1447,6 +1521,7 @@ mod tests {
             on_right,
             repartition_random_state: SeededRandomState::with_seed(1),
             probe_schema: test_probe_schema(),
+            probe_ranges: vec![],
             probe_range_partitioning: None,
             probe_key_grouped: false,
             null_equality: NullEquality::NullEqualsNothing,
@@ -1577,6 +1652,40 @@ mod tests {
             panic!("expected partitioned accumulator");
         };
         (partitions.clone(), *completed_partitions)
+    }
+
+    #[test]
+    fn bounds_the_probe_range_lies_within_are_left_out() {
+        let probe = |min, max| {
+            vec![Some(ColumnBounds::new(
+                ScalarValue::Int32(Some(min)),
+                ScalarValue::Int32(Some(max)),
+            ))]
+        };
+        let on_right = test_on_right();
+        let predicate = |probe_ranges: &[Option<ColumnBounds>]| {
+            create_bounds_predicate(&on_right, &bounds(10, 20), probe_ranges)
+                .map(|expr| expr.to_string())
+        };
+        assert_eq!(
+            predicate(&[None]).as_deref(),
+            Some("probe_key@0 >= 10 AND probe_key@0 <= 20")
+        );
+        assert_eq!(
+            predicate(&probe(10, 30)).as_deref(),
+            Some("probe_key@0 <= 20")
+        );
+        assert_eq!(
+            predicate(&probe(0, 20)).as_deref(),
+            Some("probe_key@0 >= 10")
+        );
+        assert_eq!(predicate(&probe(12, 18)), None);
+        // A bound that cuts off under 1% of the probe range is left out too.
+        let slivers =
+            create_bounds_predicate(&on_right, &bounds(10, 1990), &probe(0, 2000));
+        assert!(slivers.is_none());
+        let cut = create_bounds_predicate(&on_right, &bounds(30, 1990), &probe(0, 2000));
+        assert_eq!(cut.unwrap().to_string(), "probe_key@0 >= 30");
     }
 
     #[test]
@@ -2288,6 +2397,7 @@ mod tests {
             on_right,
             repartition_random_state: SeededRandomState::with_seed(1),
             probe_schema,
+            probe_ranges: vec![],
             probe_range_partitioning: None,
             probe_key_grouped: false,
             null_equality,
@@ -2509,6 +2619,7 @@ mod tests {
                 on_right,
                 repartition_random_state: SeededRandomState::with_seed(1),
                 probe_schema: Arc::new(Schema::new(fields)),
+                probe_ranges: vec![],
                 probe_range_partitioning: None,
                 probe_key_grouped: false,
                 null_equality: NullEquality::NullEqualsNothing,
