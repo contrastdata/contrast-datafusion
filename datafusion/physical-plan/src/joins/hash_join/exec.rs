@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -1749,59 +1749,50 @@ impl ExecutionPlan for HashJoinExec {
             None => self.column_indices.clone(),
         };
 
-        let (mut left_allowed, mut right_allowed) = (HashSet::new(), HashSet::new());
+        let (mut left_indices, mut right_indices) = (HashMap::new(), HashMap::new());
         column_indices
             .iter()
             .enumerate()
             .for_each(|(output_idx, ci)| {
                 match ci.side {
-                    JoinSide::Left => left_allowed.insert(output_idx),
-                    JoinSide::Right => right_allowed.insert(output_idx),
+                    JoinSide::Left => left_indices.insert(output_idx, ci.index),
+                    JoinSide::Right => right_indices.insert(output_idx, ci.index),
                     // Mark columns - don't allow pushdown to either side
-                    JoinSide::None => false,
+                    JoinSide::None => None,
                 };
             });
 
         // For semi joins, filters on output join keys can also be pushed to the
-        // non-output side: every emitted row has an equal key there. This is not
-        // true for anti joins, whose emitted rows have no match.
-        match self.join_type {
-            JoinType::LeftSemi => {
-                let left_key_indices: HashSet<usize> = self
-                    .on
-                    .iter()
-                    .filter_map(|(left_key, _)| {
-                        left_key.downcast_ref::<Column>().map(|c| c.index())
-                    })
-                    .collect();
-                for (output_idx, ci) in column_indices.iter().enumerate() {
-                    if ci.side == JoinSide::Left && left_key_indices.contains(&ci.index) {
-                        right_allowed.insert(output_idx);
+        // non-output side, onto its key: every emitted row has an equal key there.
+        // This is not true for anti joins, whose emitted rows have no match.
+        let key_columns = self
+            .on
+            .iter()
+            .filter_map(|(left_key, right_key)| {
+                Some((
+                    left_key.downcast_ref::<Column>()?.index(),
+                    right_key.downcast_ref::<Column>()?.index(),
+                ))
+            })
+            .collect::<Vec<_>>();
+        for (output_idx, ci) in column_indices.iter().enumerate() {
+            for &(left_key, right_key) in &key_columns {
+                match (self.join_type, ci.side) {
+                    (JoinType::LeftSemi, JoinSide::Left) if ci.index == left_key => {
+                        right_indices.insert(output_idx, right_key);
                     }
+                    (JoinType::RightSemi, JoinSide::Right) if ci.index == right_key => {
+                        left_indices.insert(output_idx, left_key);
+                    }
+                    _ => {}
                 }
             }
-            JoinType::RightSemi => {
-                let right_key_indices: HashSet<usize> = self
-                    .on
-                    .iter()
-                    .filter_map(|(_, right_key)| {
-                        right_key.downcast_ref::<Column>().map(|c| c.index())
-                    })
-                    .collect();
-                for (output_idx, ci) in column_indices.iter().enumerate() {
-                    if ci.side == JoinSide::Right && right_key_indices.contains(&ci.index)
-                    {
-                        left_allowed.insert(output_idx);
-                    }
-                }
-            }
-            _ => {}
         }
 
         let left_child = if left_preserved {
-            ChildFilterDescription::from_child_with_allowed_indices(
+            ChildFilterDescription::from_child_with_indices(
                 &parent_filters,
-                left_allowed,
+                left_indices,
                 self.left(),
             )?
         } else {
@@ -1809,9 +1800,9 @@ impl ExecutionPlan for HashJoinExec {
         };
 
         let mut right_child = if right_preserved {
-            ChildFilterDescription::from_child_with_allowed_indices(
+            ChildFilterDescription::from_child_with_indices(
                 &parent_filters,
-                right_allowed,
+                right_indices,
                 self.right(),
             )?
         } else {

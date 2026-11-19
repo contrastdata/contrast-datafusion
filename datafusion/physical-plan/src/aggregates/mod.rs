@@ -172,7 +172,7 @@ use crate::{
 };
 use datafusion_common::config::ConfigOptions;
 use parking_lot::Mutex;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use arrow::array::{ArrayRef, UInt8Array, UInt16Array, UInt32Array, UInt64Array};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
@@ -2176,10 +2176,17 @@ impl ExecutionPlan for AggregateExec {
         // Grouping columns are output before aggregate columns, in the same order
         // as the grouping expressions. A grouping-set null mask marks grouping
         // columns that are not available in that set.
-        let mut allowed_indices: HashSet<usize> =
-            (0..self.group_by.expr().len()).collect();
+        let mut child_indices: HashMap<usize, usize> = self
+            .group_by
+            .expr()
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, (expr, _))| {
+                Some((idx, expr.downcast_ref::<Column>()?.index()))
+            })
+            .collect();
         for null_mask in self.group_by.groups() {
-            allowed_indices.retain(|idx| null_mask.get(*idx) != Some(&true));
+            child_indices.retain(|idx, _| null_mask.get(*idx) != Some(&true));
         }
 
         let child = self.children()[0];
@@ -2196,9 +2203,9 @@ impl ExecutionPlan for AggregateExec {
         let mut child_desc = if may_emit_on_empty_input {
             ChildFilterDescription::all_unsupported(&parent_filters)
         } else {
-            ChildFilterDescription::from_child_with_allowed_indices(
+            ChildFilterDescription::from_child_with_indices(
                 &parent_filters,
-                allowed_indices,
+                child_indices,
                 child,
             )?
         };
@@ -3150,6 +3157,8 @@ mod tests {
     use super::*;
     use crate::RecordBatchStream;
     use crate::coalesce_partitions::CoalescePartitionsExec;
+    use std::collections::HashSet;
+
     use crate::common;
     use crate::common::collect;
     use crate::empty::EmptyExec;

@@ -34,7 +34,7 @@
 //!
 //! See also datafusion/physical-optimizer/src/filter_pushdown.rs.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow_schema::SchemaRef;
@@ -312,56 +312,49 @@ pub struct ChildFilterDescription {
     pub(crate) self_filters: Vec<Arc<dyn PhysicalExpr>>,
 }
 
-/// Validates and remaps filter column references to a target schema in one step.
+/// Remaps filter column references to a target schema.
 ///
-/// When pushing filters from a parent to a child node, we need to:
-/// 1. Verify that all columns referenced by the filter exist in the target
-/// 2. Remap column indices to match the target schema
-///
-/// `allowed_indices` controls which column indices (in the parent schema) are
-/// considered valid. For single-input nodes this defaults to
-/// `0..child_schema.len()` (all columns are reachable). For join nodes it is
-/// restricted to the subset of output columns that map to the target child,
-/// which is critical when different sides have same-named columns.
+/// A filter pushed from a parent to a child refers to columns of the parent's
+/// schema by index. `child_indices` maps each parent column a filter may
+/// reference to its index in the child's schema; a filter that references any
+/// other column cannot be pushed to that child. Columns are mapped by index,
+/// never by name: a schema may hold several columns of the same name (the two
+/// sides of a join both have an `id`), and a name names only the first.
 pub(crate) struct FilterRemapper {
     /// The target schema to remap column indices into.
     child_schema: SchemaRef,
-    /// Only columns at these indices (in the *parent* schema) are considered
-    /// valid. For non-join nodes this defaults to `0..child_schema.len()`.
-    allowed_indices: HashSet<usize>,
+    /// The index in the child's schema of each parent column that is reachable
+    /// in the child.
+    child_indices: HashMap<usize, usize>,
 }
 
 impl FilterRemapper {
-    /// Create a remapper that accepts any column whose index falls within
-    /// `0..child_schema.len()` and whose name exists in the target schema.
+    /// Create a remapper for a child whose schema is the parent's: every
+    /// column keeps its index.
     pub(crate) fn new(child_schema: SchemaRef) -> Self {
-        let allowed_indices = (0..child_schema.fields().len()).collect();
+        let child_indices = (0..child_schema.fields().len()).map(|i| (i, i)).collect();
         Self {
             child_schema,
-            allowed_indices,
+            child_indices,
         }
     }
 
-    /// Create a remapper that only accepts columns at the given indices.
-    /// This is used by join nodes to restrict pushdown to one side of the
-    /// join when both sides have same-named columns.
-    fn with_allowed_indices(
+    /// Create a remapper that maps the parent columns in `child_indices` to
+    /// the child columns they name.
+    pub(crate) fn with_child_indices(
         child_schema: SchemaRef,
-        allowed_indices: HashSet<usize>,
+        child_indices: HashMap<usize, usize>,
     ) -> Self {
         Self {
             child_schema,
-            allowed_indices,
+            child_indices,
         }
     }
 
     /// Try to remap a filter's column references to the target schema.
     ///
-    /// Validates and remaps in a single tree traversal: for each column,
-    /// checks that its index is in the allowed set and that
-    /// its name exists in the target schema, then remaps the index.
-    /// Returns `Some(remapped)` if all columns are valid, or `None` if any
-    /// column fails validation.
+    /// Returns `Some(remapped)` if every column the filter references maps to
+    /// a child column, or `None` if any does not.
     pub(crate) fn try_remap(
         &self,
         filter: &Arc<dyn PhysicalExpr>,
@@ -369,13 +362,10 @@ impl FilterRemapper {
         let mut all_valid = true;
         let transformed = Arc::clone(filter).transform_down(|expr| {
             if let Some(col) = expr.downcast_ref::<Column>() {
-                if self.allowed_indices.contains(&col.index())
-                    && let Ok(new_index) = self.child_schema.index_of(col.name())
+                if let Some(&index) = self.child_indices.get(&col.index())
+                    && let Some(field) = self.child_schema.fields().get(index)
                 {
-                    Ok(Transformed::yes(Arc::new(Column::new(
-                        col.name(),
-                        new_index,
-                    ))))
+                    Ok(Transformed::yes(Arc::new(Column::new(field.name(), index))))
                 } else {
                     all_valid = false;
                     Ok(Transformed::complete(expr))
@@ -392,9 +382,8 @@ impl FilterRemapper {
 impl ChildFilterDescription {
     /// Build a child filter description by analyzing which parent filters can be pushed to a specific child.
     ///
-    /// This method performs column analysis to determine which filters can be pushed down:
-    /// - If all columns referenced by a filter exist in the child's schema, it can be pushed down
-    /// - Otherwise, it cannot be pushed down to that child
+    /// The child's schema must be the parent's: a filter can be pushed down
+    /// when every column it references is in it, at the same index.
     ///
     /// See [`FilterDescription::from_children`] for more details
     pub fn from_child(
@@ -405,25 +394,24 @@ impl ChildFilterDescription {
         Self::remap_filters(parent_filters, &remapper)
     }
 
-    /// Like [`Self::from_child`], but restricts which parent-level columns are
-    /// considered reachable through this child.
+    /// Like [`Self::from_child`], for a child whose schema differs from the
+    /// parent's.
     ///
-    /// `allowed_indices` is the set of column indices (in the *parent*
-    /// schema) that map to this child's side of a join. A filter is only
-    /// eligible for pushdown when **every** column index it references
-    /// appears in `allowed_indices`.
+    /// `child_indices` maps the index of each column of the *parent* schema
+    /// that is reachable through this child to its index in the child's
+    /// schema. A filter is only eligible for pushdown when **every** column
+    /// index it references is in `child_indices`; its columns are then
+    /// rewritten to the child's.
     ///
-    /// This prevents incorrect pushdown when different join sides have
-    /// columns with the same name: matching on index ensures a filter
-    /// referencing the right side's `k@2` is not pushed to the left side
-    /// which also has a column named `k` but at a different index.
-    pub fn from_child_with_allowed_indices(
+    /// This keeps pushdown correct when the parent schema has columns with the
+    /// same name: a join whose sides both have a column `k` pushes a filter
+    /// on the right side's `k@2` to the right side only, to its own `k`.
+    pub fn from_child_with_indices(
         parent_filters: &[Arc<dyn PhysicalExpr>],
-        allowed_indices: HashSet<usize>,
+        child_indices: HashMap<usize, usize>,
         child: &Arc<dyn crate::ExecutionPlan>,
     ) -> Result<Self> {
-        let remapper =
-            FilterRemapper::with_allowed_indices(child.schema(), allowed_indices);
+        let remapper = FilterRemapper::with_child_indices(child.schema(), child_indices);
         Self::remap_filters(parent_filters, &remapper)
     }
 
