@@ -1067,6 +1067,7 @@ impl HashJoinStream {
             self.spilled_groups = Some(Arc::clone(group_join).join_groups(
                 spilled.take_groups(),
                 &spilled.spill,
+                spilled.parallelism(),
                 Arc::clone(&self.schema),
             ));
         }

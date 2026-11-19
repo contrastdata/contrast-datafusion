@@ -44,6 +44,7 @@ use datafusion_physical_expr::PhysicalExprRef;
 use futures::StreamExt;
 
 use crate::ExecutionPlan;
+use crate::common::spawn_buffered;
 use crate::joins::PartitionMode;
 use crate::joins::hash_join::exec::HashJoinExecBuilder;
 use crate::joins::utils::JoinFilter;
@@ -260,6 +261,7 @@ impl SpillingBuild {
                 build_files,
                 probe_files: Mutex::new(vec![vec![]; GROUPS]),
                 streams: AtomicUsize::new(0),
+                parallelism: 1,
             },
         ))
     }
@@ -282,12 +284,33 @@ pub(super) struct SpilledBuild {
     probe_files: Mutex<Vec<Vec<Arc<dyn SpillFile>>>>,
     /// The probe streams that have not handed their files over yet.
     streams: AtomicUsize,
+    /// How many spilled groups are joined at once.
+    parallelism: usize,
 }
 
 impl SpilledBuild {
-    pub(super) fn with_streams(self, streams: usize) -> Self {
+    /// A build side that `streams` probe streams probe, the table of whose kept groups had
+    /// `room` bytes. The groups of a build side many streams probe are joined by the last of
+    /// them, as many at once as the largest of them fit in that room, up to one per stream, so
+    /// that joining them takes no more memory than the table did.
+    pub(super) fn with_streams(mut self, streams: usize, room: usize) -> Self {
         self.streams.store(streams, Ordering::Relaxed);
+        let largest = self
+            .build_files
+            .iter()
+            .flatten()
+            .filter_map(|file| file.size())
+            .max()
+            .unwrap_or(0) as usize;
+        self.parallelism = match largest {
+            0 => streams,
+            largest => (room / largest).clamp(1, streams.max(1)),
+        };
         self
+    }
+
+    pub(super) fn parallelism(&self) -> usize {
+        self.parallelism
     }
 
     pub(super) fn is_spilled(&self, group: usize) -> bool {
@@ -413,30 +436,38 @@ pub(super) struct GroupJoin {
 }
 
 impl GroupJoin {
-    /// The joins of `groups` in turn, as one stream; each may spill again, at `level + 1`.
+    /// The joins of `groups`, `parallelism` at once, each on a task of its own when more than
+    /// one, as one stream; each may spill again, at `level + 1`.
     pub(super) fn join_groups(
         self: Arc<Self>,
         groups: Vec<SpilledGroup>,
         spill: &JoinSpill,
+        parallelism: usize,
         schema: SchemaRef,
     ) -> SendableRecordBatchStream {
         let (build_manager, probe_manager) = (spill.build.clone(), spill.probe.clone());
         let level = spill.level + 1;
-        let joins = futures::stream::iter(groups)
-            .map(move |SpilledGroup { build, probes }| {
-                self.join_group(
+        let joins =
+            futures::stream::iter(groups).map(move |SpilledGroup { build, probes }| {
+                let joined = self.join_group(
                     build.into_iter().collect(),
                     probes,
                     &build_manager,
                     &probe_manager,
                     level,
-                )
-            })
-            .flat_map(|joined| match joined {
-                Ok(stream) => stream.boxed(),
-                Err(e) => futures::stream::once(async move { Err(e) }).boxed(),
+                );
+                match joined {
+                    Ok(stream) if parallelism > 1 => spawn_buffered(stream, 2).boxed(),
+                    Ok(stream) => stream.boxed(),
+                    Err(e) => futures::stream::once(async move { Err(e) }).boxed(),
+                }
             });
-        Box::pin(RecordBatchStreamAdapter::new(schema, joins))
+        let joined = if parallelism > 1 {
+            joins.flatten_unordered(parallelism).boxed()
+        } else {
+            joins.flatten().boxed()
+        };
+        Box::pin(RecordBatchStreamAdapter::new(schema, joined))
     }
 
     fn join_group(

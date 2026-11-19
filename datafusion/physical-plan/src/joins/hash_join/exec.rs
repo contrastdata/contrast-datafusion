@@ -2555,7 +2555,9 @@ async fn collect_left_input(
             let (batches, spilled) = spilling.finish()?;
             state.num_rows = batches.iter().map(RecordBatch::num_rows).sum();
             state.batches = batches;
-            Some(spilled.with_streams(probe_threads_count))
+            // What the kept groups' table may take, which their joins take once it is gone.
+            let room = state.reservation.size();
+            Some(spilled.with_streams(probe_threads_count, room))
         }
         None => None,
     };
