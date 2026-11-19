@@ -4569,3 +4569,56 @@ DROP TABLE oref_empty;
 
 statement ok
 DROP TABLE oref_k;
+
+# Correlated IN and NOT IN whose comparisons may be NULL compare each outer row with the
+# rows of its own correlation: the NULL `y` of `cin_t` correlates only with `d` below 1.
+statement ok
+CREATE TABLE cin_o(id INT, x VARCHAR, d INT) AS VALUES (1, 'a', 10), (2, 'b', 1), (3, 'c', 20), (4, 'a', 0), (5, NULL, 2);
+
+statement ok
+CREATE TABLE cin_t(y VARCHAR, d INT) AS VALUES ('a', 1), ('b', 5), ('c', 1), (NULL, 1);
+
+query I
+SELECT id FROM cin_o WHERE x NOT IN (SELECT y FROM cin_t WHERE cin_t.d > cin_o.d) ORDER BY id;
+----
+1
+3
+
+query I
+SELECT id FROM cin_o WHERE x NOT IN (SELECT y FROM cin_t WHERE cin_t.d = cin_o.d) ORDER BY id;
+----
+1
+3
+4
+5
+
+query IBBB
+SELECT id, x IN (SELECT y FROM cin_t WHERE cin_t.d > cin_o.d) AS a,
+  x NOT IN (SELECT y FROM cin_t WHERE cin_t.d > cin_o.d) AS b,
+  x NOT IN (SELECT y FROM cin_t WHERE cin_t.d = cin_o.d) AS c
+FROM cin_o ORDER BY id;
+----
+1 false true true
+2 true false NULL
+3 false true true
+4 true false true
+5 NULL NULL true
+
+query I
+SELECT id FROM cin_o WHERE x NOT IN (SELECT DISTINCT y FROM cin_t WHERE cin_t.d > cin_o.d) ORDER BY id;
+----
+1
+3
+
+query I
+SELECT id FROM cin_o WHERE NOT x IN (SELECT y FROM cin_t WHERE cin_t.d > cin_o.d) OR id = 2 ORDER BY id;
+----
+1
+2
+3
+
+statement ok
+DROP TABLE cin_o;
+
+statement ok
+DROP TABLE cin_t;
