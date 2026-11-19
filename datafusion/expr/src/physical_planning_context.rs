@@ -129,9 +129,14 @@ impl SubqueryIndex {
 /// Each slot is populated at execution time by `ScalarSubqueryExec`, read by
 /// `ScalarSubqueryExpr` instances that share this container, and cleared when
 /// the plan is reset for re-execution.
+///
+/// Each subquery may also have an estimate of its value that planning made
+/// from statistics, for the statistics of the expressions that use it. An
+/// estimate is never evaluated.
 #[derive(Clone, Default)]
 pub struct ScalarSubqueryResults {
     slots: Arc<Vec<Mutex<Option<ScalarValue>>>>,
+    estimates: Arc<Vec<Mutex<Option<ScalarValue>>>>,
 }
 
 impl ScalarSubqueryResults {
@@ -139,7 +144,27 @@ impl ScalarSubqueryResults {
     pub fn new(n: usize) -> Self {
         Self {
             slots: Arc::new((0..n).map(|_| Mutex::new(None)).collect()),
+            estimates: Arc::new((0..n).map(|_| Mutex::new(None)).collect()),
         }
+    }
+
+    /// Returns the estimate of the value of the subquery at `index`, if
+    /// planning made one.
+    pub fn estimate(&self, index: SubqueryIndex) -> Option<ScalarValue> {
+        let slot = self.estimates.get(index.as_usize())?;
+        slot.lock().unwrap().clone()
+    }
+
+    /// Records `value` as the estimate of the value of the subquery at `index`.
+    pub fn set_estimate(&self, index: SubqueryIndex, value: ScalarValue) -> Result<()> {
+        let Some(slot) = self.estimates.get(index.as_usize()) else {
+            return internal_err!(
+                "ScalarSubqueryResults: estimate index {} is out of bounds",
+                index.as_usize()
+            );
+        };
+        *slot.lock().unwrap() = Some(value);
+        Ok(())
     }
 
     /// Returns the scalar value stored at `index`, if it has been populated.
