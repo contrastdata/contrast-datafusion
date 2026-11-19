@@ -29,14 +29,14 @@ use parking_lot::RwLock;
 /// until the query ends. Once the join's probe side is done, nothing evaluates the filter for
 /// it, and [`Self::release`] frees the structure wherever the filter is still held. A released
 /// lookup lets every row through, which a dynamic filter, an optimization only, may always do.
-pub(crate) struct BuildLookup<T> {
+pub struct BuildLookup<T> {
     /// The address of the structure, which identifies it even once released.
     id: usize,
     value: RwLock<Option<Arc<T>>>,
 }
 
 impl<T> BuildLookup<T> {
-    pub(crate) fn new(value: Arc<T>) -> Arc<Self> {
+    pub fn new(value: Arc<T>) -> Arc<Self> {
         Arc::new(Self {
             id: Arc::as_ptr(&value).addr(),
             value: RwLock::new(Some(value)),
@@ -44,16 +44,16 @@ impl<T> BuildLookup<T> {
     }
 
     /// The structure, unless released.
-    pub(crate) fn get(&self) -> Option<Arc<T>> {
+    pub fn get(&self) -> Option<Arc<T>> {
         self.value.read().clone()
     }
 
-    pub(crate) fn release(&self) {
+    pub fn release(&self) {
         self.value.write().take();
     }
 
     /// What identifies the structure: lookups in the same one are equal.
-    pub(crate) fn id(&self) -> usize {
+    pub fn id(&self) -> usize {
         self.id
     }
 }

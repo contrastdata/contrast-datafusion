@@ -17,7 +17,9 @@
 
 //! [`HashJoinExec`] Partitioned Hash Join Operator
 
-pub use exec::{HashJoinExec, HashJoinExecBuilder};
+pub use bloom::{BloomLookupExpr, JoinBloomFilter};
+pub use build_lookup::BuildLookup;
+pub use exec::{HASH_JOIN_SEED, HashJoinExec, HashJoinExecBuilder};
 pub use partitioned_hash_eval::{HashExpr, HashTableLookupExpr, SeededRandomState};
 
 mod bloom;
