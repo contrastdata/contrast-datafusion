@@ -261,8 +261,11 @@ mod distinct_key_tests {
     fn duplicate_keys_are_listed_once() {
         let keys: ArrayRef = Arc::new(Int32Array::from(vec![3, 3, 8, 3, 8, 8, 8]));
         let hashes: Vec<u64> = vec![30, 30, 80, 30, 80, 80, 80];
-        let listed = distinct_key_values(&map(&hashes), &[keys]).unwrap().unwrap();
-        let mut values: Vec<i32> = listed[0].as_primitive::<Int32Type>().values().to_vec();
+        let listed = distinct_key_values(&map(&hashes), &[keys])
+            .unwrap()
+            .unwrap();
+        let mut values: Vec<i32> =
+            listed[0].as_primitive::<Int32Type>().values().to_vec();
         values.sort_unstable();
         assert_eq!(values, vec![3, 8]);
     }

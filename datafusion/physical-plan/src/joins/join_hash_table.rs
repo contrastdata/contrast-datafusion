@@ -553,7 +553,8 @@ mod tests {
     fn rows_by_hash_groups_every_row_under_one_of_its_hash() {
         let hashes = [5, 7, 5, 5, 9, 7];
         let rows = table(&hashes).rows_by_hash();
-        let mut firsts: Vec<u64> = rows.first.iter().map(|&r| hashes[r as usize]).collect();
+        let mut firsts: Vec<u64> =
+            rows.first.iter().map(|&r| hashes[r as usize]).collect();
         firsts.sort_unstable();
         assert_eq!(firsts, vec![5, 7, 9]);
         assert_eq!(rows.others.len(), hashes.len() - 3);

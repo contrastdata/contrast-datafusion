@@ -48,12 +48,8 @@ pub(super) fn concat_build_batches<'a>(
         .iter()
         .enumerate()
         .filter(|(index, field)| match field.data_type() {
-            DataType::Utf8View => {
-                is_sparse::<StringViewType>(batches.clone(), *index)
-            }
-            DataType::BinaryView => {
-                is_sparse::<BinaryViewType>(batches.clone(), *index)
-            }
+            DataType::Utf8View => is_sparse::<StringViewType>(batches.clone(), *index),
+            DataType::BinaryView => is_sparse::<BinaryViewType>(batches.clone(), *index),
             _ => false,
         })
         .map(|(index, _)| index)
@@ -170,7 +166,8 @@ mod tests {
         // 64 batches a probe gathered from it, of 10 rows each.
         let gathered: Vec<_> = (0..64u32)
             .map(|i| {
-                let indices = UInt32Array::from_iter_values((0..10).map(|j| i * 1000 + j));
+                let indices =
+                    UInt32Array::from_iter_values((0..10).map(|j| i * 1000 + j));
                 let columns = build
                     .columns()
                     .iter()
