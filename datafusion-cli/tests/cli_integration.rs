@@ -658,7 +658,10 @@ fn bind_to_settings(snapshot_name: &str) -> SettingsBindDropGuard {
     );
     // A join's build side, whose partition and bytes depend on the machine.
     settings.add_filter(r"HashJoinInput\[\d+\]", "HashJoinInput[N]");
-    settings.add_filter(r"Failed to allocate additional [^\n]*", "Failed to allocate additional");
+    settings.add_filter(
+        r"Failed to allocate additional [^\n]*",
+        "Failed to allocate additional",
+    );
 
     settings.bind_to_scope()
 }
