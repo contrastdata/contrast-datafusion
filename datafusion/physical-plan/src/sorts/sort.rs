@@ -911,7 +911,6 @@ impl ExternalSorter {
         Ok(())
     }
 
-
     fn observe_if_output(
         &self,
         mut stream: SendableRecordBatchStream,
@@ -2400,7 +2399,13 @@ mod tests {
         let sorted = collect(Arc::clone(&sort_exec) as _, Arc::clone(&task_ctx)).await?;
         let values: Vec<i32> = sorted
             .iter()
-            .flat_map(|batch| batch.column(0).as_primitive::<Int32Type>().values().to_vec())
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_primitive::<Int32Type>()
+                    .values()
+                    .to_vec()
+            })
             .collect();
         assert!(!values.is_empty());
         assert!(values.is_sorted());

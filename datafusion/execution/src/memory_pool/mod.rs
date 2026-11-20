@@ -658,14 +658,19 @@ mod tests {
         }
 
         fn grow(&self, _reservation: &MemoryReservation, additional: usize) {
-            self.reserved.fetch_add(additional, atomic::Ordering::Relaxed);
+            self.reserved
+                .fetch_add(additional, atomic::Ordering::Relaxed);
         }
 
         fn shrink(&self, _reservation: &MemoryReservation, shrink: usize) {
             self.reserved.fetch_sub(shrink, atomic::Ordering::Relaxed);
         }
 
-        fn try_grow(&self, reservation: &MemoryReservation, additional: usize) -> Result<()> {
+        fn try_grow(
+            &self,
+            reservation: &MemoryReservation,
+            additional: usize,
+        ) -> Result<()> {
             self.grow(reservation, additional);
             Ok(())
         }
@@ -696,15 +701,24 @@ mod tests {
         let mut reservation = MemoryConsumer::new("r").register(&dyn_pool);
         reservation.grow(100);
         reservation.try_grow_ahead(50).unwrap();
-        assert_eq!((reservation.size(), reservation.ahead(), ahead(&pool)), (150, 50, 50));
+        assert_eq!(
+            (reservation.size(), reservation.ahead(), ahead(&pool)),
+            (150, 50, 50)
+        );
         assert_eq!(reservation.backed(20), 20);
         assert_eq!(ahead(&pool), 30);
         // Shrunk below what it holds ahead, it holds no more ahead than its size.
         reservation.shrink(130);
-        assert_eq!((reservation.size(), reservation.ahead(), ahead(&pool)), (20, 20, 20));
+        assert_eq!(
+            (reservation.size(), reservation.ahead(), ahead(&pool)),
+            (20, 20, 20)
+        );
         // Split off, the bytes the rest cannot hold ahead go along.
         let part = reservation.split(15);
-        assert_eq!((reservation.ahead(), part.ahead(), ahead(&pool)), (5, 15, 20));
+        assert_eq!(
+            (reservation.ahead(), part.ahead(), ahead(&pool)),
+            (5, 15, 20)
+        );
         drop(part);
         assert_eq!(ahead(&pool), 5);
         reservation.free();

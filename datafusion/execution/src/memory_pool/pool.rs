@@ -605,20 +605,19 @@ impl<I: MemoryPool> TrackConsumersPool<I> {
         additional: usize,
         grow: impl FnOnce(&I) -> Result<()>,
     ) -> Result<()> {
-        grow(&self.inner)
-            .map_err(|e| match e {
-                DataFusionError::ResourcesExhausted(e) => {
-                    // wrap OOM message in top consumers
-                    DataFusionError::ResourcesExhausted(
-                        provide_top_memory_consumers_to_error_msg(
-                            &reservation.consumer().name,
-                            &e,
-                            &self.report_top(self.top.into()),
-                        ),
-                    )
-                }
-                _ => e,
-            })?;
+        grow(&self.inner).map_err(|e| match e {
+            DataFusionError::ResourcesExhausted(e) => {
+                // wrap OOM message in top consumers
+                DataFusionError::ResourcesExhausted(
+                    provide_top_memory_consumers_to_error_msg(
+                        &reservation.consumer().name,
+                        &e,
+                        &self.report_top(self.top.into()),
+                    ),
+                )
+            }
+            _ => e,
+        })?;
 
         self.tracked_consumers
             .lock()

@@ -105,7 +105,9 @@ use futures::TryStreamExt;
 use parking_lot::Mutex;
 
 use super::partitioned_hash_eval::SeededRandomState;
-use super::spill::{GroupJoin, JoinSpill, Room, SpilledBuild, SpillingBuild, grow_or_fund};
+use super::spill::{
+    GroupJoin, JoinSpill, Room, SpilledBuild, SpillingBuild, grow_or_fund,
+};
 
 /// Hard-coded seed to ensure hash values from the hash join differ from `RepartitionExec`, avoiding collisions.
 pub const HASH_JOIN_SEED: SeededRandomState =
@@ -1728,29 +1730,29 @@ impl ExecutionPlan for HashJoinExec {
             PartitionMode::CollectLeft => self.left_fut.try_once_for(
                 self.right.output_partitioning().partition_count(),
                 || {
-                let left_stream = self.left.execute(0, Arc::clone(&context))?;
+                    let left_stream = self.left.execute(0, Arc::clone(&context))?;
 
-                let reservation = MemoryConsumer::new("HashJoinInput")
-                    .with_can_spill(spill.is_some())
-                    .register(context.memory_pool());
+                    let reservation = MemoryConsumer::new("HashJoinInput")
+                        .with_can_spill(spill.is_some())
+                        .register(context.memory_pool());
 
-                Ok(collect_left_input(
-                    self.random_state.random_state().clone(),
-                    left_stream,
-                    on_left.clone(),
-                    join_metrics.clone(),
-                    reservation,
-                    need_produce_result_in_final(self.join_type),
-                    self.right().output_partitioning().partition_count(),
-                    enable_dynamic_filter_pushdown,
-                    Arc::clone(context.session_config().options()),
-                    self.null_equality,
-                    array_map_created_count,
-                    1,
-                    spill.clone(),
-                    self.build_room.clone(),
-                ))
-            },
+                    Ok(collect_left_input(
+                        self.random_state.random_state().clone(),
+                        left_stream,
+                        on_left.clone(),
+                        join_metrics.clone(),
+                        reservation,
+                        need_produce_result_in_final(self.join_type),
+                        self.right().output_partitioning().partition_count(),
+                        enable_dynamic_filter_pushdown,
+                        Arc::clone(context.session_config().options()),
+                        self.null_equality,
+                        array_map_created_count,
+                        1,
+                        spill.clone(),
+                        self.build_room.clone(),
+                    ))
+                },
             )?,
             PartitionMode::Partitioned => {
                 let left_stream = self.left.execute(partition, Arc::clone(&context))?;
@@ -2578,10 +2580,9 @@ async fn collect_left_input(
             // Reserve memory for incoming batch
             let refused = match state.reservation.try_grow(batch_size) {
                 Err(_)
-                    if state
-                        .room
-                        .as_deref()
-                        .is_some_and(|room| room.fund(&state.reservation, batch_size)) =>
+                    if state.room.as_deref().is_some_and(|room| {
+                        room.fund(&state.reservation, batch_size)
+                    }) =>
                 {
                     None
                 }
@@ -2695,7 +2696,12 @@ async fn collect_left_input(
     } else {
         0
     };
-    grow_into(&mut reservation, &mut headroom, room.as_deref(), bitmap_size)?;
+    grow_into(
+        &mut reservation,
+        &mut headroom,
+        room.as_deref(),
+        bitmap_size,
+    )?;
     let (join_hash_map, batch, left_values) =
         if let Some((array_map, batch, left_value)) = try_create_array_map(
             &bounds,
@@ -2719,12 +2725,22 @@ async fn collect_left_input(
             // Arc is used instead of Box to allow sharing with SharedBuildAccumulator for hash map pushdown
             let mut hashmap: Box<dyn JoinHashMapType> = if num_rows > u32::MAX as usize {
                 let hashtable_size = JoinHashMapU64::size_for(num_rows);
-                grow_into(&mut reservation, &mut headroom, room.as_deref(), hashtable_size)?;
+                grow_into(
+                    &mut reservation,
+                    &mut headroom,
+                    room.as_deref(),
+                    hashtable_size,
+                )?;
                 metrics.build_mem_used.add(hashtable_size);
                 Box::new(JoinHashMapU64::with_capacity(num_rows))
             } else {
                 let hashtable_size = JoinHashMapU32::size_for(num_rows);
-                grow_into(&mut reservation, &mut headroom, room.as_deref(), hashtable_size)?;
+                grow_into(
+                    &mut reservation,
+                    &mut headroom,
+                    room.as_deref(),
+                    hashtable_size,
+                )?;
                 metrics.build_mem_used.add(hashtable_size);
                 Box::new(JoinHashMapU32::with_capacity(num_rows))
             };

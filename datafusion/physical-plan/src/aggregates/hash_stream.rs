@@ -1610,8 +1610,9 @@ impl FinalHashAggregateStream {
                     return Ok(());
                 };
                 let reservation = &mut self.reservation;
-                let Some(kept) = partition_spill
-                    .spill_state(&state, |bytes| reservation.try_grow_ahead(bytes).is_ok())?
+                let Some(kept) = partition_spill.spill_state(&state, |bytes| {
+                    reservation.try_grow_ahead(bytes).is_ok()
+                })?
                 else {
                     return Ok(());
                 };
