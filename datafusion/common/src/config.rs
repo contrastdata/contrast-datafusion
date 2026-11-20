@@ -1497,6 +1497,16 @@ config_namespace! {
         /// emitting groups once the limit is reached, before all rows in the group are read.
         pub enable_distinct_aggregation_soft_limit: bool, default = true
 
+        /// When set to true, an aggregate whose distinct aggregates share one argument,
+        /// such as `count(DISTINCT x)` alone or beside `count(*)`, `sum`, `min` or `max`,
+        /// is rewritten to an aggregate on the group keys and the argument, which finds
+        /// the distinct values, below an aggregate on the group keys. All partitions
+        /// share evenly in finding the distinct values, however few groups there are.
+        /// When set to false, the distinct values of each group are kept in the
+        /// accumulator of the distinct aggregate, as for the aggregates that are not
+        /// rewritten.
+        pub enable_single_distinct_to_group_by: bool, default = true
+
         /// When set to true, the physical plan optimizer will try to add round robin
         /// repartitioning to increase parallelism to leverage more CPU cores
         pub enable_round_robin_repartition: bool, default = true

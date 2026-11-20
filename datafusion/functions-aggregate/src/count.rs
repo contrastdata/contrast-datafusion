@@ -21,11 +21,11 @@ use arrow::{
     compute,
     datatypes::{
         DataType, Date32Type, Date64Type, Decimal128Type, Decimal256Type, Field,
-        FieldRef, Float16Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type,
-        Int64Type, Time32MillisecondType, Time32SecondType, Time64MicrosecondType,
+        FieldRef, Float16Type, Float32Type, Float64Type, Int32Type, Int64Type,
+        Time32MillisecondType, Time32SecondType, Time64MicrosecondType,
         Time64NanosecondType, TimeUnit, TimestampMicrosecondType,
         TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType,
-        UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+        UInt32Type, UInt64Type,
     },
 };
 use datafusion_common::hash_utils::RandomState;
@@ -43,7 +43,9 @@ use datafusion_expr::{
     function::{AccumulatorArgs, StateFieldsArgs},
     utils::format_state_name,
 };
-use datafusion_functions_aggregate_common::aggregate::count_distinct::PrimitiveDistinctCountGroupsAccumulator;
+use datafusion_functions_aggregate_common::aggregate::count_distinct::{
+    distinct_count_groups_accumulator, distinct_count_groups_supported,
+};
 use datafusion_functions_aggregate_common::aggregate::{
     count_distinct::Bitmap65536DistinctCountAccumulator,
     count_distinct::Bitmap65536DistinctCountAccumulatorI16,
@@ -363,17 +365,7 @@ impl AggregateUDFImpl for Count {
         if !args.is_distinct {
             return true;
         }
-        matches!(
-            args.expr_fields[0].data_type(),
-            DataType::Int8
-                | DataType::Int16
-                | DataType::Int32
-                | DataType::Int64
-                | DataType::UInt8
-                | DataType::UInt16
-                | DataType::UInt32
-                | DataType::UInt64
-        )
+        distinct_count_groups_supported(args.expr_fields[0].data_type())
     }
 
     fn create_groups_accumulator(
@@ -461,32 +453,9 @@ fn create_distinct_count_groups_accumulator(
     args: &AccumulatorArgs,
 ) -> Result<Box<dyn GroupsAccumulator>> {
     let data_type = args.expr_fields[0].data_type();
-    match data_type {
-        DataType::Int8 => Ok(Box::new(
-            PrimitiveDistinctCountGroupsAccumulator::<Int8Type>::new(),
-        )),
-        DataType::Int16 => Ok(Box::new(PrimitiveDistinctCountGroupsAccumulator::<
-            Int16Type,
-        >::new())),
-        DataType::Int32 => Ok(Box::new(PrimitiveDistinctCountGroupsAccumulator::<
-            Int32Type,
-        >::new())),
-        DataType::Int64 => Ok(Box::new(PrimitiveDistinctCountGroupsAccumulator::<
-            Int64Type,
-        >::new())),
-        DataType::UInt8 => Ok(Box::new(PrimitiveDistinctCountGroupsAccumulator::<
-            UInt8Type,
-        >::new())),
-        DataType::UInt16 => Ok(Box::new(PrimitiveDistinctCountGroupsAccumulator::<
-            UInt16Type,
-        >::new())),
-        DataType::UInt32 => Ok(Box::new(PrimitiveDistinctCountGroupsAccumulator::<
-            UInt32Type,
-        >::new())),
-        DataType::UInt64 => Ok(Box::new(PrimitiveDistinctCountGroupsAccumulator::<
-            UInt64Type,
-        >::new())),
-        _ => not_impl_err!(
+    match distinct_count_groups_accumulator(data_type) {
+        Some(accumulator) => Ok(accumulator),
+        None => not_impl_err!(
             "GroupsAccumulator not supported for COUNT(DISTINCT) with {}",
             data_type
         ),
@@ -971,6 +940,9 @@ impl Accumulator for DistinctCountAccumulator {
         }
     }
 }
+
+#[cfg(test)]
+mod distinct_groups_tests;
 
 #[cfg(test)]
 mod tests {
