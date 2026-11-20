@@ -40,9 +40,12 @@ use datafusion_physical_plan::joins::{
     CrossJoinExec, HashJoinExec, NestedLoopJoinExec, PartitionMode,
     StreamJoinPartitionMode, SymmetricHashJoinExec,
 };
-use datafusion_physical_plan::operator_statistics::StatisticsRegistry;
+use datafusion_physical_plan::operator_statistics::{
+    StatisticsCache, StatisticsRegistry,
+};
 use datafusion_physical_plan::statistics::{StatisticsArgs, StatisticsContext};
 use datafusion_physical_plan::{ExecutionPlan, ExecutionPlanProperties};
+use std::cell::RefCell;
 use std::sync::Arc;
 
 /// The [`JoinSelection`] rule tries to modify a given plan so that it can
@@ -55,6 +58,31 @@ impl JoinSelection {
     #[expect(missing_docs)]
     pub fn new() -> Self {
         Self {}
+    }
+}
+
+/// The statistics of the nodes of the plan join selection rewrites: from the registry if it
+/// has one, each node's computed once over the rule's walk of the plan.
+pub(crate) struct PlanStatistics<'a> {
+    registry: Option<&'a StatisticsRegistry>,
+    cache: RefCell<StatisticsCache>,
+}
+
+impl<'a> PlanStatistics<'a> {
+    pub(crate) fn new(registry: Option<&'a StatisticsRegistry>) -> Self {
+        Self {
+            registry,
+            cache: RefCell::default(),
+        }
+    }
+
+    fn of(&self, plan: &Arc<dyn ExecutionPlan>) -> Result<Arc<Statistics>> {
+        match self.registry {
+            Some(registry) => registry
+                .compute_cached(plan, &mut self.cache.borrow_mut())
+                .map(|s| Arc::<Statistics>::clone(s.base_arc())),
+            None => get_stats(plan.as_ref(), None),
+        }
     }
 }
 
@@ -87,17 +115,17 @@ fn get_stats(
 /// Used configurations inside arg `config`
 /// - `config.optimizer.join_reordering`: allows or forbids statistics-driven join swapping
 pub(crate) fn should_swap_join_order(
-    left: &dyn ExecutionPlan,
-    right: &dyn ExecutionPlan,
+    left: &Arc<dyn ExecutionPlan>,
+    right: &Arc<dyn ExecutionPlan>,
     config: &ConfigOptions,
-    registry: Option<&StatisticsRegistry>,
+    statistics: &PlanStatistics,
 ) -> Result<bool> {
     if !config.optimizer.join_reordering {
         return Ok(false);
     }
 
-    let left_stats = get_stats(left, registry)?;
-    let right_stats = get_stats(right, registry)?;
+    let left_stats = statistics.of(left)?;
+    let right_stats = statistics.of(right)?;
 
     // First compare what each side would take as the build side, then fall back
     // to num_rows if byte sizes are unavailable.
@@ -131,12 +159,12 @@ fn build_size(bytes: &Precision<usize>, rows: &Precision<usize>) -> Option<usize
 }
 
 fn supports_collect_by_thresholds(
-    plan: &dyn ExecutionPlan,
+    plan: &Arc<dyn ExecutionPlan>,
     threshold_byte_size: usize,
     threshold_num_rows: usize,
-    registry: Option<&StatisticsRegistry>,
+    statistics: &PlanStatistics,
 ) -> bool {
-    let Ok(stats) = get_stats(plan, registry) else {
+    let Ok(stats) = statistics.of(plan) else {
         return false;
     };
 
@@ -149,7 +177,8 @@ fn supports_collect_by_thresholds(
     // a compressed size, such as a file's: the rows decide instead.
     let num_rows = stats.num_rows.get_value().copied();
     let byte_size = stats.total_byte_size.get_value().copied().filter(|&bytes| {
-        num_rows.is_none_or(|rows| bytes >= rows.saturating_mul(fixed_width(plan)))
+        num_rows
+            .is_none_or(|rows| bytes >= rows.saturating_mul(fixed_width(plan.as_ref())))
     });
     if let Some(byte_size) = byte_size {
         byte_size < threshold_byte_size
@@ -201,9 +230,12 @@ impl PhysicalOptimizerRule for JoinSelection {
         let new_plan = plan
             .transform_up(|p| apply_subrules(p, &subrules, config))
             .data()?;
+        // Each join asks for the statistics of its inputs, whose subtrees the joins below it
+        // share: computed once each over the walk.
+        let statistics = PlanStatistics::new(registry);
         new_plan
             .transform_up(|plan| {
-                statistical_join_selection_subrule(plan, config, registry)
+                statistical_join_selection_subrule(plan, config, &statistics)
             })
             .data()
     }
@@ -232,7 +264,7 @@ pub(crate) fn try_collect_left(
     hash_join: &HashJoinExec,
     ignore_threshold: bool,
     config: &ConfigOptions,
-    registry: Option<&StatisticsRegistry>,
+    statistics: &PlanStatistics,
 ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
     let left = hash_join.left();
     let right = hash_join.right();
@@ -240,23 +272,23 @@ pub(crate) fn try_collect_left(
 
     let left_can_collect = ignore_threshold
         || supports_collect_by_thresholds(
-            &**left,
+            left,
             optimizer_config.hash_join_single_partition_threshold,
             optimizer_config.hash_join_single_partition_threshold_rows,
-            registry,
+            statistics,
         );
     let right_can_collect = ignore_threshold
         || supports_collect_by_thresholds(
-            &**right,
+            right,
             optimizer_config.hash_join_single_partition_threshold,
             optimizer_config.hash_join_single_partition_threshold_rows,
-            registry,
+            statistics,
         );
 
     match (left_can_collect, right_can_collect) {
         (true, true) => {
             if hash_join.join_type().supports_swap()
-                && should_swap_join_order(&**left, &**right, config, registry)?
+                && should_swap_join_order(left, right, config, statistics)?
             {
                 Ok(Some(hash_join.swap_inputs(PartitionMode::CollectLeft)?))
             } else {
@@ -296,12 +328,12 @@ pub(crate) fn try_collect_left(
 pub(crate) fn partitioned_hash_join(
     hash_join: &HashJoinExec,
     config: &ConfigOptions,
-    registry: Option<&StatisticsRegistry>,
+    statistics: &PlanStatistics,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let left = hash_join.left();
     let right = hash_join.right();
     if hash_join.join_type().supports_swap()
-        && should_swap_join_order(&**left, &**right, config, registry)?
+        && should_swap_join_order(left, right, config, statistics)?
     {
         // A null-aware join needs global knowledge of both sides.
         let mode = if hash_join.null_aware {
@@ -341,18 +373,19 @@ pub(crate) fn partitioned_hash_join(
 fn statistical_join_selection_subrule(
     plan: Arc<dyn ExecutionPlan>,
     config: &ConfigOptions,
-    registry: Option<&StatisticsRegistry>,
+    statistics: &PlanStatistics,
 ) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
     let transformed = if let Some(hash_join) = plan.downcast_ref::<HashJoinExec>() {
         match hash_join.partition_mode() {
-            PartitionMode::Auto => try_collect_left(hash_join, false, config, registry)?
-                .map_or_else(
-                    || partitioned_hash_join(hash_join, config, registry).map(Some),
+            PartitionMode::Auto => {
+                try_collect_left(hash_join, false, config, statistics)?.map_or_else(
+                    || partitioned_hash_join(hash_join, config, statistics).map(Some),
                     |v| Ok(Some(v)),
-                )?,
+                )?
+            }
             PartitionMode::CollectLeft => {
-                try_collect_left(hash_join, true, config, registry)?.map_or_else(
-                    || partitioned_hash_join(hash_join, config, registry).map(Some),
+                try_collect_left(hash_join, true, config, statistics)?.map_or_else(
+                    || partitioned_hash_join(hash_join, config, statistics).map(Some),
                     |v| Ok(Some(v)),
                 )?
             }
@@ -362,7 +395,7 @@ fn statistical_join_selection_subrule(
                 // Don't swap null-aware anti joins as they have specific side requirements
                 if hash_join.join_type().supports_swap()
                     && !hash_join.null_aware
-                    && should_swap_join_order(&**left, &**right, config, registry)?
+                    && should_swap_join_order(left, right, config, statistics)?
                 {
                     hash_join
                         .swap_inputs(PartitionMode::Partitioned)
@@ -375,7 +408,7 @@ fn statistical_join_selection_subrule(
     } else if let Some(cross_join) = plan.downcast_ref::<CrossJoinExec>() {
         let left = cross_join.left();
         let right = cross_join.right();
-        if should_swap_join_order(&**left, &**right, config, registry)? {
+        if should_swap_join_order(left, right, config, statistics)? {
             cross_join.swap_inputs().map(Some)?
         } else {
             None
@@ -384,7 +417,7 @@ fn statistical_join_selection_subrule(
         let left = nl_join.left();
         let right = nl_join.right();
         if nl_join.join_type().supports_swap()
-            && should_swap_join_order(&**left, &**right, config, registry)?
+            && should_swap_join_order(left, right, config, statistics)?
         {
             nl_join.swap_inputs().map(Some)?
         } else {
