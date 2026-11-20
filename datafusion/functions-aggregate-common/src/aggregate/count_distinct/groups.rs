@@ -20,7 +20,7 @@ use arrow::array::{
     PrimitiveArray, PrimitiveBuilder,
 };
 use arrow::buffer::{OffsetBuffer, ScalarBuffer};
-use arrow::datatypes::{ArrowPrimitiveType, Field};
+use arrow::datatypes::{ArrowPrimitiveType, DataType, Field};
 use datafusion_common::HashSet;
 use datafusion_common::hash_utils::RandomState;
 use datafusion_expr_common::groups_accumulator::{EmitTo, GroupsAccumulator};
@@ -36,6 +36,8 @@ where
 {
     seen: HashSet<(usize, T::Native), RandomState>,
     counts: Vec<i64>,
+    /// The type of the values, which carries the time zone of timestamps.
+    data_type: DataType,
 }
 
 impl<T: ArrowPrimitiveType> PrimitiveDistinctCountGroupsAccumulator<T>
@@ -46,7 +48,16 @@ where
         Self {
             seen: HashSet::default(),
             counts: Vec::new(),
+            data_type: T::DATA_TYPE,
         }
+    }
+
+    /// Counts values of `data_type`, a type with the native values of `T`
+    /// that `T::DATA_TYPE` doesn't fully describe, such as a timestamp in a
+    /// time zone.
+    pub fn with_data_type(mut self, data_type: DataType) -> Self {
+        self.data_type = data_type;
+        self
     }
 }
 
@@ -143,12 +154,12 @@ where
             let _ = emit_to.take_needed(&mut self.counts);
         }
 
-        let values_array = Arc::new(PrimitiveArray::<T>::new(
-            ScalarBuffer::from(all_values),
-            None,
-        ));
+        let values_array = Arc::new(
+            PrimitiveArray::<T>::new(ScalarBuffer::from(all_values), None)
+                .with_data_type(self.data_type.clone()),
+        );
         let list_array = ListArray::new(
-            Arc::new(Field::new_list_field(T::DATA_TYPE, true)),
+            Arc::new(Field::new_list_field(self.data_type.clone(), true)),
             OffsetBuffer::new(offsets.into()),
             values_array,
             None,
@@ -191,9 +202,11 @@ where
         debug_assert_eq!(values.len(), 1);
         let arr = values[0].as_primitive::<T>();
 
-        let values_builder = PrimitiveBuilder::<T>::with_capacity(arr.len());
-        let mut builder = ListBuilder::new(values_builder)
-            .with_field(Arc::new(Field::new_list_field(T::DATA_TYPE, true)));
+        let values_builder = PrimitiveBuilder::<T>::with_capacity(arr.len())
+            .with_data_type(self.data_type.clone());
+        let mut builder = ListBuilder::new(values_builder).with_field(Arc::new(
+            Field::new_list_field(self.data_type.clone(), true),
+        ));
 
         for row in 0..arr.len() {
             let included = arr.is_valid(row)

@@ -8779,6 +8779,60 @@ VALUES
 ----
 x 1
 
+# Grouped COUNT(DISTINCT) of dates, times and timestamps in a time zone
+statement ok
+create table distinct_temporal as select
+  column1 as g,
+  arrow_cast(column2, 'Date32') as d32,
+  arrow_cast(arrow_cast(column2, 'Date32'), 'Date64') as d64,
+  arrow_cast(column3, 'Time64(Microsecond)') as t64,
+  arrow_cast(column3, 'Time32(Second)') as t32,
+  arrow_cast(column4, 'Timestamp(Microsecond, Some("UTC"))') as ts_utc,
+  arrow_cast(column4, 'Timestamp(Second, Some("+05:30"))') as ts_offset,
+  arrow_cast(column4, 'Timestamp(Nanosecond, None)') as ts
+from (values
+  (1, '2024-01-01', '10:00:00', '2024-01-01T10:00:00'),
+  (1, '2024-01-01', '10:00:00', '2024-01-01T10:00:00'),
+  (1, '2024-01-02', '11:00:00', '2024-01-02T11:00:00'),
+  (2, '2024-01-03', '12:00:00', '2024-01-03T12:00:00'),
+  (2, null, null, null),
+  (3, null, null, null)
+);
+
+query IIIIIIIII
+select g, count(distinct d32), count(distinct d64), count(distinct t64), count(distinct t32),
+  count(distinct ts_utc), count(distinct ts_offset), count(distinct ts), count(*)
+from distinct_temporal group by g order by g;
+----
+1 2 2 2 2 2 2 2 3
+2 1 1 1 1 1 1 1 2
+3 0 0 0 0 0 0 0 1
+
+# The same, skipping the partial aggregation, which sends values in the state
+statement ok
+set datafusion.execution.skip_partial_aggregation_probe_rows_threshold = 1;
+
+statement ok
+set datafusion.execution.skip_partial_aggregation_probe_ratio_threshold = 0.0;
+
+query IIIIIIIII
+select g, count(distinct d32), count(distinct d64), count(distinct t64), count(distinct t32),
+  count(distinct ts_utc), count(distinct ts_offset), count(distinct ts), count(*)
+from distinct_temporal group by g order by g;
+----
+1 2 2 2 2 2 2 2 3
+2 1 1 1 1 1 1 1 2
+3 0 0 0 0 0 0 0 1
+
+statement ok
+reset datafusion.execution.skip_partial_aggregation_probe_rows_threshold;
+
+statement ok
+reset datafusion.execution.skip_partial_aggregation_probe_ratio_threshold;
+
+statement ok
+drop table distinct_temporal;
+
 
 # distinct average
 statement ok

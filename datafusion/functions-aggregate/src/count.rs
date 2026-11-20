@@ -390,6 +390,11 @@ impl AggregateUDFImpl for Count {
                 | DataType::UInt16
                 | DataType::UInt32
                 | DataType::UInt64
+                | DataType::Date32
+                | DataType::Date64
+                | DataType::Time32(_)
+                | DataType::Time64(_)
+                | DataType::Timestamp(_, _)
         ))
     }
 
@@ -503,6 +508,48 @@ fn create_distinct_count_groups_accumulator(
         DataType::UInt64 => Ok(Box::new(PrimitiveDistinctCountGroupsAccumulator::<
             UInt64Type,
         >::new())),
+        DataType::Date32 => Ok(Box::new(PrimitiveDistinctCountGroupsAccumulator::<
+            Date32Type,
+        >::new())),
+        DataType::Date64 => Ok(Box::new(PrimitiveDistinctCountGroupsAccumulator::<
+            Date64Type,
+        >::new())),
+        DataType::Time32(TimeUnit::Second) => {
+            Ok(Box::new(PrimitiveDistinctCountGroupsAccumulator::<
+                Time32SecondType,
+            >::new()))
+        }
+        DataType::Time32(TimeUnit::Millisecond) => {
+            Ok(Box::new(PrimitiveDistinctCountGroupsAccumulator::<
+                Time32MillisecondType,
+            >::new()))
+        }
+        DataType::Time64(TimeUnit::Microsecond) => {
+            Ok(Box::new(PrimitiveDistinctCountGroupsAccumulator::<
+                Time64MicrosecondType,
+            >::new()))
+        }
+        DataType::Time64(TimeUnit::Nanosecond) => {
+            Ok(Box::new(PrimitiveDistinctCountGroupsAccumulator::<
+                Time64NanosecondType,
+            >::new()))
+        }
+        DataType::Timestamp(TimeUnit::Second, _) => Ok(Box::new(
+            PrimitiveDistinctCountGroupsAccumulator::<TimestampSecondType>::new()
+                .with_data_type(data_type.clone()),
+        )),
+        DataType::Timestamp(TimeUnit::Millisecond, _) => Ok(Box::new(
+            PrimitiveDistinctCountGroupsAccumulator::<TimestampMillisecondType>::new()
+                .with_data_type(data_type.clone()),
+        )),
+        DataType::Timestamp(TimeUnit::Microsecond, _) => Ok(Box::new(
+            PrimitiveDistinctCountGroupsAccumulator::<TimestampMicrosecondType>::new()
+                .with_data_type(data_type.clone()),
+        )),
+        DataType::Timestamp(TimeUnit::Nanosecond, _) => Ok(Box::new(
+            PrimitiveDistinctCountGroupsAccumulator::<TimestampNanosecondType>::new()
+                .with_data_type(data_type.clone()),
+        )),
         _ => not_impl_err!(
             "GroupsAccumulator not supported for COUNT(DISTINCT) with {}",
             data_type
