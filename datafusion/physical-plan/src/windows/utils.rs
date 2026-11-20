@@ -56,7 +56,12 @@ pub(crate) fn evaluate_complete_partitions(
                 }
             }
             if arrays.is_empty() {
-                arrays.reserve(partitions.len());
+                arrays.try_reserve(partitions.len()).map_err(|e| {
+                    datafusion_common::exec_datafusion_err!(
+                        "failed to reserve {} window partitions: {e}",
+                        partitions.len()
+                    )
+                })?;
                 for range in partitions {
                     let partition = batch.slice(range.start, range.len());
                     arrays.push(evaluate_one(expr, &partition)?);
@@ -108,7 +113,11 @@ mod tests {
         let runs = partition_runs(&partitions, 3).collect::<Vec<_>>();
         assert_eq!(
             runs,
-            vec![&[0..2, 2..3][..], &[3..10][..], &[10..11, 11..12][..]]
+            vec![
+                &[0..2, 2..3][..],
+                std::slice::from_ref(&(3..10)),
+                &[10..11, 11..12][..]
+            ]
         );
         assert_eq!(partition_runs(&[], 3).count(), 0);
     }

@@ -3362,13 +3362,9 @@ mod tests {
         /// partitions, NULL keys in either column, ties in `o`, `-0.0`, `0.0`
         /// and NaN in `f`, and one partition of 300 rows
         fn input() -> Result<RecordBatch> {
-            let mut rows: Vec<(
-                Option<i32>,
-                Option<String>,
-                Option<i32>,
-                f64,
-                Option<i64>,
-            )> = vec![];
+            /// (k1, k2, o, f, v)
+            type Row = (Option<i32>, Option<String>, Option<i32>, f64, Option<i64>);
+            let mut rows: Vec<Row> = vec![];
             let mut seed = 7u64;
             let mut next = |m: u64| {
                 seed = seed
@@ -3885,8 +3881,9 @@ mod tests {
                 false,
                 Some(positive_v()?),
             )?);
+            const THREE_TO_300: std::ops::Range<usize> = 3..300;
             let layouts: [&[std::ops::Range<usize>]; 4] = [
-                &[3..300],
+                std::slice::from_ref(&THREE_TO_300),
                 &[0..100, 100..250, 250..400],
                 &[5..6, 6..8, 8..9, 9..12],
                 &[10..11, 11..200],
