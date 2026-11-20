@@ -126,12 +126,17 @@ impl WindowAggExec {
         // would be either 1 or more than 1 depending on the presence of repartitioning.
         let output_partitioning = input.output_partitioning().clone();
 
-        // Construct properties cache:
+        // Each partition is emitted once the input moves past it, so a window with partition
+        // keys emits as it reads; without them, the input is one partition.
+        let emission_type = if window_exprs[0].partition_by().is_empty() {
+            EmissionType::Final
+        } else {
+            EmissionType::Both
+        };
         Ok(PlanProperties::new(
             eq_properties,
             output_partitioning,
-            // TODO: Emission type and boundedness information can be enhanced here
-            EmissionType::Final,
+            emission_type,
             input.boundedness(),
         ))
     }
@@ -815,6 +820,77 @@ mod tests {
             rows += batch.num_rows();
         }
         assert_eq!(rows, 10_000);
+        Ok(())
+    }
+
+    /// The rows a window holds are reserved: with partition keys, a pool of a few batches
+    /// is enough; without them the input is one partition, which the pool refuses.
+    #[tokio::test]
+    async fn the_rows_held_are_reserved() -> Result<()> {
+        use arrow::array::Int64Array;
+        use datafusion_execution::runtime_env::RuntimeEnvBuilder;
+        use datafusion_physical_expr_common::sort_expr::LexOrdering;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("p", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        // Partitions of 1000 rows across 200 batches of 512.
+        let batches = (0..200)
+            .map(|b| {
+                let rows = (0..512i64).map(|r| b * 512 + r);
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(rows.clone().map(|r| r / 1000).collect::<Int64Array>()),
+                        Arc::new(rows.collect::<Int64Array>()),
+                    ],
+                )
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let batch_memory = get_record_batch_memory_size(&batches[0]);
+        let p = crate::expressions::col("p", &schema)?;
+        let ordering = LexOrdering::new([PhysicalSortExpr::new_default(Arc::clone(&p))])
+            .expect("an ordering");
+        let input: Arc<dyn ExecutionPlan> = Arc::new(
+            TestMemoryExec::try_new(&[batches], Arc::clone(&schema), None)?
+                .try_with_sort_information(vec![ordering])?,
+        );
+        let window = |partition_by: Vec<Arc<dyn PhysicalExpr>>| -> Result<WindowAggExec> {
+            let window_expr = create_window_expr(
+                &WindowFunctionDefinition::AggregateUDF(count_udaf()),
+                "count(v)".to_string(),
+                &[crate::expressions::col("v", &schema)?],
+                &partition_by,
+                &[],
+                Arc::new(WindowFrame::new(None)),
+                Arc::clone(&schema),
+                false,
+                false,
+                None,
+            )?;
+            WindowAggExec::try_new(vec![window_expr], Arc::clone(&input), true)
+        };
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_limit(batch_memory * 16, 1.0)
+            .build_arc()?;
+        let context =
+            || Arc::new(TaskContext::default().with_runtime(Arc::clone(&runtime)));
+
+        let partitioned = window(vec![p])?;
+        assert_eq!(partitioned.properties().emission_type, EmissionType::Both);
+        let output = crate::common::collect(partitioned.execute(0, context())?).await?;
+        assert_eq!(
+            output.iter().map(|b| b.num_rows()).sum::<usize>(),
+            200 * 512
+        );
+
+        let whole = window(vec![])?;
+        assert_eq!(whole.properties().emission_type, EmissionType::Final);
+        let error = crate::common::collect(whole.execute(0, context())?)
+            .await
+            .expect_err("the whole input does not fit");
+        assert!(error.to_string().contains("Resources exhausted"), "{error}");
         Ok(())
     }
 }
