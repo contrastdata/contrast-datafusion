@@ -25,6 +25,9 @@
 # of 10 rows, and `w` = `v` % 7.
 
 statement ok
+set datafusion.optimizer.hash_join_key_summary_pushdown = true;
+
+statement ok
 set datafusion.execution.target_partitions = 1;
 
 statement ok
@@ -156,7 +159,7 @@ Plan with Metrics
 05)------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/join_key_summary/probe.parquet]]}, projection=[v], output_ordering=[v@0 ASC NULLS LAST], file_type=parquet, predicate=DynamicFilter [ v@0 <= 9019 AND bloom_lookup ], dynamic_rg_pruning=eligible, pruning_predicate=v_null_count@1 != row_count@2 AND v_min@0 <= 9019, required_guarantees=[], metrics=[output_rows=9.02 K, elapsed_compute=<slt:ignore>, output_bytes=<slt:ignore>, files_ranges_pruned_statistics=1 total → 1 matched, row_groups_pruned_statistics=100 total → 91 matched, row_groups_pruned_bloom_filter=91 total → 91 matched, page_index_pages_pruned=910 total → 902 matched, limit_pruned_row_groups=0 total → 0 matched, bytes_scanned=<slt:ignore>, row_groups_pruned_dynamic_filter=0, metadata_load_time=<slt:ignore>, scan_efficiency_ratio=<slt:ignore>]
 
 statement ok
-RESET datafusion.optimizer.hash_join_key_summary_pushdown;
+SET datafusion.optimizer.hash_join_key_summary_pushdown = true;
 
 # A partitioned join: the union of the partitions' summaries.
 statement ok

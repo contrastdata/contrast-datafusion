@@ -2721,6 +2721,7 @@ async fn collect_left_input(
     // the range; never a sort of many. A large build summarizes on a thread of its own while this
     // one builds the hash table from the same rows.
     let summary_intervals = (should_compute_dynamic_filters
+        && spilled.is_none()
         && config.optimizer.hash_join_key_summary_pushdown
         && num_rows > 0)
         .then_some(config.optimizer.hash_join_key_summary_max_intervals);
@@ -2749,7 +2750,11 @@ async fn collect_left_input(
     let (built, summaries) = std::thread::scope(|scope| {
         let beside = summary_intervals
             .filter(|_| num_rows >= SUMMARY_BESIDE_BUILD_ROWS)
-            .map(|max_intervals| scope.spawn(move || summarize(max_intervals)));
+            .and_then(|max_intervals| {
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, move || summarize(max_intervals))
+                    .ok()
+            });
         let built = (|| -> Result<_> {
             Ok(
                 if let Some((array_map, batch, left_value)) = try_create_array_map(

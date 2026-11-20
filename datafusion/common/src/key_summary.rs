@@ -667,7 +667,8 @@ impl KeySummary {
         } else {
             // Buckets of 2^shift values, at most `MAX_BUCKETS` of them and at least 16 per
             // interval kept.
-            let target = (max_intervals.max(1) * 16).clamp(1024, MAX_BUCKETS) as u128;
+            let target =
+                max_intervals.saturating_mul(16).clamp(1024, MAX_BUCKETS) as u128;
             let mut shift = 0u32;
             while (span >> shift) >= target {
                 shift += 1;

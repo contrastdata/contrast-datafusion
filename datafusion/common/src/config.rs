@@ -1771,7 +1771,7 @@ config_namespace! {
         /// statistics are tested against it, so that units holding no key are skipped for any
         /// number of keys, not only within the keys' overall range. Rows are still tested by the
         /// filter's IN list, hash table or Bloom filter.
-        pub hash_join_key_summary_pushdown: bool, default = true
+        pub hash_join_key_summary_pushdown: bool, default = false
 
         /// The most intervals a hash join's summary of each build key keeps. See
         /// `hash_join_key_summary_pushdown`.
