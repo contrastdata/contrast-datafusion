@@ -97,7 +97,7 @@ use datafusion_expr::{
 ///
 /// # Other aggregates beside the distinct aggregates
 ///
-/// With [`Self::with_merged_states`], the aggregates of [`MERGED_STATES`]
+/// With [`Self::with_merged_states`], the aggregates of `MERGED_STATES`
 /// (`avg`, `stddev`, `var`, `covar`, `corr`, the `bit_` and `bool_`
 /// aggregates, `approx_distinct`), whose values do not depend on the order
 /// of their rows, are taken too, over arguments that are not literals: the inner aggregate keeps
