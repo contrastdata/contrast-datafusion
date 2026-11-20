@@ -100,7 +100,7 @@ use datafusion_physical_expr::projection::{ProjectionRef, combine_projections};
 use datafusion_physical_expr::{PhysicalExpr, PhysicalExprRef};
 
 use datafusion_common::hash_utils::RandomState;
-use datafusion_physical_expr_common::physical_expr::fmt_sql;
+use datafusion_physical_expr_common::physical_expr::{fmt_sql, is_volatile};
 use datafusion_physical_expr_common::utils::evaluate_expressions_to_arrays;
 use futures::TryStreamExt;
 use parking_lot::Mutex;
@@ -2723,8 +2723,9 @@ async fn collect_left_input(
     let summary_intervals = (should_compute_dynamic_filters
         && spilled.is_none()
         && config.optimizer.hash_join_key_summary_pushdown
-        && num_rows > 0)
-        .then_some(config.optimizer.hash_join_key_summary_max_intervals);
+        && num_rows > 0
+        && !on_left.iter().any(is_volatile))
+    .then_some(config.optimizer.hash_join_key_summary_max_intervals);
     let summary_inputs = match summary_intervals {
         Some(_) => on_left
             .iter()

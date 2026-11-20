@@ -31,6 +31,7 @@ use arrow::{
 };
 use datafusion_common::ScalarValue;
 use datafusion_common::pruning::PruningStatistics;
+use datafusion_common::tree_node::TreeNode;
 use datafusion_physical_expr::expressions::KeySetExpr;
 use datafusion_physical_expr::simplifier::PhysicalExprSimplifier;
 use datafusion_physical_expr::{PhysicalExpr, split_conjunction};
@@ -147,9 +148,17 @@ impl PagePruningAccessPlanFilter {
         // The predicate as its dynamic filters stand, so that their conjuncts are
         // split too: the bounds of each join key, and the summary of each.
         let expr = match snapshot_physical_expr_opt(Arc::clone(expr)) {
-            Ok(snapshot) if snapshot.transformed => PhysicalExprSimplifier::new(&schema)
-                .simplify(snapshot.data)
-                .unwrap_or_else(|_| Arc::clone(expr)),
+            Ok(snapshot)
+                if snapshot.transformed
+                    && snapshot
+                        .data
+                        .exists(|node| Ok(node.downcast_ref::<KeySetExpr>().is_some()))
+                        .unwrap_or(false) =>
+            {
+                PhysicalExprSimplifier::new(&schema)
+                    .simplify(snapshot.data)
+                    .unwrap_or_else(|_| Arc::clone(expr))
+            }
             _ => Arc::clone(expr),
         };
         let conjuncts: Vec<Arc<dyn PhysicalExpr>> = split_conjunction(&expr)

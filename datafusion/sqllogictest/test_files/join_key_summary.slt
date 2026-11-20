@@ -210,3 +210,6 @@ drop table probe;
 
 statement ok
 RESET datafusion.explain.analyze_level;
+
+statement ok
+RESET datafusion.optimizer.hash_join_key_summary_pushdown;
