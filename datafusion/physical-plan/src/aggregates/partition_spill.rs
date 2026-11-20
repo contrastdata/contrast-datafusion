@@ -199,6 +199,8 @@ impl PartitionSpill {
 }
 
 #[cfg(test)]
+// Some tests need hashes to spread groups, so under forced collisions their helpers go unused.
+#[cfg_attr(feature = "force_hash_collisions", allow(unused))]
 mod tests {
     use std::sync::Arc;
 
@@ -309,6 +311,8 @@ mod tests {
         Ok(PartitionSpill::new(0, 1, manager))
     }
 
+    // Groups spread over partitions by their hashes, which colliding hashes do not.
+    #[cfg(not(feature = "force_hash_collisions"))]
     #[test]
     fn a_state_spill_asks_room_for_the_rows_it_keeps() -> Result<()> {
         let state = state(10_000)?;
@@ -329,6 +333,8 @@ mod tests {
         Ok(())
     }
 
+    // Groups spread over partitions by their hashes, which colliding hashes do not.
+    #[cfg(not(feature = "force_hash_collisions"))]
     #[test]
     fn a_state_spill_without_room_spills_every_row() -> Result<()> {
         let state = state(10_000)?;

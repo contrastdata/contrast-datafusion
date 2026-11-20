@@ -1953,6 +1953,8 @@ impl RecordBatchStream for FinalHashAggregateStream {
 }
 
 #[cfg(test)]
+// Some tests need hashes to spread groups, so under forced collisions their helpers go unused.
+#[cfg_attr(feature = "force_hash_collisions", allow(unused))]
 mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -2613,6 +2615,8 @@ mod tests {
 
     /// Once its input ends, a final hash aggregate that spilled replays its runs
     /// with the memory it held, which a sibling would otherwise take.
+    // Groups spread over partitions by their hashes, which colliding hashes do not.
+    #[cfg(not(feature = "force_hash_collisions"))]
     #[tokio::test]
     async fn test_final_hash_stream_replay_keeps_held_memory() -> Result<()> {
         const LIMIT: usize = 256 * 1024;

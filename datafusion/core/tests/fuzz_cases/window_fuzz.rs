@@ -708,12 +708,10 @@ async fn run_window_test(
     // As an example window frame `OVER(PARTITION BY d ORDER BY a RANGE BETWEEN CURRENT ROW AND 9 FOLLOWING)`
     // needs to receive a=10 to generate result for the rows where a=0. If the input data generated is between the range [0, 9].
     // even in streaming mode, generated result will be single bulk as in the non-streaming version.
+    // The usual WindowAggExec emits a partition once its input moves past it, so it may emit
+    // more than one chunk too: the streaming execution's are counted on their own.
     if search_mode != Linear {
-        assert!(
-            collected_running.len() > collected_usual.len(),
-            "{}",
-            err_msg
-        );
+        assert!(collected_running.len() > 1, "{}", err_msg);
     }
 
     // compare
