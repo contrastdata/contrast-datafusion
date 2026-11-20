@@ -55,6 +55,7 @@ use crate::metrics::{
 };
 use crate::sorts::IncrementalSortIterator;
 use crate::sorts::streaming_merge::{SortedSpillFile, StreamingMergeBuilder};
+use crate::spill::get_record_batch_memory_size;
 use crate::spill::spill_manager::SpillManager;
 use crate::stream::{EmptyRecordBatchStream, RecordBatchStreamAdapter};
 use crate::{InputOrderMode, RecordBatchStream, SendableRecordBatchStream, metrics};
@@ -380,6 +381,8 @@ pub(crate) struct FinalHashAggregateStream {
     /// Whether this aggregates a spilled partition, whose reservation goes back to `handoff`
     /// with its bytes when done, for the next partition.
     replays_partition: bool,
+    /// A batch of input whose merge waits for the table to spill first.
+    pending: Option<RecordBatch>,
 }
 
 /// A reservation that passes from one aggregation of spilled partitions to the next.
@@ -1329,6 +1332,7 @@ impl FinalHashAggregateStream {
             partition_spill,
             replay_stream: None,
             replays_partition: handoff.is_some(),
+            pending: None,
             handoff,
         })
     }
@@ -1425,7 +1429,7 @@ impl FinalHashAggregateStream {
     ) -> FinalHashAggregateStateTransition {
         let FinalHashAggregateState::ReadingInput {
             mut hash_table,
-            spill_context,
+            mut spill_context,
         } = original_state
         else {
             return Self::break_with_internal_err(
@@ -1433,7 +1437,11 @@ impl FinalHashAggregateStream {
             );
         };
 
-        match self.input.poll_next_unpin(cx) {
+        let next = match self.pending.take() {
+            Some(batch) => Poll::Ready(Some(Ok(batch))),
+            None => self.input.poll_next_unpin(cx),
+        };
+        match next {
             Poll::Pending => ControlFlow::Break((
                 Poll::Pending,
                 FinalHashAggregateState::ReadingInput {
@@ -1463,6 +1471,36 @@ impl FinalHashAggregateStream {
                     }
                     _ => batch,
                 };
+                // Merging a batch of states grows the table by about the bytes the batch
+                // holds, far more than its rows suggest where a state holds every distinct
+                // value of a group: they are reserved before the merge allocates them, so that
+                // a refusal spills the table first. A table with nothing to split counts them.
+                let wanted = self.held_for(
+                    hash_table
+                        .memory_size()
+                        .saturating_add(get_record_batch_memory_size(&batch)),
+                );
+                if spill_context.is_some()
+                    && self.reservation.size() < wanted
+                    && self.reservation.try_resize(wanted).is_err()
+                {
+                    match spill_context {
+                        Some(spill_context) if hash_table.building_group_count() > 1 => {
+                            timer.done();
+                            self.pending = Some(batch);
+                            return ControlFlow::Continue(
+                                FinalHashAggregateState::Spilling {
+                                    hash_table,
+                                    spill_context,
+                                },
+                            );
+                        }
+                        context => {
+                            self.reservation.resize(wanted);
+                            spill_context = context;
+                        }
+                    }
+                }
                 let result = hash_table.aggregate_batch(&batch);
                 timer.done();
 
@@ -1510,6 +1548,20 @@ impl FinalHashAggregateStream {
                                 "Final hash aggregate cannot spill because temporary files are not enabled in the DiskManager",
                             ));
                         };
+                        // A table of one group splits no further: spilling would write the
+                        // group and read it back to aggregate it again, freeing nothing, as for
+                        // a grouped COUNT(DISTINCT) whose one state holds every distinct value.
+                        // What it holds is counted instead, so that the pool sees it.
+                        if hash_table.building_group_count() == 1 {
+                            self.reservation
+                                .resize(self.held_for(hash_table.memory_size()));
+                            return ControlFlow::Continue(
+                                FinalHashAggregateState::ReadingInput {
+                                    hash_table,
+                                    spill_context: Some(spill_context),
+                                },
+                            );
+                        }
                         // Sanity check: impossible to OOM when there is no group aggregated.
                         if hash_table.building_group_count() == 0 {
                             return Self::break_with_internal_err(
