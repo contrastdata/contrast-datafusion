@@ -422,6 +422,8 @@ pub(crate) struct MockMorselizer {
     files: HashMap<String, MockPlanner>,
     /// Whether files are planned only once they are read.
     plans_nothing_ahead: bool,
+    /// How many files with data streams plan ahead, if not one.
+    files_ahead: Option<usize>,
 }
 
 impl MockMorselizer {
@@ -438,6 +440,12 @@ impl MockMorselizer {
     /// Plans files only once they are read.
     pub(crate) fn with_nothing_planned_ahead(mut self) -> Self {
         self.plans_nothing_ahead = true;
+        self
+    }
+
+    /// Has streams plan `files` files with data ahead.
+    pub(crate) fn with_files_ahead(mut self, files: usize) -> Self {
+        self.files_ahead = Some(files);
         self
     }
 
@@ -471,6 +479,10 @@ impl Morselizer for MockMorselizer {
 
     fn plans_ahead(&self) -> bool {
         !self.plans_nothing_ahead
+    }
+
+    fn files_ahead(&self) -> usize {
+        self.files_ahead.unwrap_or(1)
     }
 }
 
