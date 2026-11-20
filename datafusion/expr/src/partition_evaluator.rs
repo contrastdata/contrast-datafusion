@@ -249,6 +249,28 @@ pub trait PartitionEvaluator: Debug + Send + std::any::Any {
         not_impl_err!("evaluate_partition_with_rank is not implemented by default")
     }
 
+    /// Evaluates several whole partitions in one call, for a function that
+    /// does not [use the window frame](Self::uses_window_frame).
+    ///
+    /// This evaluator is new. `segments` are consecutive row ranges that
+    /// cover `values` (the arguments of the function and, for a function
+    /// that [includes the rank](Self::include_rank), the ORDER BY columns
+    /// after them), and each one is a complete partition. `Ok(Some(array))`
+    /// holds one result per row of `values`, equal to what a new evaluator
+    /// returns for each partition evaluated on its own. The state of the
+    /// evaluator afterwards is unspecified. `Ok(None)`, the default, makes
+    /// the caller evaluate the partitions one at a time as before.
+    ///
+    /// Window operators call this for runs of small partitions, so that they
+    /// cost per row rather than per partition.
+    fn evaluate_segments(
+        &mut self,
+        _values: &[ArrayRef],
+        _segments: &[Range<usize>],
+    ) -> Result<Option<ArrayRef>> {
+        Ok(None)
+    }
+
     /// Can the window function be incrementally computed using
     /// bounded memory?
     ///

@@ -689,6 +689,31 @@ impl PartitionEvaluator for WindowShiftEvaluator {
         }
     }
 
+    fn evaluate_segments(
+        &mut self,
+        values: &[ArrayRef],
+        segments: &[Range<usize>],
+    ) -> Result<Option<ArrayRef>> {
+        if self.ignore_nulls {
+            return Ok(None);
+        }
+        let array = &values[0];
+        let mut indices =
+            ShiftIndexBuilder::new(array.len(), self.default_value.is_null());
+        for segment in segments {
+            for row in segment.clone() {
+                // Row `row` takes the row `shift_offset` before it in its own
+                // partition (after it for LEAD), or the default
+                let source = (row as i64)
+                    .checked_sub(self.shift_offset)
+                    .and_then(|source| usize::try_from(source).ok())
+                    .filter(|source| segment.contains(source));
+                indices.append_option(source);
+            }
+        }
+        indices.finish(array, &self.default_value).map(Some)
+    }
+
     fn evaluate_all(
         &mut self,
         values: &[ArrayRef],

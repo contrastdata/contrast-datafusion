@@ -143,6 +143,19 @@ impl PartitionEvaluator for NumRowsEvaluator {
         Ok(ScalarValue::UInt64(Some(self.n_rows as u64)))
     }
 
+    fn evaluate_segments(
+        &mut self,
+        _values: &[ArrayRef],
+        segments: &[Range<usize>],
+    ) -> Result<Option<ArrayRef>> {
+        let num_rows = segments.last().map_or(0, |s| s.end);
+        let mut numbers = Vec::with_capacity(num_rows);
+        for segment in segments {
+            numbers.extend(1..=segment.len() as u64);
+        }
+        Ok(Some(Arc::new(UInt64Array::from(numbers))))
+    }
+
     fn supports_bounded_execution(&self) -> bool {
         true
     }

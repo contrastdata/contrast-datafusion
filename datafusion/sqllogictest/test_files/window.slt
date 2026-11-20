@@ -8105,3 +8105,113 @@ DROP TABLE per_partition_constant;
 # restore that value rather than resetting.
 statement ok
 set datafusion.execution.target_partitions = 4;
+
+# Partitions that start and end inside an input batch are evaluated without
+# being buffered: ROW_NUMBER, RANK, DENSE_RANK, LAG and LEAD for all of them in
+# one call, aggregates and other functions one partition at a time. With
+# 8-row batches, k = 2, 3 and 4 are complete in the first batch and k = 6 and
+# 7 in the second, which starts inside the buffered k = 5 and ends inside
+# k = 8; k = NULL is a one-row partition. `o` repeats across partitions and
+# inside them, so peers or offsets that leave their partition change a
+# result. The same query with one-row batches, which never hold a complete
+# partition, gives the same rows.
+statement ok
+CREATE TABLE complete_partitions(k INT, o INT, v INT) AS VALUES
+  (NULL, 1, 5), (1, 1, 10), (2, 2, NULL), (2, 2, 20), (3, 3, NULL), (3, 4, 30), (4, 1, 40),
+  (4, 3, 41), (5, 1, 50), (5, 2, 51), (6, 2, NULL), (6, 3, NULL), (7, 1, 70), (8, 1, 80),
+  (8, 2, 81);
+
+statement ok
+set datafusion.execution.target_partitions = 1;
+
+statement ok
+set datafusion.execution.batch_size = 8;
+
+query IIIIIIIIIIII
+SELECT k, o, v,
+  row_number() OVER w2,
+  rank() OVER w,
+  dense_rank() OVER w,
+  lag(v) OVER w2,
+  lag(v, 2, -1) OVER w2,
+  lead(v, 1, 99) OVER w2,
+  lag(v) IGNORE NULLS OVER w2,
+  sum(v) OVER w,
+  first_value(v) OVER (PARTITION BY k ORDER BY o, v ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING)
+FROM complete_partitions
+WINDOW w AS (PARTITION BY k ORDER BY o), w2 AS (PARTITION BY k ORDER BY o, v)
+ORDER BY k NULLS FIRST, o, v NULLS FIRST;
+----
+NULL 1 5 1 1 1 NULL -1 99 NULL 5 5
+1 1 10 1 1 1 NULL -1 99 NULL 10 10
+2 2 NULL 2 1 1 20 -1 99 20 20 20
+2 2 20 1 1 1 NULL -1 NULL NULL 20 20
+3 3 NULL 1 1 1 NULL -1 30 NULL NULL NULL
+3 4 30 2 2 2 NULL -1 99 NULL 30 NULL
+4 1 40 1 1 1 NULL -1 41 NULL 40 40
+4 3 41 2 2 2 40 -1 99 40 81 40
+5 1 50 1 1 1 NULL -1 51 NULL 50 50
+5 2 51 2 2 2 50 -1 99 50 101 50
+6 2 NULL 1 1 1 NULL -1 NULL NULL NULL NULL
+6 3 NULL 2 2 2 NULL -1 99 NULL NULL NULL
+7 1 70 1 1 1 NULL -1 99 NULL 70 70
+8 1 80 1 1 1 NULL -1 81 NULL 80 80
+8 2 81 2 2 2 80 -1 99 80 161 80
+
+statement ok
+set datafusion.execution.batch_size = 1;
+
+query IIIIIIIIIIII
+SELECT k, o, v,
+  row_number() OVER w2,
+  rank() OVER w,
+  dense_rank() OVER w,
+  lag(v) OVER w2,
+  lag(v, 2, -1) OVER w2,
+  lead(v, 1, 99) OVER w2,
+  lag(v) IGNORE NULLS OVER w2,
+  sum(v) OVER w,
+  first_value(v) OVER (PARTITION BY k ORDER BY o, v ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING)
+FROM complete_partitions
+WINDOW w AS (PARTITION BY k ORDER BY o), w2 AS (PARTITION BY k ORDER BY o, v)
+ORDER BY k NULLS FIRST, o, v NULLS FIRST;
+----
+NULL 1 5 1 1 1 NULL -1 99 NULL 5 5
+1 1 10 1 1 1 NULL -1 99 NULL 10 10
+2 2 NULL 2 1 1 20 -1 99 20 20 20
+2 2 20 1 1 1 NULL -1 NULL NULL 20 20
+3 3 NULL 1 1 1 NULL -1 30 NULL NULL NULL
+3 4 30 2 2 2 NULL -1 99 NULL 30 NULL
+4 1 40 1 1 1 NULL -1 41 NULL 40 40
+4 3 41 2 2 2 40 -1 99 40 81 40
+5 1 50 1 1 1 NULL -1 51 NULL 50 50
+5 2 51 2 2 2 50 -1 99 50 101 50
+6 2 NULL 1 1 1 NULL -1 NULL NULL NULL NULL
+6 3 NULL 2 2 2 NULL -1 99 NULL NULL NULL
+7 1 70 1 1 1 NULL -1 99 NULL 70 70
+8 1 80 1 1 1 NULL -1 81 NULL 80 80
+8 2 81 2 2 2 80 -1 99 80 161 80
+
+# The query runs in `BoundedWindowAggExec` in `Sorted` mode
+statement ok
+set datafusion.explain.physical_plan_only = true;
+
+query TT
+EXPLAIN SELECT k, o, v, row_number() OVER (PARTITION BY k ORDER BY o) FROM complete_partitions;
+----
+physical_plan
+01)BoundedWindowAggExec: wdw=[row_number() PARTITION BY [complete_partitions.k] ORDER BY [complete_partitions.o ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "row_number() PARTITION BY [complete_partitions.k] ORDER BY [complete_partitions.o ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": UInt64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
+02)--SortExec: expr=[k@0 ASC NULLS LAST, o@1 ASC NULLS LAST], preserve_partitioning=[false]
+03)----DataSourceExec: partitions=1, partition_sizes=[1]
+
+statement ok
+reset datafusion.explain.physical_plan_only;
+
+statement ok
+reset datafusion.execution.batch_size;
+
+statement ok
+set datafusion.execution.target_partitions = 4;
+
+statement ok
+DROP TABLE complete_partitions;

@@ -316,7 +316,8 @@ physical_plan
 04)------PartitionedTopKExec: fn=rank, fetch=3, partition=[pk@1], order=[val@2 ASC NULLS LAST]
 05)--------DataSourceExec: partitions=1, partition_sizes=[1]
 
-# Test 14: Filter on rn AND rnk — compound predicate should NOT optimize
+# Test 14: Filter on rn AND rnk — the first bound (rn <= 3) becomes the top-K,
+# and the second stays in the filter
 query TT
 EXPLAIN SELECT * FROM (
   SELECT *,
@@ -327,10 +328,11 @@ EXPLAIN SELECT * FROM (
 ----
 physical_plan
 01)ProjectionExec: expr=[id@0 as id, pk@1 as pk, val@2 as val, row_number() PARTITION BY [window_topn_t.pk] ORDER BY [window_topn_t.val ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@3 as rn, rank() PARTITION BY [window_topn_t.pk] ORDER BY [window_topn_t.val ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@4 as rnk]
-02)--FilterExec: row_number() PARTITION BY [window_topn_t.pk] ORDER BY [window_topn_t.val ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@3 <= 3 AND rank() PARTITION BY [window_topn_t.pk] ORDER BY [window_topn_t.val ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@4 <= 3
+02)--FilterExec: rank() PARTITION BY [window_topn_t.pk] ORDER BY [window_topn_t.val ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@4 <= 3
 03)----BoundedWindowAggExec: wdw=[row_number() PARTITION BY [window_topn_t.pk] ORDER BY [window_topn_t.val ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "row_number() PARTITION BY [window_topn_t.pk] ORDER BY [window_topn_t.val ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": UInt64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW, rank() PARTITION BY [window_topn_t.pk] ORDER BY [window_topn_t.val ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "rank() PARTITION BY [window_topn_t.pk] ORDER BY [window_topn_t.val ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": UInt64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
-04)------SortExec: expr=[pk@1 ASC NULLS LAST, val@2 ASC NULLS LAST], preserve_partitioning=[false]
-05)--------DataSourceExec: partitions=1, partition_sizes=[1]
+04)------RepartitionExec: partitioning=Hash([pk@1], 4), input_partitions=1, maintains_sort_order=true
+05)--------PartitionedTopKExec: fn=row_number, fetch=3, partition=[pk@1], order=[val@2 ASC NULLS LAST]
+06)----------DataSourceExec: partitions=1, partition_sizes=[1]
 
 # Sibling safety: an aggregate sibling (SUM) is computed over the pruned
 # input, so the rule must NOT fire even though the filter is on ROW_NUMBER.
@@ -941,22 +943,19 @@ statement ok
 DROP TABLE window_topn_rank_t;
 
 ###############################################################################
-# RANK() — equality predicate (negative: rule supports only </<=/>=/>)
+# RANK() — equality predicate
 ###############################################################################
 #
-# `extract_window_limit` matches only `<, <=, >, >=`. Equality predicates
-# `rk = N` are NOT optimized by this rule (regardless of N). DuckDB
-# special-cases `rk = 1` as equivalent to `rk <= 1`; we don't. The two
-# tests below pin current behavior so that an accidental rule extension
-# (or regression) shows up.
+# A ranking function is at least 1, so `rk = 1` is `rk <= 1` and becomes a
+# top-1 (as DuckDB does). `rk = N` for N > 1 is not a top-K and is not
+# rewritten.
 
 statement ok
 CREATE TABLE window_topn_rank_eq_t (id INT, pk INT, val INT) AS VALUES
   (1, 1, 10), (2, 1, 20), (3, 1, 30),
   (4, 2, 5),  (5, 2, 15), (6, 2, 25);
 
-# Test R12: `rk = 1` — correct results, but plan should still contain
-# FilterExec + SortExec (rule did NOT fire).
+# Test R12: `rk = 1` — correct results, with a top-1 and no FilterExec.
 query III rowsort
 SELECT id, pk, val FROM (
   SELECT *, RANK() OVER (PARTITION BY pk ORDER BY val) as rk FROM window_topn_rank_eq_t
@@ -977,10 +976,8 @@ logical_plan
 04)------TableScan: window_topn_rank_eq_t projection=[id, pk, val]
 physical_plan
 01)ProjectionExec: expr=[id@0 as id, pk@1 as pk, val@2 as val, rank() PARTITION BY [window_topn_rank_eq_t.pk] ORDER BY [window_topn_rank_eq_t.val ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@3 as rk]
-02)--FilterExec: rank() PARTITION BY [window_topn_rank_eq_t.pk] ORDER BY [window_topn_rank_eq_t.val ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@3 = 1
-03)----BoundedWindowAggExec: wdw=[rank() PARTITION BY [window_topn_rank_eq_t.pk] ORDER BY [window_topn_rank_eq_t.val ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "rank() PARTITION BY [window_topn_rank_eq_t.pk] ORDER BY [window_topn_rank_eq_t.val ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": UInt64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
-04)------SortExec: expr=[pk@1 ASC NULLS LAST, val@2 ASC NULLS LAST], preserve_partitioning=[false]
-05)--------DataSourceExec: partitions=1, partition_sizes=[1]
+02)--PartitionedTopKExec: fn=rank, fetch=1, partition=[pk@1], order=[val@2 ASC NULLS LAST], emit=[rank() PARTITION BY [window_topn_rank_eq_t.pk] ORDER BY [window_topn_rank_eq_t.val ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]
+03)----DataSourceExec: partitions=1, partition_sizes=[1]
 
 statement ok
 DROP TABLE window_topn_rank_eq_t;
@@ -1690,3 +1687,129 @@ SET datafusion.optimizer.enable_window_topn = false;
 
 statement ok
 DROP TABLE window_topn_shift;
+
+###############################################################################
+# Bounds inside a conjunction, `rn = 1`, and a filter that projects
+###############################################################################
+
+statement ok
+set datafusion.optimizer.enable_window_topn = true;
+
+statement ok
+CREATE TABLE window_topn_conj_t (id INT, pk INT, val INT, kind VARCHAR) AS VALUES
+  (1, 1, 10, 'a'), (2, 1, 20, 'b'), (3, 1, 30, 'a'),
+  (4, 2, 5, 'b'),  (5, 2, 15, 'a'),
+  (6, 3, 7, 'a'),
+  (7, 4, 1, 'b'),  (8, 4, 1, 'a'), (9, 4, 2, 'a');
+
+# Test C1: `rn = 1 AND kind = 'a'` keeps the earliest row of each pk when it
+# is an 'a', not the earliest 'a': the other conjunct applies after the window
+query III rowsort
+SELECT id, pk, val FROM (
+  SELECT *, ROW_NUMBER() OVER (PARTITION BY pk ORDER BY val, id) as rn FROM window_topn_conj_t
+) WHERE rn = 1 AND kind = 'a';
+----
+1 1 10
+6 3 7
+
+query TT
+EXPLAIN SELECT id, pk, val FROM (
+  SELECT *, ROW_NUMBER() OVER (PARTITION BY pk ORDER BY val, id) as rn FROM window_topn_conj_t
+) WHERE rn = 1 AND kind = 'a';
+----
+logical_plan
+01)Projection: window_topn_conj_t.id, window_topn_conj_t.pk, window_topn_conj_t.val
+02)--Filter: row_number() PARTITION BY [window_topn_conj_t.pk] ORDER BY [window_topn_conj_t.val ASC NULLS LAST, window_topn_conj_t.id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW = UInt64(1) AND window_topn_conj_t.kind = Utf8View("a")
+03)----WindowAggr: windowExpr=[[row_number() PARTITION BY [window_topn_conj_t.pk] ORDER BY [window_topn_conj_t.val ASC NULLS LAST, window_topn_conj_t.id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]]
+04)------TableScan: window_topn_conj_t projection=[id, pk, val, kind]
+physical_plan
+01)FilterExec: kind@3 = a, projection=[id@0, pk@1, val@2]
+02)--RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1, maintains_sort_order=true
+03)----PartitionedTopKExec: fn=row_number, fetch=1, partition=[pk@1], order=[val@2 ASC NULLS LAST, id@0 ASC NULLS LAST], emit=[row_number() PARTITION BY [window_topn_conj_t.pk] ORDER BY [window_topn_conj_t.val ASC NULLS LAST, window_topn_conj_t.id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]
+04)------DataSourceExec: partitions=1, partition_sizes=[1]
+
+# Test C2: the same with the optimization off gives the same rows
+statement ok
+set datafusion.optimizer.enable_window_topn = false;
+
+query III rowsort
+SELECT id, pk, val FROM (
+  SELECT *, ROW_NUMBER() OVER (PARTITION BY pk ORDER BY val, id) as rn FROM window_topn_conj_t
+) WHERE rn = 1 AND kind = 'a';
+----
+1 1 10
+6 3 7
+
+statement ok
+set datafusion.optimizer.enable_window_topn = true;
+
+# Test C3: a count and checksum over `rn = 1`, the shape of a deduplication
+query II
+SELECT count(*), sum(id) FROM (
+  SELECT id, ROW_NUMBER() OVER (PARTITION BY pk ORDER BY val DESC, id) as rn FROM window_topn_conj_t
+) WHERE rn = 1;
+----
+4 23
+
+query TT
+EXPLAIN SELECT count(*), sum(id) FROM (
+  SELECT id, ROW_NUMBER() OVER (PARTITION BY pk ORDER BY val DESC, id) as rn FROM window_topn_conj_t
+) WHERE rn = 1;
+----
+logical_plan
+01)Projection: count(Int64(1)) AS count(*), sum(window_topn_conj_t.id)
+02)--Aggregate: groupBy=[[]], aggr=[[count(Int64(1)), sum(CAST(window_topn_conj_t.id AS Int64))]]
+03)----Projection: window_topn_conj_t.id
+04)------Filter: row_number() PARTITION BY [window_topn_conj_t.pk] ORDER BY [window_topn_conj_t.val DESC NULLS FIRST, window_topn_conj_t.id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW = UInt64(1)
+05)--------Projection: window_topn_conj_t.id, row_number() PARTITION BY [window_topn_conj_t.pk] ORDER BY [window_topn_conj_t.val DESC NULLS FIRST, window_topn_conj_t.id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+06)----------WindowAggr: windowExpr=[[row_number() PARTITION BY [window_topn_conj_t.pk] ORDER BY [window_topn_conj_t.val DESC NULLS FIRST, window_topn_conj_t.id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]]
+07)------------TableScan: window_topn_conj_t projection=[id, pk, val]
+physical_plan
+01)ProjectionExec: expr=[count(Int64(1))@0 as count(*), sum(window_topn_conj_t.id)@1 as sum(window_topn_conj_t.id)]
+02)--AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1)), sum(window_topn_conj_t.id)]
+03)----CoalescePartitionsExec
+04)------AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1)), sum(window_topn_conj_t.id)]
+05)--------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+06)----------ProjectionExec: expr=[id@0 as id]
+07)------------PartitionedTopKExec: fn=row_number, fetch=1, partition=[pk@1], order=[val@2 DESC, id@0 ASC NULLS LAST], emit=[row_number() PARTITION BY [window_topn_conj_t.pk] ORDER BY [window_topn_conj_t.val DESC NULLS FIRST, window_topn_conj_t.id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]
+08)--------------DataSourceExec: partitions=1, partition_sizes=[1]
+
+# Test C4: `rn = 2` is not a top-K: the filter and the sort stay
+query III rowsort
+SELECT id, pk, val FROM (
+  SELECT *, ROW_NUMBER() OVER (PARTITION BY pk ORDER BY val, id) as rn FROM window_topn_conj_t
+) WHERE rn = 2;
+----
+2 1 20
+5 2 15
+8 4 1
+
+# Test C5: RANK with ties, `rk = 1 AND kind = 'a'`
+query III rowsort
+SELECT id, pk, val FROM (
+  SELECT *, RANK() OVER (PARTITION BY pk ORDER BY val) as rk FROM window_topn_conj_t
+) WHERE rk = 1 AND kind = 'a';
+----
+1 1 10
+6 3 7
+8 4 1
+
+# Test C6: a LEAD next to the ROW_NUMBER reads rows a top-K would drop: no
+# rewrite, and the right LEAD on the last kept row
+query IIII rowsort
+SELECT id, pk, val, nxt FROM (
+  SELECT *, ROW_NUMBER() OVER (PARTITION BY pk ORDER BY val, id) as rn,
+    LEAD(val) OVER (PARTITION BY pk ORDER BY val, id) as nxt
+  FROM window_topn_conj_t
+) WHERE rn <= 1;
+----
+1 1 10 20
+4 2 5 15
+6 3 7 NULL
+7 4 1 1
+
+statement ok
+DROP TABLE window_topn_conj_t;
+
+statement ok
+set datafusion.optimizer.enable_window_topn = false;
