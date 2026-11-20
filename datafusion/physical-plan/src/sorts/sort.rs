@@ -71,6 +71,7 @@ use datafusion_common::{
     DataFusionError, Result, assert_or_internal_err, internal_datafusion_err,
     unwrap_or_internal_err,
 };
+use datafusion_common_runtime::SpawnedTask;
 use datafusion_execution::TaskContext;
 use datafusion_execution::memory_pool::{
     MemoryConsumer, MemoryReclaimer, MemoryReservation,
@@ -275,10 +276,41 @@ struct ExternalSorter {
 
     /// Lets the memory pool take `in_mem_batches` while the sorter waits for input.
     reclaimer: Arc<SortReclaimer>,
-    /// The runtime that spills what the pool takes.
-    spill_runtime: Option<tokio::runtime::Handle>,
+    /// Writes what the pool takes, if the sorter runs on a runtime.
+    run_writer: Option<RunWriter>,
     /// The runs the pool's reclaims are writing, which the final merge reads.
-    reclaimed: Vec<tokio::task::JoinHandle<Result<Option<SortedSpillFile>>>>,
+    reclaimed: Vec<tokio::sync::oneshot::Receiver<Result<Option<SortedSpillFile>>>>,
+}
+
+/// A run to write, the batches it sorts, what they held in the sorter, and where it goes.
+type RunJob = (
+    SortedRun,
+    Vec<RecordBatch>,
+    MemoryReservation,
+    tokio::sync::oneshot::Sender<Result<Option<SortedSpillFile>>>,
+);
+
+/// Writes the runs that reclaims take from a sorter, on a task the sorter's own work started.
+/// A reclaim runs on whichever thread asks for memory, which may work for another query or for
+/// none; what sorting and writing the run allocates and frees counts toward the sorter's query
+/// this way, as the task inherits what spawned it.
+struct RunWriter {
+    jobs: tokio::sync::mpsc::UnboundedSender<RunJob>,
+    _task: SpawnedTask<()>,
+}
+
+impl RunWriter {
+    /// A writer on the current runtime, if there is one.
+    fn start() -> Option<Self> {
+        tokio::runtime::Handle::try_current().ok()?;
+        let (jobs, mut queue) = tokio::sync::mpsc::unbounded_channel::<RunJob>();
+        let task = SpawnedTask::spawn(async move {
+            while let Some((run, batches, reservation, done)) = queue.recv().await {
+                let _ = done.send(run.write(batches, reservation).await);
+            }
+        });
+        Some(Self { jobs, _task: task })
+    }
 }
 
 /// Lets the memory pool take the buffered batches of a sorter that waits for input, and write
@@ -361,7 +393,7 @@ impl ExternalSorter {
             sort_spill_reservation_bytes,
             sort_in_place_threshold_bytes,
             reclaimer,
-            spill_runtime: tokio::runtime::Handle::try_current().ok(),
+            run_writer: RunWriter::start(),
             reclaimed: vec![],
         })
     }
@@ -378,7 +410,7 @@ impl ExternalSorter {
     /// Hands the buffered batches, and their reservation, to a task that sorts and writes them as
     /// a run; returns the bytes that leave the pool once it has.
     fn reclaim_in_mem_batches(&mut self) -> usize {
-        let Some(runtime) = &self.spill_runtime else {
+        let Some(writer) = &self.run_writer else {
             return 0;
         };
         if self.in_mem_batches.is_empty() {
@@ -394,17 +426,21 @@ impl ExternalSorter {
             spill_manager: self.spill_manager.clone(),
             metrics: self.metrics.baseline.intermediate(),
         };
-        self.reclaimed
-            .push(runtime.spawn(run.write(batches, reservation)));
+        let (done, written) = tokio::sync::oneshot::channel();
+        if writer.jobs.send((run, batches, reservation, done)).is_err() {
+            // The writer is gone with its runtime: what was taken is freed.
+            return bytes;
+        }
+        self.reclaimed.push(written);
         bytes
     }
 
     /// Waits for the runs that reclaims are writing, and counts them with the sorter's own.
     async fn collect_reclaimed(&mut self) -> Result<()> {
-        for task in std::mem::take(&mut self.reclaimed) {
-            let run = task
-                .await
-                .map_err(|e| DataFusionError::ExecutionJoin(Box::new(e)))??;
+        for written in std::mem::take(&mut self.reclaimed) {
+            let run = written.await.map_err(|_| {
+                internal_datafusion_err!("the writer of a reclaimed sort run stopped")
+            })??;
             if let Some(run) = run {
                 self.finished_spill_files.push(run);
             }
