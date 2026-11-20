@@ -8,12 +8,9 @@
 # (`datafusion.optimizer.max_passes = 0`, so the aggregate runs as written) and
 # once with it enabled. The two must agree.
 #
-# A non-distinct `count` may only join the distinct aggregate when that
-# aggregate reports that it has no specialized `GroupsAccumulator` for its
-# argument types. `x` is the `VARCHAR` that qualifies, `xi` the `INT` that does
-# not; both hold the same values so the two sides can be compared directly.
-# An aggregate that reports nothing, which is every aggregate but `count`, also
-# does not qualify.
+# A non-distinct `count` joins the distinct aggregate whatever its argument
+# type. `x` is a `VARCHAR`, `xi` an `INT`; both hold the same values so the
+# two can be compared directly.
 
 statement ok
 CREATE TABLE t(g INT, x VARCHAR, xi INT, v INT);
@@ -83,33 +80,28 @@ logical_plan
 03)----TableScan: t projection=[g, x, v]
 
 ########
-# The other side of the gate: a distinct argument that has its own
-# `GroupsAccumulator` keeps the count out
+# A count beside the distinct aggregate is taken whatever the distinct
+# aggregate and its argument's type: the inner group by shares the distinct
+# values out over all partitions
 ########
 
-# `count(DISTINCT xi)` over an INT is served by
-# `PrimitiveDistinctCountGroupsAccumulator`, so the rewrite would add an inner
-# group by without taking anything off `GroupsAccumulatorAdapter`
 query TT
 EXPLAIN SELECT g, count(*) AS records, count(DISTINCT xi) AS distinct_xi FROM t GROUP BY g;
 ----
 logical_plan
-01)Projection: t.g, count(Int64(1)) AS count(*) AS records, count(DISTINCT t.xi) AS distinct_xi
-02)--Aggregate: groupBy=[[t.g]], aggr=[[count(Int64(1)), count(DISTINCT t.xi)]]
-03)----TableScan: t projection=[g, xi]
+01)Projection: t.g, CASE WHEN sum(alias2) IS NOT NULL THEN sum(alias2) ELSE Int64(0) END AS records, count(alias1) AS distinct_xi
+02)--Aggregate: groupBy=[[t.g]], aggr=[[sum(alias2), count(alias1)]]
+03)----Aggregate: groupBy=[[t.g, t.xi AS alias1]], aggr=[[count(Int64(1)) AS alias2]]
+04)------TableScan: t projection=[g, xi]
 
-# `sum` reports nothing about `GroupsAccumulator` support from the argument
-# types, and neither does any aggregate but `count`. Silence is not evidence
-# that the rewrite pays, so the count keeps this plan unrewritten as well.
-# Rewritten, this shape measured 3.15x the peak memory over 4,000,000 rows in
-# 2,000 groups
 query TT
 EXPLAIN SELECT g, count(*) AS records, sum(DISTINCT v) AS distinct_v FROM t GROUP BY g;
 ----
 logical_plan
-01)Projection: t.g, count(Int64(1)) AS count(*) AS records, sum(DISTINCT t.v) AS distinct_v
-02)--Aggregate: groupBy=[[t.g]], aggr=[[count(Int64(1)), sum(DISTINCT CAST(t.v AS Int64))]]
-03)----TableScan: t projection=[g, v]
+01)Projection: t.g, CASE WHEN sum(alias2) IS NOT NULL THEN sum(alias2) ELSE Int64(0) END AS records, sum(alias1) AS distinct_v
+02)--Aggregate: groupBy=[[t.g]], aggr=[[sum(alias2), sum(alias1)]]
+03)----Aggregate: groupBy=[[t.g, CAST(t.v AS Int64) AS alias1]], aggr=[[count(Int64(1)) AS alias2]]
+04)------TableScan: t projection=[g, v]
 
 # `min(DISTINCT v)` is the same value as `min(v)`. EliminateAggregateDistinct
 # drops the flag before this rule runs, so there is no distinct aggregate left

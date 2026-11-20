@@ -43,6 +43,7 @@ pub mod eliminate_nested_union {
     #[deprecated(since = "52.0.0", note = "Please use OptimizeUnions instead")]
     pub type EliminateNestedUnion = OptimizeUnions;
 }
+pub mod aggregate_state;
 pub mod eliminate_outer_join;
 pub mod extract_equijoin_predicate;
 pub mod extract_leaf_expressions;

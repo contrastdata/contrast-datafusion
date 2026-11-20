@@ -1,0 +1,362 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+
+#   http://www.apache.org/licenses/LICENSE-2.0
+
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# count(DISTINCT) with and without group keys, alone and beside other
+# aggregates, by the grouped accumulator and by the rewrite to two aggregates
+# (datafusion.optimizer.enable_single_distinct_to_group_by).
+
+statement ok
+set datafusion.execution.target_partitions = 4;
+
+statement ok
+set datafusion.execution.batch_size = 64;
+
+# 3000 rows: 7 groups and one of NULL; session ids of 32 characters, 300 of them, most in every
+# group; NULLs in every column.
+statement ok
+CREATE TABLE events AS
+SELECT
+  CASE WHEN i % 61 = 0 THEN NULL ELSE 'page-' || (i % 7) END AS page,
+  CASE WHEN i % 13 = 0 THEN NULL ELSE lpad(CAST((i * 7) % 300 AS VARCHAR), 32, 'session-') END AS session_id,
+  CASE WHEN i % 11 = 0 THEN NULL ELSE arrow_cast((i * 7) % 300, 'Utf8View') END AS short_view,
+  CASE WHEN i % 17 = 0 THEN NULL ELSE (i * 3) % 50 END AS n,
+  CASE WHEN i % 19 = 0 THEN NULL ELSE CAST((i * 3) % 40 AS DOUBLE) / 4 END AS f,
+  CASE WHEN i % 23 = 0 THEN NULL ELSE CAST((i % 90) AS DECIMAL(20, 2)) / 3 END AS d,
+  CASE WHEN i % 29 = 0 THEN NULL ELSE arrow_cast(arrow_cast(i % 45, 'Int64'), 'Timestamp(Microsecond, None)') END AS t,
+  CASE WHEN i % 31 = 0 THEN NULL ELSE arrow_cast('2024-01-01', 'Date32') + arrow_cast(i % 33, 'Int32') END AS day,
+  CASE WHEN i % 5 = 0 THEN NULL ELSE i % 3 = 0 END AS flag,
+  CASE WHEN i % 37 = 0 THEN NULL ELSE arrow_cast('country-' || (i % 9), 'Dictionary(Int32, Utf8)') END AS country,
+  CASE WHEN i % 41 = 0 THEN NULL ELSE arrow_cast(arrow_cast(lpad(CAST(i % 77 AS VARCHAR), 16, '0'), 'Binary'), 'FixedSizeBinary(16)') END AS id,
+  CASE WHEN i % 43 = 0 THEN NULL ELSE struct(i % 4, 'name-' || (i % 5)) END AS pair,
+  i AS duration
+FROM generate_series(1, 3000) AS s(i);
+
+statement ok
+CREATE TABLE no_events AS SELECT * FROM events WHERE false;
+
+# The counts of every type by the grouped accumulators, against the number of distinct rows of
+# the group key and the value.
+query TIIIIIIIIIIII
+SELECT page, count(*), count(DISTINCT session_id), count(DISTINCT short_view), count(DISTINCT n),
+  count(DISTINCT f), count(DISTINCT d), count(DISTINCT t), count(DISTINCT day), count(DISTINCT flag),
+  count(DISTINCT country), count(DISTINCT id), count(DISTINCT pair)
+FROM events GROUP BY page ORDER BY page;
+----
+page-0 421 284 281 50 40 90 45 33 2 9 11 20
+page-1 422 284 282 50 40 90 45 33 2 9 11 20
+page-2 422 284 281 50 40 90 45 33 2 9 11 20
+page-3 422 284 280 50 40 90 45 33 2 9 11 20
+page-4 422 283 282 50 40 90 45 33 2 9 11 20
+page-5 421 284 283 50 40 90 45 33 2 9 11 20
+page-6 421 284 281 50 40 90 45 33 2 9 11 20
+NULL 49 46 45 47 38 47 44 32 2 9 48 20
+
+query TBBB
+SELECT e.page, e.sessions = s.c, e.numbers = n.c, e.pairs = p.c FROM
+  (SELECT page, count(DISTINCT session_id) AS sessions, count(DISTINCT n) AS numbers,
+     count(DISTINCT pair) AS pairs, count(*) AS views FROM events GROUP BY page) e
+  JOIN (SELECT page, count(*) AS c FROM (SELECT DISTINCT page, session_id FROM events WHERE session_id IS NOT NULL) GROUP BY page) s
+    ON e.page IS NOT DISTINCT FROM s.page
+  JOIN (SELECT page, count(*) AS c FROM (SELECT DISTINCT page, n FROM events WHERE n IS NOT NULL) GROUP BY page) n
+    ON e.page IS NOT DISTINCT FROM n.page
+  JOIN (SELECT page, count(*) AS c FROM (SELECT DISTINCT page, pair FROM events WHERE pair IS NOT NULL) GROUP BY page) p
+    ON e.page IS NOT DISTINCT FROM p.page
+ORDER BY e.page;
+----
+page-0 true true true
+page-1 true true true
+page-2 true true true
+page-3 true true true
+page-4 true true true
+page-5 true true true
+page-6 true true true
+NULL true true true
+
+# Without group keys.
+query IIIIIIIIIIIII
+SELECT count(*), count(DISTINCT session_id), count(DISTINCT short_view), count(DISTINCT n),
+  count(DISTINCT f), count(DISTINCT d), count(DISTINCT t), count(DISTINCT day), count(DISTINCT flag),
+  count(DISTINCT country), count(DISTINCT id), count(DISTINCT pair), count(DISTINCT page)
+FROM events;
+----
+3000 300 300 50 40 90 45 33 2 9 77 20 7
+
+# A filter on the aggregate and a filter on the rows.
+query TII
+SELECT page, count(DISTINCT session_id) FILTER (WHERE duration % 2 = 0), count(DISTINCT n) FILTER (WHERE flag)
+FROM events WHERE duration > 1500 GROUP BY page ORDER BY page;
+----
+page-0 97 38
+page-1 97 38
+page-2 97 39
+page-3 96 39
+page-4 99 38
+page-5 98 37
+page-6 97 39
+NULL 11 6
+
+# One distinct argument beside other aggregates, as written and as two aggregates: the same rows,
+# types and nullability.
+statement ok
+CREATE VIEW mixed AS
+SELECT page, count(*) AS views, count(DISTINCT session_id) AS sessions, count(n) AS numbers,
+  sum(duration) AS total, min(n) AS least, max(f) AS most
+FROM events GROUP BY page;
+
+statement ok
+CREATE VIEW mixed_total AS
+SELECT count(*) AS views, count(DISTINCT session_id) AS sessions, count(n) AS numbers,
+  sum(duration) AS total, min(n) AS least, max(f) AS most
+FROM events;
+
+statement ok
+CREATE VIEW mixed_empty AS
+SELECT count(*) AS views, count(DISTINCT session_id) AS sessions, count(n) AS numbers,
+  sum(duration) AS total, min(n) AS least, max(f) AS most
+FROM no_events;
+
+statement ok
+CREATE VIEW mixed_empty_groups AS
+SELECT page, count(*) AS views, count(DISTINCT session_id) AS sessions, count(n) AS numbers
+FROM no_events GROUP BY page;
+
+statement ok
+set datafusion.optimizer.enable_single_distinct_to_group_by = false;
+
+query TIIIIIR
+SELECT * FROM mixed ORDER BY page;
+----
+page-0 421 284 396 630686 0 9.75
+page-1 422 284 398 632823 0 9.75
+page-2 422 284 398 631971 0 9.75
+page-3 422 284 396 634108 0 9.75
+page-4 422 283 397 633256 0 9.75
+page-5 421 284 396 632392 0 9.75
+page-6 421 284 396 631539 0 9.75
+NULL 49 46 47 74725 1 9.75
+
+query IIIIIR
+SELECT * FROM mixed_total;
+----
+3000 300 2824 4501500 0 9.75
+
+query IIIIIR
+SELECT * FROM mixed_empty;
+----
+0 0 0 NULL NULL NULL
+
+query TIII
+SELECT * FROM mixed_empty_groups;
+----
+
+query TTT
+DESCRIBE SELECT * FROM mixed;
+----
+page Utf8 YES
+views Int64 NO
+sessions Int64 NO
+numbers Int64 NO
+total Int64 YES
+least Int64 YES
+most Float64 YES
+
+statement ok
+set datafusion.optimizer.enable_single_distinct_to_group_by = true;
+
+query TT
+EXPLAIN SELECT page, count(*) AS views, count(DISTINCT session_id) AS sessions FROM events GROUP BY page;
+----
+logical_plan
+01)Projection: events.page, CASE WHEN sum(alias2) IS NOT NULL THEN sum(alias2) ELSE Int64(0) END AS views, count(alias1) AS sessions
+02)--Aggregate: groupBy=[[events.page]], aggr=[[sum(alias2), count(alias1)]]
+03)----Aggregate: groupBy=[[events.page, events.session_id AS alias1]], aggr=[[count(Int64(1)) AS alias2]]
+04)------TableScan: events projection=[page, session_id]
+physical_plan
+01)ProjectionExec: expr=[page@0 as page, CASE WHEN sum(alias2)@1 IS NOT NULL THEN sum(alias2)@1 ELSE 0 END as views, count(alias1)@2 as sessions]
+02)--AggregateExec: mode=FinalPartitioned, gby=[page@0 as page], aggr=[sum(alias2), count(alias1)]
+03)----RepartitionExec: partitioning=Hash([page@0], 4), input_partitions=4
+04)------AggregateExec: mode=Partial, gby=[page@0 as page], aggr=[sum(alias2), count(alias1)]
+05)--------AggregateExec: mode=FinalPartitioned, gby=[page@0 as page, alias1@1 as alias1], aggr=[count(1) as alias2]
+06)----------RepartitionExec: partitioning=Hash([page@0, alias1@1], 4), input_partitions=4
+07)------------AggregateExec: mode=Partial, gby=[page@0 as page, session_id@1 as alias1], aggr=[count(1) as alias2]
+08)--------------DataSourceExec: partitions=4, partition_sizes=[12, 12, 12, 11]
+
+query TIIIIIR
+SELECT * FROM mixed ORDER BY page;
+----
+page-0 421 284 396 630686 0 9.75
+page-1 422 284 398 632823 0 9.75
+page-2 422 284 398 631971 0 9.75
+page-3 422 284 396 634108 0 9.75
+page-4 422 283 397 633256 0 9.75
+page-5 421 284 396 632392 0 9.75
+page-6 421 284 396 631539 0 9.75
+NULL 49 46 47 74725 1 9.75
+
+query IIIIIR
+SELECT * FROM mixed_total;
+----
+3000 300 2824 4501500 0 9.75
+
+# Over no rows the counts are 0, not the NULL their sum over no groups is.
+query IIIIIR
+SELECT * FROM mixed_empty;
+----
+0 0 0 NULL NULL NULL
+
+query TIII
+SELECT * FROM mixed_empty_groups;
+----
+
+query TTT
+DESCRIBE SELECT * FROM mixed;
+----
+page Utf8 YES
+views Int64 NO
+sessions Int64 NO
+numbers Int64 NO
+total Int64 YES
+least Int64 YES
+most Float64 YES
+
+# Without group keys.
+query TT
+EXPLAIN SELECT count(*) AS views, count(DISTINCT session_id) AS sessions FROM events;
+----
+logical_plan
+01)Projection: CASE WHEN sum(alias2) IS NOT NULL THEN sum(alias2) ELSE Int64(0) END AS views, count(alias1) AS sessions
+02)--Aggregate: groupBy=[[]], aggr=[[sum(alias2), count(alias1)]]
+03)----Aggregate: groupBy=[[events.session_id AS alias1]], aggr=[[count(Int64(1)) AS alias2]]
+04)------TableScan: events projection=[session_id]
+physical_plan
+01)ProjectionExec: expr=[CASE WHEN sum(alias2)@0 IS NOT NULL THEN sum(alias2)@0 ELSE 0 END as views, count(alias1)@1 as sessions]
+02)--AggregateExec: mode=Final, gby=[], aggr=[sum(alias2), count(alias1)]
+03)----CoalescePartitionsExec
+04)------AggregateExec: mode=Partial, gby=[], aggr=[sum(alias2), count(alias1)]
+05)--------AggregateExec: mode=FinalPartitioned, gby=[alias1@0 as alias1], aggr=[count(1) as alias2]
+06)----------RepartitionExec: partitioning=Hash([alias1@0], 4), input_partitions=4
+07)------------AggregateExec: mode=Partial, gby=[session_id@0 as alias1], aggr=[count(1) as alias2]
+08)--------------DataSourceExec: partitions=4, partition_sizes=[12, 12, 12, 11]
+
+query IIIIIR
+SELECT * FROM mixed_total;
+----
+3000 300 2824 4501500 0 9.75
+
+query IIIIIR
+SELECT * FROM mixed_empty;
+----
+0 0 0 NULL NULL NULL
+
+# Two distinct arguments are counted as written under every setting.
+query TII
+SELECT page, count(DISTINCT session_id), count(DISTINCT country) FROM events GROUP BY page ORDER BY page;
+----
+page-0 284 9
+page-1 284 9
+page-2 284 9
+page-3 284 9
+page-4 283 9
+page-5 284 9
+page-6 284 9
+NULL 46 9
+
+# Many groups of few values each, more groups than a batch has rows.
+query III
+SELECT count(*), sum(sessions), max(sessions) FROM
+  (SELECT n, d, count(DISTINCT session_id) AS sessions, count(*) AS views FROM events GROUP BY n, d);
+----
+591 1176 7
+
+# Groups emitted in order, as the input is sorted on the group key.
+statement ok
+CREATE TABLE ordered_events AS SELECT * FROM events ORDER BY duration / 100;
+
+query II
+SELECT bucket, sessions FROM
+  (SELECT duration / 100 AS bucket, count(DISTINCT session_id) AS sessions, count(*) AS views
+   FROM (SELECT * FROM ordered_events ORDER BY duration / 100) GROUP BY duration / 100)
+WHERE bucket < 3 OR bucket > 28 ORDER BY bucket;
+----
+0 92
+1 92
+2 92
+29 93
+30 1
+
+# As written, the aggregate keeps the distinct values of each group.
+statement ok
+set datafusion.optimizer.enable_single_distinct_to_group_by = false;
+
+query TT
+EXPLAIN SELECT page, count(*) AS views, count(DISTINCT session_id) AS sessions FROM events GROUP BY page;
+----
+logical_plan
+01)Projection: events.page, count(Int64(1)) AS count(*) AS views, count(DISTINCT events.session_id) AS sessions
+02)--Aggregate: groupBy=[[events.page]], aggr=[[count(Int64(1)), count(DISTINCT events.session_id)]]
+03)----TableScan: events projection=[page, session_id]
+physical_plan
+01)ProjectionExec: expr=[page@0 as page, count(Int64(1))@1 as views, count(DISTINCT events.session_id)@2 as sessions]
+02)--AggregateExec: mode=FinalPartitioned, gby=[page@0 as page], aggr=[count(Int64(1)), count(DISTINCT events.session_id)]
+03)----RepartitionExec: partitioning=Hash([page@0], 4), input_partitions=4
+04)------AggregateExec: mode=Partial, gby=[page@0 as page], aggr=[count(Int64(1)), count(DISTINCT events.session_id)]
+05)--------DataSourceExec: partitions=4, partition_sizes=[12, 12, 12, 11]
+
+query II
+SELECT bucket, sessions FROM
+  (SELECT duration / 100 AS bucket, count(DISTINCT session_id) AS sessions, count(*) AS views
+   FROM (SELECT * FROM ordered_events ORDER BY duration / 100) GROUP BY duration / 100)
+WHERE bucket < 3 OR bucket > 28 ORDER BY bucket;
+----
+0 92
+1 92
+2 92
+29 93
+30 1
+
+query III
+SELECT count(*), sum(sessions), max(sessions) FROM
+  (SELECT n, d, count(DISTINCT session_id) AS sessions, count(*) AS views FROM events GROUP BY n, d);
+----
+591 1176 7
+
+statement ok
+set datafusion.optimizer.enable_single_distinct_to_group_by = true;
+
+statement ok
+DROP VIEW mixed;
+
+statement ok
+DROP VIEW mixed_total;
+
+statement ok
+DROP VIEW mixed_empty;
+
+statement ok
+DROP VIEW mixed_empty_groups;
+
+statement ok
+DROP TABLE events;
+
+statement ok
+DROP TABLE no_events;
+
+statement ok
+DROP TABLE ordered_events;
+
+statement ok
+set datafusion.execution.batch_size = 8192;
