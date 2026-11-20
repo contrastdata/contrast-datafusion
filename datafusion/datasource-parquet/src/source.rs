@@ -679,6 +679,7 @@ impl FileSource for ParquetSource {
             .global_counter("num_predicate_creation_errors");
 
         Ok(Box::new(ParquetMorselizer {
+            late_reads: Arc::default(),
             partition_index: partition,
             output_schema: Arc::new(
                 self.projection

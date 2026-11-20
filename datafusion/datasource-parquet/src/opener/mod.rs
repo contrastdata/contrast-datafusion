@@ -29,6 +29,7 @@ use crate::byte_strings::ByteStrings;
 use crate::decoder_projection::{BatchFilters, DecoderProjection};
 use crate::metrics::{ByteProgress, RowFilterSkippedFullyMatchedMetric};
 use crate::page_filter::PagePruningAccessPlanFilter;
+use crate::prefetch_plan::{LateReads, PrefetchPlan};
 use crate::push_decoder::{
     DecoderBuilderConfig, InitialDecoderState, PushDecoderStreamState, RgPlanEntry,
     RowFilterContext, RowGroupPruner,
@@ -280,6 +281,9 @@ pub(super) struct ParquetMorselizer {
     /// Factory for instantiating parquet reader
     pub parquet_file_reader_factory: Arc<dyn ParquetFileReaderFactory>,
     pub schema_provider: Option<Arc<dyn crate::ParquetFileSchemaProvider>>,
+    /// What the decoders of this partition's files read of the columns they
+    /// ask for after their filters, from which their prefetches learn.
+    pub(crate) late_reads: Arc<LateReads>,
     /// Should the filters be evaluated during the parquet scan using
     /// [`DatafusionArrowPredicate`](crate::row_filter::DatafusionArrowPredicate)?
     pub pushdown_filters: bool,
@@ -375,6 +379,10 @@ impl Morselizer for ParquetMorselizer {
         // A file planned while a dynamic filter has yet to check anything is
         // neither pruned by it nor evaluates it while decoding.
         !self.predicate.as_ref().is_some_and(awaits_dynamic_filter)
+    }
+
+    fn files_ahead(&self) -> usize {
+        self.parquet_file_reader_factory.files_ahead()
     }
 }
 
@@ -541,6 +549,7 @@ struct PreparedParquetOpen {
     /// alone. `prepare_filters` clears the flag once the physical schema
     /// shows whether these columns are really in the file.
     stats_constant_columns_in_predicate: Vec<String>,
+    late_reads: Arc<LateReads>,
     limit: Option<usize>,
     coerce_int96: Option<TimeUnit>,
     coerce_int96_tz: Option<Arc<str>>,
@@ -1332,6 +1341,7 @@ impl ParquetMorselizer {
             enable_row_group_stats_pruning: self.enable_row_group_stats_pruning,
             stats_prove_unsatisfiable,
             stats_constant_columns_in_predicate,
+            late_reads: Arc::clone(&self.late_reads),
             limit: self.limit,
             coerce_int96: self.coerce_int96,
             coerce_int96_tz: self.coerce_int96_tz.clone(),
@@ -2417,6 +2427,9 @@ impl RowGroupsPrunedParquetOpen {
                 prepared.partition_index,
                 &prepared.file_name,
             );
+        // The selections of the row groups the decoder reads, for a prefetch that
+        // reaches beyond what the decoder asks for; `None` when it reads them whole.
+        let mut planned_selections: Option<Vec<Option<RowSelection>>> = None;
         let InitialDecoderState {
             decoder,
             rg_plan,
@@ -2463,6 +2476,13 @@ impl RowGroupsPrunedParquetOpen {
                         (rg.selection, entry)
                     })
                     .unzip();
+            if has_row_selection {
+                planned_selections = Some(
+                    (selections.iter())
+                        .map(|selection| selection.selection().cloned())
+                        .collect(),
+                );
+            }
 
             // Decide the initial row filter state based on the first RG to
             // read. If that RG is `fully_matched` the per-row predicate is
@@ -2627,6 +2647,24 @@ impl RowGroupsPrunedParquetOpen {
             None
         };
 
+        let prefetch_plan = prefetch.as_ref().and_then(|prefetch| {
+            let mut selections = planned_selections.into_iter().flatten();
+            let row_groups: Vec<_> = (rg_plan.iter())
+                .map(|entry| (entry.rg_index, selections.next().flatten()))
+                .collect();
+            let mut reach = prefetch.reach();
+            // A limit may end the scan within the next row group.
+            if prepared.limit.is_some() {
+                reach.read_ahead_bytes = 0;
+            }
+            PrefetchPlan::try_new(
+                Arc::clone(reader_metadata.metadata()),
+                row_groups,
+                decoder_projection.projection_mask(),
+                reach,
+                Arc::clone(&prepared.late_reads),
+            )
+        });
         let mut stream = PushDecoderStreamState {
             decoder: Some(decoder),
             active_reader: None,
@@ -2646,6 +2684,7 @@ impl RowGroupsPrunedParquetOpen {
             byte_progress,
             prefetch,
             ahead: None,
+            prefetch_plan,
         };
         stream.start_first_fetch()?;
         let mut stream = stream.into_stream();
@@ -3421,6 +3460,7 @@ mod test {
                 ),
                 projection,
                 batch_size: self.batch_size,
+                late_reads: Arc::default(),
                 limit: self.limit,
                 preserve_order: self.preserve_order,
                 predicate: self.predicate,
@@ -4798,6 +4838,7 @@ mod test {
     struct RecordingReaderFactory {
         inner: DefaultParquetFileReaderFactory,
         accesses: Arc<std::sync::Mutex<Vec<Access>>>,
+        reach: crate::PrefetchReach,
     }
 
     struct RecordingReader {
@@ -4805,7 +4846,7 @@ mod test {
         accesses: Arc<std::sync::Mutex<Vec<Access>>>,
     }
 
-    struct RecordingPrefetch(Arc<std::sync::Mutex<Vec<Access>>>);
+    struct RecordingPrefetch(Arc<std::sync::Mutex<Vec<Access>>>, crate::PrefetchReach);
 
     impl ParquetFileReaderFactory for RecordingReaderFactory {
         fn create_reader(
@@ -4831,7 +4872,10 @@ mod test {
             _partition_index: usize,
             _partitioned_file: &PartitionedFile,
         ) -> Option<Box<dyn crate::ParquetFilePrefetch>> {
-            Some(Box::new(RecordingPrefetch(Arc::clone(&self.accesses))))
+            Some(Box::new(RecordingPrefetch(
+                Arc::clone(&self.accesses),
+                self.reach,
+            )))
         }
     }
 
@@ -4870,11 +4914,26 @@ mod test {
                 .push(Access::Prefetch(ranges.to_vec()));
             true
         }
+
+        fn reach(&self) -> crate::PrefetchReach {
+            self.1
+        }
     }
 
     /// Scans a file of four row groups of ten rows, returning the rows read, the
     /// recorded accesses and the file's metadata.
     async fn scan_recording(
+        configure: impl FnOnce(
+            ParquetMorselizerBuilder,
+            &SchemaRef,
+        ) -> ParquetMorselizerBuilder,
+    ) -> (usize, Vec<Access>, Arc<ParquetMetaData>) {
+        scan_recording_reaching(crate::PrefetchReach::default(), configure).await
+    }
+
+    /// [`scan_recording`] through a prefetch that reaches as far as `reach`.
+    async fn scan_recording_reaching(
+        reach: crate::PrefetchReach,
         configure: impl FnOnce(
             ParquetMorselizerBuilder,
             &SchemaRef,
@@ -4899,6 +4958,7 @@ mod test {
         let factory = RecordingReaderFactory {
             inner: DefaultParquetFileReaderFactory::new(Arc::clone(&store)),
             accesses: Arc::clone(&accesses),
+            reach,
         };
         let builder = ParquetMorselizerBuilder::new()
             .with_store(Arc::clone(&store))
@@ -4919,6 +4979,176 @@ mod test {
             .unwrap();
         let accesses = accesses.lock().unwrap().clone();
         (rows, accesses, Arc::new(metadata))
+    }
+
+    /// A scan whose prefetch reaches beyond what the decoder asks for: of a file
+    /// of four row groups of ten rows of `a` and `b`, filtering on `a` while
+    /// decoding, it prefetches the row groups ahead and, once it has seen its
+    /// decoder read `b` after the filter, `b` with `a`.
+    #[tokio::test]
+    async fn test_prefetch_reach_takes_late_columns_and_row_groups_ahead() {
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let a: Vec<_> = (0..40).map(Some).collect();
+        let b: Vec<_> = (0..40).map(|v| Some(v * 3)).collect();
+        let batch = record_batch!(("a", Int32, a), ("b", Int32, b)).unwrap();
+        let schema = batch.schema();
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(10))
+            .build();
+        let size = write_parquet_batches(
+            Arc::clone(&store),
+            "test.parquet",
+            vec![batch],
+            Some(props),
+        )
+        .await;
+        let accesses: Arc<std::sync::Mutex<Vec<Access>>> = Arc::default();
+        let factory = RecordingReaderFactory {
+            inner: DefaultParquetFileReaderFactory::new(Arc::clone(&store)),
+            accesses: Arc::clone(&accesses),
+            reach: crate::PrefetchReach {
+                speculative_chunk_bytes: 8 << 20,
+                read_ahead_bytes: 64 << 20,
+            },
+        };
+        let morselizer = ParquetMorselizerBuilder::new()
+            .with_store(Arc::clone(&store))
+            .with_schema(Arc::clone(&schema))
+            .with_parquet_file_reader_factory(Arc::new(factory))
+            .with_predicate(logical2physical(&col("a").gt(lit(5)), &schema))
+            .with_pushdown_filters(true)
+            .build();
+        let file = PartitionedFile::new("test.parquet".to_string(), size as u64);
+        let stream = open_file(&morselizer, file).await.unwrap();
+        assert_eq!(count_batches_and_rows(stream).await.1, 34);
+        let bytes = store
+            .get(&Path::from("test.parquet"))
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let md = ParquetMetaDataReader::new()
+            .parse_and_finish(&bytes)
+            .unwrap();
+        let col = |rg: usize, c: usize| {
+            let (start, len) = md.row_group(rg).column(c).byte_range();
+            start..start + len
+        };
+        let accesses = accesses.lock().unwrap().clone();
+        // The decoder asks for the filter column of the first row group; the
+        // prefetch adds the filter column of the three row groups after it.
+        assert_eq!(accesses[0], Access::Prefetch(vec![col(0, 0)]));
+        assert_eq!(
+            accesses[1],
+            Access::Prefetch(vec![col(1, 0), col(2, 0), col(3, 0)])
+        );
+        // Once the decoder has read `b` of the first row group after its filter,
+        // every range it reads was prefetched before.
+        let b0 = col(0, 1);
+        for (i, access) in accesses.iter().enumerate() {
+            let Access::Read(ranges) = access else {
+                continue;
+            };
+            for r in ranges
+                .iter()
+                .filter(|r| r.end <= b0.start || b0.end <= r.start)
+            {
+                let before = accesses[..i].iter().any(|a| match a {
+                    Access::Prefetch(p) => {
+                        p.iter().any(|p| p.start <= r.start && r.end <= p.end)
+                    }
+                    Access::Read(_) => false,
+                });
+                assert!(before, "{r:?} was read without a prefetch: {accesses:?}");
+            }
+        }
+    }
+
+    /// A prefetching scan whose row groups alternate between ones statistics
+    /// prove fully matched, read without the row filter, and ones it filters:
+    /// the filter toggles at each boundary, the rows are those that pass, and
+    /// the row groups reached without a look-ahead still prefetch what follows.
+    #[tokio::test]
+    async fn test_prefetch_reach_with_fully_matched_row_groups() {
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        // For a > 5: row groups 0 and 2 partly match, 1 and 3 fully.
+        let a: Vec<_> = (0..40)
+            .map(|v| Some(if (v / 10) % 2 == 0 { v % 10 } else { v }))
+            .collect();
+        let b: Vec<_> = (0..40).map(|v| Some(v * 3)).collect();
+        let batch = record_batch!(("a", Int32, a), ("b", Int32, b)).unwrap();
+        let schema = batch.schema();
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(10))
+            .build();
+        let size = write_parquet_batches(
+            Arc::clone(&store),
+            "test.parquet",
+            vec![batch],
+            Some(props),
+        )
+        .await;
+        let accesses: Arc<std::sync::Mutex<Vec<Access>>> = Arc::default();
+        let factory = RecordingReaderFactory {
+            inner: DefaultParquetFileReaderFactory::new(Arc::clone(&store)),
+            accesses: Arc::clone(&accesses),
+            reach: crate::PrefetchReach {
+                speculative_chunk_bytes: 8 << 20,
+                read_ahead_bytes: 64 << 20,
+            },
+        };
+        let metrics = ExecutionPlanMetricsSet::new();
+        let morselizer = ParquetMorselizerBuilder::new()
+            .with_store(Arc::clone(&store))
+            .with_schema(Arc::clone(&schema))
+            .with_parquet_file_reader_factory(Arc::new(factory))
+            .with_predicate(logical2physical(&col("a").gt(lit(5)), &schema))
+            .with_pushdown_filters(true)
+            .with_row_group_stats_pruning(true)
+            .with_metrics(metrics.clone())
+            .build();
+        let file = PartitionedFile::new("test.parquet".to_string(), size as u64);
+        let stream = open_file(&morselizer, file).await.unwrap();
+        assert_eq!(count_batches_and_rows(stream).await.1, 4 + 10 + 4 + 10);
+        assert_eq!(
+            counter_metric_value(&metrics, "row_filter_skipped_fully_matched"),
+            2
+        );
+        // Each boundary toggles the filter, so the decoder is asked for no row
+        // group ahead: the plan tells what it reads. Once it has read `b` of
+        // the first row group after its filter, every range it reads was
+        // prefetched before.
+        let bytes = store
+            .get(&Path::from("test.parquet"))
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let md = ParquetMetaDataReader::new()
+            .parse_and_finish(&bytes)
+            .unwrap();
+        let (start, len) = md.row_group(0).column(1).byte_range();
+        let b0 = start..start + len;
+        let accesses = accesses.lock().unwrap().clone();
+        let after_b0 = (accesses.iter())
+            .position(|a| matches!(a, Access::Read(r) if r.contains(&b0)))
+            .unwrap();
+        for (i, access) in accesses.iter().enumerate().skip(after_b0 + 1) {
+            let Access::Read(ranges) = access else {
+                continue;
+            };
+            for r in ranges {
+                let before = accesses[..i].iter().any(|a| match a {
+                    Access::Prefetch(p) => {
+                        p.iter().any(|p| p.start <= r.start && r.end <= p.end)
+                    }
+                    Access::Read(_) => false,
+                });
+                assert!(before, "{r:?} was read without a prefetch: {accesses:?}");
+            }
+        }
     }
 
     /// The byte range of the only column chunk of `row_group`.
@@ -4987,6 +5217,27 @@ mod test {
             scan_recording(|builder, _| builder.with_limit(15)).await;
         assert_eq!(rows, 15);
         // Only the first two row groups are needed for the limit.
+        let (first, second) = (vec![chunk(&metadata, 0)], vec![chunk(&metadata, 1)]);
+        assert_eq!(
+            accesses,
+            [
+                Access::Prefetch(first.clone()),
+                Access::Read(first),
+                Access::Prefetch(second.clone()),
+                Access::Read(second),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_a_limit_reads_no_row_groups_ahead() {
+        let reach = crate::PrefetchReach {
+            speculative_chunk_bytes: 8 << 20,
+            read_ahead_bytes: 64 << 20,
+        };
+        let (rows, accesses, metadata) =
+            scan_recording_reaching(reach, |builder, _| builder.with_limit(15)).await;
+        assert_eq!(rows, 15);
         let (first, second) = (vec![chunk(&metadata, 0)], vec![chunk(&metadata, 1)]);
         assert_eq!(
             accesses,

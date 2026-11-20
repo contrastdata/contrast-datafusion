@@ -27,8 +27,8 @@ use super::{FileStreamMetrics, OnError};
 /// # I/O
 ///
 /// Files are planned in order, each with at most one planner I/O outstanding:
-/// one file ahead of the one being read, up to `max_lookahead` once planning
-/// prunes a file. Nothing is planned ahead under a row limit, or while the
+/// [`Morselizer::files_ahead`] files ahead of the one being read, up to
+/// `max_lookahead` once planning prunes a file. Nothing is planned ahead under a row limit, or while the
 /// morselizer would plan a file differently later; from a queue shared with
 /// siblings, only while a file is left for each of them.
 ///
@@ -213,7 +213,8 @@ impl ScanState {
                 let morsels = plan.take_morsels();
                 if !morsels.is_empty() {
                     file.has_data = true;
-                    self.lookahead = self.max_lookahead.min(1);
+                    self.lookahead =
+                        self.max_lookahead.min(self.morselizer.files_ahead());
                 }
                 file.morsels.extend(morsels);
                 file.ready_planners.extend(plan.take_ready_planners());

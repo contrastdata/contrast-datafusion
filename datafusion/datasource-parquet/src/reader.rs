@@ -96,6 +96,15 @@ pub trait ParquetFileReaderFactory: Debug + Send + Sync + 'static {
         None
     }
 
+    /// How many files with data a scan plans ahead of the one it reads, each
+    /// prefetching its first data meanwhile: see
+    /// [`Morselizer::files_ahead`](datafusion_datasource::morsel::Morselizer::files_ahead).
+    /// By default one, so that no more files' data is held in memory before it
+    /// is read.
+    fn files_ahead(&self) -> usize {
+        1
+    }
+
     /// Returns a [`ParquetFilePrefetch`] that the scan of `partitioned_file`
     /// gives the byte ranges its decoder reads next, after pruning, before it
     /// reads them; `None` (the default) for none.
@@ -113,6 +122,37 @@ pub trait ParquetFilePrefetch: Send {
     /// Starts fetching `ranges`, which the reader reads next, without waiting;
     /// returns whether it started on all of them.
     fn prefetch(&mut self, ranges: &[Range<u64>]) -> bool;
+
+    /// How far beyond the ranges the decoder asks for the scan prefetches
+    /// through this; by default no further.
+    fn reach(&self) -> PrefetchReach {
+        PrefetchReach::default()
+    }
+}
+
+/// How far beyond the byte ranges its decoder asks for a file scan prefetches,
+/// for a [`ParquetFilePrefetch`] whose fetches hold no memory of their own, as a
+/// cache's do.
+///
+/// The decoder reads a row group in phases, the columns its row filter reads
+/// before the pages of the other columns that hold the rows it keeps, and the
+/// row groups one after another. On object storage each phase is a round trip
+/// that costs as much time as fetching megabytes, so a scan of small row groups
+/// waits on round trips rather than bytes. Only what the decoder would read
+/// under the scan's row selection is prefetched: the selected pages by the
+/// offset index, else whole chunks, as the decoder then reads them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PrefetchReach {
+    /// With the columns the decoder asks for first of a row group, the row
+    /// group's other columns that it reads, each of up to this many bytes, as
+    /// Velox loads a row group's streams together, once the partition's
+    /// decoders have read at least half of what that fetches; 0 for none.
+    pub speculative_chunk_bytes: u64,
+    /// The bytes of the row groups after the one the decoder reads next that a
+    /// scan keeps prefetched ahead of it, as Arrow's datasets pre-buffer the
+    /// row groups they read; 0 for none. Not under a limit, which the next row
+    /// group may reach.
+    pub read_ahead_bytes: u64,
 }
 
 /// Default implementation of [`ParquetFileReaderFactory`]

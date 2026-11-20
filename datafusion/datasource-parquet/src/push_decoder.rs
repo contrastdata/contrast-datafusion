@@ -60,6 +60,7 @@ use crate::ParquetFilePrefetch;
 use crate::decoder_projection::DecoderProjection;
 use crate::metrics::{ByteProgress, RowFilterSkippedFullyMatchedMetric};
 use crate::opener::condition::RecordingPredicate;
+use crate::prefetch_plan::PrefetchPlan;
 use crate::row_filter::{
     PrebuiltRowFilterCandidate, prebuild_row_filter_candidates, predicates_from_prebuilt,
     row_filter_from_prebuilt,
@@ -337,6 +338,8 @@ pub(crate) struct PushDecoderStreamState {
     /// What the decoder returned for the next row group while the current one
     /// decodes.
     pub(crate) ahead: Option<Ahead>,
+    /// What the stream prefetches beyond the ranges the decoder asks for.
+    pub(crate) prefetch_plan: Option<PrefetchPlan>,
 }
 
 /// What the decoder returned for the next row group, ahead of reading it.
@@ -531,6 +534,7 @@ impl PushDecoderStreamState {
                     .as_mut()
                     .is_some_and(|prefetch| prefetch.prefetch(&ranges));
                 if prefetched {
+                    self.prefetch_beyond(&ranges);
                     self.ahead = Some(Ahead::Ranges(ranges));
                 } else {
                     let mut reader = self.reader.take().expect("reader present");
@@ -553,21 +557,44 @@ impl PushDecoderStreamState {
         Ok(())
     }
 
+    /// Prefetches what the stream's [`PrefetchPlan`] takes beyond `ranges`, which
+    /// the decoder asked for of the row group it reads next.
+    fn prefetch_beyond(&mut self, ranges: &[Range<u64>]) {
+        if let (Some(plan), Some(prefetch)) =
+            (self.prefetch_plan.as_mut(), self.prefetch.as_mut())
+        {
+            let beyond = plan.after(ranges);
+            // What the prefetch has no room for is left to a later row group.
+            if beyond.ranges.is_empty() || prefetch.prefetch(&beyond.ranges) {
+                plan.commit(beyond);
+            }
+        }
+    }
+
     /// Asks the decoder for the next row group and prefetches the data it needs,
     /// if the stream has a prefetch. Not when the per-row filter installed does
     /// not suit that row group: the boundary toggle in [`Self::transition`] has
-    /// to fix it before the decoder plans the row group's reads.
+    /// to fix it before the decoder plans the row group's reads, so the
+    /// [`PrefetchPlan`] tells what the decoder will read of it.
     fn look_ahead(&mut self) -> Result<()> {
         if self.prefetch.is_none() {
             return Ok(());
         }
         if self.row_filter_context.is_some() {
             self.sync_rg_plan_to_decoder_frontier()?;
-            let needs_toggle = self
+            let toggled = self
                 .rg_plan
                 .front()
-                .is_some_and(|e| e.fully_matched == self.filter_installed);
-            if needs_toggle {
+                .filter(|e| e.fully_matched == self.filter_installed);
+            if let Some(entry) = toggled {
+                if let (Some(plan), Some(prefetch)) =
+                    (self.prefetch_plan.as_mut(), self.prefetch.as_mut())
+                {
+                    let ranges = plan.before_toggle(entry.rg_index, !entry.fully_matched);
+                    if !ranges.is_empty() {
+                        prefetch.prefetch(&ranges);
+                    }
+                }
                 return Ok(());
             }
         }
@@ -578,6 +605,7 @@ impl PushDecoderStreamState {
                 if let Some(prefetch) = self.prefetch.as_mut() {
                     prefetch.prefetch(&ranges);
                 }
+                self.prefetch_beyond(&ranges);
                 self.ahead = Some(Ahead::Ranges(ranges));
             }
             DecodeResult::Data(reader) => {
@@ -760,6 +788,19 @@ impl PushDecoderStreamState {
                 Ok(DecodeResult::NeedsData(ranges)) => {
                     // I/O, not compute.
                     timer.stop();
+                    // After a row group's first ranges: what it reads after its filter.
+                    // The first ranges of a row group reached without a look-ahead,
+                    // as one whose row filter toggles at its boundary: what the plan
+                    // takes beyond them.
+                    let starts_row_group = self
+                        .prefetch_plan
+                        .as_ref()
+                        .is_some_and(|plan| plan.starts_row_group(&ranges));
+                    if starts_row_group {
+                        self.prefetch_beyond(&ranges);
+                    } else if let Some(plan) = &self.prefetch_plan {
+                        plan.read(&ranges);
+                    }
                     let data = self
                         .reader
                         .as_mut()
