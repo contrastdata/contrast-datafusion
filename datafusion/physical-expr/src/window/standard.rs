@@ -151,6 +151,30 @@ impl WindowExpr for StandardWindowExpr {
         }
     }
 
+    fn evaluate_partitions(
+        &self,
+        batch: &RecordBatch,
+        partitions: &[Range<usize>],
+    ) -> Result<Option<ArrayRef>> {
+        let mut evaluator = self.expr.create_evaluator()?;
+        if evaluator.uses_window_frame() {
+            return Ok(None);
+        }
+        // Rows outside `partitions` are not evaluated
+        let offset = partitions.first().map_or(0, |p| p.start);
+        let num_rows = partitions.last().map_or(0, |p| p.end) - offset;
+        let batch = batch.slice(offset, num_rows);
+        let mut values = self.evaluate_args(&batch)?;
+        if evaluator.include_rank() {
+            values.extend(get_orderby_values(self.order_by_columns(&batch)?));
+        }
+        let segments = partitions
+            .iter()
+            .map(|p| p.start - offset..p.end - offset)
+            .collect::<Vec<_>>();
+        evaluator.evaluate_segments(&values, &segments)
+    }
+
     /// Evaluate the window function against the batch. This function facilitates
     /// stateful, bounded-memory implementations.
     fn evaluate_stateful(

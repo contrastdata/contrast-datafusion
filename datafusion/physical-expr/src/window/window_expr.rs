@@ -23,10 +23,11 @@ use std::sync::Arc;
 use crate::PhysicalExpr;
 
 use arrow::array::BooleanArray;
-use arrow::array::{Array, ArrayRef, new_empty_array};
+use arrow::array::{Array, ArrayRef, UInt32Array, new_empty_array};
 use arrow::compute::SortOptions;
 use arrow::compute::filter as arrow_filter;
 use arrow::compute::kernels::sort::SortColumn;
+use arrow::compute::{concat, take};
 use arrow::datatypes::FieldRef;
 use arrow::record_batch::RecordBatch;
 use datafusion_common::cast::as_boolean_array;
@@ -97,6 +98,18 @@ pub trait WindowExpr: Send + Sync + Debug {
 
     /// Evaluate the window function values against the batch
     fn evaluate(&self, batch: &RecordBatch) -> Result<ArrayRef>;
+
+    /// Evaluates the window function on `partitions`, consecutive ranges of
+    /// whole partitions in `batch`, in one call, and returns one result per
+    /// row of `partitions`. Returns `None` (the default) if this expression
+    /// cannot, in which case the caller evaluates each partition on its own.
+    fn evaluate_partitions(
+        &self,
+        _batch: &RecordBatch,
+        _partitions: &[Range<usize>],
+    ) -> Result<Option<ArrayRef>> {
+        Ok(None)
+    }
 
     /// Evaluate the window function against the batch. This function facilitates
     /// stateful, bounded-memory implementations.
@@ -182,6 +195,12 @@ pub struct WindowPhysicalExpressions {
     pub order_by_exprs: Vec<Arc<dyn PhysicalExpr>>,
 }
 
+/// The average partition length from which
+/// [`AggregateWindowExpr::aggregate_evaluate_partitions`] fills the results of
+/// a function constant in the partition one partition at a time rather than
+/// with one `take`
+const LONG_PARTITION_ROWS: usize = 64;
+
 /// Extension trait that adds common functionality to [`AggregateWindowExpr`]s
 pub trait AggregateWindowExpr: WindowExpr {
     /// Get the accumulator for the window expression. Note that distinct
@@ -223,6 +242,114 @@ pub trait AggregateWindowExpr: WindowExpr {
             0,
             false,
         )
+    }
+
+    /// Evaluates the window function on `partitions`, consecutive ranges of
+    /// whole partitions in `batch`, and returns one result per row of
+    /// `partitions`: for each partition the calculation
+    /// [`Self::aggregate_evaluate`] makes on that partition alone, with the
+    /// arguments, FILTER and ORDER BY expressions evaluated once for all of
+    /// them.
+    fn aggregate_evaluate_partitions(
+        &self,
+        batch: &RecordBatch,
+        partitions: &[Range<usize>],
+    ) -> Result<ArrayRef> {
+        if let [partition] = partitions {
+            // One partition: exactly the calculation for a whole partition
+            return self
+                .aggregate_evaluate(&batch.slice(partition.start, partition.len()));
+        }
+        let offset = partitions.first().map_or(0, |p| p.start);
+        let num_rows = partitions.last().map_or(0, |p| p.end) - offset;
+        let batch = batch.slice(offset, num_rows);
+        let values = self.evaluate_args(&batch)?;
+        let filter_mask_arr = match self.filter_expr() {
+            Some(expr) => Some(expr.evaluate(&batch)?.into_array(num_rows)?),
+            None => None,
+        };
+        let filter_mask = match filter_mask_arr.as_deref() {
+            Some(arr) => Some(as_boolean_array(arr)?),
+            None => None,
+        };
+        let is_constant = self.is_constant_in_partition();
+        let order_bys = if is_constant {
+            vec![]
+        } else {
+            get_orderby_values(self.order_by_columns(&batch)?)
+        };
+        let sort_options: Vec<_> = self.order_by().iter().map(|o| o.options).collect();
+        // A function constant in the partition has one result per partition,
+        // repeated over its rows below; any other has one result per row.
+        let mut results = Vec::with_capacity(if is_constant {
+            partitions.len()
+        } else {
+            num_rows
+        });
+        for partition in partitions {
+            let (start, len) = (partition.start - offset, partition.len());
+            let values: Vec<ArrayRef> =
+                values.iter().map(|v| v.slice(start, len)).collect();
+            let filter_mask = filter_mask.map(|mask| mask.slice(start, len));
+            let mut accumulator = self.get_accumulator()?;
+            if is_constant {
+                let values = match &filter_mask {
+                    Some(mask) => filter_arrays(&values, mask)?,
+                    None => values,
+                };
+                accumulator.update_batch(&values)?;
+                results.push(accumulator.evaluate()?);
+                continue;
+            }
+            let order_bys: Vec<ArrayRef> =
+                order_bys.iter().map(|c| c.slice(start, len)).collect();
+            let mut window_frame_ctx = WindowFrameContext::new(
+                Arc::clone(self.get_window_frame()),
+                sort_options.clone(),
+            );
+            let mut last_range = Range { start: 0, end: 0 };
+            for idx in 0..len {
+                let cur_range = window_frame_ctx.calculate_range(
+                    &order_bys,
+                    &last_range,
+                    len,
+                    idx,
+                )?;
+                results.push(self.get_aggregate_result_inside_range(
+                    &last_range,
+                    &cur_range,
+                    &values,
+                    &mut accumulator,
+                    filter_mask.as_ref(),
+                )?);
+                last_range = cur_range;
+            }
+        }
+        if results.is_empty() {
+            return Ok(new_empty_array(self.field()?.data_type()));
+        }
+        if !is_constant {
+            return ScalarValue::iter_to_array(results);
+        }
+        // Long partitions are filled value by value; many short ones are
+        // gathered from one array of their values with one `take`.
+        if num_rows >= LONG_PARTITION_ROWS * partitions.len() {
+            let arrays = results
+                .iter()
+                .zip(partitions)
+                .map(|(value, partition)| value.to_array_of_size(partition.len()))
+                .collect::<Result<Vec<_>>>()?;
+            return Ok(concat(
+                &arrays.iter().map(|a| a.as_ref()).collect::<Vec<_>>(),
+            )?);
+        }
+        let results = ScalarValue::iter_to_array(results)?;
+        let indices = partitions
+            .iter()
+            .zip(0u32..)
+            .flat_map(|(partition, idx)| std::iter::repeat_n(idx, partition.len()))
+            .collect::<UInt32Array>();
+        Ok(take(results.as_ref(), &indices, None)?)
     }
 
     /// Statefully evaluates the window function against the batch. Maintains
