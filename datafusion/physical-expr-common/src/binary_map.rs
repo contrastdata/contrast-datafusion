@@ -424,8 +424,9 @@ where
             else {
                 // Check if the value is already present in the set
                 let entry = self.map.find_mut(hash, |header| {
-                    // compare value if hashes match
-                    if header.hash != hash {
+                    // compare value if hashes and lengths match: a small value of the same
+                    // hash keeps its bytes inline, not a range of the buffer
+                    if header.hash != hash || header.len != value_len {
                         return false;
                     }
                     // Need to compare the bytes in the buffer
