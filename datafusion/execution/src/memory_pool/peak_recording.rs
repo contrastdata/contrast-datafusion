@@ -222,6 +222,20 @@ impl MemoryPool for PeakRecordingPool {
         Ok(())
     }
 
+    fn try_grow_ahead(
+        &self,
+        reservation: &MemoryReservation,
+        additional: usize,
+    ) -> Result<()> {
+        self.inner.try_grow_ahead(reservation, additional)?;
+        self.record(reservation, additional);
+        Ok(())
+    }
+
+    fn backed(&self, reservation: &MemoryReservation, bytes: usize) {
+        self.inner.backed(reservation, bytes);
+    }
+
     fn reserved(&self) -> usize {
         self.inner.reserved()
     }

@@ -581,21 +581,56 @@ impl<I: MemoryPool> MemoryPool for TrackConsumersPool<I> {
     }
 
     fn try_grow(&self, reservation: &MemoryReservation, additional: usize) -> Result<()> {
-        self.inner
-            .try_grow(reservation, additional)
-            .map_err(|e| match e {
-                DataFusionError::ResourcesExhausted(e) => {
-                    // wrap OOM message in top consumers
-                    DataFusionError::ResourcesExhausted(
-                        provide_top_memory_consumers_to_error_msg(
-                            &reservation.consumer().name,
-                            &e,
-                            &self.report_top(self.top.into()),
-                        ),
-                    )
-                }
-                _ => e,
-            })?;
+        self.track_growth(reservation, additional, |pool| {
+            pool.try_grow(reservation, additional)
+        })
+    }
+
+    fn try_grow_ahead(
+        &self,
+        reservation: &MemoryReservation,
+        additional: usize,
+    ) -> Result<()> {
+        self.track_growth(reservation, additional, |pool| {
+            pool.try_grow_ahead(reservation, additional)
+        })
+    }
+
+    fn backed(&self, reservation: &MemoryReservation, bytes: usize) {
+        self.inner.backed(reservation, bytes);
+    }
+
+    fn reserved(&self) -> usize {
+        self.inner.reserved()
+    }
+
+    fn memory_limit(&self) -> MemoryLimit {
+        self.inner.memory_limit()
+    }
+}
+
+impl<I: MemoryPool> TrackConsumersPool<I> {
+    /// Grows `reservation` by `additional` through `grow` on the inner pool, naming the top
+    /// consumers in its error.
+    fn track_growth(
+        &self,
+        reservation: &MemoryReservation,
+        additional: usize,
+        grow: impl FnOnce(&I) -> Result<()>,
+    ) -> Result<()> {
+        grow(&self.inner).map_err(|e| match e {
+            DataFusionError::ResourcesExhausted(e) => {
+                // wrap OOM message in top consumers
+                DataFusionError::ResourcesExhausted(
+                    provide_top_memory_consumers_to_error_msg(
+                        &reservation.consumer().name,
+                        &e,
+                        &self.report_top(self.top.into()),
+                    ),
+                )
+            }
+            _ => e,
+        })?;
 
         if let Some(tracked_consumer) = self
             .tracked_consumers
@@ -605,14 +640,6 @@ impl<I: MemoryPool> MemoryPool for TrackConsumersPool<I> {
             tracked_consumer.grow(additional);
         }
         Ok(())
-    }
-
-    fn reserved(&self) -> usize {
-        self.inner.reserved()
-    }
-
-    fn memory_limit(&self) -> MemoryLimit {
-        self.inner.memory_limit()
     }
 }
 

@@ -26,14 +26,18 @@ use crate::{
     Statistics, WindowExpr, validate_child_count,
 };
 
-use arrow::compute::concat_batches;
+use crate::spill::get_record_batch_memory_size;
+use arrow::compute::{SortColumn, concat_batches};
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use datafusion_common::stats::Precision;
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::utils::evaluate_partition_ranges;
-use datafusion_common::{Result, assert_eq_or_internal_err};
+use datafusion_common::{
+    DataFusionError, Result, ScalarValue, assert_eq_or_internal_err,
+};
 use datafusion_execution::TaskContext;
+use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion_physical_expr_common::sort_expr::{
     OrderingRequirements, PhysicalSortExpr,
 };
@@ -293,6 +297,9 @@ impl ExecutionPlan for WindowAggExec {
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
         let batch_size = context.session_config().batch_size();
+        // The rows the window collects count in the memory pool; it cannot spill them.
+        let reservation = MemoryConsumer::new(format!("WindowAggStream[{partition}]"))
+            .register(context.memory_pool());
         let input = self.input.execute(partition, context)?;
         let stream = Box::pin(WindowAggStream::new(
             Arc::clone(&self.schema),
@@ -302,6 +309,7 @@ impl ExecutionPlan for WindowAggExec {
             self.partition_by_sort_keys()?,
             self.ordered_partition_by_indices.clone(),
             batch_size,
+            reservation,
         )?);
         Ok(stream)
     }
@@ -478,7 +486,11 @@ impl WindowAggExec {
 pub struct WindowAggStream {
     schema: SchemaRef,
     input: SendableRecordBatchStream,
+    /// The input rows of partitions not yet complete, and what each batch of them reserves.
     batches: Vec<RecordBatch>,
+    held: Vec<usize>,
+    /// What `batches` hold, and their copy in one batch to compute the windows over.
+    reservation: MemoryReservation,
     finished: bool,
     window_expr: Vec<Arc<dyn WindowExpr>>,
     partition_by_sort_keys: Vec<PhysicalSortExpr>,
@@ -492,6 +504,7 @@ pub struct WindowAggStream {
 
 impl WindowAggStream {
     /// Create a new WindowAggStream
+    #[expect(clippy::too_many_arguments)]
     pub fn new(
         schema: SchemaRef,
         window_expr: Vec<Arc<dyn WindowExpr>>,
@@ -500,6 +513,7 @@ impl WindowAggStream {
         partition_by_sort_keys: Vec<PhysicalSortExpr>,
         ordered_partition_by_indices: Vec<usize>,
         batch_size: usize,
+        reservation: MemoryReservation,
     ) -> Result<Self> {
         // In WindowAggExec all partition by columns should be ordered.
         assert_eq_or_internal_err!(
@@ -511,6 +525,8 @@ impl WindowAggStream {
             schema,
             input,
             batches: vec![],
+            held: vec![],
+            reservation,
             finished: false,
             window_expr,
             baseline_metrics,
@@ -520,20 +536,86 @@ impl WindowAggStream {
         })
     }
 
-    fn compute_aggregates(&self) -> Result<Option<RecordBatch>> {
+    /// The sort columns of `batch`'s partition keys.
+    fn partition_keys(&self, batch: &RecordBatch) -> Result<Vec<SortColumn>> {
+        self.ordered_partition_by_indices
+            .iter()
+            .map(|idx| self.partition_by_sort_keys[*idx].evaluate_to_sort_column(batch))
+            .collect()
+    }
+
+    /// Where the partition that `batch` ends in starts in the rows buffered with it last: the
+    /// rows before are of partitions the input is done with, as it is sorted on the partition
+    /// keys. `None` while the whole buffer is of one partition.
+    fn last_partition_start(&self, batch: &RecordBatch) -> Result<Option<usize>> {
+        let buffered: usize = self.batches.iter().map(RecordBatch::num_rows).sum();
+        let keys = self.partition_keys(batch)?;
+        let ranges = evaluate_partition_ranges(batch.num_rows(), &keys)?;
+        let Some(last) = ranges.last() else {
+            return Ok(None);
+        };
+        if last.start > 0 {
+            return Ok(Some(buffered + last.start));
+        }
+        // The batch is of one partition: the one the buffer ends in, or a new one.
+        let Some(previous) = self.batches.iter().rev().find(|b| b.num_rows() > 0) else {
+            return Ok(None);
+        };
+        let previous_keys = self.partition_keys(previous)?;
+        let same =
+            keys.iter()
+                .zip(&previous_keys)
+                .try_fold(true, |same, (key, prev)| {
+                    let first = ScalarValue::try_from_array(&key.values, 0)?;
+                    let last = ScalarValue::try_from_array(
+                        &prev.values,
+                        previous.num_rows() - 1,
+                    )?;
+                    Ok::<_, DataFusionError>(same && first == last)
+                })?;
+        Ok((!same).then_some(buffered))
+    }
+
+    /// The windows of the first `rows` buffered rows, whose partitions are complete; the rest
+    /// stay buffered.
+    ///
+    /// A batch split between a complete partition and the next keeps what it reserves with its
+    /// rest, which shares its buffers.
+    fn compute_complete(&mut self, rows: usize) -> Result<Option<RecordBatch>> {
+        let mut taken = 0;
+        let mut whole = 0;
+        for batch in &self.batches {
+            if taken + batch.num_rows() > rows {
+                break;
+            }
+            taken += batch.num_rows();
+            whole += 1;
+        }
+        let mut complete: Vec<RecordBatch> = self.batches.drain(..whole).collect();
+        let freed: usize = self.held.drain(..whole).sum();
+        if taken < rows
+            && let Some(rest) = self.batches.first_mut()
+        {
+            let wanted = rows - taken;
+            complete.push(rest.slice(0, wanted));
+            *rest = rest.slice(wanted, rest.num_rows() - wanted);
+        }
+        let result = self.compute_aggregates(&complete);
+        drop(complete);
+        self.reservation.shrink(freed.min(self.reservation.size()));
+        result
+    }
+
+    fn compute_aggregates(&self, batches: &[RecordBatch]) -> Result<Option<RecordBatch>> {
         // record compute time on drop
         let _timer = self.baseline_metrics.elapsed_compute().timer();
 
-        let batch = concat_batches(&self.input.schema(), &self.batches)?;
+        let batch = concat_batches(&self.input.schema(), batches)?;
         if batch.num_rows() == 0 {
             return Ok(None);
         }
 
-        let partition_by_sort_keys = self
-            .ordered_partition_by_indices
-            .iter()
-            .map(|idx| self.partition_by_sort_keys[*idx].evaluate_to_sort_column(&batch))
-            .collect::<Result<Vec<_>>>()?;
+        let partition_by_sort_keys = self.partition_keys(&batch)?;
         let partition_points =
             evaluate_partition_ranges(batch.num_rows(), &partition_by_sort_keys)?;
 
@@ -581,11 +663,27 @@ impl WindowAggStream {
             return Poll::Ready(None);
         }
 
+        // The input is sorted on the partition keys: each partition is computed and emitted once
+        // the input moves past it, so that what the stream holds is its largest partition, not
+        // its whole input.
         loop {
             return Poll::Ready(Some(match ready!(self.input.poll_next_unpin(cx)) {
                 Some(Ok(batch)) => {
+                    // The batch and its part of the copy computed over.
+                    let bytes = 2 * get_record_batch_memory_size(&batch);
+                    if let Err(e) = self.reservation.try_grow(bytes) {
+                        return Poll::Ready(Some(Err(e)));
+                    }
+                    let complete = self.last_partition_start(&batch)?;
                     self.batches.push(batch);
-                    continue;
+                    self.held.push(bytes);
+                    match complete {
+                        Some(rows) if rows > 0 => match self.compute_complete(rows)? {
+                            Some(result) => Ok(result),
+                            None => continue,
+                        },
+                        _ => continue,
+                    }
                 }
                 Some(Err(e)) => Err(e),
                 None => {
@@ -593,10 +691,11 @@ impl WindowAggStream {
                     // the final aggregates.
                     let input_schema = self.input.schema();
                     self.input = Box::pin(EmptyRecordBatchStream::new(input_schema));
-                    let Some(result) = self.compute_aggregates()? else {
+                    self.finished = true;
+                    let rows = self.batches.iter().map(RecordBatch::num_rows).sum();
+                    let Some(result) = self.compute_complete(rows)? else {
                         return Poll::Ready(None);
                     };
-                    self.finished = true;
                     // Empty record batches should not be emitted.
                     // They need to be treated as  [`Option<RecordBatch>`]es and handled separately
                     debug_assert!(result.num_rows() > 0);
@@ -654,6 +753,68 @@ mod tests {
             window.cardinality_effect(),
             CardinalityEffect::Equal
         ));
+        Ok(())
+    }
+
+    /// Partitions of 300 rows across batches of 1000: each is computed once the input moves
+    /// past it, over its rows only.
+    #[tokio::test]
+    async fn partitions_are_computed_as_the_input_moves_past_them() -> Result<()> {
+        use arrow::array::{AsArray, Int64Array};
+        use arrow::datatypes::Int64Type;
+        use datafusion_physical_expr_common::sort_expr::LexOrdering;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("p", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let batches = (0..10)
+            .map(|b| {
+                let rows = (0..1000i64).map(|r| b * 1000 + r);
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(rows.clone().map(|r| r / 300).collect::<Int64Array>()),
+                        Arc::new(rows.collect::<Int64Array>()),
+                    ],
+                )
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let p = crate::expressions::col("p", &schema)?;
+        let ordering = LexOrdering::new([PhysicalSortExpr::new_default(Arc::clone(&p))])
+            .expect("an ordering");
+        let input = Arc::new(
+            TestMemoryExec::try_new(&[batches], Arc::clone(&schema), None)?
+                .try_with_sort_information(vec![ordering])?,
+        );
+        let window_expr = create_window_expr(
+            &WindowFunctionDefinition::AggregateUDF(count_udaf()),
+            "count(v)".to_string(),
+            &[crate::expressions::col("v", &schema)?],
+            &[p],
+            &[],
+            Arc::new(WindowFrame::new(None)),
+            Arc::clone(&schema),
+            false,
+            false,
+            None,
+        )?;
+        let window = WindowAggExec::try_new(vec![window_expr], input, true)?;
+        let output =
+            crate::common::collect(window.execute(0, Arc::new(TaskContext::default()))?)
+                .await?;
+        assert!(output.len() > 1, "computed at the end only");
+        let mut rows = 0;
+        for batch in &output {
+            let p = batch.column(0).as_primitive::<Int64Type>();
+            let count = batch.column(2).as_primitive::<Int64Type>();
+            for row in 0..batch.num_rows() {
+                let size = if p.value(row) == 33 { 100 } else { 300 };
+                assert_eq!(count.value(row), size, "partition {}", p.value(row));
+            }
+            rows += batch.num_rows();
+        }
+        assert_eq!(rows, 10_000);
         Ok(())
     }
 }

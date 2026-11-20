@@ -27,4 +27,5 @@ mod not_in;
 mod partitioned_hash_eval;
 mod partitioned_lookup;
 mod shared_bounds;
+mod spill;
 mod stream;

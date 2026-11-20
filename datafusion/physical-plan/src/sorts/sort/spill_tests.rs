@@ -215,6 +215,16 @@ fn sorter(
 }
 
 async fn assert_released(pool: &AdjustablePool, runtime: &RuntimeEnv) {
+    wait_released(pool, runtime).await;
+    let state = pool.state.lock().unwrap();
+    assert!(state.peak <= pool.capacity);
+    assert_eq!(state.unchecked_over_limit, 0);
+}
+
+/// Waits until the sort's reservations and spill files are released, without checking
+/// that it stayed within the limit: a batch the pool refuses with nothing left to spill is
+/// counted past it.
+async fn wait_released(pool: &AdjustablePool, runtime: &RuntimeEnv) {
     // Buffered readers may finish dropping their state after the owning stream.
     tokio::time::timeout(Duration::from_secs(5), async {
         while pool.reserved() != 0
@@ -227,9 +237,6 @@ async fn assert_released(pool: &AdjustablePool, runtime: &RuntimeEnv) {
     .await
     .expect("sort reservations and spill files must be released");
     assert_eq!(runtime.disk_manager.used_disk_space(), 0);
-    let state = pool.state.lock().unwrap();
-    assert!(state.peak <= pool.capacity);
-    assert_eq!(state.unchecked_over_limit, 0);
 }
 
 async fn check_spill_preserves_merge_workspace_after_limit_decreases() -> Result<()> {
@@ -283,16 +290,13 @@ async fn test_spill_workspace_does_not_hide_insufficient_memory() -> Result<()> 
         MERGE_BYTES + get_reserved_bytes_for_record_batch(&fixture.batches[0])? - 1;
     let pool = AdjustablePool::new(capacity);
     let (mut sorter, runtime) = sorter(&fixture, Arc::clone(&pool))?;
-    let error = sorter
-        .insert_batch(fixture.batches[0].clone())
-        .await
-        .unwrap_err();
-    assert!(matches!(
-        error.find_root(),
-        DataFusionError::ResourcesExhausted(_)
-    ));
+    // A batch the pool cannot hold, with nothing buffered to spill, is in memory
+    // already: it is counted past the limit rather than refused, and the merge
+    // workspace does not hide it.
+    sorter.insert_batch(fixture.batches[0].clone()).await?;
+    assert!(pool.reserved() > capacity);
     drop(sorter);
-    assert_released(&pool, &runtime).await;
+    wait_released(&pool, &runtime).await;
     Ok(())
 }
 
@@ -307,15 +311,14 @@ async fn test_spill_workspace_cleanup_after_drop_or_error() -> Result<()> {
         }
         assert!(runtime.disk_manager.spilling_progress().active_files_count > 0);
         if inject_error {
+            // Refused, the sorter spills what it buffers and counts the batch.
             pool.set_limit(0);
-            let error = sorter
+            sorter
                 .insert_batch(fixture.batches[BUFFERED_BATCHES + 2].clone())
-                .await
-                .unwrap_err();
-            assert!(matches!(
-                error.find_root(),
-                DataFusionError::ResourcesExhausted(_)
-            ));
+                .await?;
+            drop(sorter);
+            wait_released(&pool, &runtime).await;
+            continue;
         }
         drop(sorter);
         assert_released(&pool, &runtime).await;
@@ -574,6 +577,10 @@ async fn check_sort_preparation_workspace(consume_output: bool) -> Result<()> {
     sorter.insert_batch(batch.clone()).await?;
     sorter.insert_batch(batch.clone()).await?;
     sorter.merge_reservation.free();
+    // The sorter's writer of reclaimed runs stays alive with it.
+    let sorter_tasks = tokio::runtime::Handle::current()
+        .metrics()
+        .num_alive_tasks();
     let stream = sorter.in_mem_sort_stream(false, false).await?;
     // Verify every sort task exits before merging. Tokio can update its task
     // count shortly after the join completes.
@@ -581,7 +588,7 @@ async fn check_sort_preparation_workspace(consume_output: bool) -> Result<()> {
         while tokio::runtime::Handle::current()
             .metrics()
             .num_alive_tasks()
-            != 0
+            != sorter_tasks
         {
             tokio::task::yield_now().await;
         }

@@ -62,6 +62,9 @@ struct Aggregating {
     table: ClusteredAggregateTable<FinalMarker>,
     /// None when temporary files are disabled or group clustering is full.
     spill_context: Option<Box<AggregateSpill>>,
+    /// Whether the input is sorted on all the group keys: the table then holds only the groups
+    /// still open, a bounded amount, which is counted rather than refused.
+    sorted: bool,
 }
 
 struct Outputting {
@@ -175,6 +178,7 @@ impl ClusteredFinalAggregateStream {
                 input,
                 table,
                 spill_context: None,
+                sorted: true,
             }),
         })
     }
@@ -247,6 +251,7 @@ impl ClusteredFinalAggregateStream {
                 input,
                 table,
                 spill_context,
+                sorted: matches!(group_clustering_mode, GroupClusteringMode::Full),
             }),
         })
     }
@@ -385,10 +390,20 @@ impl Aggregating {
                 Ok(()) => None,
                 Err(oom @ DataFusionError::ResourcesExhausted(_)) => {
                     match self.spill_context.as_mut() {
+                        // Over input sorted on all the group keys the table holds only the
+                        // groups still open: it is counted, not refused, and emits what closed.
+                        None if self.sorted => {
+                            reservation.resize(self.reservation_size(reservation.size()));
+                            None
+                        }
                         None => Some(oom),
                         Some(spill_context) => {
                             if self.table.is_empty() {
-                                return Err(oom);
+                                // With nothing to spill, the batch's groups are counted: the
+                                // next refusal spills them.
+                                reservation
+                                    .resize(self.reservation_size(reservation.size()));
+                                continue;
                             }
                             spill_context
                                 .sort_and_spill(self.table.take_state_batch()?)?;
@@ -485,8 +500,9 @@ impl Outputting {
         match reservation.try_resize(table_memory + batch_memory) {
             Ok(()) => {}
             Err(DataFusionError::ResourcesExhausted(_)) => {
-                // If we cannot hold the batch while slicing, hand it off whole.
-                reservation.try_resize(table_memory)?;
+                // If we cannot hold the batch while slicing, hand it off whole. What emitting
+                // leaves is counted, not refused: it hands the batch on.
+                reservation.resize(table_memory);
                 timer.done();
                 emitter.emit(batch).await;
                 return Ok(next_stage);
@@ -519,8 +535,8 @@ mod tests {
     use crate::aggregates::PhysicalGroupBy;
     use crate::aggregates::clustered_test_util::{
         assert_completed_groups_emitted_under_limit, assert_output_unchanged_under_limit,
-        assert_resources_exhausted_under_limit, distinct_key_batches, full_batches,
-        held_memory, single_key_batches, sum_over_sorted_input,
+        distinct_key_batches, full_batches, held_memory, single_key_batches,
+        sum_over_sorted_input,
     };
     use crate::common::collect;
     use crate::test::TestMemoryExec;
@@ -814,12 +830,13 @@ mod tests {
     }
 
     /// A single key never completes a group before the input ends. The limit
-    /// fits only the initial table.
+    /// fits only the initial table. Over input sorted on all the group keys the
+    /// table holds only the groups still open: it is counted, not refused.
     #[tokio::test]
     async fn memory_pressure_without_completed_groups() -> Result<()> {
         let plan =
             sum_over_sorted_input(AggregateMode::Final, &["k"], single_key_batches())?;
         let limit = held_memory(&plan).await?;
-        assert_resources_exhausted_under_limit(&plan, limit).await
+        assert_output_unchanged_under_limit(&plan, limit).await
     }
 }

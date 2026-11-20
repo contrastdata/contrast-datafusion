@@ -309,20 +309,31 @@ impl Aggregating {
 
             let output = match reservation.try_resize(self.table.memory_size()) {
                 Ok(()) => self.table.take_completed_state_batch()?,
-                Err(oom @ DataFusionError::ResourcesExhausted(_)) => {
-                    if matches!(self.table.group_clustering(), GroupClustering::Full(_)) {
+                Err(DataFusionError::ResourcesExhausted(_)) => {
+                    let output = if matches!(
+                        self.table.group_clustering(),
+                        GroupClustering::Full(_)
+                    ) {
                         // Only the active group remains after the emit. Release the
                         // capacity the table grew for this batch so that reserving
                         // the table can succeed.
-                        let batch =
-                            self.table.take_completed_state_batch()?.ok_or(oom)?;
-                        self.table.shrink_to_fit();
-                        Some(batch)
+                        let batch = self.table.take_completed_state_batch()?;
+                        if batch.is_some() {
+                            self.table.shrink_to_fit();
+                        }
+                        batch
                     } else {
                         // Partial group clustering may have an unbounded active key range.
                         // The final stage can merge incomplete states emitted here.
-                        Some(self.table.take_state_batch()?.ok_or(oom)?)
+                        self.table.take_state_batch()?
+                    };
+                    if output.is_none() {
+                        // A table of only open groups, which over input sorted on all the
+                        // group keys holds constant memory, or nothing to send: it is
+                        // counted, not refused, and the next refusal emits instead.
+                        reservation.resize(self.table.memory_size());
                     }
+                    output
                 }
                 Err(e) => return Err(e),
             };
@@ -385,8 +396,9 @@ impl Outputting {
             Ok(()) => {}
             Err(DataFusionError::ResourcesExhausted(_)) => {
                 // If we cannot hold the batch while slicing, hand it off whole.
-                // Only the retained table needs to remain reserved.
-                reservation.try_resize(table_memory)?;
+                // Only the retained table needs to remain reserved; what emitting leaves
+                // is counted, not refused: it hands the batch on.
+                reservation.resize(table_memory);
                 context.reduction_factor.add_part(batch.num_rows());
                 timer.done();
                 emitter.emit(batch).await;

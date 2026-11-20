@@ -28,6 +28,7 @@ use crate::{
     SendableRecordBatchStream, Statistics, WindowExpr, validate_child_count,
 };
 
+use crate::spill::get_record_batch_memory_size;
 use arrow::compute::take_record_batch;
 use arrow::{
     array::{Array, ArrayRef, RecordBatchOptions, UInt32Array, UInt32Builder},
@@ -45,6 +46,7 @@ use datafusion_common::{
     HashMap, Result, ScalarValue, arrow_datafusion_err, exec_datafusion_err, exec_err,
 };
 use datafusion_execution::TaskContext;
+use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion_expr::ColumnarValue;
 use datafusion_expr::window_state::PartitionBatchState;
 use datafusion_physical_expr::window::{
@@ -508,6 +510,10 @@ impl ExecutionPlan for BoundedWindowAggExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
+        // The rows the window buffers count in the memory pool; it cannot spill them.
+        let reservation =
+            MemoryConsumer::new(format!("BoundedWindowAggStream[{partition}]"))
+                .register(context.memory_pool());
         let input = self.input.execute(partition, context)?;
         let search_mode = self.get_search_algo()?;
         let stream = Box::pin(BoundedWindowAggStream::new(
@@ -518,6 +524,7 @@ impl ExecutionPlan for BoundedWindowAggExec {
             search_mode,
             partition,
             self.state_observer.clone(),
+            reservation,
         )?);
         Ok(stream)
     }
@@ -1236,6 +1243,8 @@ fn evaluate_partition_by_column_values(
 pub struct BoundedWindowAggStream {
     schema: SchemaRef,
     input: SendableRecordBatchStream,
+    /// What `input_buffer` and `partition_buffers` hold.
+    reservation: MemoryReservation,
     /// The record batch executor receives as input (i.e. the columns needed
     /// while calculating aggregation results).
     input_buffer: RecordBatch,
@@ -1322,6 +1331,17 @@ impl BoundedWindowAggStream {
     // from the corresponding partition's batch in `self.partition_buffers`.
     // For instance, if `n_out` number of rows are calculated, we can remove
     // first `n_out` rows from `self.input_buffer`.
+    /// Has the reservation hold what the buffers hold, failing if the pool refuses it.
+    fn reserve_buffers(&mut self) -> Result<()> {
+        let partitions: usize = self
+            .partition_buffers
+            .values()
+            .map(|state| get_record_batch_memory_size(&state.record_batch))
+            .sum();
+        self.reservation
+            .try_resize(get_record_batch_memory_size(&self.input_buffer) + partitions)
+    }
+
     fn prune_state(&mut self, n_out: usize) -> Result<()> {
         // Prune `self.window_agg_states`:
         self.prune_out_columns();
@@ -1349,6 +1369,7 @@ impl Stream for BoundedWindowAggStream {
 
 impl BoundedWindowAggStream {
     /// Create a new BoundedWindowAggStream
+    #[expect(clippy::too_many_arguments)]
     fn new(
         schema: SchemaRef,
         window_expr: Vec<Arc<dyn WindowExpr>>,
@@ -1357,12 +1378,14 @@ impl BoundedWindowAggStream {
         search_mode: Box<dyn PartitionSearcher>,
         partition_idx: usize,
         state_observer: Option<Arc<dyn WindowStateObserver>>,
+        reservation: MemoryReservation,
     ) -> Result<Self> {
         let state = window_expr.iter().map(|_| IndexMap::default()).collect();
         let empty_batch = RecordBatch::new_empty(Arc::clone(&schema));
         Ok(Self {
             schema,
             input,
+            reservation,
             input_buffer: empty_batch,
             partition_buffers: IndexMap::default(),
             window_agg_states: state,
@@ -1417,6 +1440,7 @@ impl BoundedWindowAggStream {
                 .collect::<Vec<_>>();
             let n_generated = columns_to_show[0].len();
             self.prune_state(n_generated)?;
+            self.reserve_buffers()?;
             Ok(Some(RecordBatch::try_new(schema, columns_to_show)?))
         } else {
             Ok(None)
@@ -1448,6 +1472,7 @@ impl BoundedWindowAggStream {
                     &self.window_expr,
                     &mut self.partition_buffers,
                 )?;
+                self.reserve_buffers()?;
                 if let Some(batch) = self.compute_aggregates()? {
                     return Poll::Ready(Some(Ok(batch)));
                 }
@@ -3762,6 +3787,10 @@ mod tests {
                 plan.get_search_algo()?,
                 0,
                 None,
+                datafusion_execution::memory_pool::MemoryConsumer::new(
+                    "BoundedWindowAggStream",
+                )
+                .register(TaskContext::default().memory_pool()),
             )?;
             let mut rows = 0;
             let mut polls = 0;

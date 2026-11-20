@@ -16,7 +16,7 @@ use datafusion_common::{
     DataFusionError, Result, assert_ne_or_internal_err, internal_datafusion_err,
 };
 use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
-use datafusion_execution::{TaskContext, TryEmitter, async_try_stream};
+use datafusion_execution::{SpillFile, TaskContext, TryEmitter, async_try_stream};
 use futures::stream::{Stream, StreamExt};
 
 use super::AggregateExec;
@@ -26,12 +26,14 @@ use super::aggregate_hash_table::{
 };
 use super::group_counts::GroupCounts;
 use super::order::GroupClusteringMode;
+use super::partition_spill::{MAX_LEVEL, PartitionSpill};
 use super::pool_share::PoolShare;
 use super::skip_partial::SkipAggregationProbe;
 use super::spill::AggregateSpill;
 use crate::metrics::{
     BaselineMetrics, MetricBuilder, MetricCategory, RecordOutput, SpillMetrics,
 };
+use crate::spill::spill_manager::SpillManager;
 use crate::stream::{EmptyRecordBatchStream, RecordBatchStreamAdapter};
 use crate::{SendableRecordBatchStream, metrics};
 
@@ -297,6 +299,71 @@ pub(crate) struct FinalHashAggregateStream {
     hash_table: Option<AggregateHashTable<FinalMarker>>,
     /// `None` if spilling is not supported by the configured `DiskManager`.
     spill_context: Option<Box<AggregateSpill>>,
+
+    /// The partitions of groups and the files of those spilled, if the aggregation spills by
+    /// partition; deep in splitting, it spills sorted runs instead.
+    partition_spill: Option<PartitionSpill>,
+    /// What aggregates the spilled partitions once the table is emitted.
+    replay: Option<PartitionReplay>,
+    /// The aggregation of the spilled partitions, once the input is done.
+    replay_stream: Option<SendableRecordBatchStream>,
+    /// Where the reservation passes between the aggregations of spilled partitions, still
+    /// holding its bytes, so that a sibling cannot take them in between: the table's own
+    /// reservation goes there once its groups are emitted.
+    handoff: Option<Handoff>,
+    /// Whether this aggregates a spilled partition, whose reservation goes back to `handoff`
+    /// with its bytes when done, for the next partition.
+    replays_partition: bool,
+}
+
+/// A reservation that passes from one aggregation of spilled partitions to the next.
+type Handoff = Arc<std::sync::Mutex<Option<MemoryReservation>>>;
+
+/// The aggregation of each spilled partition from its file, after the table's groups.
+struct PartitionReplay {
+    agg: AggregateExec,
+    context: Arc<TaskContext>,
+    partition: usize,
+    level: usize,
+    manager: SpillManager,
+    files: Vec<Arc<dyn SpillFile>>,
+}
+
+impl PartitionReplay {
+    fn into_stream(
+        self,
+        schema: SchemaRef,
+        handoff: Handoff,
+    ) -> SendableRecordBatchStream {
+        let Self {
+            agg,
+            context,
+            partition,
+            level,
+            manager,
+            files,
+        } = self;
+        // Each partition's aggregation starts once the previous one is done, and takes the
+        // reservation it handed back.
+        let aggregated = futures::stream::iter(files)
+            .map(move |file| {
+                let input = manager.read_spill_as_stream(file, None)?;
+                FinalHashAggregateStream::new_with_input_at_level(
+                    &agg,
+                    &context,
+                    partition,
+                    input,
+                    level,
+                    Some(Arc::clone(&handoff)),
+                )
+                .map(FinalHashAggregateStream::into_stream)
+            })
+            .flat_map(|aggregated| match aggregated {
+                Ok(stream) => stream.boxed(),
+                Err(e) => futures::stream::once(async move { Err(e) }).boxed(),
+            });
+        Box::pin(RecordBatchStreamAdapter::new(schema, aggregated))
+    }
 }
 
 #[derive(PartialEq)]
@@ -705,6 +772,19 @@ impl FinalHashAggregateStream {
         partition: usize,
         input: SendableRecordBatchStream,
     ) -> Result<Self> {
+        Self::new_with_input_at_level(agg, context, partition, input, 0, None)
+    }
+
+    /// The final aggregation of `agg` over `input`, at `level` of splitting spilled partitions,
+    /// with the reservation in `handoff` if it is an aggregation of a spilled partition.
+    fn new_with_input_at_level(
+        agg: &AggregateExec,
+        context: &Arc<TaskContext>,
+        partition: usize,
+        input: SendableRecordBatchStream,
+        level: usize,
+        handoff: Option<Handoff>,
+    ) -> Result<Self> {
         let schema = Arc::clone(&agg.schema);
         let input_schema = input.schema();
         let batch_size = context.session_config().batch_size();
@@ -719,6 +799,21 @@ impl FinalHashAggregateStream {
         )?;
 
         let can_spill = context.runtime_env().disk_manager.tmp_files_enabled();
+        let partition_spill = (can_spill && level < MAX_LEVEL).then(|| -> Result<_> {
+            let group_columns = agg
+                .group_by()
+                .group_schema(&agg.input().schema())?
+                .fields()
+                .len();
+            let manager = SpillManager::new(
+                context.runtime_env(),
+                spill_metrics.clone(),
+                Arc::clone(&input_schema),
+            )
+            .with_compression_type(context.session_config().spill_compression());
+            Ok(PartitionSpill::new(level, group_columns, manager))
+        });
+        let partition_spill = partition_spill.transpose()?;
         let spill_context = if can_spill {
             Some(Box::new(AggregateSpill::try_new(
                 "FinalHashAggregateSpill",
@@ -733,15 +828,24 @@ impl FinalHashAggregateStream {
             None
         };
 
-        let reservation =
-            MemoryConsumer::new(format!("FinalHashAggregateStream[{partition}]"))
+        let handed = handoff
+            .as_ref()
+            .and_then(|handoff| handoff.lock().unwrap_or_else(|e| e.into_inner()).take());
+        let reservation = match handed {
+            Some(reservation) => reservation,
+            None => MemoryConsumer::new(format!("FinalHashAggregateStream[{partition}]"))
                 .with_can_spill(can_spill)
-                .register(context.memory_pool());
+                .register(context.memory_pool()),
+        };
         hash_table.reserve_expected_groups(agg, &reservation);
 
         // Reserve memory for the initial hash table. that we hold for the lifetime of the stream.
-        // The groups an earlier run reached may be reserved and allocated already.
-        reservation.try_resize(hash_table.memory_size())?;
+        // The groups an earlier run reached may be reserved and allocated already. A handed
+        // reservation keeps the bytes it holds.
+        let size = hash_table.memory_size();
+        if handoff.is_none() || size > reservation.size() {
+            reservation.try_resize(size)?;
+        }
 
         Ok(Self {
             schema,
@@ -757,6 +861,23 @@ impl FinalHashAggregateStream {
             partition,
             hash_table: Some(hash_table),
             spill_context,
+            replay: partition_spill.is_some().then(|| PartitionReplay {
+                agg: agg.clone(),
+                context: Arc::clone(context),
+                partition,
+                level: level + 1,
+                manager: SpillManager::new(
+                    context.runtime_env(),
+                    SpillMetrics::new(&agg.metrics, partition),
+                    Arc::clone(&input_schema),
+                )
+                .with_compression_type(context.session_config().spill_compression()),
+                files: vec![],
+            }),
+            partition_spill,
+            replay_stream: None,
+            replays_partition: handoff.is_some(),
+            handoff,
         })
     }
 
@@ -770,7 +891,7 @@ impl FinalHashAggregateStream {
     ///
     /// See comments in [`FinalHashAggregateStream`] for high-level ideas.
     fn create_stream(mut self) -> impl Stream<Item = Result<RecordBatch>> {
-        async_try_stream(|emitter| async move {
+        async_try_stream(|mut emitter| async move {
             let mut hash_table = self
                 .hash_table
                 .take()
@@ -788,15 +909,30 @@ impl FinalHashAggregateStream {
                     self.produce_output_from_spills(hash_table, spill_context, emitter)
                         .await?
                 }
-                // Either all the input fit in memory or hit soft group limit with no spilling
+                // Either all the input fit in memory, or hit soft group limit with no
+                // spilling, or the groups of spilled partitions are aggregated next
                 spill_context => {
                     self.group_counts
                         .record(self.partition, hash_table.building_group_count());
-                    self.produce_output_from_memory(hash_table, spill_context, emitter)
-                        .await?
+                    // The spilled partitions are aggregated after the table's groups.
+                    self.replay_stream = self.take_replay()?;
+                    self.produce_output_from_memory(
+                        hash_table,
+                        spill_context,
+                        &mut emitter,
+                    )
+                    .await?;
+                    if let Some(mut stream) = self.after_table() {
+                        // Passes the output of the aggregations of the spilled partitions
+                        // through: they count their output themselves.
+                        while let Some(batch) = stream.next().await.transpose()? {
+                            emitter.emit(batch).await;
+                        }
+                    }
                 }
             }
 
+            self.finish_handoff();
             Ok(())
         })
     }
@@ -804,6 +940,63 @@ impl FinalHashAggregateStream {
     fn close_input(&mut self) {
         let input_schema = self.input.schema();
         self.input = Box::pin(EmptyRecordBatchStream::new(input_schema));
+    }
+
+    /// The aggregation of the spilled partitions, once the input is done, if any spilled.
+    fn take_replay(&mut self) -> Result<Option<SendableRecordBatchStream>> {
+        let Some(partition_spill) = &mut self.partition_spill else {
+            return Ok(None);
+        };
+        if !partition_spill.any_spilled() {
+            return Ok(None);
+        }
+        let files = partition_spill.finish()?;
+        let handoff = Arc::clone(self.handoff.get_or_insert_with(Handoff::default));
+        Ok(self.replay.take().map(|mut replay| {
+            replay.files = files;
+            replay.into_stream(Arc::clone(&self.schema), handoff)
+        }))
+    }
+
+    /// The bytes to hold for a table of `size`: no fewer than the reservation holds while it is
+    /// the reservation that passes between aggregations of spilled partitions, so that what one
+    /// partition frees stays for the next instead of going back to the pool.
+    fn held_for(&self, size: usize) -> usize {
+        if self.replays_partition || self.replay_stream.is_some() {
+            size.max(self.reservation.size())
+        } else {
+            size
+        }
+    }
+
+    /// What follows the table's groups: the aggregation of the spilled partitions, if any, which
+    /// the table's reservation passes to with its bytes.
+    fn after_table(&mut self) -> Option<SendableRecordBatchStream> {
+        let stream = self.replay_stream.take()?;
+        if let Some(handoff) = &self.handoff {
+            *handoff.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(self.reservation.take());
+        }
+        Some(stream)
+    }
+
+    /// At the end, the aggregation of a spilled partition hands its reservation, with its
+    /// bytes, to the next one; the aggregation that spilled gives them back to the pool.
+    fn finish_handoff(&mut self) {
+        if let Some(handoff) = self.handoff.clone() {
+            let mut handed = handoff.lock().unwrap_or_else(|e| e.into_inner());
+            if self.replays_partition {
+                // The next partition takes the bytes on, unless they are already back from
+                // the partitions this one spilled.
+                if handed.is_none() {
+                    *handed = Some(self.reservation.take());
+                }
+            } else {
+                // The last partition is done: the bytes go back to the pool.
+                handed.take();
+            }
+        }
+        let _ = self.reservation.try_resize(0);
     }
 
     /// See comments in [`Self::group_values_soft_limit`] for details.
@@ -821,19 +1014,26 @@ impl FinalHashAggregateStream {
         num_rows: usize,
     ) -> Result<()> {
         if spill_context.is_none() {
-            return self.reservation.try_resize(hash_table.memory_size());
+            return self
+                .reservation
+                .try_resize(self.held_for(hash_table.memory_size()));
         }
-        let size = hash_table.memory_size_for_next_batch(num_rows);
+        let size = self.held_for(hash_table.memory_size_for_next_batch(num_rows));
         // Count extra space needed for in-memory sorting and spilling. Only
         // count memory for indices, the payload will be materialize incrementally
         // in smaller chunks.
-        let sort_size = hash_table
-            .building_group_count()
-            .saturating_mul(size_of::<u32>());
+        // Spilling sorted runs sorts the table's indices; spilling partitions sorts nothing.
+        let sort_size = match self.partition_spill {
+            Some(_) => 0,
+            None => hash_table
+                .building_group_count()
+                .saturating_mul(size_of::<u32>()),
+        };
+        // Only bytes beyond what the reservation already holds are reserved ahead.
         self.pool_share.try_reserve_ahead(
             &self.reservation,
             size.saturating_add(sort_size),
-            size.saturating_sub(hash_table.memory_size()),
+            size.saturating_sub(hash_table.memory_size().max(self.reservation.size())),
         )
     }
 
@@ -850,6 +1050,16 @@ impl FinalHashAggregateStream {
 
         while let Some(batch) = self.input.next().await.transpose()? {
             let _timer = elapsed_compute.timer();
+            // Rows of spilled partitions go to their files.
+            let batch = match &mut self.partition_spill {
+                Some(partition_spill) if partition_spill.any_spilled() => {
+                    match partition_spill.route(&batch)? {
+                        Some(kept) => kept,
+                        None => continue,
+                    }
+                }
+                _ => batch,
+            };
             hash_table.aggregate_batch(&batch)?;
 
             // Soft group limits are usually small and rarely coincide with
@@ -857,7 +1067,11 @@ impl FinalHashAggregateStream {
             // make the internal logic simpler.
             let spilled = spill_context
                 .as_ref()
-                .is_some_and(|context| context.has_spills());
+                .is_some_and(|context| context.has_spills())
+                || self
+                    .partition_spill
+                    .as_ref()
+                    .is_some_and(PartitionSpill::any_spilled);
             if self.hit_soft_group_limit(hash_table) && !spilled {
                 break;
             }
@@ -887,21 +1101,46 @@ impl FinalHashAggregateStream {
                         "Final hash aggregate ran out of memory with no aggregated groups"
                     );
 
-                    // Sorts and spills one complete in-memory state run
-
-                    // Go to the next state to perform spilling the aggregated
-                    // groups so far.
-                    let result = hash_table
-                        .take_state_batch()
-                        .and_then(|batch| spill_context.sort_and_spill(batch));
+                    let result = match &mut self.partition_spill {
+                        // The largest partitions go to disk and the rest back into the
+                        // emptied table, until what the table keeps fits its reservation.
+                        Some(partition_spill) => (|| loop {
+                            let Some(state) = hash_table.take_state_batch()? else {
+                                return Ok(());
+                            };
+                            let reservation = &self.reservation;
+                            let Some(kept) = partition_spill
+                                .spill_state(&state, |bytes| {
+                                    reservation.try_grow_ahead(bytes).is_ok()
+                                })?
+                            else {
+                                return Ok(());
+                            };
+                            // The copy of the kept rows is made.
+                            self.reservation.backed(usize::MAX);
+                            drop(state);
+                            hash_table.aggregate_batch(&kept)?;
+                            let size = hash_table.memory_size();
+                            if size <= self.reservation.size()
+                                || self.reservation.try_resize(size).is_ok()
+                            {
+                                return Ok(());
+                            }
+                        })(),
+                        // Sorts and spills one complete in-memory state run
+                        None => hash_table
+                            .take_state_batch()
+                            .and_then(|batch| spill_context.sort_and_spill(batch)),
+                    };
 
                     // Spilling empties the aggregate table and releases its
                     // accumulated memory. Only shrink the reservation: the
                     // emptied table can keep capacity that the refused batch
                     // added, and growing could fail at the memory limit.
                     let held = self.reservation.size();
-                    self.reservation
-                        .shrink(held.saturating_sub(hash_table.memory_size()));
+                    self.reservation.shrink(
+                        held.saturating_sub(self.held_for(hash_table.memory_size())),
+                    );
 
                     result?;
 
@@ -978,7 +1217,7 @@ impl FinalHashAggregateStream {
         &mut self,
         mut hash_table: AggregateHashTable<FinalMarker>,
         spill_context: Option<Box<AggregateSpill>>,
-        mut emitter: TryEmitter<RecordBatch, DataFusionError>,
+        emitter: &mut TryEmitter<RecordBatch, DataFusionError>,
     ) -> Result<()> {
         let elapsed_compute = self.baseline_metrics.elapsed_compute().clone();
 
@@ -990,15 +1229,27 @@ impl FinalHashAggregateStream {
                 // Only reachable when the table held no groups at all: a
                 // non-empty table always reports its last batch together with
                 // the `Done` state, which the `try_resize` below already zeroes.
-                self.reservation.try_resize(0)?;
+                // With spilled partitions to aggregate next, the reservation keeps its bytes
+                // for those aggregations.
+                let size = self.held_for(0);
+                self.reservation.resize(size);
                 return Ok(());
             };
 
             // The table hands over its groups as they are materialized and
             // reports a size of 0 once it reaches `Done`, so this releases the
             // reservation before the final batch goes downstream.
-            match self.reservation.try_resize(hash_table.memory_size()) {
+            let size = self.held_for(hash_table.memory_size());
+            match self.reservation.try_resize(size) {
                 Ok(()) => {}
+                // Emitting grows the table by at most the batch it materializes, which
+                // it cannot spill but hands on at once: without temporary files it is
+                // counted, not refused.
+                Err(DataFusionError::ResourcesExhausted(_))
+                    if spill_context.is_none() =>
+                {
+                    self.reservation.resize(size);
+                }
                 // The materialized output is bigger than the table was. Write
                 // it to disk and stream it back instead of failing the query.
                 Err(e @ DataFusionError::ResourcesExhausted(_)) => {
@@ -1012,7 +1263,8 @@ impl FinalHashAggregateStream {
                         std::iter::once(Ok(batch)).chain(remaining),
                     )?;
                     drop(hash_table);
-                    self.reservation.try_resize(0)?;
+                    let size = self.held_for(0);
+                    self.reservation.resize(size);
                     timer.done();
 
                     while let Some(batch) = output.next().await.transpose()? {
@@ -1035,6 +1287,8 @@ impl FinalHashAggregateStream {
 }
 
 #[cfg(test)]
+// Some tests need hashes to spread groups, so under forced collisions their helpers go unused.
+#[cfg_attr(feature = "force_hash_collisions", allow(unused))]
 mod tests {
     use std::sync::Arc;
     use std::time::Duration;
@@ -2301,6 +2555,8 @@ mod tests {
 
         /// Once its input ends, a final hash aggregate that spilled replays its
         /// runs with the memory it held, which a sibling would otherwise take.
+        // Groups spread over partitions by their hashes, which colliding hashes do not.
+        #[cfg(not(feature = "force_hash_collisions"))]
         #[tokio::test]
         async fn test_final_hash_stream_replay_keeps_held_memory() -> Result<()> {
             const LIMIT: usize = 256 * 1024;

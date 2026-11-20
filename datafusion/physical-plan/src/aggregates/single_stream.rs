@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
-use datafusion_common::{DataFusionError, Result, assert_ne_or_internal_err};
+use datafusion_common::{DataFusionError, Result};
 use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion_execution::{TaskContext, TryEmitter, async_try_stream};
 use futures::stream::StreamExt;
@@ -372,11 +372,12 @@ impl Aggregating {
                             "Single hash aggregate cannot spill because temporary files are not enabled in the DiskManager",
                         ));
                     };
-                    assert_ne_or_internal_err!(
-                        self.hash_table.building_group_count(),
-                        0,
-                        "Single hash aggregate ran out of memory with no aggregated groups"
-                    );
+                    if self.hash_table.building_group_count() == 0 {
+                        // With nothing to spill, the batch's groups are counted: the next
+                        // refusal spills them.
+                        reservation.resize(self.hash_table.memory_size());
+                        continue;
+                    }
                     spill_context.sort_and_spill(self.hash_table.take_state_batch()?)?;
                     // Spilling empties the aggregate table and releases its
                     // accumulated memory. Only shrink the reservation: the
@@ -445,7 +446,6 @@ impl Outputting {
         let Self { mut hash_table } = self;
         debug_assert!(!hash_table.is_building());
         let elapsed_compute = context.baseline_metrics.elapsed_compute();
-        let mut reserved = true;
 
         loop {
             let timer = elapsed_compute.timer();
@@ -462,16 +462,14 @@ impl Outputting {
             // The table hands over its groups as they are materialized and
             // reports a size of 0 once it reaches `Done`, so this releases the
             // reservation before the final batch goes downstream.
-            if reserved {
-                match reservation.try_resize(hash_table.memory_size()) {
-                    Ok(()) => {}
-                    Err(DataFusionError::ResourcesExhausted(_)) => {
-                        // Already materialized and nothing left to spill: hand it off unreserved.
-                        reservation.try_resize(0)?;
-                        reserved = false;
-                    }
-                    Err(e) => return Err(e),
+            match reservation.try_resize(hash_table.memory_size()) {
+                Ok(()) => {}
+                // Emitting grows the table by at most the batch it materializes, which
+                // it hands on at once: it is counted, not refused.
+                Err(DataFusionError::ResourcesExhausted(_)) => {
+                    reservation.resize(hash_table.memory_size());
                 }
+                Err(e) => return Err(e),
             }
 
             timer.done();
