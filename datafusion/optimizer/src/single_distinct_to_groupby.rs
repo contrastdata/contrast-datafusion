@@ -22,14 +22,17 @@ use std::sync::Arc;
 use crate::optimizer::ApplyOrder;
 use crate::{OptimizerConfig, OptimizerRule};
 
+use arrow::datatypes::DataType;
 use datafusion_common::{
-    DataFusionError, HashSet, Result, assert_eq_or_internal_err, tree_node::Transformed,
+    Column, DataFusionError, HashSet, Result, assert_eq_or_internal_err,
+    tree_node::Transformed,
 };
 use datafusion_expr::builder::project;
-use datafusion_expr::expr::AggregateFunctionParams;
+use datafusion_expr::expr::{AggregateFunctionParams, ScalarFunction};
 use datafusion_expr::{
-    Expr, col,
+    AggregateUDF, Expr, ScalarUDF, col,
     expr::AggregateFunction,
+    lit,
     logical_plan::{Aggregate, LogicalPlan},
 };
 
@@ -49,20 +52,79 @@ use datafusion_expr::{
 ///    )
 ///    GROUP BY a
 ///  ```
+///
+/// Beside the distinct aggregates, the aggregate may have `sum`, `min`, `max`
+/// and `count`. The inner aggregate computes them for each distinct value and
+/// the outer one combines them: a `sum` of sums, a `min` of minimums, a `max`
+/// of maximums. A `count` is the `sum` of the inner counts, or 0 where that
+/// sum is NULL, over no rows, so it stays a non-null count:
+///
+///  ```text
+///    Before:
+///    SELECT a, count(DISTINCT b), count(*)
+///    FROM t
+///    GROUP BY a
+///
+///    After:
+///    SELECT a, count(alias1), coalesce(sum(alias2), 0)
+///    FROM (
+///      SELECT a, b as alias1, count(*) as alias2
+///      FROM t
+///      GROUP BY a, b
+///    )
+///    GROUP BY a
+///  ```
+///
+/// # Why the aggregate is rewritten
+///
+/// The plan as written keeps the distinct values of each group in the
+/// accumulator of the distinct aggregate: its partial stage finds the values
+/// of each partition, and its final stage finds them again among those, all
+/// the values of a group in the one partition of the group. The rewritten
+/// plan finds the distinct values once, in an aggregation on the group keys
+/// and the argument that every partition shares in evenly, however few
+/// groups there are, and that skips its partial stage and spills as any
+/// aggregation does. `datafusion.optimizer.enable_single_distinct_to_group_by`
+/// turns the rewrite off.
+///
+/// # Counts beside the distinct aggregates
+///
+/// The outer aggregate needs a `sum` that adds up 64-bit counts and a
+/// `coalesce`. The rule takes them from [`Self::with_sum_of_counts`], or else
+/// from the session's function registry by these names; without them, an
+/// aggregate with a `count` that is not distinct is kept as written.
 #[derive(Default, Debug)]
-pub struct SingleDistinctToGroupBy {}
+pub struct SingleDistinctToGroupBy {
+    sum_of_counts: Option<SumOfCounts>,
+}
 
 const SINGLE_DISTINCT_ALIAS: &str = "alias1";
 
 impl SingleDistinctToGroupBy {
     #[expect(missing_docs)]
     pub fn new() -> Self {
-        Self {}
+        Self::default()
+    }
+
+    /// The rule with the `sum` and `coalesce` that make a `count` of the
+    /// counts of the inner groups, `coalesce(sum(count), 0)`, for sessions
+    /// whose registry has none by these names, or others.
+    pub fn with_sum_of_counts(
+        mut self,
+        sum: Arc<AggregateUDF>,
+        coalesce: Arc<ScalarUDF>,
+    ) -> Self {
+        self.sum_of_counts = SumOfCounts::try_new(sum, coalesce);
+        self
     }
 }
 
 /// Check whether all aggregate exprs are distinct on a single field.
-fn is_single_distinct_agg(aggr_expr: &[Expr]) -> Result<bool> {
+///
+/// A `count` that is not distinct is one of the other aggregates the rewrite
+/// takes with `counts_summed`: where the outer aggregate can add up inner
+/// counts.
+fn is_single_distinct_agg(aggr_expr: &[Expr], counts_summed: bool) -> Result<bool> {
     let mut fields_set = HashSet::new();
     let mut aggregate_count = 0;
     for expr in aggr_expr {
@@ -89,6 +151,7 @@ fn is_single_distinct_agg(aggr_expr: &[Expr]) -> Result<bool> {
             } else if func.name() != "sum"
                 && func.name().to_lowercase() != "min"
                 && func.name().to_lowercase() != "max"
+                && !(counts_summed && func.name() == "count")
             {
                 return Ok(false);
             }
@@ -97,6 +160,38 @@ fn is_single_distinct_agg(aggr_expr: &[Expr]) -> Result<bool> {
         }
     }
     Ok(aggregate_count == aggr_expr.len() && fields_set.len() == 1)
+}
+
+/// The functions that make a `count` of the counts of the inner groups:
+/// `coalesce(sum(count), 0)`.
+#[derive(Debug, Clone)]
+struct SumOfCounts {
+    sum: Arc<AggregateUDF>,
+    coalesce: Arc<ScalarUDF>,
+}
+
+impl SumOfCounts {
+    /// The `sum` and `coalesce` of the session's functions.
+    fn try_from_registry(config: &dyn OptimizerConfig) -> Option<Self> {
+        let registry = config.function_registry()?;
+        Self::try_new(registry.udaf("sum").ok()?, registry.udf("coalesce").ok()?)
+    }
+
+    /// The functions, if that `sum` of counts is of the type of a count: a
+    /// 64-bit integer.
+    fn try_new(sum: Arc<AggregateUDF>, coalesce: Arc<ScalarUDF>) -> Option<Self> {
+        let sum_type = sum.return_type(&[DataType::Int64]).ok()?;
+        (sum_type == DataType::Int64).then_some(Self { sum, coalesce })
+    }
+
+    /// The count from the outer aggregate's sum of counts `sum`: 0 where the
+    /// sum is NULL, which it is over no rows.
+    fn count(&self, sum: Expr) -> Expr {
+        Expr::ScalarFunction(ScalarFunction::new_udf(
+            Arc::clone(&self.coalesce),
+            vec![sum, lit(0i64)],
+        ))
+    }
 }
 
 /// Check if the first expr is [Expr::GroupingSet].
@@ -120,8 +215,27 @@ impl OptimizerRule for SingleDistinctToGroupBy {
     fn rewrite(
         &self,
         plan: LogicalPlan,
-        _config: &dyn OptimizerConfig,
+        config: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>, DataFusionError> {
+        let LogicalPlan::Aggregate(aggregate) = &plan else {
+            return Ok(Transformed::no(plan));
+        };
+        if !config
+            .options()
+            .optimizer
+            .enable_single_distinct_to_group_by
+        {
+            return Ok(Transformed::no(plan));
+        }
+        let sum_of_counts = self
+            .sum_of_counts
+            .clone()
+            .or_else(|| SumOfCounts::try_from_registry(config));
+        if !is_single_distinct_agg(&aggregate.aggr_expr, sum_of_counts.is_some())?
+            || contains_grouping_set(&aggregate.group_expr)
+        {
+            return Ok(Transformed::no(plan));
+        }
         match plan {
             LogicalPlan::Aggregate(Aggregate {
                 input,
@@ -129,9 +243,7 @@ impl OptimizerRule for SingleDistinctToGroupBy {
                 schema,
                 group_expr,
                 ..
-            }) if is_single_distinct_agg(&aggr_expr)?
-                && !contains_grouping_set(&group_expr) =>
-            {
+            }) => {
                 let group_size = group_expr.len();
                 // alias all original group_by exprs
                 let (mut inner_group_exprs, out_group_expr_with_alias): (
@@ -177,9 +289,13 @@ impl OptimizerRule for SingleDistinctToGroupBy {
                 let mut index = 1;
                 let mut group_fields_set = HashSet::new();
                 let mut inner_aggr_exprs = vec![];
+                // The positions, among the aggregates, of the counts the
+                // outer aggregate adds up.
+                let mut summed_counts = HashSet::new();
                 let outer_aggr_exprs = aggr_expr
                     .into_iter()
-                    .map(|aggr_expr| match aggr_expr {
+                    .enumerate()
+                    .map(|(position, aggr_expr)| match aggr_expr {
                         Expr::AggregateFunction(AggregateFunction {
                             func,
                             params:
@@ -216,9 +332,16 @@ impl OptimizerRule for SingleDistinctToGroupBy {
                             } else {
                                 index += 1;
                                 let alias_str = format!("alias{index}");
+                                let outer = match &sum_of_counts {
+                                    Some(sum_of_counts) if func.name() == "count" => {
+                                        summed_counts.insert(position);
+                                        Arc::clone(&sum_of_counts.sum)
+                                    }
+                                    _ => Arc::clone(&func),
+                                };
                                 inner_aggr_exprs.push(
                                     Expr::AggregateFunction(AggregateFunction::new_udf(
-                                        Arc::clone(&func),
+                                        func,
                                         args,
                                         false,
                                         filter,
@@ -228,7 +351,7 @@ impl OptimizerRule for SingleDistinctToGroupBy {
                                     .alias(&alias_str),
                                 );
                                 Ok(Expr::AggregateFunction(AggregateFunction::new_udf(
-                                    func,
+                                    outer,
                                     vec![col(&alias_str)],
                                     false,
                                     None,
@@ -253,11 +376,17 @@ impl OptimizerRule for SingleDistinctToGroupBy {
                     .map(|(expr, _)| expr.clone())
                     .collect();
 
+                let outer_aggr = LogicalPlan::Aggregate(Aggregate::try_new(
+                    Arc::new(inner_agg),
+                    outer_group_exprs,
+                    outer_aggr_exprs.clone(),
+                )?);
+
                 // so the aggregates are displayed in the same way even after the rewrite
                 // this optimizer has two kinds of alias:
                 // - group_by aggr
                 // - aggr expr
-                let alias_expr: Vec<_> = out_group_expr_with_alias
+                let mut alias_expr: Vec<_> = out_group_expr_with_alias
                     .into_iter()
                     .map(|(group_expr, original_name)| match original_name {
                         Some((qualifier, name)) => {
@@ -265,20 +394,22 @@ impl OptimizerRule for SingleDistinctToGroupBy {
                         }
                         None => group_expr,
                     })
-                    .chain(outer_aggr_exprs.iter().cloned().enumerate().map(
-                        |(idx, expr)| {
-                            let idx = idx + group_size;
-                            let (qualifier, field) = schema.qualified_field(idx);
-                            expr.alias_qualified(qualifier.cloned(), field.name())
-                        },
-                    ))
                     .collect();
+                for (position, expr) in outer_aggr_exprs.into_iter().enumerate() {
+                    let idx = position + group_size;
+                    let expr = match &sum_of_counts {
+                        Some(sum_of_counts) if summed_counts.contains(&position) => {
+                            let sum =
+                                Column::from(outer_aggr.schema().qualified_field(idx));
+                            sum_of_counts.count(Expr::Column(sum))
+                        }
+                        _ => expr,
+                    };
+                    let (qualifier, field) = schema.qualified_field(idx);
+                    alias_expr
+                        .push(expr.alias_qualified(qualifier.cloned(), field.name()));
+                }
 
-                let outer_aggr = LogicalPlan::Aggregate(Aggregate::try_new(
-                    Arc::new(inner_agg),
-                    outer_group_exprs,
-                    outer_aggr_exprs,
-                )?);
                 Ok(Transformed::yes(project(outer_aggr, alias_expr)?))
             }
             _ => Ok(Transformed::no(plan)),
@@ -289,13 +420,14 @@ impl OptimizerRule for SingleDistinctToGroupBy {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::assert_optimized_plan_eq_display_indent_snapshot;
     use crate::test::*;
     use datafusion_expr::ExprFunctionExt;
     use datafusion_expr::expr::GroupingSet;
     use datafusion_expr::{lit, logical_plan::builder::LogicalPlanBuilder};
     use datafusion_functions_aggregate::count::count_udaf;
-    use datafusion_functions_aggregate::expr_fn::{count, count_distinct, max, min, sum};
+    use datafusion_functions_aggregate::expr_fn::{
+        count, count_distinct, max, min, sum, sum_distinct,
+    };
     use datafusion_functions_aggregate::min_max::max_udaf;
     use datafusion_functions_aggregate::sum::sum_udaf;
 
@@ -310,17 +442,33 @@ mod tests {
         ))
     }
 
+    /// The plan the rule makes of `plan`, with the rewrite enabled or not
+    /// and with the functions that add up counts or without.
+    fn optimized(
+        plan: LogicalPlan,
+        enabled: bool,
+        sum_of_counts: bool,
+    ) -> Result<String> {
+        let mut options = datafusion_common::config::ConfigOptions::new();
+        options.optimizer.enable_single_distinct_to_group_by = enabled;
+        let context = crate::OptimizerContext::new_with_config_options(Arc::new(options));
+        let rule = match sum_of_counts {
+            true => SingleDistinctToGroupBy::new()
+                .with_sum_of_counts(sum_udaf(), datafusion_functions::core::coalesce()),
+            false => SingleDistinctToGroupBy::new(),
+        };
+        let optimizer = crate::Optimizer::with_rules(vec![Arc::new(rule)]);
+        let optimized = optimizer.optimize(plan, &context, |_, _| {})?;
+        Ok(optimized.display_indent_schema().to_string())
+    }
+
     macro_rules! assert_optimized_plan_equal {
         (
             $plan:expr,
             @ $expected:literal $(,)?
         ) => {{
-            let rule: Arc<dyn crate::OptimizerRule + Send + Sync> = Arc::new(SingleDistinctToGroupBy::new());
-            assert_optimized_plan_eq_display_indent_snapshot!(
-                rule,
-                $plan,
-                @ $expected,
-            )
+            insta::assert_snapshot!(optimized($plan, true, false)?, @ $expected);
+            Ok::<(), datafusion_common::DataFusionError>(())
         }};
     }
 
@@ -751,5 +899,83 @@ mod tests {
           TableScan: test [a:UInt32, b:UInt32, c:UInt32]
         "
         )
+    }
+
+    /// The aggregates of the next tests, by `c`: a distinct count beside
+    /// counts and a maximum.
+    fn counts_beside_distinct_count(group: bool) -> Result<LogicalPlan> {
+        let group_expr = if group { vec![col("c")] } else { vec![] };
+        LogicalPlanBuilder::from(test_table_scan()?)
+            .aggregate(
+                group_expr,
+                vec![
+                    count(lit(1i64)),
+                    count_distinct(col("b")),
+                    count(col("a")),
+                    max(col("a")),
+                ],
+            )?
+            .build()
+    }
+
+    #[test]
+    fn counts_beside_a_distinct_count_add_up_inner_counts() -> Result<()> {
+        // The counts stay non-null 64-bit integers.
+        insta::assert_snapshot!(
+            optimized(counts_beside_distinct_count(true)?, true, true)?,
+            @r"
+        Projection: test.c, coalesce(sum(alias2), Int64(0)) AS count(Int64(1)), count(alias1) AS count(DISTINCT test.b), coalesce(sum(alias3), Int64(0)) AS count(test.a), max(alias4) AS max(test.a) [c:UInt32, count(Int64(1)):Int64, count(DISTINCT test.b):Int64, count(test.a):Int64, max(test.a):UInt32;N]
+          Aggregate: groupBy=[[test.c]], aggr=[[sum(alias2), count(alias1), sum(alias3), max(alias4)]] [c:UInt32, sum(alias2):Int64;N, count(alias1):Int64, sum(alias3):Int64;N, max(alias4):UInt32;N]
+            Aggregate: groupBy=[[test.c, test.b AS alias1]], aggr=[[count(Int64(1)) AS alias2, count(test.a) AS alias3, max(test.a) AS alias4]] [c:UInt32, alias1:UInt32, alias2:Int64, alias3:Int64, alias4:UInt32;N]
+              TableScan: test [a:UInt32, b:UInt32, c:UInt32]
+        "
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn counts_without_group_keys_are_zero_over_no_rows() -> Result<()> {
+        // Over no rows the outer sums are NULL and the counts 0.
+        insta::assert_snapshot!(
+            optimized(counts_beside_distinct_count(false)?, true, true)?,
+            @r"
+        Projection: coalesce(sum(alias2), Int64(0)) AS count(Int64(1)), count(alias1) AS count(DISTINCT test.b), coalesce(sum(alias3), Int64(0)) AS count(test.a), max(alias4) AS max(test.a) [count(Int64(1)):Int64, count(DISTINCT test.b):Int64, count(test.a):Int64, max(test.a):UInt32;N]
+          Aggregate: groupBy=[[]], aggr=[[sum(alias2), count(alias1), sum(alias3), max(alias4)]] [sum(alias2):Int64;N, count(alias1):Int64, sum(alias3):Int64;N, max(alias4):UInt32;N]
+            Aggregate: groupBy=[[test.b AS alias1]], aggr=[[count(Int64(1)) AS alias2, count(test.a) AS alias3, max(test.a) AS alias4]] [alias1:UInt32, alias2:Int64, alias3:Int64, alias4:UInt32;N]
+              TableScan: test [a:UInt32, b:UInt32, c:UInt32]
+        "
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn counts_are_kept_without_a_sum_of_counts() -> Result<()> {
+        let plan = counts_beside_distinct_count(true)?;
+        let kept = plan.display_indent_schema().to_string();
+        assert_eq!(optimized(plan, true, false)?, kept);
+        Ok(())
+    }
+
+    #[test]
+    fn the_setting_keeps_aggregates_as_written() -> Result<()> {
+        for (group, aggregates) in [
+            (true, vec![count_distinct(col("b"))]),
+            (false, vec![count_distinct(col("b"))]),
+            (
+                true,
+                vec![count_distinct(col("b")), max(col("a")), sum(col("a"))],
+            ),
+            (true, vec![count_distinct(col("b")), count(col("a"))]),
+            (true, vec![sum_distinct(col("b"))]),
+        ] {
+            let group_expr = if group { vec![col("c")] } else { vec![] };
+            let plan = LogicalPlanBuilder::from(test_table_scan()?)
+                .aggregate(group_expr, aggregates)?
+                .build()?;
+            let kept = plan.display_indent_schema().to_string();
+            assert_eq!(optimized(plan.clone(), false, true)?, kept);
+            assert_ne!(optimized(plan, true, true)?, kept);
+        }
+        Ok(())
     }
 }
