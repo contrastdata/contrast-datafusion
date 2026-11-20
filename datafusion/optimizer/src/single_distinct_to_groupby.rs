@@ -19,6 +19,7 @@
 
 use std::sync::Arc;
 
+use crate::aggregate_state::{AggregateMerge, AggregateState};
 use crate::optimizer::ApplyOrder;
 use crate::{OptimizerConfig, OptimizerRule};
 
@@ -30,7 +31,7 @@ use datafusion_common::{
 use datafusion_expr::builder::project;
 use datafusion_expr::expr::{AggregateFunctionParams, ScalarFunction};
 use datafusion_expr::{
-    AggregateUDF, Expr, ScalarUDF, col,
+    AggregateUDF, Expr, ExprSchemable, ScalarUDF, col,
     expr::AggregateFunction,
     lit,
     logical_plan::{Aggregate, LogicalPlan},
@@ -93,9 +94,22 @@ use datafusion_expr::{
 /// `coalesce`. The rule takes them from [`Self::with_sum_of_counts`], or else
 /// from the session's function registry by these names; without them, an
 /// aggregate with a `count` that is not distinct is kept as written.
+///
+/// # Other aggregates beside the distinct aggregates
+///
+/// With [`Self::with_merged_states`], the aggregates of [`MERGED_STATES`]
+/// (`avg`, `stddev`, `var`, `covar`, `corr`, the `bit_` and `bool_`
+/// aggregates, `approx_distinct`), whose values do not depend on the order
+/// of their rows, are taken too, over arguments that are not literals: the inner aggregate keeps
+/// its state for each distinct value, and the outer one merges the states
+/// ([`AggregateState`], [`AggregateMerge`]). The value is made by the
+/// accumulators of the function itself, as between the partial and final
+/// stages of one aggregate. It is off by default: a plan with these
+/// functions is serialized only by a codec that knows them.
 #[derive(Default, Debug)]
 pub struct SingleDistinctToGroupBy {
     sum_of_counts: Option<SumOfCounts>,
+    merged_states: bool,
 }
 
 const SINGLE_DISTINCT_ALIAS: &str = "alias1";
@@ -117,6 +131,47 @@ impl SingleDistinctToGroupBy {
         self.sum_of_counts = SumOfCounts::try_new(sum, coalesce);
         self
     }
+
+    /// The rule that also takes, beside the distinct aggregates, aggregates
+    /// it plans as [`AggregateState`] below [`AggregateMerge`].
+    pub fn with_merged_states(mut self, merged_states: bool) -> Self {
+        self.merged_states = merged_states;
+        self
+    }
+}
+
+/// The functions planned as a state below a merge of states: those whose
+/// value does not depend on the order of their rows. A function does not
+/// declare that, so they are listed.
+const MERGED_STATES: &[&str] = &[
+    "avg",
+    "mean",
+    "stddev",
+    "stddev_pop",
+    "stddev_samp",
+    "var",
+    "var_pop",
+    "var_samp",
+    "variance",
+    "covar",
+    "covar_pop",
+    "covar_samp",
+    "corr",
+    "bit_and",
+    "bit_or",
+    "bit_xor",
+    "bool_and",
+    "bool_or",
+    "approx_distinct",
+];
+
+/// Whether `function` over `args`, an aggregate that is not distinct and has
+/// no filter or order, can be planned as its state below a merge of states.
+fn merges_states(function: &AggregateUDF, args: &[Expr], ignores_nulls: bool) -> bool {
+    !args.is_empty()
+        && !ignores_nulls
+        && args.iter().all(|arg| !matches!(arg, Expr::Literal(..)))
+        && MERGED_STATES.contains(&function.name())
 }
 
 /// Check whether all aggregate exprs are distinct on a single field.
@@ -124,7 +179,11 @@ impl SingleDistinctToGroupBy {
 /// A `count` that is not distinct is one of the other aggregates the rewrite
 /// takes with `counts_summed`: where the outer aggregate can add up inner
 /// counts.
-fn is_single_distinct_agg(aggr_expr: &[Expr], counts_summed: bool) -> Result<bool> {
+fn is_single_distinct_agg(
+    aggr_expr: &[Expr],
+    counts_summed: bool,
+    merged_states: bool,
+) -> Result<bool> {
     let mut fields_set = HashSet::new();
     let mut aggregate_count = 0;
     for expr in aggr_expr {
@@ -136,7 +195,7 @@ fn is_single_distinct_agg(aggr_expr: &[Expr], counts_summed: bool) -> Result<boo
                     args,
                     filter,
                     order_by,
-                    null_treatment: _,
+                    null_treatment,
                 },
         }) = expr
         {
@@ -152,6 +211,7 @@ fn is_single_distinct_agg(aggr_expr: &[Expr], counts_summed: bool) -> Result<boo
                 && func.name().to_lowercase() != "min"
                 && func.name().to_lowercase() != "max"
                 && !(counts_summed && func.name() == "count")
+                && !(merged_states && merges_states(func, args, null_treatment.is_some()))
             {
                 return Ok(false);
             }
@@ -231,8 +291,11 @@ impl OptimizerRule for SingleDistinctToGroupBy {
             .sum_of_counts
             .clone()
             .or_else(|| SumOfCounts::try_from_registry(config));
-        if !is_single_distinct_agg(&aggregate.aggr_expr, sum_of_counts.is_some())?
-            || contains_grouping_set(&aggregate.group_expr)
+        if !is_single_distinct_agg(
+            &aggregate.aggr_expr,
+            sum_of_counts.is_some(),
+            self.merged_states,
+        )? || contains_grouping_set(&aggregate.group_expr)
         {
             return Ok(Transformed::no(plan));
         }
@@ -332,16 +395,39 @@ impl OptimizerRule for SingleDistinctToGroupBy {
                             } else {
                                 index += 1;
                                 let alias_str = format!("alias{index}");
-                                let outer = match &sum_of_counts {
+                                let is_split = func.name() == "sum"
+                                    || func.name().to_lowercase() == "min"
+                                    || func.name().to_lowercase() == "max";
+                                let (inner, outer) = match &sum_of_counts {
                                     Some(sum_of_counts) if func.name() == "count" => {
                                         summed_counts.insert(position);
-                                        Arc::clone(&sum_of_counts.sum)
+                                        (func, Arc::clone(&sum_of_counts.sum))
                                     }
-                                    _ => Arc::clone(&func),
+                                    _ if is_split => (Arc::clone(&func), func),
+                                    _ => {
+                                        // The state of the function for each
+                                        // distinct value, merged above.
+                                        let arg_fields = args
+                                            .iter()
+                                            .map(|arg| {
+                                                let (_, field) =
+                                                    arg.to_field(input.schema())?;
+                                                Ok(field)
+                                            })
+                                            .collect::<Result<Vec<_>>>()?;
+                                        (
+                                            Arc::new(AggregateUDF::new_from_impl(
+                                                AggregateState::new(Arc::clone(&func)),
+                                            )),
+                                            Arc::new(AggregateUDF::new_from_impl(
+                                                AggregateMerge::new(func, arg_fields),
+                                            )),
+                                        )
+                                    }
                                 };
                                 inner_aggr_exprs.push(
                                     Expr::AggregateFunction(AggregateFunction::new_udf(
-                                        func,
+                                        inner,
                                         args,
                                         false,
                                         filter,
@@ -975,6 +1061,61 @@ mod tests {
             let kept = plan.display_indent_schema().to_string();
             assert_eq!(optimized(plan.clone(), false, true)?, kept);
             assert_ne!(optimized(plan, true, true)?, kept);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn other_aggregates_keep_states_that_the_outer_aggregate_merges() -> Result<()> {
+        use datafusion_functions_aggregate::expr_fn::{avg, first_value, stddev};
+        let aggregate = |aggregates: Vec<Expr>| {
+            LogicalPlanBuilder::from(test_table_scan()?)
+                .aggregate(vec![col("c")], aggregates)?
+                .build()
+        };
+        let rule = || SingleDistinctToGroupBy::new().with_merged_states(true);
+        let optimize = |rule: SingleDistinctToGroupBy, plan: LogicalPlan| {
+            crate::Optimizer::with_rules(vec![Arc::new(rule)]).optimize(
+                plan,
+                &crate::OptimizerContext::new(),
+                |_, _| {},
+            )
+        };
+        let plan = aggregate(vec![
+            count_distinct(col("b")),
+            avg(col("a")),
+            stddev(col("a")),
+            max(col("a")),
+        ])?;
+        let optimized = optimize(rule(), plan.clone())?;
+        // The names, types and nullability of the plan as written.
+        assert_eq!(plan.schema().fields(), optimized.schema().fields());
+        insta::assert_snapshot!(optimized.display_indent(), @r"
+        Projection: test.c, count(alias1) AS count(DISTINCT test.b), merge(avg)(alias2) AS avg(test.a), merge(stddev)(alias3) AS stddev(test.a), max(alias4) AS max(test.a)
+          Aggregate: groupBy=[[test.c]], aggr=[[count(alias1), merge(avg)(alias2), merge(stddev)(alias3), max(alias4)]]
+            Aggregate: groupBy=[[test.c, test.b AS alias1]], aggr=[[state(avg)(test.a) AS alias2, state(stddev)(test.a) AS alias3, max(test.a) AS alias4]]
+              TableScan: test
+        ");
+        // Not without the option, and not what depends on the order of its
+        // rows or takes a literal.
+        let kept = plan.display_indent().to_string();
+        assert_eq!(
+            optimize(SingleDistinctToGroupBy::new(), plan)?
+                .display_indent()
+                .to_string(),
+            kept
+        );
+        for other in [
+            first_value(col("a"), vec![]),
+            datafusion_functions_aggregate::expr_fn::approx_percentile_cont(
+                col("a").sort(true, false),
+                lit(0.5),
+                None,
+            ),
+        ] {
+            let plan = aggregate(vec![count_distinct(col("b")), other])?;
+            let kept = plan.display_indent().to_string();
+            assert_eq!(optimize(rule(), plan)?.display_indent().to_string(), kept);
         }
         Ok(())
     }
