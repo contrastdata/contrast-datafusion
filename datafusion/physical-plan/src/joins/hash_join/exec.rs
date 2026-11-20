@@ -2530,7 +2530,9 @@ async fn collect_left_input(
         {
             None
         } else if map.num_of_distinct_key() < left_values[0].len() {
-            distinct_key_values(&map, &left_values)?
+            // Keys that share a hash cannot be told apart by the map: every row's key
+            // is listed then, as many times as it occurs.
+            distinct_key_values(&map, &left_values)?.or_else(|| Some(left_values.clone()))
         } else {
             Some(left_values.clone())
         };
