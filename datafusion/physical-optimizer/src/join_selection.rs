@@ -127,23 +127,29 @@ fn supports_collect_by_thresholds(
     // them as unknown, `Absent` will return None (this is in regards to why
     // `!=0` is not checked)
     //
-    // A side is collected only if every size that is known is under its threshold:
-    // byte sizes from file statistics are often compressed sizes, which understate
-    // a side of many well-compressed rows, and collecting it builds one hash table
-    // of all of them in one thread.
-    let bytes = stats
-        .total_byte_size
-        .get_value()
-        .map(|byte_size| *byte_size < threshold_byte_size);
-    let rows = stats
-        .num_rows
-        .get_value()
-        .map(|num_rows| *num_rows < threshold_num_rows);
-    match (bytes, rows) {
-        (Some(bytes), Some(rows)) => bytes && rows,
-        (Some(small), None) | (None, Some(small)) => small,
-        (None, None) => false,
+    // A byte size smaller than the side's rows take in its fixed-width columns is
+    // a compressed size, such as a file's: the rows decide instead.
+    let num_rows = stats.num_rows.get_value().copied();
+    let byte_size = stats.total_byte_size.get_value().copied().filter(|&bytes| {
+        num_rows
+            .is_none_or(|rows| bytes >= rows.saturating_mul(fixed_width(plan.as_ref())))
+    });
+    if let Some(byte_size) = byte_size {
+        byte_size < threshold_byte_size
+    } else if let Some(num_rows) = num_rows {
+        num_rows < threshold_num_rows
+    } else {
+        false
     }
+}
+
+/// The bytes a row of `plan` takes in its fixed-width columns.
+fn fixed_width(plan: &dyn ExecutionPlan) -> usize {
+    plan.schema()
+        .fields()
+        .iter()
+        .filter_map(|field| field.data_type().primitive_width())
+        .sum()
 }
 
 impl PhysicalOptimizerRule for JoinSelection {

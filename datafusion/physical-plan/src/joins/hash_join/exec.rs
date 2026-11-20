@@ -3459,12 +3459,17 @@ fn build_in_memory(
         {
             None
         } else if distinct {
-            distinct_key_values(&map, &left_values)?
+            // Keys that share a hash cannot be told apart by the map: every row's key
+            // is listed then, as many times as it occurs.
+            match distinct_key_values(&map, &left_values)? {
+                Some(values) => Some((values, true)),
+                None => Some((left_values.clone(), false)),
+            }
         } else {
-            Some(left_values.clone())
+            Some((left_values.clone(), false))
         };
         let in_list_values = match listed {
-            Some(values) => {
+            Some((values, copied)) => {
                 let size = values
                     .iter()
                     .map(|arr| arr.get_array_memory_size())
@@ -3472,8 +3477,8 @@ fn build_in_memory(
                 // The distinct keys are copies, held for the join's lifetime: charge
                 // them, or else use the hash table.
                 let charged = size <= config.optimizer.hash_join_inlist_pushdown_max_size
-                    && (!distinct || reservation.try_grow(size).is_ok());
-                if charged && distinct {
+                    && (!copied || reservation.try_grow(size).is_ok());
+                if charged && copied {
                     metrics.build_mem_used.add(size);
                 }
                 match charged {
