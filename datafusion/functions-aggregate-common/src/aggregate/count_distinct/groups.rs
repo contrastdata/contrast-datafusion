@@ -906,7 +906,7 @@ where
 ///
 /// Integers are counted as before the accumulators above. On 2.6M distinct
 /// 64-bit values in 200 groups, beside an aggregate that keeps the plan from
-/// being rewritten, this set took a quarter less CPU than [`GroupPairs`]:
+/// being rewritten, this set took a quarter less CPU than `GroupPairs`:
 /// its table is fuller, so the pairs take less memory.
 pub struct IntegerDistinctCountGroupsAccumulator<T: ArrowPrimitiveType>
 where
