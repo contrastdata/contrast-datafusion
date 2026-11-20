@@ -191,12 +191,21 @@ impl BloomFilterStatistics {
                 stored_as(Type::BOOLEAN)?;
                 vec![u8::from(*v)]
             }
+            // A filter hashes a float by its bits, while SQL equality holds between the two
+            // zeros and, in Spark, between NaNs of any payload: those values are not asked
+            // about, and every other float equals only the value of its bits.
             ScalarValue::Float64(Some(v)) => {
                 stored_as(Type::DOUBLE)?;
+                if *v == 0.0 || v.is_nan() {
+                    return None;
+                }
                 v.to_le_bytes().to_vec()
             }
             ScalarValue::Float32(Some(v)) => {
                 stored_as(Type::FLOAT)?;
+                if *v == 0.0 || v.is_nan() {
+                    return None;
+                }
                 v.to_le_bytes().to_vec()
             }
             ScalarValue::Int64(Some(v)) => {
@@ -553,6 +562,34 @@ mod tests {
                 "precision {precision}"
             );
         }
+    }
+
+    #[test]
+    fn test_plain_encode_floats_leaves_zeros_and_nans_unchecked() {
+        let double = |value: f64| {
+            BloomFilterStatistics::plain_encode(
+                &ScalarValue::Float64(Some(value)),
+                &Type::DOUBLE,
+                0,
+            )
+        };
+        let float = |value: f32| {
+            BloomFilterStatistics::plain_encode(
+                &ScalarValue::Float32(Some(value)),
+                &Type::FLOAT,
+                0,
+            )
+        };
+        // -0.0 = 0.0 in SQL, but a filter that holds the bits of one does not hold the other.
+        assert_eq!(double(0.0), None);
+        assert_eq!(double(-0.0), None);
+        assert_eq!(double(f64::NAN), None);
+        assert_eq!(double(-f64::NAN), None);
+        assert_eq!(double(1.5), Some(1.5f64.to_le_bytes().to_vec()));
+        assert_eq!(float(0.0), None);
+        assert_eq!(float(-0.0), None);
+        assert_eq!(float(f32::NAN), None);
+        assert_eq!(float(-2.25), Some((-2.25f32).to_le_bytes().to_vec()));
     }
 
     #[test]
