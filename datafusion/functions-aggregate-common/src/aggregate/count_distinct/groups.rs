@@ -1006,12 +1006,12 @@ where
         let mut cursors: Vec<i32> = offsets[..num_emitted].to_vec();
 
         if matches!(emit_to, EmitTo::All) {
-            for (group_idx, value) in self.seen.drain() {
+            for (group_idx, value) in take(&mut self.seen) {
                 let pos = cursors[group_idx] as usize;
                 all_values[pos] = value;
                 cursors[group_idx] += 1;
             }
-            self.counts.clear();
+            self.counts = Vec::new();
         } else {
             let mut remaining = datafusion_common::HashSet::default();
             for (group_idx, value) in self.seen.drain() {
@@ -2553,6 +2553,19 @@ mod tests {
         expected.sort_unstable();
         assert_eq!(seen, expected);
         assert!(accumulator.size() < 1024);
+        Ok(())
+    }
+
+    #[test]
+    fn emitting_all_integer_states_releases_the_hash_table() -> Result<()> {
+        let mut acc = IntegerDistinctCountGroupsAccumulator::<Int64Type>::new();
+        let empty_size = acc.size();
+        let values = Int64Array::from_iter_values(0..4096);
+        acc.update_batch(&[Arc::new(values)], &[0; 4096], None, 1)?;
+        let states = acc.state(EmitTo::All)?;
+        assert_eq!(acc.size(), empty_size);
+        acc.merge_batch(&states, &[0], 1)?;
+        assert_eq!(counts(&acc.evaluate(EmitTo::All)?), vec![4096]);
         Ok(())
     }
 
