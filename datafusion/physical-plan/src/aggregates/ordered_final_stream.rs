@@ -67,6 +67,9 @@ pub(crate) struct OrderedFinalAggregateStream {
     reservation: MemoryReservation,
     baseline_metrics: BaselineMetrics,
     state: Option<OrderedFinalAggregateState>,
+    /// Whether the input is sorted on all the group keys: the table then holds only the groups
+    /// still open, a bounded amount, which is counted rather than refused.
+    sorted: bool,
 }
 
 /// Spill configuration and accumulated runs for partially ordered final
@@ -323,6 +326,7 @@ impl OrderedFinalAggregateStream {
                 table,
                 spill_context,
             }),
+            sorted: matches!(input_order_mode, InputOrderMode::Sorted),
         })
     }
 
@@ -369,6 +373,7 @@ impl OrderedFinalAggregateStream {
                 table,
                 spill_context: None,
             }),
+            sorted: true,
         })
     }
 
@@ -454,6 +459,14 @@ impl OrderedFinalAggregateStream {
                 timer.done();
                 match resize_result {
                     Ok(()) => {}
+                    // Over input sorted on all the group keys the table holds only the
+                    // groups still open: it is counted, not refused, and emits what closed.
+                    Err(DataFusionError::ResourcesExhausted(_))
+                        if spill_context.is_none() && self.sorted =>
+                    {
+                        self.reservation
+                            .resize(self.reservation_size_for_table(&table, None));
+                    }
                     Err(e @ DataFusionError::ResourcesExhausted(_)) => {
                         let Some(spill_context) = spill_context else {
                             // `None` means spilling is not supported, see comments
