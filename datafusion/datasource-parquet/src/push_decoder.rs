@@ -66,6 +66,7 @@ use datafusion_pruning::{PruningPredicate, PruningPredicateBuilder};
 use crate::ParquetFilePrefetch;
 use crate::access_plan::PreparedAccessPlan;
 use crate::decoder_projection::DecoderProjection;
+use crate::prefetch_plan::PrefetchPlan;
 use crate::row_group_filter::RowGroupPruningStatistics;
 
 /// Shared options applied to the [`ParquetPushDecoderBuilder`] for a file
@@ -297,6 +298,8 @@ pub(crate) struct PushDecoderStreamState {
     /// What the decoder returned for the next row group while the current one
     /// decodes.
     pub(crate) ahead: Option<Ahead>,
+    /// What the stream prefetches beyond the ranges the decoder asks for.
+    pub(crate) prefetch_plan: Option<PrefetchPlan>,
 }
 
 /// What the decoder returned for the next row group, ahead of reading it.
@@ -326,6 +329,7 @@ impl PushDecoderStreamState {
                     .as_mut()
                     .is_some_and(|prefetch| prefetch.prefetch(&ranges));
                 if prefetched {
+                    self.prefetch_beyond(&ranges);
                     self.ahead = Some(Ahead::Ranges(ranges));
                 } else {
                     let mut reader = self.reader.take().expect("reader present");
@@ -346,6 +350,20 @@ impl PushDecoderStreamState {
         Ok(())
     }
 
+    /// Prefetches what the stream's [`PrefetchPlan`] takes beyond `ranges`, which
+    /// the decoder asked for of the row group it reads next.
+    fn prefetch_beyond(&mut self, ranges: &[Range<u64>]) {
+        if let (Some(plan), Some(prefetch)) =
+            (self.prefetch_plan.as_mut(), self.prefetch.as_mut())
+        {
+            let beyond = plan.after(ranges);
+            // What the prefetch has no room for is left to a later row group.
+            if beyond.ranges.is_empty() || prefetch.prefetch(&beyond.ranges) {
+                plan.commit(beyond);
+            }
+        }
+    }
+
     /// Asks the decoder for the next row group and prefetches the data it needs,
     /// if the stream has a prefetch.
     fn look_ahead(&mut self) -> Result<()> {
@@ -357,6 +375,7 @@ impl PushDecoderStreamState {
             DecodeResult::NeedsData(ranges) => {
                 // What it does not start on is fetched when the stream reads it.
                 prefetch.prefetch(&ranges);
+                self.prefetch_beyond(&ranges);
                 self.ahead = Some(Ahead::Ranges(ranges));
             }
             DecodeResult::Data(reader) => {
@@ -547,6 +566,10 @@ impl PushDecoderStreamState {
             let decoder = self.decoder.as_mut().expect("decoder present");
             match decoder.try_next_reader() {
                 Ok(DecodeResult::NeedsData(ranges)) => {
+                    // After a row group's first ranges: what it reads after its filter.
+                    if let Some(plan) = &self.prefetch_plan {
+                        plan.read(&ranges);
+                    }
                     let data = self
                         .reader
                         .as_mut()

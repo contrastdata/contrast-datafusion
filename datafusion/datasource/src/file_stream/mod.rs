@@ -1017,6 +1017,76 @@ mod tests {
         Ok(())
     }
 
+    /// Three files of one morsel of two batches each.
+    fn three_files_of_two_batches() -> FileStreamMorselTest {
+        let mut test = FileStreamMorselTest::new();
+        for (i, morsel) in [10, 11, 12].into_iter().enumerate() {
+            let batch = 41 + 2 * i as i32;
+            test =
+                test.with_file(
+                    MockPlanner::builder(format!("file{}.parquet", i + 1))
+                        .add_plan(MockPlanBuilder::new().with_morsel_batches(
+                            MorselId(morsel),
+                            vec![batch, batch + 1],
+                        ))
+                        .return_none(),
+                );
+        }
+        test.with_max_lookahead(16)
+    }
+
+    /// The position of `line` among the lines of `run`.
+    fn line_of(run: &str, line: &str) -> usize {
+        run.lines()
+            .position(|l| l.trim() == line)
+            .unwrap_or_else(|| panic!("no line {line:?} in\n{run}"))
+    }
+
+    /// Verifies that a morselizer that plans two files with data ahead has the
+    /// third file planned while the first is read, its batches in order.
+    #[tokio::test]
+    async fn morsel_files_ahead_planned_while_reading() -> Result<()> {
+        let mut test = three_files_of_two_batches();
+        test.morselizer = test.morselizer.with_files_ahead(2);
+        let run = test.run().await.unwrap();
+        assert!(run.starts_with(
+            "----- Output Stream -----\nBatch: 41\nBatch: 42\nBatch: 43\nBatch: 44\nBatch: 45\nBatch: 46\nDone"
+        ));
+        assert!(
+            line_of(&run, "morselize_file: file3.parquet")
+                < line_of(&run, "morsel_stream_finished: MorselId(10)"),
+            "{run}"
+        );
+        Ok(())
+    }
+
+    /// Verifies that by default one file with data is planned ahead, however
+    /// far `max_lookahead` reaches.
+    #[tokio::test]
+    async fn morsel_one_file_with_data_planned_ahead_by_default() -> Result<()> {
+        let run = three_files_of_two_batches().run().await.unwrap();
+        assert!(
+            line_of(&run, "morselize_file: file3.parquet")
+                > line_of(&run, "morsel_stream_finished: MorselId(10)"),
+            "{run}"
+        );
+        Ok(())
+    }
+
+    /// Verifies that `max_lookahead` bounds the files planned ahead.
+    #[tokio::test]
+    async fn morsel_files_ahead_bounded_by_max_lookahead() -> Result<()> {
+        let mut test = three_files_of_two_batches().with_max_lookahead(1);
+        test.morselizer = test.morselizer.with_files_ahead(2);
+        let run = test.run().await.unwrap();
+        assert!(
+            line_of(&run, "morselize_file: file3.parquet")
+                > line_of(&run, "morsel_stream_finished: MorselId(10)"),
+            "{run}"
+        );
+        Ok(())
+    }
+
     /// Verifies that a morselizer that would plan a file differently later
     /// has the next file planned once the current one is read.
     #[tokio::test]
