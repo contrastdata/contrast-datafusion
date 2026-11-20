@@ -215,6 +215,7 @@ pub mod order;
 mod ordered_final_stream;
 mod ordered_partial_stream;
 mod partial_reduce_stream;
+mod partition_spill;
 mod pool_share;
 mod single_stream;
 mod skip_partial;
@@ -6954,7 +6955,7 @@ mod tests {
     /// reservation during spill, the error is properly propagated as
     /// ResourcesExhausted rather than silently exceeding memory limits.
     #[tokio::test]
-    async fn test_sort_reservation_fails_during_spill() -> Result<()> {
+    async fn test_sort_reservation_refused_during_spill_is_counted() -> Result<()> {
         let schema = Arc::new(Schema::new(vec![
             Field::new("g", DataType::Int64, false),
             Field::new("a", DataType::Float64, false),
@@ -7062,21 +7063,13 @@ mod tests {
             Arc::clone(&schema),
         )?);
 
-        // Pool must be large enough for accumulation to start but too small for
-        // sort_memory after clearing.
+        // Pool large enough for accumulation to start but too small for sort
+        // memory after clearing: what the aggregation cannot spill is counted,
+        // and it gives every group.
         let task_ctx = new_spill_ctx(1, 500);
-        let result = collect(aggr.execute(0, Arc::clone(&task_ctx))?).await;
-
-        match &result {
-            Ok(_) => panic!("Expected ResourcesExhausted error but query succeeded"),
-            Err(e) => {
-                let root = e.find_root();
-                assert!(
-                    matches!(root, DataFusionError::ResourcesExhausted(_)),
-                    "Expected ResourcesExhausted, got: {root}",
-                );
-            }
-        }
+        let result = collect(aggr.execute(0, Arc::clone(&task_ctx))?).await?;
+        let rows: usize = result.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(rows, 3);
 
         Ok(())
     }

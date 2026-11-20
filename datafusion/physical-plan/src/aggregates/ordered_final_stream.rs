@@ -67,6 +67,9 @@ pub(crate) struct OrderedFinalAggregateStream {
     reservation: MemoryReservation,
     baseline_metrics: BaselineMetrics,
     state: Option<OrderedFinalAggregateState>,
+    /// Whether the input is sorted on all the group keys: the table then holds only the groups
+    /// still open, a bounded amount, which is counted rather than refused.
+    sorted: bool,
 }
 
 /// Spill configuration and accumulated runs for partially ordered final
@@ -323,6 +326,7 @@ impl OrderedFinalAggregateStream {
                 table,
                 spill_context,
             }),
+            sorted: matches!(input_order_mode, InputOrderMode::Sorted),
         })
     }
 
@@ -369,6 +373,7 @@ impl OrderedFinalAggregateStream {
                 table,
                 spill_context: None,
             }),
+            sorted: true,
         })
     }
 
@@ -454,6 +459,14 @@ impl OrderedFinalAggregateStream {
                 timer.done();
                 match resize_result {
                     Ok(()) => {}
+                    // Over input sorted on all the group keys the table holds only the
+                    // groups still open: it is counted, not refused, and emits what closed.
+                    Err(DataFusionError::ResourcesExhausted(_))
+                        if spill_context.is_none() && self.sorted =>
+                    {
+                        self.reservation
+                            .resize(self.reservation_size_for_table(&table, None));
+                    }
                     Err(e @ DataFusionError::ResourcesExhausted(_)) => {
                         let Some(spill_context) = spill_context else {
                             // `None` means spilling is not supported, see comments
@@ -464,10 +477,18 @@ impl OrderedFinalAggregateStream {
                             ));
                         };
                         if table.is_empty() {
-                            return ControlFlow::Break((
-                                Poll::Ready(Some(Err(e))),
-                                OrderedFinalAggregateState::Done,
+                            // With nothing to spill, the batch's groups are counted: the next
+                            // refusal spills them.
+                            self.reservation.resize(self.reservation_size_for_table(
+                                &table,
+                                Some(&spill_context),
                             ));
+                            return ControlFlow::Continue(
+                                OrderedFinalAggregateState::ReadingInput {
+                                    table,
+                                    spill_context: Some(spill_context),
+                                },
+                            );
                         }
                         return ControlFlow::Continue(
                             OrderedFinalAggregateState::Spilling {
@@ -502,17 +523,11 @@ impl OrderedFinalAggregateStream {
                     // Some finalized groups can be emitted. Yield them, then
                     // continue aggregating input in the current state.
                     Ok(Some(batch)) => {
-                        if let Err(e) =
-                            self.reservation.try_resize(self.reservation_size_for_table(
-                                &table,
-                                spill_context.as_deref(),
-                            ))
-                        {
-                            return ControlFlow::Break((
-                                Poll::Ready(Some(Err(e))),
-                                OrderedFinalAggregateState::Done,
-                            ));
-                        }
+                        // What emitting leaves is counted, not refused: it hands the batch on.
+                        self.reservation.resize(self.reservation_size_for_table(
+                            &table,
+                            spill_context.as_deref(),
+                        ));
                         let next_state = OrderedFinalAggregateState::ReadingInput {
                             table,
                             spill_context,
@@ -751,12 +766,9 @@ impl OrderedFinalAggregateStream {
                     }
                     OrderedFinalAggregateState::Done
                 } else {
-                    if let Err(e) = self.reservation.try_resize(table.memory_size()) {
-                        return ControlFlow::Break((
-                            Poll::Ready(Some(Err(e))),
-                            OrderedFinalAggregateState::ProducingOutput { table },
-                        ));
-                    }
+                    // Emitting grows the table by at most the batch it materializes, which it
+                    // hands on at once: it is counted, not refused.
+                    self.reservation.resize(table.memory_size());
                     OrderedFinalAggregateState::ProducingOutput { table }
                 };
 

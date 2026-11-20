@@ -603,7 +603,9 @@ fn test_cli_top_memory_consumers<'a>(
     let _bound = bind_to_settings(snapshot_name);
 
     let mut cmd = cli();
-    let sql = "select * from generate_series(1,500000) as t1(v1) order by v1 desc;";
+    // A hash join's build side, which does not spill, past the limit.
+    let sql = "select count(*) from generate_series(1,2000000) as t1(v1) \
+        join generate_series(1,2000000) as t2(v2) on v1 = v2;";
     cmd.args(["--memory-limit", "10M", "--command", sql]);
     cmd.args(top_memory_consumers);
 
@@ -621,7 +623,9 @@ fn test_cli_top_memory_consumers_with_mem_pool_type<'a>(
     let _bound = bind_to_settings(snapshot_name);
 
     let mut cmd = cli();
-    let sql = "select * from generate_series(1,500000) as t1(v1) order by v1 desc;";
+    // A hash join's build side, which does not spill, past the limit.
+    let sql = "select count(*) from generate_series(1,2000000) as t1(v1) \
+        join generate_series(1,2000000) as t2(v2) on v1 = v2;";
     cmd.args([
         "--memory-limit",
         "10M",
@@ -651,6 +655,12 @@ fn bind_to_settings(snapshot_name: &str) -> SettingsBindDropGuard {
     settings.add_filter(
         r"Resources exhausted: Failed to allocate additional .*? for .*? with .*? already allocated for this reservation - .*? remain available for the total memory pool: '.*?'",
         "Resources exhausted: Failed to allocate",
+    );
+    // A join's build side, whose partition and bytes depend on the machine.
+    settings.add_filter(r"HashJoinInput\[\d+\]", "HashJoinInput[N]");
+    settings.add_filter(
+        r"Failed to allocate additional [^\n]*",
+        "Failed to allocate additional",
     );
 
     settings.bind_to_scope()

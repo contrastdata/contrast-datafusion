@@ -265,7 +265,8 @@ impl OrderedPartialAggregateStream {
             };
 
             self.reduction_factor.add_part(batch.num_rows());
-            self.reservation.try_resize(table.memory_size())?;
+            // What emitting leaves is counted, not refused: it hands the batch on.
+            self.reservation.resize(table.memory_size());
 
             drop(timer);
             emitter.emit(batch).await;
@@ -280,9 +281,9 @@ impl OrderedPartialAggregateStream {
     ///     - If input is partially ordered, materialize all the output, and
     ///       directly send them to the final aggregation stage.
     ///       Returns `Ok(Some(batch))`
-    ///     - If input is fully ordered, directly return error. It's not
-    ///       expected to use more than constant memory.
-    ///       Returns `Err(..)`
+    ///     - If input is fully ordered, or there is nothing to send, count
+    ///       the table: it holds constant memory, which is not refused.
+    ///       Returns `Ok(None)`
     ///
     /// # Implementation Note
     /// Incrementally output it after the blocked state management is ready, keep
@@ -293,20 +294,22 @@ impl OrderedPartialAggregateStream {
         &mut self,
         table: &mut OrderedAggregateTable<PartialMarker>,
     ) -> Result<Option<RecordBatch>> {
-        let oom = match self.reservation.try_resize(table.memory_size()) {
+        match self.reservation.try_resize(table.memory_size()) {
             Ok(()) => return Ok(None),
-            Err(e @ DataFusionError::ResourcesExhausted(_)) => e,
+            Err(DataFusionError::ResourcesExhausted(_)) => {}
             Err(e) => return Err(e),
-        };
+        }
 
         if matches!(table.group_ordering(), GroupOrdering::Full(_)) {
-            return Err(oom);
+            self.reservation.resize(table.memory_size());
+            return Ok(None);
         }
 
         let Some(batch) = table.take_state_batch()? else {
-            return Err(oom);
+            self.reservation.resize(table.memory_size());
+            return Ok(None);
         };
-        self.reservation.try_resize(table.memory_size())?;
+        self.reservation.resize(table.memory_size());
         Ok(Some(batch))
     }
 
@@ -339,7 +342,7 @@ impl OrderedPartialAggregateStream {
                 return Ok(());
             }
 
-            self.reservation.try_resize(table.memory_size())?;
+            self.reservation.resize(table.memory_size());
 
             timer.done();
             emitter.emit(batch).await;

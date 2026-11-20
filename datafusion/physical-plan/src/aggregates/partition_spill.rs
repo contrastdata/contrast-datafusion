@@ -1,0 +1,358 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+//! Final hash aggregation that spills by partition.
+//!
+//! When the table does not fit, its state rows are split into [`PARTITIONS`] partitions by bits of
+//! the hash of their group keys, and the largest partitions go to disk, at least half of the rows;
+//! the rest go back into the emptied table. Input rows of a spilled partition are written to its
+//! file from then on. Once the input is done, the table's groups are emitted, then each spilled
+//! partition is aggregated from its file by an aggregation of its own, which spills again on the
+//! next bits if a partition still does not fit. A group's rows all land in one partition, so each
+//! group is aggregated once; unlike spilling sorted runs, nothing is sorted or merged, and each
+//! spilled row is written and read once per level.
+
+use std::sync::Arc;
+
+use arrow::array::{RecordBatch, UInt32Array};
+use arrow::compute::take_record_batch;
+use datafusion_common::Result;
+use datafusion_common::hash_utils::{RandomState, create_hashes};
+use datafusion_execution::SpillFile;
+
+use crate::spill::in_progress_spill_file::InProgressSpillFile;
+use crate::spill::spill_manager::SpillManager;
+
+/// The partitions a spilling aggregation splits its groups into.
+pub(super) const PARTITIONS: usize = 16;
+const PARTITION_BITS: usize = 4;
+/// Aggregations of spilled partitions split again at most this deep; deeper, they spill sorted
+/// runs.
+pub(super) const MAX_LEVEL: usize = 3;
+
+/// The partition of a group whose keys hash to `hash`, at `level`: middle bits of the hash, other
+/// bits at each level.
+fn partition_of(hash: u64, level: usize) -> usize {
+    ((hash >> (32 + PARTITION_BITS * level)) as usize) & (PARTITIONS - 1)
+}
+
+/// The hash of group keys that partitions spilled groups. It differs from the hash of the
+/// repartition before the aggregation, which is the same for every group of a partition.
+fn random_state() -> RandomState {
+    RandomState::with_seed(0x2d35_8dcc_aa6c_78a5)
+}
+
+/// The partitions of a final aggregation, and the files of those it spilled.
+pub(super) struct PartitionSpill {
+    level: usize,
+    /// The leading columns of state rows and of input rows that hold the group keys.
+    group_columns: usize,
+    manager: SpillManager,
+    random_state: RandomState,
+    files: Vec<Option<InProgressSpillFile>>,
+    hashes: Vec<u64>,
+}
+
+impl PartitionSpill {
+    pub(super) fn new(level: usize, group_columns: usize, manager: SpillManager) -> Self {
+        Self {
+            level,
+            group_columns,
+            manager,
+            random_state: random_state(),
+            files: (0..PARTITIONS).map(|_| None).collect(),
+            hashes: vec![],
+        }
+    }
+
+    pub(super) fn any_spilled(&self) -> bool {
+        self.files.iter().any(Option::is_some)
+    }
+
+    /// The partition of each row of `batch`.
+    fn partitions(&mut self, batch: &RecordBatch) -> Result<Vec<usize>> {
+        let keys = &batch.columns()[..self.group_columns];
+        self.hashes.clear();
+        self.hashes.resize(batch.num_rows(), 0);
+        create_hashes(keys, &self.random_state, &mut self.hashes)?;
+        Ok(self
+            .hashes
+            .iter()
+            .map(|hash| partition_of(*hash, self.level))
+            .collect())
+    }
+
+    /// Writes the rows of `batch` in spilled partitions to their files; returns the rest.
+    pub(super) fn route(&mut self, batch: &RecordBatch) -> Result<Option<RecordBatch>> {
+        let partitions = self.partitions(batch)?;
+        self.write(batch, &partitions, |partition, files| {
+            files[partition].is_some()
+        })
+    }
+
+    /// Spills the largest partitions of `state`, the table's state rows, until at least half of
+    /// its rows are on disk; returns the rows kept, for the table to take back. The kept rows are
+    /// copied while `state` is still held, so `room` is asked for the bytes of the copy; if it
+    /// cannot make them, every partition spills and nothing is copied.
+    pub(super) fn spill_state(
+        &mut self,
+        state: &RecordBatch,
+        room: impl FnOnce(usize) -> bool,
+    ) -> Result<Option<RecordBatch>> {
+        let partitions = self.partitions(state)?;
+        let mut rows = [0usize; PARTITIONS];
+        for partition in &partitions {
+            rows[*partition] += 1;
+        }
+        let mut largest: Vec<usize> = (0..PARTITIONS)
+            .filter(|partition| self.files[*partition].is_none() && rows[*partition] > 0)
+            .collect();
+        largest.sort_by_key(|partition| std::cmp::Reverse(rows[*partition]));
+        let mut spilling = [false; PARTITIONS];
+        let mut spilled = 0;
+        for partition in largest {
+            if spilled * 2 >= state.num_rows() {
+                break;
+            }
+            spilling[partition] = true;
+            spilled += rows[partition];
+        }
+        let kept = state.num_rows() - spilled;
+        if kept > 0 {
+            let bytes = state.get_array_memory_size() as f64 * kept as f64
+                / state.num_rows() as f64;
+            if !room(bytes as usize) {
+                spilling = [true; PARTITIONS];
+            }
+        }
+        self.write(state, &partitions, |partition, files| {
+            spilling[partition] || files[partition].is_some()
+        })
+    }
+
+    /// Writes the rows of `batch` whose partition `spills` says to their files; returns the
+    /// rest.
+    fn write(
+        &mut self,
+        batch: &RecordBatch,
+        partitions: &[usize],
+        spills: impl Fn(usize, &[Option<InProgressSpillFile>]) -> bool,
+    ) -> Result<Option<RecordBatch>> {
+        let mut kept = vec![];
+        let mut spilled: Vec<Vec<u32>> = vec![vec![]; PARTITIONS];
+        for (row, partition) in partitions.iter().enumerate() {
+            if spills(*partition, &self.files) {
+                spilled[*partition].push(row as u32);
+            } else {
+                kept.push(row as u32);
+            }
+        }
+        if kept.len() == batch.num_rows() {
+            return Ok(Some(batch.clone()));
+        }
+        for (partition, rows) in spilled.into_iter().enumerate() {
+            if rows.is_empty() {
+                continue;
+            }
+            if self.files[partition].is_none() {
+                self.files[partition] = Some(
+                    self.manager
+                        .create_in_progress_file("Aggregation partition")?,
+                );
+            }
+            let part = take_record_batch(batch, &UInt32Array::from(rows))?;
+            if let Some(file) = &mut self.files[partition] {
+                file.append_batch(&part)?;
+            }
+        }
+        if kept.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(take_record_batch(batch, &UInt32Array::from(kept))?))
+    }
+
+    /// The files of the spilled partitions.
+    pub(super) fn finish(&mut self) -> Result<Vec<Arc<dyn SpillFile>>> {
+        let mut files = vec![];
+        for file in self.files.iter_mut().flat_map(Option::take) {
+            let mut file = file;
+            if let Some(file) = file.finish()? {
+                files.push(file);
+            }
+        }
+        Ok(files)
+    }
+}
+
+#[cfg(test)]
+// Some tests need hashes to spread groups, so under forced collisions their helpers go unused.
+#[cfg_attr(feature = "force_hash_collisions", allow(unused))]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow::array::{Int64Array, RecordBatch};
+    use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+    use datafusion_common::Result;
+    use datafusion_common::test_util::batches_to_sort_string;
+    use datafusion_execution::TaskContext;
+    use datafusion_execution::config::SessionConfig;
+    use datafusion_execution::memory_pool::FairSpillPool;
+    use datafusion_execution::runtime_env::RuntimeEnvBuilder;
+    use datafusion_functions_aggregate::count::count_udaf;
+    use datafusion_functions_aggregate::min_max::{max_udaf, min_udaf};
+    use datafusion_functions_aggregate::sum::sum_udaf;
+    use datafusion_physical_expr::aggregate::AggregateExprBuilder;
+    use datafusion_physical_expr::expressions::col;
+
+    use super::{PARTITIONS, PartitionSpill};
+    use crate::ExecutionPlan;
+    use crate::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
+    use crate::common::collect;
+    use crate::metrics::{ExecutionPlanMetricsSet, SpillMetrics};
+    use crate::spill::spill_manager::SpillManager;
+    use crate::test::TestMemoryExec;
+
+    /// The final aggregation of 60 000 rows into 20 000 groups, sorted, and its spill count.
+    async fn aggregate(memory: Option<usize>) -> Result<(String, usize)> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let batches = (0..30i64)
+            .map(|b| {
+                let rows = (0..2000).map(|r| b * 2000 + r);
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(
+                            rows.clone()
+                                .map(|r| (r * 7919) % 20_000)
+                                .collect::<Int64Array>(),
+                        ),
+                        Arc::new(rows.collect::<Int64Array>()),
+                    ],
+                )
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let input = TestMemoryExec::try_new_exec(&[batches], Arc::clone(&schema), None)?;
+        let group_by =
+            PhysicalGroupBy::new_single(vec![(col("k", &schema)?, "k".to_string())]);
+        let aggregates = [count_udaf(), sum_udaf(), max_udaf(), min_udaf()]
+            .into_iter()
+            .map(|udaf| {
+                let name = udaf.name().to_string();
+                AggregateExprBuilder::new(udaf, vec![col("v", &schema)?])
+                    .schema(Arc::clone(&schema))
+                    .alias(name)
+                    .build()
+                    .map(Arc::new)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let partial = Arc::new(AggregateExec::try_new(
+            AggregateMode::Partial,
+            group_by.clone(),
+            aggregates.clone(),
+            vec![None; aggregates.len()],
+            input,
+            Arc::clone(&schema),
+        )?);
+        let partial_schema = partial.schema();
+        let final_agg = Arc::new(AggregateExec::try_new(
+            AggregateMode::Final,
+            group_by.as_final(),
+            aggregates.clone(),
+            vec![None; aggregates.len()],
+            partial,
+            partial_schema,
+        )?);
+        let mut runtime = RuntimeEnvBuilder::new();
+        if let Some(memory) = memory {
+            runtime = runtime.with_memory_pool(Arc::new(FairSpillPool::new(memory)));
+        }
+        let context = Arc::new(
+            TaskContext::default()
+                .with_session_config(SessionConfig::new().with_batch_size(1024))
+                .with_runtime(runtime.build_arc()?),
+        );
+        let result = collect(final_agg.execute(0, context)?).await?;
+        let spills = final_agg
+            .metrics()
+            .and_then(|metrics| metrics.spill_count())
+            .unwrap_or(0);
+        Ok((batches_to_sort_string(&result), spills))
+    }
+
+    fn state(rows: i64) -> Result<RecordBatch> {
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+        Ok(RecordBatch::try_new(
+            schema,
+            vec![Arc::new((0..rows).collect::<Int64Array>())],
+        )?)
+    }
+
+    fn partition_spill(schema: SchemaRef) -> Result<PartitionSpill> {
+        let metrics = SpillMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
+        let manager =
+            SpillManager::new(RuntimeEnvBuilder::new().build_arc()?, metrics, schema);
+        Ok(PartitionSpill::new(0, 1, manager))
+    }
+
+    // Groups spread over partitions by their hashes, which colliding hashes do not.
+    #[cfg(not(feature = "force_hash_collisions"))]
+    #[test]
+    fn a_state_spill_asks_room_for_the_rows_it_keeps() -> Result<()> {
+        let state = state(10_000)?;
+        let mut spill = partition_spill(state.schema())?;
+        let mut asked = 0;
+        let kept = spill
+            .spill_state(&state, |bytes| {
+                asked = bytes;
+                true
+            })?
+            .map_or(0, |kept| kept.num_rows());
+        assert!(kept > 0 && kept * 2 <= state.num_rows(), "kept {kept} rows");
+        let expected = state.get_array_memory_size() * kept / state.num_rows();
+        assert!(
+            asked.abs_diff(expected) <= 1,
+            "asked {asked}, expected {expected}"
+        );
+        Ok(())
+    }
+
+    // Groups spread over partitions by their hashes, which colliding hashes do not.
+    #[cfg(not(feature = "force_hash_collisions"))]
+    #[test]
+    fn a_state_spill_without_room_spills_every_row() -> Result<()> {
+        let state = state(10_000)?;
+        let mut spill = partition_spill(state.schema())?;
+        assert!(spill.spill_state(&state, |_| false)?.is_none());
+        let files = spill.finish()?;
+        assert_eq!(files.len(), PARTITIONS);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_final_aggregation_that_spills_partitions_gives_every_group_once()
+    -> Result<()> {
+        let (expected, spills) = aggregate(None).await?;
+        assert_eq!(spills, 0);
+        let (actual, spills) = aggregate(Some(600 << 10)).await?;
+        assert!(spills > 0, "the aggregation did not spill");
+        assert_eq!(actual, expected);
+        Ok(())
+    }
+}
