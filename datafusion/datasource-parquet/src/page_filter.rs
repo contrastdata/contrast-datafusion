@@ -31,7 +31,10 @@ use arrow::{
 };
 use datafusion_common::ScalarValue;
 use datafusion_common::pruning::PruningStatistics;
+use datafusion_physical_expr::expressions::KeySetExpr;
+use datafusion_physical_expr::simplifier::PhysicalExprSimplifier;
 use datafusion_physical_expr::{PhysicalExpr, split_conjunction};
+use datafusion_physical_expr_common::physical_expr::snapshot_physical_expr_opt;
 use datafusion_pruning::{PruningPredicate, PruningPredicateBuilder};
 
 use log::{debug, trace};
@@ -141,9 +144,25 @@ impl PagePruningAccessPlanFilter {
     /// expression.
     #[expect(clippy::needless_pass_by_value)]
     pub fn new(expr: &Arc<dyn PhysicalExpr>, schema: SchemaRef) -> Self {
-        // extract any single column predicates
-        let predicates = split_conjunction(expr)
+        // The predicate as its dynamic filters stand, so that their conjuncts are
+        // split too: the bounds of each join key, and the summary of each.
+        let expr = match snapshot_physical_expr_opt(Arc::clone(expr)) {
+            Ok(snapshot) if snapshot.transformed => PhysicalExprSimplifier::new(&schema)
+                .simplify(snapshot.data)
+                .unwrap_or_else(|_| Arc::clone(expr)),
+            _ => Arc::clone(expr),
+        };
+        let conjuncts: Vec<Arc<dyn PhysicalExpr>> = split_conjunction(&expr)
             .into_iter()
+            .flat_map(|conjunct| match conjunct.downcast_ref::<KeySetExpr>() {
+                // A summary of several keys prunes by each key's alone.
+                Some(key_set) if key_set.keys().len() > 1 => key_set.split_per_key(),
+                _ => vec![Arc::clone(conjunct)],
+            })
+            .collect();
+        // extract any single column predicates
+        let predicates = conjuncts
+            .iter()
             .filter_map(|predicate| {
                 let pp = match PruningPredicateBuilder::new()
                     .with_file_schema(Arc::clone(&schema))

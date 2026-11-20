@@ -1764,6 +1764,19 @@ config_namespace! {
         /// always use hash table lookups.
         pub hash_join_bloom_filter_pushdown_max_size: usize, default = 32 * 1024 * 1024
 
+        /// When true, the dynamic filter a hash join pushes to its probe side carries a summary
+        /// of each build key: the exact set of keys as runs of consecutive values while there are
+        /// at most `hash_join_key_summary_max_intervals` runs, and beyond that the runs joined
+        /// across all but the largest gaps between them. Row-group, page-index and file
+        /// statistics are tested against it, so that units holding no key are skipped for any
+        /// number of keys, not only within the keys' overall range. Rows are still tested by the
+        /// filter's IN list, hash table or Bloom filter.
+        pub hash_join_key_summary_pushdown: bool, default = true
+
+        /// The most intervals a hash join's summary of each build key keeps. See
+        /// `hash_join_key_summary_pushdown`.
+        pub hash_join_key_summary_max_intervals: usize, default = 16384
+
         /// The default filter selectivity used by Filter Statistics
         /// when an exact selectivity cannot be determined. Valid values are
         /// between 0 (no selectivity) and 100 (all rows are selected).
