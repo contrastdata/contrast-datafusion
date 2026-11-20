@@ -210,6 +210,55 @@ fn create_nested_with_min_max() -> (
     (big, medium, small)
 }
 
+/// A side whose byte size is below what its rows take in their fixed-width columns has a
+/// compressed size, such as a file's, and is collected only if its rows are few enough.
+#[tokio::test]
+async fn test_compressed_byte_size_does_not_collect_many_rows() {
+    let (threshold_num_rows, threshold_byte_size) = get_thresholds();
+    // A million Int32 rows take 4 MB, not the 128 KB the statistics give.
+    let compressed = Arc::new(StatisticsExec::new(
+        Statistics {
+            num_rows: Precision::Inexact(threshold_num_rows * 8),
+            total_byte_size: Precision::Inexact(threshold_byte_size / 8),
+            column_statistics: vec![ColumnStatistics::new_unknown()],
+        },
+        Schema::new(vec![Field::new("compressed_col", DataType::Int32, false)]),
+    ));
+    let big = Arc::new(StatisticsExec::new(
+        big_statistics(),
+        Schema::new(vec![Field::new("big_col", DataType::Int32, false)]),
+    ));
+    let join = Arc::new(
+        HashJoinExec::try_new(
+            Arc::clone(&compressed) as Arc<dyn ExecutionPlan>,
+            Arc::clone(&big) as Arc<dyn ExecutionPlan>,
+            vec![(
+                Arc::new(
+                    Column::new_with_schema("compressed_col", &compressed.schema())
+                        .unwrap(),
+                ),
+                Arc::new(Column::new_with_schema("big_col", &big.schema()).unwrap()),
+            )],
+            None,
+            &JoinType::Inner,
+            None,
+            PartitionMode::Auto,
+            NullEquality::NullEqualsNothing,
+            false,
+        )
+        .unwrap(),
+    );
+    let optimized = JoinSelection::new()
+        .optimize(join, &ConfigOptions::new())
+        .unwrap();
+    let join = match optimized.downcast_ref::<ProjectionExec>() {
+        Some(projection) => projection.input().downcast_ref::<HashJoinExec>(),
+        None => optimized.downcast_ref::<HashJoinExec>(),
+    }
+    .expect("a hash join");
+    assert_eq!(*join.partition_mode(), PartitionMode::Partitioned);
+}
+
 #[tokio::test]
 async fn test_join_with_swap() {
     let (big, small) = create_big_and_small();
