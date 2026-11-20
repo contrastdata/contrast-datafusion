@@ -3614,6 +3614,10 @@ mod tests {
                 plan.get_search_algo()?,
                 0,
                 None,
+                datafusion_execution::memory_pool::MemoryConsumer::new(
+                    "BoundedWindowAggStream",
+                )
+                .register(TaskContext::default().memory_pool()),
             )?;
             let mut rows = 0;
             let mut polls = 0;

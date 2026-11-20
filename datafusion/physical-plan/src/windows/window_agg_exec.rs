@@ -511,6 +511,7 @@ pub struct WindowAggStream {
 
 impl WindowAggStream {
     /// Create a new WindowAggStream
+    #[expect(clippy::too_many_arguments)]
     pub fn new(
         schema: SchemaRef,
         window_expr: Vec<Arc<dyn WindowExpr>>,
