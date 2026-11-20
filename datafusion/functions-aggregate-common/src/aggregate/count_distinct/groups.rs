@@ -1548,10 +1548,15 @@ impl Interner {
     }
 
     /// The values `ids` as an array of `data_type`.
-    fn values(&self, ids: &[u32], data_type: &DataType) -> Result<ArrayRef> {
+    fn values(
+        &self,
+        ids: &[u32],
+        offsets: &[i32],
+        data_type: &DataType,
+    ) -> Result<ArrayRef> {
         Ok(match data_type {
-            DataType::Utf8View => self.view_values::<StringViewType>(ids),
-            DataType::BinaryView => self.view_values::<BinaryViewType>(ids),
+            DataType::Utf8View => self.view_values::<StringViewType>(ids, offsets),
+            DataType::BinaryView => self.view_values::<BinaryViewType>(ids, offsets),
             DataType::Utf8 => self.byte_values::<Utf8Type>(ids)?,
             DataType::LargeUtf8 => self.byte_values::<LargeUtf8Type>(ids)?,
             DataType::Binary => self.byte_values::<BinaryType>(ids)?,
@@ -1592,15 +1597,24 @@ impl Interner {
     /// of `ids`: the array holds the bytes of its values and no others, a
     /// slice of it refers to the blocks of its rows, and a reader of it
     /// reads bytes in order.
-    fn view_values<T: ByteViewType>(&self, ids: &[u32]) -> ArrayRef {
+    fn view_values<T: ByteViewType>(&self, ids: &[u32], offsets: &[i32]) -> ArrayRef {
         let mut views = Vec::with_capacity(ids.len());
         let mut blocks = vec![];
         let mut block: Vec<u8> = Vec::new();
-        // The bytes are not counted first: that would read every record
-        // once more. Blocks double to the largest size, and the last one
-        // gives back what it did not take.
-        let mut next_block = FIRST_BLOCK.max(ids.len() * 16).min(LARGEST_BLOCK);
+        // The values of a group are in blocks of their own, as the states of
+        // an accumulator for each group are: the rows of a state that go to
+        // one partition, or to one worker, then refer to the bytes of their
+        // groups and to no others, and a writer of those rows writes no more.
+        let mut group_ends = offsets.iter().skip(1).map(|&end| end as usize).peekable();
+        let mut value = 0usize;
         self.for_each_value(ids, |bytes| {
+            while group_ends.next_if(|&end| end <= value).is_some() {
+                if !block.is_empty() {
+                    block.shrink_to_fit();
+                    blocks.push(Buffer::from_vec(take(&mut block)));
+                }
+            }
+            value += 1;
             if bytes.len() <= INLINE {
                 let mut view = [0u8; 16];
                 view[..4].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
@@ -1608,12 +1622,8 @@ impl Interner {
                 views.push(u128::from_le_bytes(view));
                 return;
             }
-            if block.capacity() - block.len() < bytes.len() {
-                if !block.is_empty() {
-                    blocks.push(Buffer::from_vec(take(&mut block)));
-                }
-                block = Vec::with_capacity(next_block.max(bytes.len()));
-                next_block = (next_block * 2).min(LARGEST_BLOCK);
+            if block.len() + bytes.len() > i32::MAX as usize {
+                blocks.push(Buffer::from_vec(take(&mut block)));
             }
             let mut view = [0u8; 16];
             view[..4].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
@@ -2110,7 +2120,7 @@ impl GroupsAccumulator for BytesDistinctCountGroupsAccumulator {
         for (group, id) in self.pairs.pairs() {
             place(group, id);
         }
-        let values = self.values.values(&ids, &self.value_type)?;
+        let values = self.values.values(&ids, &offsets, &self.value_type)?;
         self.emit(emit_to)?;
         // SAFETY: the offsets are running sums of non-negative counts.
         let offsets = unsafe { OffsetBuffer::new_unchecked(ScalarBuffer::from(offsets)) };
