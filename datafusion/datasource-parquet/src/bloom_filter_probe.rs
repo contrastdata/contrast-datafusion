@@ -203,6 +203,58 @@ pub(crate) async fn load_probed<'a>(
     unprobed
 }
 
+/// Reads the whole Bloom filters of `unprobed` row group columns whose length the
+/// metadata records in one request, adding them to `statistics`, and returns those it
+/// could not read for the caller to read one by one. A writer that places filters
+/// together before the footer leaves them side by side, and the reads of filters of
+/// several row groups would otherwise each wait for the one before.
+pub(crate) async fn load_whole<'a>(
+    reader: &mut dyn AsyncFileReader,
+    metadata: &ParquetMetaData,
+    unprobed: Vec<(usize, &'a BloomFilterColumn)>,
+    statistics: &mut [BloomFilterStatistics],
+) -> Vec<(usize, &'a BloomFilterColumn)> {
+    let mut ranges = vec![];
+    let mut read = vec![];
+    let mut rest = vec![];
+    for (row_group, column) in unprobed {
+        let chunk = metadata.row_group(row_group).column(column.1);
+        match (chunk.bloom_filter_offset(), chunk.bloom_filter_length()) {
+            (None, _) => {}
+            (Some(offset), Some(length)) if offset >= 0 && length > 0 => {
+                let start = offset as u64;
+                ranges.push(start..start + length as u64);
+                read.push((row_group, column));
+            }
+            _ => rest.push((row_group, column)),
+        }
+    }
+    if ranges.is_empty() {
+        return rest;
+    }
+    let bytes = match reader.get_byte_ranges(ranges).await {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            debug!("Reading Bloom filters in one request failed: {e}");
+            rest.extend(read);
+            return rest;
+        }
+    };
+    for ((row_group, column), bytes) in read.into_iter().zip(bytes) {
+        let (name, _, physical_type, type_length) = column;
+        match Sbbf::from_bytes(&bytes) {
+            Ok(filter) => {
+                statistics[row_group].insert(name, filter, *physical_type, *type_length)
+            }
+            Err(e) => {
+                debug!("Reading the Bloom filter whole after a malformed read: {e}");
+                rest.push((row_group, column));
+            }
+        }
+    }
+    rest
+}
+
 /// Return true if the probed Bloom filters of every row group rule out `predicate`.
 /// Only filters large enough to probe are read.
 pub async fn bloom_filters_rule_out_file(

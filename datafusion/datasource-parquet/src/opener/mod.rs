@@ -36,7 +36,7 @@ use crate::adaptive_row_filter::{
     AdaptiveRowFilters, ConjunctProofs, FileFilters, Recording, awaits_dynamic_filter,
     coalesce_batches, unproven_conjuncts,
 };
-use crate::bloom_filter_probe::load_probed;
+use crate::bloom_filter_probe::{load_probed, load_whole};
 use crate::byte_strings::ByteStrings;
 use crate::decoder_projection::{BatchFilters, DecoderProjection};
 use crate::page_filter::PagePruningAccessPlanFilter;
@@ -1632,6 +1632,13 @@ impl RowGroupsPrunedParquetOpen {
                 predicate.literal_guarantees(),
                 &parquet_columns,
                 &row_groups,
+                &mut row_group_bloom_filters,
+            )
+            .await;
+            let unprobed = load_whole(
+                prepared.async_file_reader.as_mut(),
+                reader_metadata.metadata(),
+                unprobed,
                 &mut row_group_bloom_filters,
             )
             .await;
