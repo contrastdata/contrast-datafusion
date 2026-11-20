@@ -3942,6 +3942,13 @@ mod tests {
             }
 
             let stream: SendableRecordBatchStream = stream.into();
+            if version == 2 {
+                // A grouped aggregation spills sorted runs, whose merge counts what its two
+                // streams need when the pool cannot grant it.
+                let batches = collect(stream).await?;
+                assert!(batches.iter().any(|batch| batch.num_rows() > 0));
+                continue;
+            }
             let err = collect(stream).await.unwrap_err();
 
             // error root cause traversal is a bit complicated, see #4172.

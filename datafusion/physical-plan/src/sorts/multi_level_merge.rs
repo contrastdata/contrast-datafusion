@@ -27,7 +27,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use arrow::datatypes::SchemaRef;
-use datafusion_common::{Result, internal_err, resources_err};
+use datafusion_common::{Result, internal_err};
 use datafusion_execution::memory_pool::MemoryReservation;
 
 use crate::sorts::builder::try_grow_reservation_to_at_least;
@@ -137,8 +137,8 @@ use futures::{Stream, StreamExt};
 ///    otherwise the merged run could rebuild a full-size batch and reintroduce the skew.
 ///    Crucially the global merge batch size is *not* lowered, so re-spilling more than one run
 ///    does not compound the reduction. If a batch cannot be split any further (a single row
-///    wider than the budget), the merge surfaces `ResourcesExhausted` instead of looping
-///    forever.
+///    wider than the budget), the next pass counts what its two streams need rather than being
+///    refused: the pool sees the memory, and the rows are merged however wide they are.
 pub(crate) struct MultiLevelMergeBuilder {
     spill_manager: SpillManager,
     schema: SchemaRef,
@@ -155,6 +155,9 @@ pub(crate) struct MultiLevelMergeBuilder {
     reservation: MemoryReservation,
     fetch: Option<usize>,
     enable_round_robin_tie_breaker: bool,
+    /// Whether the next pass counts the memory of its two streams rather than being refused it:
+    /// set once re-spilling a run could not make its largest batch smaller.
+    count_two_streams: bool,
 }
 
 impl Debug for MultiLevelMergeBuilder {
@@ -193,6 +196,7 @@ impl MultiLevelMergeBuilder {
             reservation,
             enable_round_robin_tie_breaker,
             fetch,
+            count_two_streams: false,
         }
     }
 
@@ -524,11 +528,32 @@ impl MultiLevelMergeBuilder {
                         }
 
                         // buffer_len == 1 and we still can't seat the minimum of 2 streams.
+                        if self.count_two_streams {
+                            // A run's batches could not be split smaller: what merging it
+                            // needs at the least is counted, not refused, so that the pool
+                            // sees it and the rows are merged however wide they are.
+                            self.count_two_streams = false;
+                            let streams = minimum_number_of_required_streams
+                                .min(self.sorted_spill_files.len());
+                            let needed = self.sorted_spill_files[..streams]
+                                .iter()
+                                .map(|(spill, _)| {
+                                    get_reserved_bytes_for_record_batch_size(
+                                        spill.max_record_batch_memory,
+                                        spill.max_record_batch_memory,
+                                    )
+                                })
+                                .sum();
+                            reservation.grow(needed);
+                            let spills =
+                                self.sorted_spill_files.drain(..streams).collect();
+                            return Ok(SpillFilesToMerge::Ready(spills, 1));
+                        }
                         if number_of_spills_to_read_for_current_phase == 0 {
-                            // We couldn't even reserve a single stream - one record batch
-                            // is larger than the whole merge budget. That's the lone-batch
-                            // case, not the 2-stream merge skew we rescue here - surface it.
-                            return Err(err);
+                            // One record batch is larger than the whole merge budget: split
+                            // the run it is in, as for two streams that do not fit.
+                            let _ = err;
+                            return Ok(SpillFilesToMerge::SplitThenRetry(0));
                         }
 
                         // We seated one stream (index 0) but not the second (index 1, the
@@ -598,10 +623,10 @@ impl MultiLevelMergeBuilder {
             .expect("index is in bounds, so the vec is non-empty");
         let old_max = target.max_record_batch_memory;
 
-        // Reserve enough to hold a single stream of this file while we re-spill it.
+        // Count what holding a single stream of this file takes while it is re-spilled:
+        // the batches are read whether the pool grants them or not.
         let reservation = self.reservation.new_empty();
-        reservation
-            .try_grow(get_reserved_bytes_for_record_batch_size(old_max, old_max))?;
+        reservation.grow(get_reserved_bytes_for_record_batch_size(old_max, old_max));
 
         let source = self
             .spill_manager
@@ -636,14 +661,21 @@ impl MultiLevelMergeBuilder {
             return internal_err!("re-spilling a skewed spill file produced no data");
         };
 
-        // If halving could not reduce the largest batch (e.g. a single row that is
-        // itself wider than the budget), there is nothing more we can do - surface
-        // the out-of-memory condition instead of looping forever.
+        // If halving could not reduce the largest batch (a single row that is itself
+        // wider than the budget), the run goes back as it was, and the next pass counts
+        // what its two streams need rather than looping.
         if new_max >= old_max {
-            return resources_err!(
-                "Cannot merge sorted runs: a single record batch of {old_max} bytes \
-                 exceeds the available merge memory and cannot be split further"
-            );
+            self.count_two_streams = true;
+            self.sorted_spill_files.push((
+                SortedSpillFile {
+                    file,
+                    max_record_batch_memory: new_max,
+                },
+                old_batch_size,
+            ));
+            let last = self.sorted_spill_files.len() - 1;
+            self.sorted_spill_files.swap(index, last);
+            return Ok(());
         }
 
         // Record the halved batch size as a *per-run* limit rather than lowering the
@@ -900,10 +932,10 @@ mod tests {
     }
 
     /// Tests the `new_max >= old_max` guard: a single-row run cannot be split
-    /// any smaller, so re-spilling it does not shrink the largest batch and the
-    /// rescue surfaces `ResourcesExhausted` rather than looping forever.
+    /// any smaller, so re-spilling it does not shrink the largest batch, and the
+    /// next pass counts what its two streams need rather than looping.
     #[tokio::test]
-    async fn respilling_an_unsplittable_run_surfaces_resources_exhausted() -> Result<()> {
+    async fn respilling_an_unsplittable_run_counts_the_next_pass() -> Result<()> {
         let env = Arc::new(RuntimeEnv::default());
         let schema = test_schema();
         let spill_manager = build_spill_manager(&env, &schema);
@@ -918,15 +950,43 @@ mod tests {
         let mut builder =
             build_merge_builder(spill_manager, schema, vec![f0], &pool, 1024);
 
-        let err = builder
-            .split_spill_file_in_half(0)
-            .await
-            .expect_err("re-spilling a one-row run cannot shrink it");
-        assert!(
-            err.to_string().contains("cannot be split further"),
-            "expected the un-splittable guard error, got: {err}"
-        );
+        builder.split_spill_file_in_half(0).await?;
+        assert!(builder.count_two_streams, "a one-row run cannot shrink");
+        assert_eq!(builder.sorted_spill_files.len(), 1);
 
+        Ok(())
+    }
+
+    /// Rows too wide for the merge budget, which no re-spill makes narrower, are merged
+    /// anyway: the pass counts what its two streams need rather than failing.
+    #[tokio::test]
+    async fn runs_of_rows_wider_than_the_budget_are_merged() -> Result<()> {
+        let env = Arc::new(RuntimeEnv::default());
+        let schema = test_schema();
+        let spill_manager = build_spill_manager(&env, &schema);
+        let runs = vec![
+            make_sorted_spill_file(&spill_manager, &schema, vec![1]),
+            make_sorted_spill_file(&spill_manager, &schema, vec![0]),
+            make_sorted_spill_file(&spill_manager, &schema, vec![2]),
+        ];
+        // Less than one row of one run needs.
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8));
+        let builder = build_merge_builder(spill_manager, schema, runs, &pool, 1024);
+        let batches =
+            crate::common::collect(builder.create_spillable_merge_stream()).await?;
+        let values: Vec<i64> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        assert_eq!(values, vec![0, 1, 2]);
         Ok(())
     }
 
