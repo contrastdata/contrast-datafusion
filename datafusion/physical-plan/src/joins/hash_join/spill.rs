@@ -54,9 +54,9 @@ use crate::joins::utils::JoinFilter;
 use crate::joins::{PartitionMode, SortMergeJoinExec};
 use crate::projection::ProjectionExec;
 use crate::sorts::sort::SortExec;
-use crate::spill::get_record_batch_memory_size;
 use crate::spill::in_progress_spill_file::InProgressSpillFile;
 use crate::spill::spill_manager::SpillManager;
+use crate::spill::{gc_view_arrays, get_record_batch_memory_size};
 use crate::stream::RecordBatchStreamAdapter;
 use crate::streaming::{PartitionStream, StreamingTableExec};
 use datafusion_physical_expr_common::utils::evaluate_expressions_to_arrays;
@@ -166,7 +166,11 @@ fn split_by_group(
             } else if rows.len() == batch.num_rows() {
                 Ok(Some(batch.clone()))
             } else {
-                Ok(Some(take_record_batch(batch, &UInt32Array::from(rows))?))
+                // A part's view arrays share the batch's data buffers, which each part would
+                // count, and which a spilled part could not free while another part kept them:
+                // compacted, a part holds its own strings only.
+                let part = take_record_batch(batch, &UInt32Array::from(rows))?;
+                Ok(Some(gc_view_arrays(&part)?))
             }
         })
         .collect()
@@ -1041,6 +1045,42 @@ mod tests {
             assert!(spilled > 0, "{join_type} did not spill");
             assert_eq!(actual, expected, "{join_type}");
         }
+        Ok(())
+    }
+
+    /// The groups of a batch of strings count the batch's bytes once between them, not once each.
+    #[test]
+    fn the_groups_of_a_batch_hold_their_own_strings() -> Result<()> {
+        use arrow::array::StringViewArray;
+
+        use crate::spill::get_record_batch_memory_size;
+
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "s",
+            DataType::Utf8View,
+            false,
+        )]));
+        let strings =
+            (0..8192).map(|row| format!("a string longer than a view inlines {row}"));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(StringViewArray::from_iter_values(strings))],
+        )?;
+        let hashes: Vec<u64> = (0..batch.num_rows() as u64)
+            .map(|row| row.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+            .collect();
+        let parts = super::split_by_group(&batch, &hashes, 0)?;
+        assert!(parts.iter().filter(|part| part.is_some()).count() > 1);
+        let counted: usize = parts
+            .iter()
+            .flatten()
+            .map(get_record_batch_memory_size)
+            .sum();
+        let whole = get_record_batch_memory_size(&batch);
+        assert!(
+            counted < whole * 2,
+            "the groups count {counted} bytes of {whole}"
+        );
         Ok(())
     }
 
