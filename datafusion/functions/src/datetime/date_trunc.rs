@@ -280,7 +280,7 @@ impl ScalarUDFImpl for DateTruncFunc {
             let parsed_tz = parse_tz(tz_opt)?;
             let array = as_primitive_array::<T>(array)?;
 
-            if truncates_in_input_unit(granularity, parsed_tz.as_ref()) {
+            if truncates_in_input_unit(granularity, tz_opt, parsed_tz.as_ref()) {
                 let result = general_date_trunc_array_fine_granularity(
                     T::UNIT,
                     array,
@@ -307,7 +307,13 @@ impl ScalarUDFImpl for DateTruncFunc {
                 // scalar accepts every timestamp a column accepts.
                 // `general_date_trunc` converts to nanoseconds first and so rejects
                 // values outside the nanosecond range.
-                Some(v) if truncates_in_input_unit(granularity, parsed_tz.as_ref()) => {
+                Some(v)
+                    if truncates_in_input_unit(
+                        granularity,
+                        tz_opt,
+                        parsed_tz.as_ref(),
+                    ) =>
+                {
                     match fine_granularity_unit(T::UNIT, granularity) {
                         Some(unit) => {
                             Some(truncate_to_unit(*v, unit.get(), granularity)?)
@@ -1232,10 +1238,16 @@ fn general_date_trunc_array_fine_granularity<T: ArrowTimestampType>(
 /// For modern timezones, it's correct to truncate "minute" in this way.
 /// Both datafusion and arrow are ignoring historical timezone's non-minute granularity
 /// bias (e.g., Asia/Kathmandu before 1919 is UTC+05:41:16).
-/// In UTC, "hour" and "day" have uniform durations and can be truncated with simple arithmetic
-fn truncates_in_input_unit(granularity: DatePart, tz: Option<&Tz>) -> bool {
+/// In UTC, its aliases and zero offsets, "hour" and "day" have uniform durations and can be
+/// truncated with simple arithmetic
+fn truncates_in_input_unit(
+    granularity: DatePart,
+    tz_name: Option<&Arc<str>>,
+    tz: Option<&Tz>,
+) -> bool {
     granularity.is_fine_granularity()
-        || (tz.is_none() && granularity.is_fine_granularity_utc())
+        || ((tz.is_none() || tz_name.is_some_and(|name| is_utc_zone(name)))
+            && granularity.is_fine_granularity_utc())
 }
 
 /// The length of `granularity` in `tu`, or `None` when `granularity` is no
@@ -1332,13 +1344,34 @@ fn general_date_trunc(
     Ok(result)
 }
 
+/// Returns true if `tz` names a zone that is always at UTC: a UTC alias of the
+/// tz database or a zero offset, where hours and days have uniform lengths.
+fn is_utc_zone(tz: &str) -> bool {
+    let name = tz.strip_prefix("Etc/").unwrap_or(tz);
+    [
+        "UTC",
+        "UCT",
+        "GMT",
+        "GMT0",
+        "GMT+0",
+        "GMT-0",
+        "Greenwich",
+        "Universal",
+        "Zulu",
+    ]
+    .contains(&name)
+        || (tz.starts_with(['+', '-'])
+            && tz[1..].chars().all(|c| c == '0' || c == ':')
+            && tz.len() > 1)
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
     use crate::datetime::date_trunc::{
         DateTruncFunc, NANOS_PER_MICROSECOND, date_trunc_coarse, general_date_trunc,
-        general_date_trunc_array_fine_granularity, parse_granularity,
+        general_date_trunc_array_fine_granularity, is_utc_zone, parse_granularity,
     };
 
     use arrow::array::cast::as_primitive_array;
@@ -1775,6 +1808,84 @@ mod tests {
             } else {
                 panic!("unexpected column type");
             }
+        }
+    }
+
+    #[test]
+    fn utc_zones_truncate_hours_and_days_like_the_zone_rules() {
+        let values = [
+            i64::MIN / 2,
+            -86_400_000_000_001,
+            -1,
+            0,
+            1,
+            3_599_999_999_999,
+            1_599_525_000_123_456_789,
+            i64::MAX / 2,
+        ];
+        for tz in [
+            "UTC",
+            "Etc/UTC",
+            "GMT",
+            "Etc/GMT0",
+            "Etc/GMT-0",
+            "Zulu",
+            "+00:00",
+            "-00",
+            "+0000",
+        ] {
+            assert!(is_utc_zone(tz), "{tz}");
+            let parsed = crate::datetime::common::parse_tz(Some(&tz.into())).unwrap();
+            for granularity in ["hour", "day"] {
+                let input =
+                    TimestampNanosecondArray::from(values.to_vec()).with_timezone(tz);
+                let args = ScalarFunctionArgs {
+                    args: vec![
+                        ColumnarValue::Scalar(ScalarValue::from(granularity)),
+                        ColumnarValue::Array(Arc::new(input.clone())),
+                    ],
+                    arg_fields: vec![
+                        Field::new("a", DataType::Utf8, false).into(),
+                        Field::new("b", input.data_type().clone(), false).into(),
+                    ],
+                    number_rows: values.len(),
+                    return_field: Field::new("f", input.data_type().clone(), true).into(),
+                    config_options: Arc::new(ConfigOptions::default()),
+                };
+                let ColumnarValue::Array(result) =
+                    DateTruncFunc::new().invoke_with_args(args).unwrap()
+                else {
+                    panic!("unexpected column type");
+                };
+                assert_eq!(result.data_type(), input.data_type());
+                let expected = values
+                    .iter()
+                    .map(|v| {
+                        general_date_trunc(
+                            TimeUnit::Nanosecond,
+                            *v,
+                            parsed,
+                            parse_granularity(granularity).unwrap(),
+                        )
+                        .unwrap()
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    as_primitive_array::<TimestampNanosecondType>(&result).values(),
+                    &expected[..],
+                    "{tz} {granularity}"
+                );
+            }
+        }
+        for tz in [
+            "Europe/London",
+            "+01:00",
+            "-05:30",
+            "America/Sao_Paulo",
+            "utc",
+            "+",
+        ] {
+            assert!(!is_utc_zone(tz), "{tz}");
         }
     }
 
