@@ -142,6 +142,15 @@ impl FilePruner {
         })
     }
 
+    /// Whether the file's inexact minimums and maximums bound every value of
+    /// the file, so that they prune as exact ones do: see
+    /// [`PrunableStatistics::with_inexact_bounds`].
+    pub fn with_inexact_bounds(mut self, inexact_bounds: bool) -> Self {
+        self.file_stats_pruning =
+            self.file_stats_pruning.with_inexact_bounds(inexact_bounds);
+        self
+    }
+
     /// Prune by the pruning predicate that `shared` holds for the pruners of
     /// the other files with this pruner's predicate and schema.
     pub fn with_shared_predicate(mut self, shared: Arc<SharedPruningPredicate>) -> Self {

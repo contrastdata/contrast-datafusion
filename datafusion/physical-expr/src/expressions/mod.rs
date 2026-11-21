@@ -13,6 +13,7 @@ mod dynamic_filters;
 mod in_list;
 mod is_not_null;
 mod is_null;
+mod key_set;
 mod lambda;
 mod lambda_variable;
 mod like;
@@ -39,6 +40,7 @@ pub use dynamic_filters::{
 pub use in_list::{InListExpr, in_list};
 pub use is_not_null::{IsNotNullExpr, is_not_null};
 pub use is_null::{IsNullExpr, is_null};
+pub use key_set::{KeySetExpr, strip_key_sets};
 pub use lambda::{LambdaExpr, lambda};
 pub use lambda_variable::{LambdaVariable, lambda_variable};
 pub use like::{LikeExpr, like};

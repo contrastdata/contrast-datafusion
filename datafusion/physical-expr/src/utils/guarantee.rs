@@ -107,8 +107,21 @@ impl LiteralGuarantee {
     /// 1. `expr` must be a boolean expression or inlist expression.
     /// 2. `expr` is not simplified prior to analysis.
     pub fn analyze(expr: &Arc<dyn PhysicalExpr>) -> Vec<LiteralGuarantee> {
+        // A join's summarized keys guarantee what the join's own test of them does.
+        let conjuncts: Vec<&Arc<dyn PhysicalExpr>> = split_conjunction(expr)
+            .into_iter()
+            .flat_map(|conjunct| {
+                match conjunct
+                    .downcast_ref::<crate::expressions::KeySetExpr>()
+                    .and_then(|key_set| key_set.inner())
+                {
+                    Some(inner) => split_conjunction(inner),
+                    None => vec![conjunct],
+                }
+            })
+            .collect();
         // split conjunction: <expr> AND <expr> AND ...
-        split_conjunction(expr)
+        conjuncts
             .into_iter()
             // for an `AND` conjunction to be true, all terms individually must be true
             .fold(GuaranteeBuilder::new(), |builder, expr| {

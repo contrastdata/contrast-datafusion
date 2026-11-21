@@ -316,6 +316,8 @@ pub struct PrunableStatistics {
     statistics: Vec<Arc<Statistics>>,
     /// The schema of the file these statistics are for.
     schema: SchemaRef,
+    /// Whether inexact minimums and maximums still bound every value of their containers.
+    inexact_bounds: bool,
 }
 
 impl PrunableStatistics {
@@ -323,7 +325,20 @@ impl PrunableStatistics {
     /// Each [`Statistics`] represents a container (e.g. a file or a partition of files).
     /// The `schema` is the schema of the data in the containers and should apply to all files.
     pub fn new(statistics: Vec<Arc<Statistics>>, schema: SchemaRef) -> Self {
-        Self { statistics, schema }
+        Self {
+            statistics,
+            schema,
+            inexact_bounds: false,
+        }
+    }
+
+    /// Whether the statistics' inexact minimums and maximums bound every value of their
+    /// containers, and so prune as exact ones do. Table formats' file metrics are such bounds
+    /// (truncated strings are still lower and upper bounds, and deletes only remove rows) though
+    /// not the values themselves. Null and row counts are used only when exact.
+    pub fn with_inexact_bounds(mut self, inexact_bounds: bool) -> Self {
+        self.inexact_bounds = inexact_bounds;
+        self
     }
 
     fn get_exact_column_statistics(
@@ -336,13 +351,16 @@ impl PrunableStatistics {
         match ScalarValue::iter_to_array(self.statistics.iter().map(|s| {
             s.column_statistics
                 .get(index)
-                .and_then(|stat| {
-                    if let Precision::Exact(min) = get_stat(stat) {
+                .and_then(|stat| match get_stat(stat) {
+                    Precision::Exact(value) => {
                         has_value = true;
-                        Some(min.clone())
-                    } else {
-                        None
+                        Some(value.clone())
                     }
+                    Precision::Inexact(value) if self.inexact_bounds => {
+                        has_value = true;
+                        Some(value.clone())
+                    }
+                    _ => None,
                 })
                 .unwrap_or(ScalarValue::Null)
         })) {

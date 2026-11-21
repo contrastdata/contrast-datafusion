@@ -20,7 +20,11 @@ use arrow::{
 };
 use datafusion_common::ScalarValue;
 use datafusion_common::pruning::PruningStatistics;
+use datafusion_common::tree_node::TreeNode;
+use datafusion_physical_expr::expressions::KeySetExpr;
+use datafusion_physical_expr::simplifier::PhysicalExprSimplifier;
 use datafusion_physical_expr::{PhysicalExpr, split_conjunction};
+use datafusion_physical_expr_common::physical_expr::snapshot_physical_expr_opt;
 use datafusion_pruning::{MAX_IN_LIST_SIZE, PruningPredicate, PruningPredicateBuilder};
 
 use log::{debug, trace};
@@ -146,12 +150,40 @@ impl PagePruningAccessPlanFilter {
         schema: &SchemaRef,
         max_in_list_size: usize,
     ) -> Self {
+        // The predicate as its dynamic filters stand, so that their conjuncts are
+        // split too: the bounds of each join key, and the summary of each.
+        let expr = match snapshot_physical_expr_opt(Arc::clone(expr)) {
+            Ok(snapshot)
+                if snapshot.transformed
+                    && snapshot
+                        .data
+                        .exists(|node| Ok(node.downcast_ref::<KeySetExpr>().is_some()))
+                        .unwrap_or(false) =>
+            {
+                PhysicalExprSimplifier::new(schema)
+                    .simplify(snapshot.data)
+                    .unwrap_or_else(|_| Arc::clone(expr))
+            }
+            _ => Arc::clone(expr),
+        };
         let mut predicates = vec![];
         let mut all_predicates_supported = true;
 
         // Ordinary pruning can use any supported conjunct. Fully matched
         // ranges require every original conjunct to be supported.
-        for predicate in split_conjunction(expr) {
+        let mut conjuncts = vec![];
+        for conjunct in split_conjunction(&expr) {
+            match conjunct.downcast_ref::<KeySetExpr>() {
+                // A summary of several keys prunes by each key's alone. A
+                // summary holds more than the keys, so it proves no full match.
+                Some(key_set) if key_set.keys().len() > 1 => {
+                    all_predicates_supported = false;
+                    conjuncts.extend(key_set.split_per_key());
+                }
+                _ => conjuncts.push(Arc::clone(conjunct)),
+            }
+        }
+        for predicate in &conjuncts {
             let pp = match PruningPredicateBuilder::new()
                 .with_file_schema(Arc::clone(schema))
                 .with_max_in_list_size(max_in_list_size)

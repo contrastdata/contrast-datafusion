@@ -1,0 +1,216 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+
+#   http://www.apache.org/licenses/LICENSE-2.0
+
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# A hash join's dynamic filter carries a summary of its build keys
+# (`datafusion.optimizer.hash_join_key_summary_pushdown`), which row-group and
+# page statistics are tested against. Beyond the 150 keys of an IN list the
+# filter is a hash table lookup or a Bloom filter, which statistics cannot be
+# tested against: without the summary only the keys' overall range prunes.
+#
+# The probe table holds `v` = 0..9999 in 100 row groups of 100 rows, in pages
+# of 10 rows, and `w` = `v` % 7.
+
+statement ok
+set datafusion.optimizer.hash_join_key_summary_pushdown = true;
+
+statement ok
+set datafusion.execution.target_partitions = 1;
+
+statement ok
+set datafusion.explain.analyze_level = summary;
+
+statement ok
+COPY (
+  SELECT CAST(i AS BIGINT) AS v, CAST(i % 7 AS INT) AS w,
+    'Customer#' || lpad(CAST(i AS VARCHAR), 9, '0') AS s
+  FROM generate_series(0, 9999) AS t(i)
+)
+TO 'test_files/scratch/join_key_summary/probe.parquet'
+STORED AS PARQUET
+OPTIONS (
+  'format.max_row_group_size' '100',
+  'format.data_page_row_count_limit' '10',
+  'format.write_batch_size' '10'
+);
+
+statement ok
+CREATE EXTERNAL TABLE probe
+STORED AS PARQUET
+LOCATION 'test_files/scratch/join_key_summary/probe.parquet';
+
+# 200 keys, 20 consecutive ones in each of 10 row groups: 0, 10, 20, ..., 90.
+statement ok
+CREATE TABLE runs AS
+SELECT CAST((i / 20) * 1000 + i % 20 AS BIGINT) AS k
+FROM generate_series(0, 199) AS t(i);
+
+# 200 keys, two in every row group, at the start of its first and sixth page.
+statement ok
+CREATE TABLE spread AS
+SELECT CAST(i * 50 AS BIGINT) AS k, CAST((i * 50) % 7 AS INT) AS w
+FROM generate_series(0, 199) AS t(i);
+
+# The strings of the keys of `runs`.
+statement ok
+CREATE TABLE names AS
+SELECT 'Customer#' || lpad(CAST(k AS VARCHAR), 9, '0') AS s FROM runs;
+
+query I
+SELECT count(*) FROM runs JOIN probe ON runs.k = probe.v;
+----
+200
+
+query I
+SELECT count(*) FROM spread JOIN probe ON spread.k = probe.v;
+----
+200
+
+query I
+SELECT count(*) FROM spread JOIN probe ON spread.k = probe.v AND spread.w = probe.w;
+----
+200
+
+query I
+SELECT count(*) FROM names JOIN probe ON names.s = probe.s;
+----
+200
+
+# Row groups: 10 of 100 hold a key.
+query TT
+EXPLAIN ANALYZE SELECT count(*) FROM runs JOIN probe ON runs.k = probe.v;
+----
+Plan with Metrics
+01)ProjectionExec: expr=[count(Int64(1))@0 as count(*)], metrics=[output_rows=1, elapsed_compute=<slt:ignore>, output_bytes=<slt:ignore>]
+02)--AggregateExec: mode=Single, gby=[], aggr=[count(Int64(1))], metrics=[output_rows=1, elapsed_compute=<slt:ignore>, output_bytes=<slt:ignore>]
+03)----HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(k@0, v@0)], projection=[], metrics=[output_rows=200, elapsed_compute=<slt:ignore>, output_bytes=<slt:ignore>, avg_fanout=<slt:ignore>, probe_hit_rate=<slt:ignore>]
+04)------DataSourceExec: partitions=1, partition_sizes=[1], metrics=[]
+05)------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/join_key_summary/probe.parquet]]}, projection=[v], output_ordering=[v@0 ASC NULLS LAST], file_type=parquet, predicate=DynamicFilter [ v@0 <= 9019 AND bloom_lookup ], dynamic_rg_pruning=eligible, pruning_predicate=v_null_count@1 != row_count@2 AND v_min@0 <= 9019 AND [v_min@0, v_max@3] meets 10 exact runs, required_guarantees=[], metrics=[output_rows=200, elapsed_compute=<slt:ignore>, output_bytes=<slt:ignore>, files_ranges_pruned_statistics=1 total → 1 matched, row_groups_pruned_statistics=100 total → 10 matched, page_index_pages_pruned=100 total → 20 matched, limit_pruned_row_groups=0 total → 0 matched, bytes_processed=<slt:ignore>, bytes_scanned=<slt:ignore>, row_groups_pruned_dynamic_filter=0, metadata_load_time=<slt:ignore>, scan_efficiency_ratio=<slt:ignore>]
+
+# Pages: 200 of 1,000 hold a key; every row group does.
+query TT
+EXPLAIN ANALYZE SELECT count(*) FROM spread JOIN probe ON spread.k = probe.v;
+----
+Plan with Metrics
+01)ProjectionExec: expr=[count(Int64(1))@0 as count(*)], metrics=[output_rows=1, elapsed_compute=<slt:ignore>, output_bytes=<slt:ignore>]
+02)--AggregateExec: mode=Single, gby=[], aggr=[count(Int64(1))], metrics=[output_rows=1, elapsed_compute=<slt:ignore>, output_bytes=<slt:ignore>]
+03)----HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(k@0, v@0)], projection=[], metrics=[output_rows=200, elapsed_compute=<slt:ignore>, output_bytes=<slt:ignore>, avg_fanout=<slt:ignore>, probe_hit_rate=<slt:ignore>]
+04)------DataSourceExec: partitions=1, partition_sizes=[1], metrics=[]
+05)------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/join_key_summary/probe.parquet]]}, projection=[v], output_ordering=[v@0 ASC NULLS LAST], file_type=parquet, predicate=DynamicFilter [ bloom_lookup ], dynamic_rg_pruning=eligible, pruning_predicate=[v_min@0, v_max@1] meets 200 exact runs, required_guarantees=[], metrics=[output_rows=2.00 K, elapsed_compute=<slt:ignore>, output_bytes=<slt:ignore>, files_ranges_pruned_statistics=1 total → 1 matched, row_groups_pruned_statistics=100 total → 100 matched, page_index_pages_pruned=1.00 K total → 200 matched, limit_pruned_row_groups=0 total → 0 matched, bytes_processed=<slt:ignore>, bytes_scanned=<slt:ignore>, row_groups_pruned_dynamic_filter=0, metadata_load_time=<slt:ignore>, scan_efficiency_ratio=<slt:ignore>]
+
+# Two keys: the page index prunes by each key's summary.
+query TT
+EXPLAIN ANALYZE SELECT count(*) FROM spread JOIN probe ON spread.k = probe.v AND spread.w = probe.w;
+----
+Plan with Metrics
+01)ProjectionExec: expr=[count(Int64(1))@0 as count(*)], metrics=[output_rows=1, elapsed_compute=<slt:ignore>, output_bytes=<slt:ignore>]
+02)--AggregateExec: mode=Single, gby=[], aggr=[count(Int64(1))], metrics=[output_rows=1, elapsed_compute=<slt:ignore>, output_bytes=<slt:ignore>]
+03)----HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(k@0, v@0), (w@1, w@1)], projection=[], metrics=[output_rows=200, elapsed_compute=<slt:ignore>, output_bytes=<slt:ignore>, avg_fanout=<slt:ignore>, probe_hit_rate=<slt:ignore>]
+04)------DataSourceExec: partitions=1, partition_sizes=[1], metrics=[]
+05)------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/join_key_summary/probe.parquet]]}, projection=[v, w], output_ordering=[v@0 ASC NULLS LAST], file_type=parquet, predicate=DynamicFilter [ bloom_lookup ], dynamic_rg_pruning=eligible, pruning_predicate=[v_min@0, v_max@1] meets 200 exact runs AND [w_min@2, w_max@3] meets 1 exact runs, required_guarantees=[], metrics=[output_rows=2.00 K, elapsed_compute=<slt:ignore>, output_bytes=<slt:ignore>, files_ranges_pruned_statistics=1 total → 1 matched, row_groups_pruned_statistics=100 total → 100 matched, page_index_pages_pruned=1.00 K total → 200 matched, limit_pruned_row_groups=0 total → 0 matched, bytes_processed=<slt:ignore>, bytes_scanned=<slt:ignore>, row_groups_pruned_dynamic_filter=0, metadata_load_time=<slt:ignore>, scan_efficiency_ratio=<slt:ignore>]
+
+# Strings with a shared prefix.
+query TT
+EXPLAIN ANALYZE SELECT count(*) FROM names JOIN probe ON names.s = probe.s;
+----
+Plan with Metrics
+01)ProjectionExec: expr=[count(Int64(1))@0 as count(*)], metrics=[output_rows=1, elapsed_compute=<slt:ignore>, output_bytes=<slt:ignore>]
+02)--AggregateExec: mode=Single, gby=[], aggr=[count(Int64(1))], metrics=[output_rows=1, elapsed_compute=<slt:ignore>, output_bytes=<slt:ignore>]
+03)----HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(CAST(names.s AS Utf8View)@1, s@0)], projection=[], metrics=[output_rows=200, elapsed_compute=<slt:ignore>, output_bytes=<slt:ignore>, avg_fanout=<slt:ignore>, probe_hit_rate=<slt:ignore>]
+04)------ProjectionExec: expr=[s@0 as s, CAST(s@0 AS Utf8View) as CAST(names.s AS Utf8View)], metrics=[output_rows=200, elapsed_compute=<slt:ignore>, output_bytes=<slt:ignore>]
+05)--------DataSourceExec: partitions=1, partition_sizes=[1], metrics=[]
+06)------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/join_key_summary/probe.parquet]]}, projection=[s], file_type=parquet, predicate=DynamicFilter [ s@2 <= Customer#000009019 AND bloom_lookup ], dynamic_rg_pruning=eligible, pruning_predicate=s_null_count@1 != row_count@2 AND s_min@0 <= Customer#000009019 AND [s_min@0, s_max@3] meets 200 exact runs, required_guarantees=[], metrics=[output_rows=200, elapsed_compute=<slt:ignore>, output_bytes=<slt:ignore>, files_ranges_pruned_statistics=1 total → 1 matched, row_groups_pruned_statistics=100 total → 10 matched, page_index_pages_pruned=100 total → 20 matched, limit_pruned_row_groups=0 total → 0 matched, bytes_processed=<slt:ignore>, bytes_scanned=<slt:ignore>, row_groups_pruned_dynamic_filter=0, metadata_load_time=<slt:ignore>, scan_efficiency_ratio=<slt:ignore>]
+
+# Without the summary, the keys' overall range and the key-range bitmap of a
+# single integer key prune.
+statement ok
+set datafusion.optimizer.hash_join_key_summary_pushdown = false;
+
+query I
+SELECT count(*) FROM runs JOIN probe ON runs.k = probe.v;
+----
+200
+
+query I
+SELECT count(*) FROM spread JOIN probe ON spread.k = probe.v AND spread.w = probe.w;
+----
+200
+
+query TT
+EXPLAIN ANALYZE SELECT count(*) FROM runs JOIN probe ON runs.k = probe.v;
+----
+Plan with Metrics
+01)ProjectionExec: expr=[count(Int64(1))@0 as count(*)], metrics=[output_rows=1, elapsed_compute=<slt:ignore>, output_bytes=<slt:ignore>]
+02)--AggregateExec: mode=Single, gby=[], aggr=[count(Int64(1))], metrics=[output_rows=1, elapsed_compute=<slt:ignore>, output_bytes=<slt:ignore>]
+03)----HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(k@0, v@0)], projection=[], metrics=[output_rows=200, elapsed_compute=<slt:ignore>, output_bytes=<slt:ignore>, avg_fanout=<slt:ignore>, probe_hit_rate=<slt:ignore>]
+04)------DataSourceExec: partitions=1, partition_sizes=[1], metrics=[]
+05)------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/join_key_summary/probe.parquet]]}, projection=[v], output_ordering=[v@0 ASC NULLS LAST], file_type=parquet, predicate=DynamicFilter [ v@0 <= 9019 AND bloom_lookup ], dynamic_rg_pruning=eligible, pruning_predicate=v_null_count@1 != row_count@2 AND v_min@0 <= 9019 AND v_null_count@1 != row_count@2 AND KEY_RANGE_BITMAP(v_min@0, v_max@3, 200/16384 buckets), required_guarantees=[], metrics=[output_rows=200, elapsed_compute=<slt:ignore>, output_bytes=<slt:ignore>, files_ranges_pruned_statistics=1 total → 1 matched, row_groups_pruned_statistics=100 total → 10 matched, page_index_pages_pruned=100 total → 20 matched, limit_pruned_row_groups=0 total → 0 matched, bytes_processed=<slt:ignore>, bytes_scanned=<slt:ignore>, row_groups_pruned_dynamic_filter=0, metadata_load_time=<slt:ignore>, scan_efficiency_ratio=<slt:ignore>]
+
+statement ok
+SET datafusion.optimizer.hash_join_key_summary_pushdown = true;
+
+# A partitioned join: the union of the partitions' summaries.
+statement ok
+set datafusion.execution.target_partitions = 4;
+
+statement ok
+set datafusion.optimizer.hash_join_single_partition_threshold = 0;
+
+statement ok
+set datafusion.optimizer.hash_join_single_partition_threshold_rows = 0;
+
+query I
+SELECT count(*) FROM runs JOIN probe ON runs.k = probe.v;
+----
+200
+
+query TT
+EXPLAIN ANALYZE SELECT count(*) FROM runs JOIN probe ON runs.k = probe.v;
+----
+Plan with Metrics
+01)ProjectionExec: expr=[count(Int64(1))@0 as count(*)], metrics=[output_rows=1, elapsed_compute=<slt:ignore>, output_bytes=<slt:ignore>]
+02)--AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1))], metrics=[output_rows=1, elapsed_compute=<slt:ignore>, output_bytes=<slt:ignore>]
+03)----CoalescePartitionsExec, metrics=[output_rows=4, elapsed_compute=<slt:ignore>, output_bytes=<slt:ignore>]
+04)------AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1))], metrics=[output_rows=4, elapsed_compute=<slt:ignore>, output_bytes=<slt:ignore>]
+05)--------HashJoinExec: mode=Partitioned, join_type=Inner, on=[(k@0, v@0)], projection=[], metrics=[output_rows=200, elapsed_compute=<slt:ignore>, output_bytes=<slt:ignore>, avg_fanout=<slt:ignore>, probe_hit_rate=<slt:ignore>]
+06)----------RepartitionExec: partitioning=Hash([k@0], 4), input_partitions=1, metrics=[output_rows=200, elapsed_compute=<slt:ignore>, output_bytes=<slt:ignore>]
+07)------------DataSourceExec: partitions=1, partition_sizes=[1], metrics=[]
+08)----------RepartitionExec: partitioning=Hash([v@0], 4), input_partitions=1, maintains_sort_order=true, metrics=[output_rows=200, elapsed_compute=<slt:ignore>, output_bytes=<slt:ignore>]
+09)------------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/join_key_summary/probe.parquet]]}, projection=[v], output_ordering=[v@0 ASC NULLS LAST], file_type=parquet, predicate=DynamicFilter [ v@0 <= 9019 AND hash_lookup ], dynamic_rg_pruning=eligible, pruning_predicate=v_null_count@1 != row_count@2 AND v_min@0 <= 9019 AND [v_min@0, v_max@3] meets 10 exact runs, required_guarantees=[], metrics=[output_rows=200, elapsed_compute=<slt:ignore>, output_bytes=<slt:ignore>, files_ranges_pruned_statistics=1 total → 1 matched, row_groups_pruned_statistics=100 total → 10 matched, page_index_pages_pruned=100 total → 20 matched, limit_pruned_row_groups=0 total → 0 matched, bytes_processed=<slt:ignore>, bytes_scanned=<slt:ignore>, row_groups_pruned_dynamic_filter=0, metadata_load_time=<slt:ignore>, scan_efficiency_ratio=<slt:ignore>]
+
+statement ok
+RESET datafusion.optimizer.hash_join_single_partition_threshold;
+
+statement ok
+RESET datafusion.optimizer.hash_join_single_partition_threshold_rows;
+
+statement ok
+drop table runs;
+
+statement ok
+drop table spread;
+
+statement ok
+drop table names;
+
+statement ok
+drop table probe;
+
+statement ok
+RESET datafusion.explain.analyze_level;
+
+statement ok
+RESET datafusion.optimizer.hash_join_key_summary_pushdown;

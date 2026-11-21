@@ -23,7 +23,7 @@ use crate::joins::hash_join::build_lookup::BuildLookup;
 use crate::joins::hash_join::inlist_builder::build_struct_inlist_values;
 use crate::joins::hash_join::not_in::{NotIn, NotInBuild};
 use crate::joins::hash_join::shared_bounds::{
-    ColumnBounds, PartitionBounds, PushdownStrategy, SharedBuildAccumulator,
+    ColumnBounds, KeySummaries, PartitionBounds, PushdownStrategy, SharedBuildAccumulator,
 };
 use crate::joins::hash_join::stream::{
     BuildSide, BuildSideInitialState, HashJoinStream, HashJoinStreamState,
@@ -71,6 +71,7 @@ use arrow::util::bit_util;
 use arrow_schema::{DataType, Schema};
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::float_semantics::normalize_floats;
+use datafusion_common::key_summary::KeySummary;
 use datafusion_common::stats::Precision;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::utils::memory::{
@@ -92,7 +93,7 @@ use datafusion_physical_expr::projection::{ProjectionRef, combine_projections};
 use datafusion_physical_expr::{PhysicalExpr, PhysicalExprRef};
 
 use datafusion_common::hash_utils::RandomState;
-use datafusion_physical_expr_common::physical_expr::fmt_sql;
+use datafusion_physical_expr_common::physical_expr::{fmt_sql, is_volatile};
 use datafusion_physical_expr_common::utils::evaluate_expressions_to_arrays;
 use futures::TryStreamExt;
 use parking_lot::Mutex;
@@ -3354,6 +3355,9 @@ fn concat_build_batches_funded(
 
     Ok(batch)
 }
+/// Builds of at least this many rows summarize their keys on a thread of their own, beside the
+/// building of the hash table; smaller ones in line, which costs less than starting a thread.
+const SUMMARY_BESIDE_BUILD_ROWS: usize = 1 << 16;
 
 /// Collects all batches from the left (build) side stream and creates a hash map for joining.
 ///
@@ -3663,106 +3667,162 @@ fn build_in_memory(
         bitmap_size,
     )?;
 
-    let (join_hash_map, batch, left_values) = if let Some((min_val, max_val)) =
-        array_map_key_range(
-            bounds.as_ref(),
-            schema,
-            batches,
-            on_left,
-            &mut reservation,
-            &mut headroom,
-            config.execution.perfect_hash_join_small_build_threshold,
-            config.execution.perfect_hash_join_min_key_density,
-            null_equality,
-            build_partitions,
-        )? {
-        let batch = if prepared {
-            concat_batches(schema, batches.iter())?
-        } else {
-            concat_build_batches_funded(
-                schema,
-                batches,
-                input_bytes,
-                &mut reservation,
-                metrics,
-                &mut headroom,
-                room.as_deref(),
-                give_back.as_deref(),
-            )?
-        };
-        let left_values = evaluate_expressions_to_arrays(on_left, &batch)?;
-        let array_map = ArrayMap::try_new(&left_values[0], min_val, max_val)?;
-
-        array_map_created_count.add(1);
-        metrics.build_mem_used.add(array_map.size());
-
-        (Map::ArrayMap(array_map), batch, left_values)
-    } else {
-        // Estimation of memory size, required for hashtable, prior to allocation.
-        // Final result can be verified using `RawTable.allocation_info()`
-        // Use `u32` indices for the JoinHashMap when num_rows ≤ u32::MAX, otherwise use the
-        // `u64` indice variant
-        // Arc is used instead of Box to allow sharing with SharedBuildAccumulator for hash map pushdown
-        let mut hashmap = new_join_hashmap_funded(
-            num_rows,
-            &mut reservation,
-            metrics,
-            &mut headroom,
-            room.as_deref(),
-        )?;
-
-        let scratch_reservation = reservation.new_empty();
-        if prepared {
-            scratch_reservation.try_grow(prepared::prepared_scratch_bytes(
-                max_batch_rows,
-                on_left.len(),
-                null_equality,
-            )?)?;
-        }
-        // The maximum is known: avoid geometric growth and its excess capacity.
-        let mut hashes_buffer = Vec::with_capacity(max_batch_rows);
-        let mut offset = num_rows;
-
-        // Update the hashmap starting from the last batch, so rows with smaller
-        // indices end up on top of the chains. Each batch is indexed at its
-        // position in the forward concatenation below.
-        for batch in batches.iter().rev() {
-            offset -= batch.num_rows();
-            hashes_buffer.clear();
-            hashes_buffer.resize(batch.num_rows(), 0);
-            update_hash(
-                on_left,
-                batch,
-                &mut *hashmap,
-                offset,
-                random_state,
-                &mut hashes_buffer,
-                0,
-                true,
-                null_equality,
-            )?;
-        }
-
-        // Merge all batches into a single batch, so we can directly index into the arrays
-        let batch = if prepared {
-            concat_batches(schema, batches.iter())?
-        } else {
-            concat_build_batches_funded(
-                schema,
-                batches,
-                input_bytes,
-                &mut reservation,
-                metrics,
-                &mut headroom,
-                room.as_deref(),
-                give_back.as_deref(),
-            )?
-        };
-
-        let left_values = evaluate_expressions_to_arrays(on_left, &batch)?;
-
-        (Map::HashMap(hashmap), batch, left_values)
+    // The summary of each key's values, which the filter's statistics pruning tests: from the
+    // range of the keys, one pass that places them in a bitmap, a sort of few keys, or buckets of
+    // the range; never a sort of many. A large build summarizes on a thread of its own while this
+    // one builds the hash table from the same rows.
+    let summary_intervals = (should_compute_dynamic_filters
+        && spilled.is_none()
+        && config.optimizer.hash_join_key_summary_pushdown
+        && num_rows > 0
+        && !on_left.iter().any(is_volatile))
+    .then_some(config.optimizer.hash_join_key_summary_max_intervals);
+    let summary_inputs = match summary_intervals {
+        Some(_) => on_left
+            .iter()
+            .map(|key| {
+                batches
+                    .iter()
+                    .map(|batch| key.evaluate(batch)?.into_array(batch.num_rows()))
+                    .collect::<Result<Vec<_>>>()
+            })
+            .collect::<Result<Vec<_>>>()?,
+        None => vec![],
     };
+    let summarize = |max_intervals: usize| -> Result<Option<KeySummaries>> {
+        let summaries = summary_inputs
+            .iter()
+            .map(|arrays| {
+                KeySummary::try_new(arrays, max_intervals)
+                    .map(|summary| summary.map(Arc::new))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(summaries.iter().any(Option::is_some).then_some(summaries))
+    };
+    let (built, summaries) = std::thread::scope(|scope| {
+        let beside = summary_intervals
+            .filter(|_| num_rows >= SUMMARY_BESIDE_BUILD_ROWS)
+            .and_then(|max_intervals| {
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, move || summarize(max_intervals))
+                    .ok()
+            });
+        let built = (|| -> Result<_> {
+            Ok(
+                if let Some((min_val, max_val)) = array_map_key_range(
+                    bounds.as_ref(),
+                    schema,
+                    batches,
+                    on_left,
+                    &mut reservation,
+                    &mut headroom,
+                    config.execution.perfect_hash_join_small_build_threshold,
+                    config.execution.perfect_hash_join_min_key_density,
+                    null_equality,
+                    build_partitions,
+                )? {
+                    let batch = if prepared {
+                        concat_batches(schema, batches.iter())?
+                    } else {
+                        concat_build_batches_funded(
+                            schema,
+                            batches,
+                            input_bytes,
+                            &mut reservation,
+                            metrics,
+                            &mut headroom,
+                            room.as_deref(),
+                            give_back.as_deref(),
+                        )?
+                    };
+                    let left_values = evaluate_expressions_to_arrays(on_left, &batch)?;
+                    let array_map = ArrayMap::try_new(&left_values[0], min_val, max_val)?;
+
+                    array_map_created_count.add(1);
+                    metrics.build_mem_used.add(array_map.size());
+
+                    (Map::ArrayMap(array_map), batch, left_values)
+                } else {
+                    // Estimation of memory size, required for hashtable, prior to allocation.
+                    // Final result can be verified using `RawTable.allocation_info()`
+                    // Use `u32` indices for the JoinHashMap when num_rows ≤ u32::MAX, otherwise use the
+                    // `u64` indice variant
+                    // Arc is used instead of Box to allow sharing with SharedBuildAccumulator for hash map pushdown
+                    let mut hashmap = new_join_hashmap_funded(
+                        num_rows,
+                        &mut reservation,
+                        metrics,
+                        &mut headroom,
+                        room.as_deref(),
+                    )?;
+
+                    let scratch_reservation = reservation.new_empty();
+                    if prepared {
+                        scratch_reservation.try_grow(
+                            prepared::prepared_scratch_bytes(
+                                max_batch_rows,
+                                on_left.len(),
+                                null_equality,
+                            )?,
+                        )?;
+                    }
+                    // The maximum is known: avoid geometric growth and its excess capacity.
+                    let mut hashes_buffer = Vec::with_capacity(max_batch_rows);
+                    let mut offset = num_rows;
+
+                    // Update the hashmap starting from the last batch, so rows with smaller
+                    // indices end up on top of the chains. Each batch is indexed at its
+                    // position in the forward concatenation below.
+                    for batch in batches.iter().rev() {
+                        offset -= batch.num_rows();
+                        hashes_buffer.clear();
+                        hashes_buffer.resize(batch.num_rows(), 0);
+                        update_hash(
+                            on_left,
+                            batch,
+                            &mut *hashmap,
+                            offset,
+                            random_state,
+                            &mut hashes_buffer,
+                            0,
+                            true,
+                            null_equality,
+                        )?;
+                    }
+
+                    // Merge all batches into a single batch, so we can directly index into the arrays
+                    let batch = if prepared {
+                        concat_batches(schema, batches.iter())?
+                    } else {
+                        concat_build_batches_funded(
+                            schema,
+                            batches,
+                            input_bytes,
+                            &mut reservation,
+                            metrics,
+                            &mut headroom,
+                            room.as_deref(),
+                            give_back.as_deref(),
+                        )?
+                    };
+
+                    let left_values = evaluate_expressions_to_arrays(on_left, &batch)?;
+
+                    (Map::HashMap(hashmap), batch, left_values)
+                },
+            )
+        })();
+        let summaries = match (beside, summary_intervals) {
+            (Some(beside), _) => beside.join().unwrap_or_else(|_| {
+                datafusion_common::internal_err!("summarizing the build keys panicked")
+            }),
+            (None, Some(max_intervals)) => summarize(max_intervals),
+            (None, None) => Ok(None),
+        };
+        (built, summaries)
+    });
+    let (join_hash_map, batch, left_values) = built?;
+    let summaries = summaries?;
 
     // Rewrite float `-0.0` to `+0.0` once here, so the per probe batch key
     // comparison does not rescan the build side. Arrays without `-0.0`, and
@@ -3920,6 +3980,9 @@ fn build_in_memory(
     // What the table did not take of what was reserved ahead goes back.
     reservation.backed(headroom);
     release(&reservation, spilled.as_ref(), room.as_deref(), headroom);
+    if let Some(partition_bounds) = bounds.take() {
+        bounds = Some(partition_bounds.with_summaries(summaries));
+    }
 
     let data = JoinLeftData {
         build: Arc::new(JoinBuildData {
@@ -9122,6 +9185,249 @@ mod tests {
         // wait_complete() should return immediately
         dynamic_filter.wait_complete().await;
 
+        Ok(())
+    }
+
+    /// The summaries of the build keys in `expr`, if it holds a key set.
+    fn key_summaries_in(
+        expr: &Arc<dyn PhysicalExpr>,
+    ) -> Option<Vec<Option<Arc<KeySummary>>>> {
+        use datafusion_common::tree_node::TreeNode;
+        use datafusion_physical_expr::expressions::KeySetExpr;
+        let mut found = None;
+        expr.apply(|node| {
+            if let Some(key_set) = node.downcast_ref::<KeySetExpr>() {
+                found = Some(key_set.summaries().to_vec());
+                return Ok(TreeNodeRecursion::Stop);
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+        found
+    }
+
+    /// A join's dynamic filter carries the summary of its build keys, collected or
+    /// partitioned, beyond the IN list's 150 keys and within it, and none when the option is
+    /// off; its display is the join's own test of its keys.
+    #[tokio::test]
+    async fn test_dynamic_filter_carries_key_summaries() -> Result<()> {
+        use crate::repartition::RepartitionExec;
+        for (mode, keys, on) in [
+            // Summarized beside the hash table's build.
+            (PartitionMode::CollectLeft, 70_000, true),
+            (PartitionMode::CollectLeft, 300, true),
+            (PartitionMode::CollectLeft, 20, true),
+            (PartitionMode::CollectLeft, 300, false),
+            (PartitionMode::Partitioned, 300, true),
+            (PartitionMode::Partitioned, 300, false),
+        ] {
+            let mut session_config = SessionConfig::default();
+            session_config
+                .options_mut()
+                .optimizer
+                .hash_join_key_summary_pushdown = on;
+            let task_ctx =
+                Arc::new(TaskContext::default().with_session_config(session_config));
+            let values: Vec<i32> = (0..keys).map(|key| key * 10).collect();
+            let table = |values: &[i32]| {
+                build_table_i32(
+                    ("a1", &values.to_vec()),
+                    ("b1", &values.to_vec()),
+                    ("c1", &values.to_vec()),
+                )
+            };
+            let build = table(&values);
+            let schema = build.schema();
+            let b1: Arc<dyn PhysicalExpr> =
+                Arc::new(Column::new_with_schema("b1", &schema)?);
+            let side = |batch: RecordBatch| -> Result<Arc<dyn ExecutionPlan>> {
+                let scan = TestMemoryExec::try_new_exec(
+                    &[vec![batch]],
+                    Arc::clone(&schema),
+                    None,
+                )?;
+                Ok(match mode {
+                    // Both sides hash-partitioned by the key, as the planner partitions them.
+                    PartitionMode::Partitioned => Arc::new(RepartitionExec::try_new(
+                        scan,
+                        Partitioning::Hash(vec![Arc::clone(&b1)], 2),
+                    )?),
+                    _ => scan,
+                })
+            };
+            let left = side(build)?;
+            let right = side(table(&[5, 10, 2990]))?;
+            let on_keys = vec![(Arc::clone(&b1), Arc::clone(&b1))];
+            let (join, dynamic_filter) = hash_join_with_dynamic_filter_and_mode(
+                left,
+                right,
+                on_keys,
+                JoinType::Inner,
+                mode,
+            )?;
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                crate::execution_plan::collect(Arc::new(join), Arc::clone(&task_ctx)),
+            )
+            .await
+            .expect("the join should not hang")?;
+            let current = dynamic_filter.current()?;
+            assert!(!current.to_string().contains("key_set"), "{current}");
+            let summaries = key_summaries_in(&current);
+            if !on {
+                assert!(summaries.is_none(), "{mode:?}: {current}");
+                continue;
+            }
+            let summaries = summaries.unwrap_or_else(|| panic!("{mode:?}: {current}"));
+            assert_eq!(summaries.len(), 1);
+            let summary = summaries[0].as_ref().unwrap();
+            let budget = task_ctx
+                .session_config()
+                .options()
+                .optimizer
+                .hash_join_key_summary_max_intervals;
+            if keys as usize <= budget {
+                assert!(summary.is_exact());
+                assert_eq!(summary.num_keys(), Some(keys as u128), "{mode:?}");
+            } else {
+                // Keys 10 apart: more runs than intervals.
+                assert!(!summary.is_exact());
+                assert_eq!(summary.num_intervals(), budget);
+            }
+        }
+        Ok(())
+    }
+
+    /// What summarizing the build keys costs against the hash join's own build, for builds of
+    /// 10^3 to 10^7 rows of several shapes. Prints a table; run with
+    /// `cargo test --profile fast-release -p datafusion-physical-plan --lib
+    /// bench_key_summary_build_cost -- --ignored --nocapture`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[ignore]
+    async fn bench_key_summary_build_cost() -> Result<()> {
+        use arrow::array::{Int64Array, StringArray};
+        use datafusion_common::instant::Instant;
+
+        let mut state = 0x2545f4914f6cdd1du64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let rows_list = [1_000usize, 10_000, 100_000, 1_000_000, 10_000_000];
+        println!(
+            "| shape | build rows | join build off ms | join build on ms | on/off | summary alone ms | intervals | exact |"
+        );
+        println!("|---|---|---|---|---|---|---|---|");
+        for shape in ["dense", "runs", "sparse", "strings"] {
+            for &rows in &rows_list {
+                let keys: ArrayRef = match shape {
+                    // A shuffled range: the bitmap.
+                    "dense" => {
+                        let mut values: Vec<i64> = (0..rows as i64).collect();
+                        for index in (1..values.len()).rev() {
+                            values.swap(index, next() as usize % (index + 1));
+                        }
+                        Arc::new(Int64Array::from(values))
+                    }
+                    // Ids in 100 runs over a wide range, as ingestion order makes them.
+                    "runs" => Arc::new(Int64Array::from(
+                        (0..rows as i64)
+                            .map(|i| (i % 100) * 1_000_000_000_000 + i / 100)
+                            .collect::<Vec<_>>(),
+                    )),
+                    // Random over 2^48: the sort below 8,192 keys, else buckets.
+                    "sparse" => Arc::new(Int64Array::from(
+                        (0..rows).map(|_| (next() >> 16) as i64).collect::<Vec<_>>(),
+                    )),
+                    _ => Arc::new(StringArray::from(
+                        (0..rows)
+                            .map(|_| {
+                                format!("Customer#{:012}", next() % 1_000_000_000_000)
+                            })
+                            .collect::<Vec<_>>(),
+                    )),
+                };
+                let schema = Arc::new(Schema::new(vec![Field::new(
+                    "k",
+                    keys.data_type().clone(),
+                    false,
+                )]));
+                let batches: Vec<RecordBatch> = (0..rows)
+                    .step_by(8192)
+                    .map(|offset| {
+                        RecordBatch::try_new(
+                            Arc::clone(&schema),
+                            vec![keys.slice(offset, 8192.min(rows - offset))],
+                        )
+                        .unwrap()
+                    })
+                    .collect();
+                let probe =
+                    RecordBatch::try_new(Arc::clone(&schema), vec![keys.slice(0, 1)])?;
+                let mut timings = vec![];
+                for on in [false, true] {
+                    let mut runs = vec![];
+                    for _ in 0..5 {
+                        let mut config = SessionConfig::default();
+                        config
+                            .options_mut()
+                            .optimizer
+                            .hash_join_key_summary_pushdown = on;
+                        let task_ctx =
+                            Arc::new(TaskContext::default().with_session_config(config));
+                        let left = TestMemoryExec::try_new_exec(
+                            std::slice::from_ref(&batches),
+                            Arc::clone(&schema),
+                            None,
+                        )?;
+                        let right = TestMemoryExec::try_new_exec(
+                            &[vec![probe.clone()]],
+                            Arc::clone(&schema),
+                            None,
+                        )?;
+                        let k: Arc<dyn PhysicalExpr> =
+                            Arc::new(Column::new_with_schema("k", &schema)?);
+                        let (join, _filter) = hash_join_with_dynamic_filter(
+                            left,
+                            right,
+                            vec![(Arc::clone(&k), k)],
+                            JoinType::Inner,
+                        )?;
+                        let started = Instant::now();
+                        common::collect(join.execute(0, task_ctx)?).await?;
+                        runs.push(started.elapsed().as_secs_f64() * 1000.0);
+                    }
+                    runs.sort_by(f64::total_cmp);
+                    timings.push(runs[2]);
+                }
+                let mut alone = vec![];
+                let mut summary = None;
+                for _ in 0..5 {
+                    let started = Instant::now();
+                    summary = KeySummary::try_new(
+                        std::slice::from_ref(&keys),
+                        SessionConfig::default()
+                            .options()
+                            .optimizer
+                            .hash_join_key_summary_max_intervals,
+                    )?;
+                    alone.push(started.elapsed().as_secs_f64() * 1000.0);
+                }
+                alone.sort_by(f64::total_cmp);
+                let summary = summary.unwrap();
+                println!(
+                    "| {shape} | {rows} | {:.2} | {:.2} | {:.3} | {:.2} | {} | {} |",
+                    timings[0],
+                    timings[1],
+                    timings[1] / timings[0],
+                    alone[2],
+                    summary.num_intervals(),
+                    summary.is_exact()
+                );
+            }
+        }
         Ok(())
     }
 

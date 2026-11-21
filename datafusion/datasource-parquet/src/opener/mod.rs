@@ -330,6 +330,9 @@ pub(super) struct ParquetMorselizer {
     /// How row groups are assigned to the byte ranges of a split file. Sourced
     /// from `datafusion.execution.parquet.row_group_range_assignment`.
     pub row_group_range_assignment: RowGroupRangeAssignment,
+    /// Whether the files' inexact column minimums and maximums bound every
+    /// value of the files: see `ParquetSource::with_statistics_bounds`.
+    pub statistics_bounds: bool,
     /// Whether to read row groups in reverse order
     pub reverse_row_groups: bool,
     /// Optional sort order used to reorder row groups by their min/max statistics.
@@ -1211,7 +1214,8 @@ impl ParquetMorselizer {
                 &logical_file_schema,
                 &partitioned_file,
                 predicate_creation_errors.clone(),
-            )?;
+            )?
+            .with_inexact_bounds(self.statistics_bounds);
             // The files whose predicate no literal changed prune alike.
             Some(match &self.predicate {
                 Some(scan) if Arc::ptr_eq(scan, p) => pruner
@@ -3016,6 +3020,7 @@ mod test {
         max_in_list_size: usize,
         enable_rle_to_dictionary: bool,
         row_group_range_assignment: RowGroupRangeAssignment,
+        statistics_bounds: bool,
         reverse_row_groups: bool,
         preserve_order: bool,
         condition_cache: Option<Arc<ConditionCache>>,
@@ -3249,6 +3254,7 @@ mod test {
                 max_in_list_size: MAX_IN_LIST_SIZE,
                 enable_rle_to_dictionary: false,
                 row_group_range_assignment: RowGroupRangeAssignment::default(),
+                statistics_bounds: false,
                 reverse_row_groups: false,
                 preserve_order: false,
                 condition_cache: None,
@@ -3496,6 +3502,7 @@ mod test {
                 max_in_list_size: self.max_in_list_size,
                 enable_rle_to_dictionary: self.enable_rle_to_dictionary,
                 row_group_range_assignment: self.row_group_range_assignment,
+                statistics_bounds: self.statistics_bounds,
                 reverse_row_groups: self.reverse_row_groups,
                 sort_order_for_reorder: None,
                 virtual_state,
