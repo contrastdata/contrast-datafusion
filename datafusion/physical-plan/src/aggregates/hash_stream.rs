@@ -407,7 +407,7 @@ impl ParkedTable {
     /// Spills partitions until the table holds `bytes` fewer, or nothing: what it keeps is
     /// reserved ahead before it is copied, or every partition goes.
     fn spill(mut self, bytes: usize) -> Result<Self> {
-        let target = self.reservation.size().saturating_sub(bytes);
+        let target = self.hash_table.memory_size().saturating_sub(bytes);
         while self.hash_table.memory_size() > target {
             let Some(state) = self.hash_table.take_state_batch()? else {
                 break;
