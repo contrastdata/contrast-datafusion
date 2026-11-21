@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::mem::size_of;
 use std::sync::{Arc, OnceLock};
+use std::task::Poll;
 use std::vec;
 
 use crate::execution_plan::{
@@ -78,11 +79,13 @@ use datafusion_common::utils::memory::{
     RecordBatchMemoryCounter, get_record_batch_memory_size,
 };
 use datafusion_common::{
-    JoinSide, JoinType, NullEquality, Result, assert_or_internal_err, internal_err,
-    plan_err, project_schema,
+    JoinSide, JoinType, NullEquality, Result, assert_or_internal_err,
+    internal_datafusion_err, internal_err, plan_err, project_schema,
 };
 use datafusion_execution::TaskContext;
-use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
+use datafusion_execution::memory_pool::{
+    MemoryConsumer, MemoryReclaimer, MemoryReservation,
+};
 use datafusion_expr::Accumulator;
 use datafusion_functions_aggregate_common::min_max::{MaxAccumulator, MinAccumulator};
 use datafusion_physical_expr::equivalence::{
@@ -95,13 +98,14 @@ use datafusion_physical_expr::{PhysicalExpr, PhysicalExprRef};
 use datafusion_common::hash_utils::RandomState;
 use datafusion_physical_expr_common::physical_expr::{fmt_sql, is_volatile};
 use datafusion_physical_expr_common::utils::evaluate_expressions_to_arrays;
-use futures::TryStreamExt;
+use futures::StreamExt;
 use parking_lot::Mutex;
 
 use super::partitioned_hash_eval::SeededRandomState;
 use super::spill::{
     GroupJoin, JoinSpill, Room, SpilledBuild, SpillingBuild, grow_or_fund,
 };
+use crate::reclaim::{ClearOnDrop, Parking};
 
 mod prepared;
 pub use prepared::PreparedHashJoinBuild;
@@ -1960,9 +1964,16 @@ impl ExecutionPlan for HashJoinExec {
                 self.left_fut.try_once_for(right_partitions, || {
                     let left_stream = self.left.execute(0, Arc::clone(&context))?;
 
-                    let reservation = MemoryConsumer::new("HashJoinInput")
-                        .with_can_spill(spill.is_some())
-                        .register(context.memory_pool());
+                    let parking = spill
+                        .as_ref()
+                        .filter(|_| self.build_room.is_none())
+                        .and_then(|_| build_parking());
+                    let reservation = build_consumer(
+                        "HashJoinInput".to_string(),
+                        spill.is_some(),
+                        &parking,
+                    )
+                    .register(context.memory_pool());
 
                     Ok(collect_left_input(
                         self.random_state.random_state().clone(),
@@ -1981,16 +1992,23 @@ impl ExecutionPlan for HashJoinExec {
                         1,
                         spill.clone(),
                         self.build_room.clone(),
+                        parking,
                     ))
                 })?
             }
             (None, PartitionMode::Partitioned) => {
                 let left_stream = self.left.execute(partition, Arc::clone(&context))?;
 
-                let reservation =
-                    MemoryConsumer::new(format!("HashJoinInput[{partition}]"))
-                        .with_can_spill(spill.is_some())
-                        .register(context.memory_pool());
+                let parking = spill
+                    .as_ref()
+                    .filter(|_| self.build_room.is_none())
+                    .and_then(|_| build_parking());
+                let reservation = build_consumer(
+                    format!("HashJoinInput[{partition}]"),
+                    spill.is_some(),
+                    &parking,
+                )
+                .register(context.memory_pool());
                 OnceFut::new(collect_left_input(
                     self.random_state.random_state().clone(),
                     left_stream,
@@ -2008,6 +2026,7 @@ impl ExecutionPlan for HashJoinExec {
                     self.left.output_partitioning().partition_count(),
                     spill.clone(),
                     self.build_room.clone(),
+                    parking,
                 ))
             }
             (None, PartitionMode::Auto) => {
@@ -3359,6 +3378,115 @@ fn concat_build_batches_funded(
 /// building of the hash table; smaller ones in line, which costs less than starting a thread.
 const SUMMARY_BESIDE_BUILD_ROWS: usize = 1 << 16;
 
+/// Adds `batch` to a build side, spilling by group once its reservation is refused, if the join
+/// may spill.
+fn add_build_batch(
+    mut state: BuildSideState,
+    batch: RecordBatch,
+) -> Result<BuildSideState> {
+    // Update accumulators if computing bounds: over every build row, spilled or not.
+    if let Some(ref mut accumulators) = state.bounds_accumulators {
+        for accumulator in accumulators {
+            accumulator.update_batch(&batch)?;
+        }
+    }
+    state.metrics.build_input_batches.add(1);
+    state.metrics.build_input_rows.add(batch.num_rows());
+    if let Some(spilling) = &mut state.spilling {
+        return spilling.add(&batch, &mut state.reservation).map(|()| state);
+    }
+
+    // Decide if we spill or not
+    let batch_size = state.memory_counter.count_batch(&batch);
+    // Reserve memory for incoming batch
+    let refused = match state.reservation.try_grow(batch_size) {
+        Err(_)
+            if state
+                .room
+                .as_deref()
+                .is_some_and(|room| room.fund(&state.reservation, batch_size)) =>
+        {
+            None
+        }
+        grown => grown.err(),
+    };
+    if let Some(refused) = refused {
+        let Some(spill) = state.spill.take() else {
+            return Err(refused);
+        };
+        let mut spilling = SpillingBuild::split(
+            spill,
+            state.on_left.clone(),
+            state.random_state.clone(),
+            std::mem::take(&mut state.batches),
+            &mut state.reservation,
+            state.room.clone(),
+        )?;
+        spilling.add(&batch, &mut state.reservation)?;
+        state.spilling = Some(spilling);
+        return Ok(state);
+    }
+    // Update metrics
+    state.metrics.build_mem_used.add(batch_size);
+    // Update row count
+    state.num_rows += batch.num_rows();
+    // Push batch to output
+    state.batches.push(batch);
+    Ok(state)
+}
+
+/// Spills the largest groups of a build side that waits for input until it holds `bytes` fewer,
+/// splitting it by group first if it has not yet: what the pool's reclaims do with it.
+fn give_back(mut state: BuildSideState, bytes: usize) -> Result<BuildSideState> {
+    let target = state.reservation.size().saturating_sub(bytes);
+    if state.spilling.is_none() {
+        let Some(spill) = state.spill.take() else {
+            return Ok(state);
+        };
+        state.spilling = Some(SpillingBuild::split(
+            spill,
+            state.on_left.clone(),
+            state.random_state.clone(),
+            std::mem::take(&mut state.batches),
+            &mut state.reservation,
+            state.room.clone(),
+        )?);
+        state.num_rows = 0;
+    }
+    if let Some(spilling) = &mut state.spilling {
+        while state.reservation.size() > target
+            && spilling.spill_largest(&mut state.reservation)?
+        {}
+    }
+    Ok(state)
+}
+
+/// The consumer of a join's build side `name`, which the pool may take back from while it waits
+/// for input, through `parking`, if it may spill.
+fn build_consumer(
+    name: String,
+    can_spill: bool,
+    parking: &Option<Arc<Parking<BuildSideState>>>,
+) -> MemoryConsumer {
+    match parking {
+        Some(parking) => MemoryConsumer::new(name)
+            .with_reclaimer(Arc::clone(parking) as Arc<dyn MemoryReclaimer>),
+        None => MemoryConsumer::new(name).with_can_spill(can_spill),
+    }
+}
+
+/// A parking for a build side that may spill, if there is a runtime to spill it on.
+fn build_parking() -> Option<Arc<Parking<BuildSideState>>> {
+    Parking::start(
+        |state: &BuildSideState| match &state.spilling {
+            Some(build) => build.kept_bytes().min(state.reservation.size()),
+            None if !state.batches.is_empty() => state.reservation.size(),
+            None => 0,
+        },
+        give_back,
+    )
+}
+
 /// Collects all batches from the left (build) side stream and creates a hash map for joining.
 ///
 /// This function is responsible for:
@@ -3414,6 +3542,7 @@ async fn collect_left_input(
     build_partitions: usize,
     spill: Option<JoinSpill>,
     room: Option<Arc<Room>>,
+    parking: Option<Arc<Parking<BuildSideState>>>,
 ) -> Result<JoinLeftData> {
     let schema = left_stream.schema();
     let prepared = mode == BuildMode::Prepared;
@@ -3431,52 +3560,43 @@ async fn collect_left_input(
     state.room = room;
     state.random_state = random_state.clone();
 
+    // While the input is pending, the build side is the pool's to take: see [`Parking`].
+    let _clear = parking.clone().map(ClearOnDrop);
     let mut max_batch_rows = 0;
-    while let Some(batch) = left_stream.try_next().await? {
-        max_batch_rows = max_batch_rows.max(batch.num_rows());
-        // Update accumulators if computing bounds: over every build row, spilled or not.
-        if let Some(accumulators) = &mut state.bounds_accumulators {
-            for accumulator in accumulators {
-                accumulator.update_batch(&batch)?;
+    loop {
+        let next = match &parking {
+            Some(parking) => {
+                let mut held = Some(state);
+                let next = futures::future::poll_fn(|cx| {
+                    if held.is_none() {
+                        match parking.resume(cx) {
+                            Poll::Ready(Ok(state)) => held = Some(state),
+                            Poll::Ready(Err(e)) => return Poll::Ready(Some(Err(e))),
+                            Poll::Pending => return Poll::Pending,
+                        }
+                    }
+                    let next = left_stream.poll_next_unpin(cx);
+                    if next.is_pending()
+                        && let Some(state) = held.take()
+                    {
+                        parking.park(state);
+                    }
+                    next
+                })
+                .await;
+                let batch = next.transpose()?;
+                state = held.ok_or_else(|| {
+                    internal_datafusion_err!("a build side was not back from parking")
+                })?;
+                batch
             }
-        }
-        state.metrics.build_input_batches.add(1);
-        state.metrics.build_input_rows.add(batch.num_rows());
-        if let Some(spilling) = &mut state.spilling {
-            spilling.add(&batch, &mut state.reservation)?;
-            continue;
-        }
-        let batch_size = state.memory_counter.count_batch(&batch);
-        let refused = match state.reservation.try_grow(batch_size) {
-            Err(_)
-                if state
-                    .room
-                    .as_deref()
-                    .is_some_and(|room| room.fund(&state.reservation, batch_size)) =>
-            {
-                None
-            }
-            grown => grown.err(),
+            None => left_stream.next().await.transpose()?,
         };
-        if let Some(refused) = refused {
-            let Some(spill) = state.spill.take() else {
-                return Err(refused);
-            };
-            let mut spilling = SpillingBuild::split(
-                spill,
-                state.on_left.clone(),
-                state.random_state.clone(),
-                std::mem::take(&mut state.batches),
-                &mut state.reservation,
-                state.room.clone(),
-            )?;
-            spilling.add(&batch, &mut state.reservation)?;
-            state.spilling = Some(spilling);
-            continue;
-        }
-        state.metrics.build_mem_used.add(batch_size);
-        state.num_rows += batch.num_rows();
-        state.batches.push(batch);
+        let Some(batch) = next else {
+            break;
+        };
+        max_batch_rows = max_batch_rows.max(batch.num_rows());
+        state = add_build_batch(state, batch)?;
     }
     drop(left_stream);
 
@@ -4910,6 +5030,7 @@ mod tests {
             Count::new(),
             BuildMode::Ordinary,
             1,
+            None,
             None,
             None,
         )

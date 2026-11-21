@@ -590,10 +590,9 @@ async fn prepared_build_rejects_view_payload_before_consumption() -> Result<()> 
         ("payload", Arc::new(StringViewArray::from(vec!["x"]))),
     ])?;
     let base = join(build.schema(), batch(vec![Some(1)]))?;
-    let never_polled =
-        stream::poll_fn(|_| -> std::task::Poll<Option<Result<RecordBatch>>> {
-            panic!("unsupported input must not be polled")
-        });
+    let never_polled = stream::poll_fn(|_| -> Poll<Option<Result<RecordBatch>>> {
+        panic!("unsupported input must not be polled")
+    });
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
     assert!(
         base.prepare_build(
