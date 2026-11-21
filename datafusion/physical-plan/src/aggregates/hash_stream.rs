@@ -2006,7 +2006,10 @@ impl RecordBatchStream for FinalHashAggregateStream {
 
 #[cfg(test)]
 // Some tests need hashes to spread groups, so under forced collisions their helpers go unused.
-#[cfg_attr(feature = "force_hash_collisions", allow(unused))]
+#[cfg_attr(
+    feature = "force_hash_collisions",
+    expect(unused, reason = "tests that require distinct hashes are disabled")
+)]
 mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
