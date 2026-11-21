@@ -19,7 +19,7 @@ use std::any::Any;
 use std::fmt::Debug;
 use std::sync::Arc;
 
-use crate::output_requirements::OutputRequirementExec;
+use crate::output_requirements::{OutputRequirementExec, output_requirement_child};
 use crate::utils::{
     add_sort_above_with_check, is_coalesce_partitions, is_repartition,
     is_sort_preserving_merge,
@@ -1493,6 +1493,24 @@ pub fn ensure_distribution(
     ensure_distribution_with_stats(dist_context, config, &StatisticsContext::new())
 }
 
+/// A projection can hide the ORDER BY keys while preserving the sequence of rows.
+/// Splitting that stream into individually ordered partitions loses its global order.
+fn carries_global_output_order(plan: &dyn ExecutionPlan) -> bool {
+    if let Some(output) = plan.downcast_ref::<OutputRequirementExec>() {
+        return output.required_input_ordering()[0].is_some()
+            && matches!(
+                output
+                    .input_distribution_requirements()
+                    .child_distribution(0),
+                Some(Distribution::SinglePartition)
+            );
+    }
+    output_requirement_child(plan).is_some_and(|idx| {
+        plan.maintains_input_order()[idx]
+            && carries_global_output_order(plan.children()[idx].as_ref())
+    })
+}
+
 /// This function checks whether we need to add additional data exchange
 /// operators to satisfy distribution requirements. Since this function
 /// takes care of such requirements, we should avoid manually adding data
@@ -1713,7 +1731,9 @@ pub fn ensure_distribution_with_stats(
                 // Unless partitioning increases the partition count, it is not beneficial:
                 && increases_partition_count
                 && !preserve_partial_aggregate_partitioning
-                && !key_grouped;
+                && !key_grouped
+                && !(current_partitions == 1
+                    && carries_global_output_order(child.plan.as_ref()));
 
             // When `repartition_file_scans` is set, attempt to increase
             // parallelism at the source.

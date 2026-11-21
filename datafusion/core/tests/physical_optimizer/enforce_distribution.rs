@@ -5591,10 +5591,10 @@ fn parallelization_sorted_limit() -> Result<()> {
 }
 
 #[test]
-fn parallelization_limit_with_filter() -> Result<()> {
+fn global_order_survives_filter_and_limit() -> Result<()> {
     let schema = schema();
     let sort_key: LexOrdering = [PhysicalSortExpr {
-        expr: col("c", &schema)?,
+        expr: col("a", &schema)?,
         options: SortOptions::default(),
     }]
     .into();
@@ -5607,36 +5607,26 @@ fn parallelization_limit_with_filter() -> Result<()> {
     // Test: with parquet
     let plan_parquet_distrib =
         test_config.to_plan(plan_parquet.clone(), &DISTRIB_DISTRIB_SORT);
-    // even though data is sorted, we can use repartition here. Since
-    // ordering is not used in subsequent stages anyway.
-    // SortExec doesn't benefit from input partitioning
     assert_plan!(plan_parquet_distrib,
         @r"
     GlobalLimitExec: skip=0, fetch=100
-      CoalescePartitionsExec
-        LocalLimitExec: fetch=100
-          FilterExec: c@2 = 0
-            RepartitionExec: partitioning=RoundRobinBatch(10), input_partitions=1, maintains_sort_order=true
-              SortExec: expr=[c@2 ASC], preserve_partitioning=[false]
-                DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c, d, e], file_type=parquet
+      LocalLimitExec: fetch=100
+        FilterExec: c@2 = 0
+          SortExec: expr=[a@0 ASC], preserve_partitioning=[false]
+            DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c, d, e], file_type=parquet
     ");
     let plan_parquet_sort = test_config.to_plan(plan_parquet, &SORT_DISTRIB_DISTRIB);
     assert_plan!(plan_parquet_distrib, plan_parquet_sort);
 
     // Test: with csv
     let plan_csv_distrib = test_config.to_plan(plan_csv.clone(), &DISTRIB_DISTRIB_SORT);
-    // even though data is sorted, we can use repartition here. Since
-    // ordering is not used in subsequent stages anyway.
-    // SortExec doesn't benefit from input partitioning
     assert_plan!(plan_csv_distrib,
-                                                                                    @r"
+        @r"
     GlobalLimitExec: skip=0, fetch=100
-      CoalescePartitionsExec
-        LocalLimitExec: fetch=100
-          FilterExec: c@2 = 0
-            RepartitionExec: partitioning=RoundRobinBatch(10), input_partitions=1, maintains_sort_order=true
-              SortExec: expr=[c@2 ASC], preserve_partitioning=[false]
-                DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c, d, e], file_type=csv, has_header=false
+      LocalLimitExec: fetch=100
+        FilterExec: c@2 = 0
+          SortExec: expr=[a@0 ASC], preserve_partitioning=[false]
+            DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c, d, e], file_type=csv, has_header=false
     ");
     let plan_csv_sort = test_config.to_plan(plan_csv, &SORT_DISTRIB_DISTRIB);
     assert_plan!(plan_csv_distrib, plan_csv_sort);
