@@ -94,9 +94,8 @@ pub(crate) struct PrefetchPlan {
     /// The row groups prefetched ahead and not reached yet, by position, and
     /// their bytes.
     ahead: VecDeque<(usize, u64)>,
-    /// The row group the decoder reads, by position, and the leaf columns it
-    /// asked for first, so that what it asks for later counts as late reads.
-    current: Option<(usize, Vec<usize>)>,
+    /// The current row group and its byte ranges eligible for speculation.
+    current: Option<(usize, Vec<Range<u64>>)>,
     /// Whether each row group's late columns were prefetched, by position.
     speculated: Vec<bool>,
 }
@@ -182,21 +181,25 @@ impl PrefetchPlan {
         // columns would take then counts toward what the scan learns.
         let speculative =
             self.reach.speculative_chunk_bytes > 0 && self.late.speculates();
-        let offered: u64 = late
-            .iter()
-            .map(|&leaf| bytes(&self.speculative_ranges(pos, leaf)))
-            .sum();
-        self.late.offered.fetch_add(offered, Ordering::Relaxed);
-        self.current = Some((pos, asked.clone()));
+        let mut eligible = Vec::new();
+        if self.reach.speculative_chunk_bytes > 0 {
+            for &leaf in &late {
+                eligible.extend(self.speculative_ranges(pos, leaf));
+            }
+            // Physical chunk order need not match schema order.
+            eligible.sort_unstable_by_key(|range| range.start);
+            self.late
+                .offered
+                .fetch_add(bytes(&eligible), Ordering::Relaxed);
+        }
         self.ahead.retain(|&(p, _)| p > pos);
 
         let mut beyond = Beyond::default();
         if speculative && !self.speculated[pos] {
-            for &leaf in &late {
-                beyond.ranges.extend(self.speculative_ranges(pos, leaf));
-            }
+            beyond.ranges.extend_from_slice(&eligible);
             beyond.speculated.push(pos);
         }
+        self.current = Some((pos, eligible));
         if self.reach.read_ahead_bytes == 0 {
             return beyond;
         }
@@ -242,20 +245,22 @@ impl PrefetchPlan {
     /// Counts `ranges`, which the decoder asked for after the first of its row
     /// group, as read of the late columns.
     pub(crate) fn read(&self, ranges: &[Range<u64>]) {
-        let Some((pos, asked)) = &self.current else {
+        let Some((_, eligible)) = &self.current else {
             return;
         };
-        let index = self.planned[*pos].index;
-        let late: u64 = (self.leaves.iter())
-            .filter(|leaf| !asked.contains(leaf))
-            .map(|&leaf| {
-                let chunk = self.chunk(index, leaf);
-                ranges
+        if eligible.is_empty() {
+            return;
+        }
+        let late = ranges
+            .iter()
+            .map(|read| {
+                let first =
+                    eligible.partition_point(|candidate| candidate.end <= read.start);
+                eligible[first..]
                     .iter()
-                    .map(|r| {
-                        r.end
-                            .min(chunk.end)
-                            .saturating_sub(r.start.max(chunk.start))
+                    .take_while(|candidate| candidate.start < read.end)
+                    .map(|candidate| {
+                        candidate.end.min(read.end) - candidate.start.max(read.start)
                     })
                     .sum::<u64>()
             })
@@ -503,6 +508,34 @@ mod tests {
         let mask = ProjectionMask::leaves(md.file_metadata().schema_descr(), [0, 1, 2]);
         let mut p = plan(&md, &[0, 1], None, mask, reach, read_all());
         assert_eq!(p.after(&[chunk(&md, 0, 0)]).ranges, vec![chunk(&md, 0, 2)]);
+    }
+
+    #[test]
+    fn reading_an_ineligible_column_does_not_enable_speculation() {
+        let md = metadata(true);
+        let c = chunk(&md, 0, 2);
+        let large = chunk(&md, 0, 1);
+        let cap = c.end - c.start;
+        assert!(large.end - large.start > cap);
+        let late = Arc::new(LateReads::default());
+        let mask = ProjectionMask::leaves(md.file_metadata().schema_descr(), [0, 1, 2]);
+        let mut p = plan(
+            &md,
+            &[0, 1],
+            None,
+            mask,
+            PrefetchReach {
+                speculative_chunk_bytes: cap,
+                read_ahead_bytes: 0,
+            },
+            Arc::clone(&late),
+        );
+        let beyond = p.after(&[chunk(&md, 0, 0)]);
+        p.commit(beyond);
+        p.read(&[large]);
+        assert!(!late.speculates());
+        p.read(&[c]);
+        assert!(late.speculates());
     }
 
     #[test]
