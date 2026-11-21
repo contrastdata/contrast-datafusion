@@ -330,6 +330,9 @@ pub(super) struct ParquetMorselizer {
     /// container-level pruning. Sourced from
     /// `datafusion.execution.parquet.max_in_list_size`.
     pub max_in_list_size: usize,
+    /// Whether the files' inexact column minimums and maximums bound every
+    /// value of the files: see `ParquetSource::with_statistics_bounds`.
+    pub statistics_bounds: bool,
     /// Whether to read row groups in reverse order
     pub reverse_row_groups: bool,
     /// Optional sort order used to reorder row groups by their min/max statistics.
@@ -901,7 +904,8 @@ impl ParquetMorselizer {
                 &logical_file_schema,
                 &partitioned_file,
                 predicate_creation_errors.clone(),
-            )?;
+            )?
+            .with_inexact_bounds(self.statistics_bounds);
             // The files whose predicate no literal changed prune alike.
             Some(match &self.predicate {
                 Some(scan) if Arc::ptr_eq(scan, p) => pruner
@@ -2504,6 +2508,7 @@ mod test {
         coerce_int96: Option<TimeUnit>,
         max_predicate_cache_size: Option<usize>,
         max_in_list_size: usize,
+        statistics_bounds: bool,
         reverse_row_groups: bool,
         preserve_order: bool,
         condition_cache: Option<Arc<ConditionCache>>,
@@ -2728,6 +2733,7 @@ mod test {
                 coerce_int96: None,
                 max_predicate_cache_size: None,
                 max_in_list_size: MAX_IN_LIST_SIZE,
+                statistics_bounds: false,
                 reverse_row_groups: false,
                 preserve_order: false,
                 condition_cache: None,
@@ -2947,6 +2953,7 @@ mod test {
                 encryption_factory: None,
                 max_predicate_cache_size: self.max_predicate_cache_size,
                 max_in_list_size: self.max_in_list_size,
+                statistics_bounds: self.statistics_bounds,
                 reverse_row_groups: self.reverse_row_groups,
                 sort_order_for_reorder: None,
                 virtual_state,

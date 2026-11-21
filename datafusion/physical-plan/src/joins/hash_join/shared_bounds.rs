@@ -43,6 +43,7 @@ use crate::statistics::{StatisticsArgs, StatisticsContext};
 use arrow::array::ArrayRef;
 use arrow::datatypes::{DataType, Field, Schema};
 use datafusion_common::config::ConfigOptions;
+use datafusion_common::key_summary::{DEFAULT_MAX_INTERVALS, KeySummary};
 use datafusion_common::{
     DataFusionError, NullEquality, Result, ScalarValue, SharedResult,
     assert_or_internal_err,
@@ -51,7 +52,8 @@ use datafusion_execution::memory_pool::MemoryReservation;
 use datafusion_expr::Operator;
 use datafusion_functions::core::r#struct as struct_func;
 use datafusion_physical_expr::expressions::{
-    BinaryExpr, CaseExpr, Column, DynamicFilterPhysicalExpr, InListExpr, IsNullExpr, lit,
+    BinaryExpr, CaseExpr, Column, DynamicFilterPhysicalExpr, InListExpr, IsNullExpr,
+    KeySetExpr, lit,
 };
 use datafusion_physical_expr::{
     PhysicalExpr, PhysicalExprRef, RangePartitioning, ScalarFunctionExpr,
@@ -83,16 +85,85 @@ pub(crate) struct PartitionBounds {
     /// Min/max bounds for each join key column in this partition.
     /// Index corresponds to the join key expression index.
     column_bounds: Vec<ColumnBounds>,
+    /// The summary of each join key's values in this partition, for pruning
+    /// by statistics, if `hash_join_key_summary_pushdown` is on; a key whose
+    /// type has no summary has none.
+    summaries: Option<KeySummaries>,
 }
+
+/// The summary of the build side's values of each join key, in the join's order.
+pub(crate) type KeySummaries = Vec<Option<Arc<KeySummary>>>;
 
 impl PartitionBounds {
     pub(crate) fn new(column_bounds: Vec<ColumnBounds>) -> Self {
-        Self { column_bounds }
+        Self {
+            column_bounds,
+            summaries: None,
+        }
+    }
+
+    /// These bounds with the summaries of the keys.
+    pub(crate) fn with_summaries(mut self, summaries: Option<KeySummaries>) -> Self {
+        self.summaries = summaries;
+        self
     }
 
     pub(crate) fn get_column_bounds(&self, index: usize) -> Option<&ColumnBounds> {
         self.column_bounds.get(index)
     }
+
+    /// The summary of each key's values, if they were summarized.
+    pub(crate) fn summaries(&self) -> Option<&KeySummaries> {
+        self.summaries.as_ref()
+    }
+}
+
+/// `filter`, a join's filter of its probe rows, with the test of its keys (the right
+/// side of its top conjunction, or else all of it) wrapped in a [`KeySetExpr`] of
+/// `summaries`, which statistics are tested against.
+fn with_key_summaries(
+    filter: Arc<dyn PhysicalExpr>,
+    on_right: &[PhysicalExprRef],
+    summaries: KeySummaries,
+) -> Result<Arc<dyn PhysicalExpr>> {
+    if let Some(binary) = filter.downcast_ref::<BinaryExpr>()
+        && *binary.op() == Operator::And
+    {
+        let right = with_key_summaries(Arc::clone(binary.right()), on_right, summaries)?;
+        return Ok(Arc::new(BinaryExpr::new(
+            Arc::clone(binary.left()),
+            Operator::And,
+            right,
+        )));
+    }
+    Ok(Arc::new(KeySetExpr::try_new(
+        on_right.to_vec(),
+        summaries,
+        Some(filter),
+    )?))
+}
+
+/// The summary of each key's values over the partitions with rows, if every one of
+/// them summarized its keys and some key's summaries have a union.
+fn union_key_summaries(
+    partitions: &[&PartitionData],
+    keys: usize,
+    max_intervals: usize,
+) -> Option<KeySummaries> {
+    let mut parts = Vec::with_capacity(partitions.len());
+    for partition in partitions {
+        parts.push(partition.bounds.summaries()?);
+    }
+    let summaries: KeySummaries = (0..keys)
+        .map(|key| {
+            let summaries = parts
+                .iter()
+                .map(|part| part.get(key)?.as_deref())
+                .collect::<Option<Vec<&KeySummary>>>()?;
+            KeySummary::union(&summaries, max_intervals).map(Arc::new)
+        })
+        .collect();
+    summaries.iter().any(Option::is_some).then_some(summaries)
 }
 
 /// Creates a membership predicate for filter pushdown.
@@ -416,6 +487,8 @@ pub(crate) struct SharedBuildAccumulator {
     /// The probe-side streams that may still evaluate the filter: once the last has ended,
     /// the lookups the filter holds are let go.
     probing: AtomicIsize,
+    /// The most intervals of the union of the partitions' summaries of a key.
+    key_summary_max_intervals: usize,
 }
 
 /// Strategy for filter pushdown (decided at collection time)
@@ -580,7 +653,14 @@ impl SharedBuildAccumulator {
             probing: AtomicIsize::new(
                 right_child.output_partitioning().partition_count() as isize,
             ),
+            key_summary_max_intervals: DEFAULT_MAX_INTERVALS,
         }
+    }
+
+    /// The most intervals of the union of the partitions' summaries of a key.
+    pub(crate) fn with_key_summary_max_intervals(mut self, max_intervals: usize) -> Self {
+        self.key_summary_max_intervals = max_intervals;
+        self
     }
 
     /// Report build-side data from a partition
@@ -792,6 +872,17 @@ impl SharedBuildAccumulator {
                             self.probe_schema.as_ref(),
                         )?,
                     };
+                    let membership_expr =
+                        match (membership_expr, partition_data.bounds.summaries()) {
+                            (Some(membership), Some(summaries)) => {
+                                Some(with_key_summaries(
+                                    membership,
+                                    &self.on_right,
+                                    summaries.clone(),
+                                )?)
+                            }
+                            (membership, _) => membership,
+                        };
                     let bounds_expr = create_bounds_predicate(
                         &self.on_right,
                         &partition_data.bounds,
@@ -981,6 +1072,30 @@ impl SharedBuildAccumulator {
                         when_then_branches,
                         Some(lit(has_canceled_unknown)),
                     )?) as Arc<dyn PhysicalExpr>
+                };
+
+                // Statistics are tested against the union of the partitions' summaries,
+                // when every partition is known and each with rows summarized its keys.
+                let reported: Vec<&PartitionData> = partitions
+                    .iter()
+                    .filter_map(|partition| match partition {
+                        PartitionStatus::Reported(data)
+                            if !matches!(data.pushdown, PushdownStrategy::Empty) =>
+                        {
+                            Some(data)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                let filter_expr = match union_key_summaries(
+                    &reported,
+                    self.on_right.len(),
+                    self.key_summary_max_intervals,
+                ) {
+                    Some(summaries) if !has_canceled_unknown && !reported.is_empty() => {
+                        with_key_summaries(filter_expr, &self.on_right, summaries)?
+                    }
+                    _ => filter_expr,
                 };
 
                 self.dynamic_filter
@@ -1256,6 +1371,7 @@ pub(super) fn make_partitioned_accumulator_for_test(
         bloom_reservation: test_bloom_reservation(),
         bloom: Mutex::new(None),
         probing: AtomicIsize::new(1),
+        key_summary_max_intervals: DEFAULT_MAX_INTERVALS,
     }
 }
 
@@ -1327,6 +1443,7 @@ mod tests {
             bloom_reservation: test_bloom_reservation(),
             bloom: Mutex::new(None),
             probing: AtomicIsize::new(1),
+            key_summary_max_intervals: DEFAULT_MAX_INTERVALS,
         }
     }
 
@@ -2063,6 +2180,7 @@ mod tests {
             bloom_reservation: test_bloom_reservation(),
             bloom: Mutex::new(None),
             probing: AtomicIsize::new(1),
+            key_summary_max_intervals: DEFAULT_MAX_INTERVALS,
         }
     }
 
