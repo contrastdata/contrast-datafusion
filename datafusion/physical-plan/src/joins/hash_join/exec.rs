@@ -1746,7 +1746,10 @@ impl ExecutionPlan for HashJoinExec {
                 || {
                     let left_stream = self.left.execute(0, Arc::clone(&context))?;
 
-                    let parking = spill.as_ref().and_then(|_| build_parking());
+                    let parking = spill
+                        .as_ref()
+                        .filter(|_| self.build_room.is_none())
+                        .and_then(|_| build_parking());
                     let reservation = build_consumer(
                         "HashJoinInput".to_string(),
                         spill.is_some(),
@@ -1776,7 +1779,10 @@ impl ExecutionPlan for HashJoinExec {
             PartitionMode::Partitioned => {
                 let left_stream = self.left.execute(partition, Arc::clone(&context))?;
 
-                let parking = spill.as_ref().and_then(|_| build_parking());
+                let parking = spill
+                    .as_ref()
+                    .filter(|_| self.build_room.is_none())
+                    .and_then(|_| build_parking());
                 let reservation = build_consumer(
                     format!("HashJoinInput[{partition}]"),
                     spill.is_some(),
@@ -2626,7 +2632,14 @@ fn build_consumer(
 
 /// A parking for a build side that may spill, if there is a runtime to spill it on.
 fn build_parking() -> Option<Arc<Parking<BuildSideState>>> {
-    Parking::start(|state: &BuildSideState| state.reservation.size(), give_back)
+    Parking::start(
+        |state: &BuildSideState| match &state.spilling {
+            Some(build) => build.kept_bytes().min(state.reservation.size()),
+            None if !state.batches.is_empty() => state.reservation.size(),
+            None => 0,
+        },
+        give_back,
+    )
 }
 
 /// Collects all batches from the left (build) side stream and creates a hash map for joining.

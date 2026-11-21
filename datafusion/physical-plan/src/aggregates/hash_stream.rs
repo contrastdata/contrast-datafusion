@@ -434,7 +434,13 @@ type AggregateReclaimer = Parking<ParkedTable>;
 /// A parking for a final aggregation's table, if there is a runtime to spill it on.
 fn aggregate_reclaimer() -> Option<Arc<AggregateReclaimer>> {
     Parking::start(
-        |table: &ParkedTable| table.reservation.size(),
+        |table: &ParkedTable| {
+            if table.hash_table.building_group_count() > 1 {
+                table.reservation.size().min(table.hash_table.memory_size())
+            } else {
+                0
+            }
+        },
         ParkedTable::spill,
     )
 }
@@ -3009,19 +3015,22 @@ mod tests {
         };
         let batches = 40;
         for batch in 0..batches {
-            sender.unbounded_send(make_batch(batch * 128)).unwrap();
+            let mut input = make_batch(batch * 128)?;
+            if batch == 0 {
+                sender.unbounded_send(Ok(input.slice(0, 1))).unwrap();
+                assert!(stream.next().now_or_never().is_none());
+                assert_eq!(reclaimer.reclaimable(), 0);
+                assert_eq!(reclaimer.reclaim(usize::MAX), 0);
+                input = input.slice(1, input.num_rows() - 1);
+            }
+            sender.unbounded_send(Ok(input)).unwrap();
             // The channel input returns Pending after each batch: the table is parked.
             assert!(stream.next().now_or_never().is_none());
-            assert!(reclaimer.reclaimable() > 0);
             if batch == batches / 2 {
+                assert!(reclaimer.reclaimable() > 0);
                 assert!(reclaimer.reclaim(usize::MAX) > 0);
                 // Taken, it is no longer the pool's to take.
                 assert_eq!(reclaimer.reclaimable(), 0);
-                // The stream waits for its table until the pool has spilled it.
-                while reclaimer.reclaimable() == 0 {
-                    tokio::task::yield_now().await;
-                    assert!(stream.next().now_or_never().is_none());
-                }
             }
         }
         sender.close_channel();

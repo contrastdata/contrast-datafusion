@@ -210,6 +210,10 @@ pub(super) struct SpillingBuild {
 }
 
 impl SpillingBuild {
+    pub(super) fn kept_bytes(&self) -> usize {
+        self.kept_bytes.iter().sum()
+    }
+
     /// A spilling build side of `batches`, which `reservation` holds, split by group a batch
     /// at a time. Each batch's bytes go back as it is split, and its rows are kept only as the
     /// pool, or `room`, grants them again; the rest go to disk. So a build side short of a little
