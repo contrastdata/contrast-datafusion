@@ -4953,10 +4953,11 @@ mod tests {
             schema,
         )?) as Arc<dyn ExecutionPlan>;
 
+        // A hash aggregation that spills gives its groups in no set order.
         let result = crate::collect(aggregate_final, task_ctx).await?;
         if is_first_acc {
             allow_duplicates! {
-            assert_snapshot!(batches_to_string(&result), @r"
+            assert_snapshot!(batches_to_sort_string(&result), @r"
             +---+--------------------------------------------+
             | a | first_value(b) ORDER BY [b ASC NULLS LAST] |
             +---+--------------------------------------------+
@@ -4968,7 +4969,7 @@ mod tests {
             }
         } else {
             allow_duplicates! {
-            assert_snapshot!(batches_to_string(&result), @r"
+            assert_snapshot!(batches_to_sort_string(&result), @r"
             +---+-------------------------------------------+
             | a | last_value(b) ORDER BY [b ASC NULLS LAST] |
             +---+-------------------------------------------+

@@ -296,6 +296,79 @@ mod tests {
         Ok((batches_to_sort_string(&result), spills))
     }
 
+    /// A final aggregation of one group whose state outgrows the pool, a COUNT(DISTINCT) of
+    /// 60 000 values: spilling the group would free nothing, so it is counted instead.
+    #[tokio::test]
+    async fn a_table_of_one_group_is_counted_rather_than_spilled() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let batches = (0..30i64)
+            .map(|b| {
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(Int64Array::from(vec![7; 2000])),
+                        Arc::new((b * 2000..(b + 1) * 2000).collect::<Int64Array>()),
+                    ],
+                )
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let input = TestMemoryExec::try_new_exec(&[batches], Arc::clone(&schema), None)?;
+        let group_by =
+            PhysicalGroupBy::new_single(vec![(col("k", &schema)?, "k".to_string())]);
+        let aggregates = vec![Arc::new(
+            AggregateExprBuilder::new(count_udaf(), vec![col("v", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("distinct_v")
+                .distinct()
+                .build()?,
+        )];
+        let partial = Arc::new(AggregateExec::try_new(
+            AggregateMode::Partial,
+            group_by.clone(),
+            aggregates.clone(),
+            vec![None],
+            input,
+            Arc::clone(&schema),
+        )?);
+        let partial_schema = partial.schema();
+        let final_agg = Arc::new(AggregateExec::try_new(
+            AggregateMode::Final,
+            group_by.as_final(),
+            aggregates,
+            vec![None],
+            partial,
+            partial_schema,
+        )?);
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::new(FairSpillPool::new(256 << 10)))
+            .build_arc()?;
+        let context = Arc::new(
+            TaskContext::default()
+                .with_session_config(SessionConfig::new().with_batch_size(1024))
+                .with_runtime(runtime),
+        );
+        let result = collect(final_agg.execute(0, context)?).await?;
+        assert_eq!(
+            batches_to_sort_string(&result),
+            batches_to_sort_string(&[RecordBatch::try_new(
+                result[0].schema(),
+                vec![
+                    Arc::new(Int64Array::from(vec![7])),
+                    Arc::new(Int64Array::from(vec![60_000])),
+                ],
+            )?])
+        );
+        let spills = final_agg
+            .metrics()
+            .and_then(|metrics| metrics.spill_count())
+            .unwrap_or(0);
+        assert_eq!(spills, 0, "the one group was spilled");
+        Ok(())
+    }
+
     fn state(rows: i64) -> Result<RecordBatch> {
         let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
         Ok(RecordBatch::try_new(
