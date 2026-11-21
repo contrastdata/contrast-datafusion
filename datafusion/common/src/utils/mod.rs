@@ -1399,58 +1399,48 @@ fn fsl_values_row_number(list_size: i32, array_len: usize) -> Result<Int32Array>
 /// OR-reduction) decides whether to fall through to the rewriting path.
 /// Only arrays that actually contain `-0.0` pay for a new buffer.
 pub fn normalize_float_zero(array: &ArrayRef) -> ArrayRef {
-    use arrow::array::{Float16Array, Float32Array, Float64Array};
+    normalize_float_array::<false>(array)
+}
+
+/// Normalize signed zeros and all NaN signs and payloads for SQL equality.
+pub fn normalize_float_for_equality(array: &ArrayRef) -> ArrayRef {
+    normalize_float_array::<true>(array)
+}
+
+fn normalize_float_array<const NORMALIZE_NAN: bool>(array: &ArrayRef) -> ArrayRef {
     use arrow::datatypes::{Float16Type, Float32Type, Float64Type};
-    // -0.0 has only the sign bit set; no other finite or NaN value shares
-    // this bit pattern, so a strict-equality scan reliably gates the rewrite.
-    const NEG_ZERO_F16_BITS: u16 = half::f16::NEG_ZERO.to_bits();
-    const NEG_ZERO_F32_BITS: u32 = (-0.0_f32).to_bits();
-    const NEG_ZERO_F64_BITS: u64 = (-0.0_f64).to_bits();
+
+    fn normalize<T: ArrowPrimitiveType, const NORMALIZE_NAN: bool>(
+        array: &ArrayRef,
+    ) -> ArrayRef
+    where
+        T::Native: num_traits::Float,
+    {
+        use arrow::array::ArrowNativeTypeOp;
+        use num_traits::{Float, Zero};
+
+        let values = array.as_primitive::<T>();
+        let zero = T::Native::zero();
+        let canonical = |v: T::Native| {
+            if v == zero {
+                zero
+            } else if NORMALIZE_NAN && v.is_nan() {
+                T::Native::nan()
+            } else {
+                v
+            }
+        };
+        // Arrow's is_eq compares float bits, including signed zeros and NaN payloads.
+        if values.values().iter().any(|&v| !v.is_eq(canonical(v))) {
+            Arc::new(values.unary::<_, T>(canonical))
+        } else {
+            Arc::clone(array)
+        }
+    }
     match array.data_type() {
-        DataType::Float32 => {
-            let arr: &Float32Array = array.as_primitive::<Float32Type>();
-            if !arr
-                .values()
-                .iter()
-                .any(|v| v.to_bits() == NEG_ZERO_F32_BITS)
-            {
-                return Arc::clone(array);
-            }
-            let normalized: Float32Array =
-                arr.unary(|v| if v.to_bits() << 1 == 0 { 0.0_f32 } else { v });
-            Arc::new(normalized)
-        }
-        DataType::Float64 => {
-            let arr: &Float64Array = array.as_primitive::<Float64Type>();
-            if !arr
-                .values()
-                .iter()
-                .any(|v| v.to_bits() == NEG_ZERO_F64_BITS)
-            {
-                return Arc::clone(array);
-            }
-            let normalized: Float64Array =
-                arr.unary(|v| if v.to_bits() << 1 == 0 { 0.0_f64 } else { v });
-            Arc::new(normalized)
-        }
-        DataType::Float16 => {
-            let arr: &Float16Array = array.as_primitive::<Float16Type>();
-            if !arr
-                .values()
-                .iter()
-                .any(|v| v.to_bits() == NEG_ZERO_F16_BITS)
-            {
-                return Arc::clone(array);
-            }
-            let normalized: Float16Array = arr.unary(|v| {
-                if v.to_bits() << 1 == 0 {
-                    half::f16::from_bits(0)
-                } else {
-                    v
-                }
-            });
-            Arc::new(normalized)
-        }
+        DataType::Float16 => normalize::<Float16Type, NORMALIZE_NAN>(array),
+        DataType::Float32 => normalize::<Float32Type, NORMALIZE_NAN>(array),
+        DataType::Float64 => normalize::<Float64Type, NORMALIZE_NAN>(array),
         _ => Arc::clone(array),
     }
 }
@@ -1470,6 +1460,22 @@ pub fn normalize_float_zero_scalar(scalar: ScalarValue) -> ScalarValue {
             ScalarValue::Float16(Some(half::f16::from_bits(0)))
         }
         other => other,
+    }
+}
+
+/// Scalar counterpart of [`normalize_float_for_equality`].
+pub fn normalize_float_for_equality_scalar(scalar: ScalarValue) -> ScalarValue {
+    match scalar {
+        ScalarValue::Float16(Some(v)) if v.is_nan() => {
+            ScalarValue::Float16(Some(half::f16::NAN))
+        }
+        ScalarValue::Float32(Some(v)) if v.is_nan() => {
+            ScalarValue::Float32(Some(f32::NAN))
+        }
+        ScalarValue::Float64(Some(v)) if v.is_nan() => {
+            ScalarValue::Float64(Some(f64::NAN))
+        }
+        other => normalize_float_zero_scalar(other),
     }
 }
 
