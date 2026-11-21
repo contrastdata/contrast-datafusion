@@ -114,6 +114,12 @@ pub trait ParquetFilePrefetch: Send {
     /// returns whether it started on all of them.
     fn prefetch(&mut self, ranges: &[Range<u64>]) -> bool;
 
+    /// Starts fetching predicted ranges beyond the decoder's next request. A cache
+    /// can defer local read-ahead for these until the decoder requests them.
+    fn prefetch_ahead(&mut self, ranges: &[Range<u64>]) -> bool {
+        self.prefetch(ranges)
+    }
+
     /// How far beyond the ranges the decoder asks for the scan prefetches
     /// through this; by default no further.
     fn reach(&self) -> PrefetchReach {
