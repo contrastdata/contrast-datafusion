@@ -33,6 +33,7 @@ use super::spill::AggregateSpill;
 use crate::metrics::{
     BaselineMetrics, MetricBuilder, MetricCategory, RecordOutput, SpillMetrics,
 };
+use crate::spill::get_record_batch_memory_size;
 use crate::spill::spill_manager::SpillManager;
 use crate::stream::{EmptyRecordBatchStream, RecordBatchStreamAdapter};
 use crate::{SendableRecordBatchStream, metrics};
@@ -1048,17 +1049,42 @@ impl FinalHashAggregateStream {
     ) -> Result<()> {
         let elapsed_compute = self.baseline_metrics.elapsed_compute().clone();
 
-        while let Some(batch) = self.input.next().await.transpose()? {
+        'input: while let Some(input) = self.input.next().await.transpose()? {
             let _timer = elapsed_compute.timer();
-            // Rows of spilled partitions go to their files.
-            let batch = match &mut self.partition_spill {
-                Some(partition_spill) if partition_spill.any_spilled() => {
-                    match partition_spill.route(&batch)? {
-                        Some(kept) => kept,
-                        None => continue,
+            let batch = loop {
+                // Rows of spilled partitions go to their files.
+                let batch = match &mut self.partition_spill {
+                    Some(partition_spill) if partition_spill.any_spilled() => {
+                        match partition_spill.route(&input)? {
+                            Some(kept) => kept,
+                            None => continue 'input,
+                        }
                     }
+                    _ => input.clone(),
+                };
+                // Merging a batch of states grows the table by about the bytes the batch
+                // holds, far more than its rows suggest where a state holds every distinct
+                // value of a group: they are reserved before the merge allocates them, so
+                // that a refusal spills the table first, and the batch, routed again, is
+                // merged after. A table of one group, with nothing to split, counts them;
+                // an empty one merges first and spills what the batch's groups take.
+                let wanted = self.held_for(
+                    hash_table
+                        .memory_size()
+                        .saturating_add(get_record_batch_memory_size(&batch)),
+                );
+                if let Some(context) = spill_context.as_mut()
+                    && hash_table.building_group_count() > 0
+                    && self.reservation.size() < wanted
+                    && self.reservation.try_resize(wanted).is_err()
+                {
+                    if hash_table.building_group_count() > 1 {
+                        self.spill_table(hash_table, context)?;
+                        continue;
+                    }
+                    self.reservation.resize(wanted);
                 }
-                _ => batch,
+                break batch;
             };
             hash_table.aggregate_batch(&batch)?;
 
@@ -1094,6 +1120,16 @@ impl FinalHashAggregateStream {
                         "Final hash aggregate cannot spill because temporary files are not enabled in the DiskManager",
                     ))?;
 
+                    // A table of one group splits no further: spilling would write the
+                    // group and read it back to aggregate it again, freeing nothing, as for
+                    // a grouped COUNT(DISTINCT) whose one state holds every distinct value.
+                    // What it holds is counted instead, so that the pool sees it.
+                    if hash_table.building_group_count() == 1 {
+                        self.reservation
+                            .resize(self.held_for(hash_table.memory_size()));
+                        continue;
+                    }
+
                     // Sanity check: impossible to OOM when there is no group aggregated.
                     assert_ne_or_internal_err!(
                         hash_table.building_group_count(),
@@ -1101,48 +1137,7 @@ impl FinalHashAggregateStream {
                         "Final hash aggregate ran out of memory with no aggregated groups"
                     );
 
-                    let result = match &mut self.partition_spill {
-                        // The largest partitions go to disk and the rest back into the
-                        // emptied table, until what the table keeps fits its reservation.
-                        Some(partition_spill) => (|| loop {
-                            let Some(state) = hash_table.take_state_batch()? else {
-                                return Ok(());
-                            };
-                            let reservation = &self.reservation;
-                            let Some(kept) = partition_spill
-                                .spill_state(&state, |bytes| {
-                                    reservation.try_grow_ahead(bytes).is_ok()
-                                })?
-                            else {
-                                return Ok(());
-                            };
-                            // The copy of the kept rows is made.
-                            self.reservation.backed(usize::MAX);
-                            drop(state);
-                            hash_table.aggregate_batch(&kept)?;
-                            let size = hash_table.memory_size();
-                            if size <= self.reservation.size()
-                                || self.reservation.try_resize(size).is_ok()
-                            {
-                                return Ok(());
-                            }
-                        })(),
-                        // Sorts and spills one complete in-memory state run
-                        None => hash_table
-                            .take_state_batch()
-                            .and_then(|batch| spill_context.sort_and_spill(batch)),
-                    };
-
-                    // Spilling empties the aggregate table and releases its
-                    // accumulated memory. Only shrink the reservation: the
-                    // emptied table can keep capacity that the refused batch
-                    // added, and growing could fail at the memory limit.
-                    let held = self.reservation.size();
-                    self.reservation.shrink(
-                        held.saturating_sub(self.held_for(hash_table.memory_size())),
-                    );
-
-                    result?;
+                    self.spill_table(hash_table, spill_context)?;
 
                     // One sorted run was written; resume reading the original input.
                 }
@@ -1151,6 +1146,55 @@ impl FinalHashAggregateStream {
         }
 
         Ok(())
+    }
+
+    /// Moves the table's states to disk: the largest partitions with partition spilling,
+    /// otherwise one fully group-key-sorted spill run.
+    fn spill_table(
+        &mut self,
+        hash_table: &mut AggregateHashTable<FinalMarker>,
+        spill_context: &mut AggregateSpill,
+    ) -> Result<()> {
+        let result = match &mut self.partition_spill {
+            // The largest partitions go to disk and the rest back into the
+            // emptied table, until what the table keeps fits its reservation.
+            Some(partition_spill) => (|| loop {
+                let Some(state) = hash_table.take_state_batch()? else {
+                    return Ok(());
+                };
+                let reservation = &self.reservation;
+                let Some(kept) = partition_spill.spill_state(&state, |bytes| {
+                    reservation.try_grow_ahead(bytes).is_ok()
+                })?
+                else {
+                    return Ok(());
+                };
+                // The copy of the kept rows is made.
+                self.reservation.backed(usize::MAX);
+                drop(state);
+                hash_table.aggregate_batch(&kept)?;
+                let size = hash_table.memory_size();
+                if size <= self.reservation.size()
+                    || self.reservation.try_resize(size).is_ok()
+                {
+                    return Ok(());
+                }
+            })(),
+            // Sorts and spills one complete in-memory state run
+            None => hash_table
+                .take_state_batch()
+                .and_then(|batch| spill_context.sort_and_spill(batch)),
+        };
+
+        // Spilling empties the aggregate table and releases its
+        // accumulated memory. Only shrink the reservation: the
+        // emptied table can keep capacity that the refused batch
+        // added, and growing could fail at the memory limit.
+        let held = self.reservation.size();
+        self.reservation
+            .shrink(held.saturating_sub(self.held_for(hash_table.memory_size())));
+
+        result
     }
 
     /// Produce output from spills
