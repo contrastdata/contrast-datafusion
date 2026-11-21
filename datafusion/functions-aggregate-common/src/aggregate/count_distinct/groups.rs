@@ -901,6 +901,9 @@ pub struct IntegerDistinctCountGroupsAccumulator<T: ArrowPrimitiveType>
 where
     T::Native: Eq + Hash,
 {
+    // For densely populated groups present in the first batch, membership in the
+    // group's own set encodes the group index without storing it beside each key.
+    group_sets: Vec<datafusion_common::HashSet<T::Native, RandomState>>,
     seen: datafusion_common::HashSet<(usize, T::Native), RandomState>,
     counts: Vec<i64>,
 }
@@ -911,8 +914,46 @@ where
 {
     pub fn new() -> Self {
         Self {
+            group_sets: Vec::new(),
             seen: datafusion_common::HashSet::default(),
             counts: Vec::new(),
+        }
+    }
+
+    fn prepare_groups(&mut self, groups: usize, values: usize) {
+        if self.counts.is_empty() && groups > 0 {
+            // A separate set pays for its header when it saves more group tags
+            // than the header occupies. Later groups share the pair table.
+            let set_bytes =
+                size_of::<datafusion_common::HashSet<T::Native, RandomState>>();
+            if values.saturating_mul(size_of::<usize>())
+                >= groups.saturating_mul(set_bytes)
+            {
+                self.group_sets.resize_with(groups, Default::default);
+            }
+        }
+        self.counts.resize(groups, 0);
+    }
+
+    #[inline]
+    fn insert(&mut self, group: usize, key: T::Native) {
+        let added = match self.group_sets.get_mut(group) {
+            Some(set) => set.insert(key),
+            None => self.seen.insert((group, key)),
+        };
+        self.counts[group] += i64::from(added);
+    }
+
+    fn take_group_sets(
+        &mut self,
+        emit_to: EmitTo,
+    ) -> Vec<datafusion_common::HashSet<T::Native, RandomState>> {
+        match emit_to {
+            EmitTo::All => take(&mut self.group_sets),
+            EmitTo::First(n) => self
+                .group_sets
+                .drain(..n.min(self.group_sets.len()))
+                .collect(),
         }
     }
 }
@@ -939,22 +980,19 @@ where
         total_num_groups: usize,
     ) -> Result<()> {
         debug_assert_eq!(values.len(), 1);
-        self.counts.resize(total_num_groups, 0);
+        self.prepare_groups(total_num_groups, group_indices.len());
         let arr = values[0].as_primitive::<T>();
         crate::aggregate::groups_accumulator::accumulate::accumulate(
             group_indices,
             arr,
             opt_filter,
-            |group_idx, value| {
-                if self.seen.insert((group_idx, value)) {
-                    self.counts[group_idx] += 1;
-                }
-            },
+            |group_idx, value| self.insert(group_idx, value),
         );
         Ok(())
     }
 
     fn evaluate(&mut self, emit_to: EmitTo) -> Result<ArrayRef> {
+        drop(self.take_group_sets(emit_to));
         let counts = emit_to.take_needed(&mut self.counts);
 
         match emit_to {
@@ -995,17 +1033,19 @@ where
             EmitTo::First(n) => n,
         };
 
-        // Prefix-sum counts[..num_emitted] into offsets
-        let mut offsets = Vec::with_capacity(num_emitted + 1);
-        offsets.push(0i32);
-        let mut total = 0i32;
-        for &c in &self.counts[..num_emitted] {
-            total += c as i32;
-            offsets.push(total);
-        }
-
-        let mut all_values = vec![T::Native::default(); total as usize];
+        let offsets = list_offsets(&self.counts[..num_emitted])?;
+        let mut all_values = vec![T::Native::default(); offsets[num_emitted] as usize];
         let mut cursors: Vec<i32> = offsets[..num_emitted].to_vec();
+
+        for (group, keys) in self.take_group_sets(emit_to).into_iter().enumerate() {
+            let start = offsets[group] as usize;
+            for (out, key) in all_values[start..offsets[group + 1] as usize]
+                .iter_mut()
+                .zip(keys)
+            {
+                *out = key;
+            }
+        }
 
         if matches!(emit_to, EmitTo::All) {
             for (group_idx, value) in take(&mut self.seen) {
@@ -1016,7 +1056,9 @@ where
             self.counts = Vec::new();
         } else {
             let mut remaining = datafusion_common::HashSet::with_capacity_and_hasher(
-                self.seen.len().saturating_sub(total as usize),
+                self.seen
+                    .len()
+                    .saturating_sub(offsets[num_emitted] as usize),
                 RandomState::default(),
             );
             for (group_idx, value) in self.seen.drain() {
@@ -1053,19 +1095,20 @@ where
         total_num_groups: usize,
     ) -> Result<()> {
         debug_assert_eq!(values.len(), 1);
-        self.counts.resize(total_num_groups, 0);
         let list_array = values[0].as_list::<i32>();
         let inner = list_array.values().as_primitive::<T>();
         let inner_values = inner.values();
         let offsets = list_array.offsets();
+        self.prepare_groups(
+            total_num_groups,
+            (offsets[group_indices.len()] - offsets[0]) as usize,
+        );
 
         for (row_idx, &group_idx) in group_indices.iter().enumerate() {
             let start = offsets[row_idx] as usize;
             let end = offsets[row_idx + 1] as usize;
             for &value in &inner_values[start..end] {
-                if self.seen.insert((group_idx, value)) {
-                    self.counts[group_idx] += 1;
-                }
+                self.insert(group_idx, value);
             }
         }
 
@@ -1082,7 +1125,14 @@ where
     }
     fn size(&self) -> usize {
         size_of::<Self>()
-            + self.seen.capacity() * (size_of::<(usize, T::Native)>() + size_of::<u64>())
+            + self.group_sets.capacity()
+                * size_of::<datafusion_common::HashSet<T::Native, RandomState>>()
+            + self
+                .group_sets
+                .iter()
+                .map(|set| set.allocation_size())
+                .sum::<usize>()
+            + self.seen.allocation_size()
             + self.counts.capacity() * size_of::<i64>()
     }
 }
@@ -2601,6 +2651,22 @@ mod tests {
         expected.sort_unstable();
         assert_eq!(seen, expected);
         assert!(accumulator.size() < 1024);
+        Ok(())
+    }
+
+    #[test]
+    fn integer_sets_keep_later_groups_after_prefix_emission() -> Result<()> {
+        let mut acc = IntegerDistinctCountGroupsAccumulator::<Int64Type>::new();
+        let first: ArrayRef = Arc::new(Int64Array::from_iter_values(0..64));
+        let groups: Vec<_> = (0..64).map(|i| i % 2).collect();
+        acc.update_batch(&[first], &groups, None, 2)?;
+        assert_eq!(acc.group_sets.len(), 2);
+        let more: ArrayRef = Arc::new(Int64Array::from(vec![0, 1, 7, 7, 9]));
+        acc.update_batch(&[more], &[0, 1, 2, 2, 3], None, 4)?;
+        let state = acc.state(EmitTo::First(1))?;
+        assert_eq!(counts(&acc.evaluate(EmitTo::First(1))?), vec![32]);
+        acc.merge_batch(&state, &[0], 2)?;
+        assert_eq!(counts(&acc.evaluate(EmitTo::All)?), vec![33, 1]);
         Ok(())
     }
 
