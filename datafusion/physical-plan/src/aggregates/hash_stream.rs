@@ -33,7 +33,9 @@ use std::task::{Context, Poll};
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use datafusion_common::{DataFusionError, Result, internal_datafusion_err, internal_err};
-use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
+use datafusion_execution::memory_pool::{
+    MemoryConsumer, MemoryReclaimer, MemoryReservation,
+};
 use datafusion_execution::{SpillFile, TaskContext};
 use datafusion_physical_expr::PhysicalSortExpr;
 use datafusion_physical_expr::expressions::Column;
@@ -53,6 +55,7 @@ use super::skip_partial::SkipAggregationProbe;
 use crate::metrics::{
     BaselineMetrics, MetricBuilder, MetricCategory, RecordOutput, SpillMetrics,
 };
+use crate::reclaim::Parking;
 use crate::sorts::IncrementalSortIterator;
 use crate::sorts::streaming_merge::{SortedSpillFile, StreamingMergeBuilder};
 use crate::spill::get_record_batch_memory_size;
@@ -381,12 +384,66 @@ pub(crate) struct FinalHashAggregateStream {
     /// Whether this aggregates a spilled partition, whose reservation goes back to `handoff`
     /// with its bytes when done, for the next partition.
     replays_partition: bool,
+    /// Lets the pool spill the table while the input is pending, if the aggregation spills by
+    /// partition and is not of a spilled partition.
+    reclaimer: Option<Arc<AggregateReclaimer>>,
     /// A batch of input whose merge waits for the table to spill first.
     pending: Option<RecordBatch>,
 }
 
 /// A reservation that passes from one aggregation of spilled partitions to the next.
 type Handoff = Arc<std::sync::Mutex<Option<MemoryReservation>>>;
+
+/// A final aggregation's table and what it spills to, parked while its input is pending, when
+/// the pool may take them: see [`AggregateReclaimer`].
+struct ParkedTable {
+    hash_table: AggregateHashTable<FinalMarker>,
+    spill_context: Option<Box<FinalSpillContext>>,
+    partition_spill: PartitionSpill,
+    reservation: MemoryReservation,
+}
+
+impl ParkedTable {
+    /// Spills partitions until the table holds `bytes` fewer, or nothing: what it keeps is
+    /// reserved ahead before it is copied, or every partition goes.
+    fn spill(mut self, bytes: usize) -> Result<Self> {
+        let target = self.hash_table.memory_size().saturating_sub(bytes);
+        while self.hash_table.memory_size() > target {
+            let Some(state) = self.hash_table.take_state_batch()? else {
+                break;
+            };
+            let reservation = &self.reservation;
+            let kept = self
+                .partition_spill
+                .spill_state(&state, |bytes| reservation.try_grow_ahead(bytes).is_ok())?;
+            self.reservation.backed(usize::MAX);
+            drop(state);
+            if let Some(kept) = kept {
+                self.hash_table.aggregate_batch(&kept)?;
+            }
+        }
+        self.reservation.resize(self.hash_table.memory_size());
+        Ok(self)
+    }
+}
+
+/// Lets the memory pool take the table of a final aggregation that waits for input and have it
+/// spill partitions: see [`Parking`].
+type AggregateReclaimer = Parking<ParkedTable>;
+
+/// A parking for a final aggregation's table, if there is a runtime to spill it on.
+fn aggregate_reclaimer() -> Option<Arc<AggregateReclaimer>> {
+    Parking::start(
+        |table: &ParkedTable| {
+            if table.hash_table.building_group_count() > 1 {
+                table.reservation.size().min(table.hash_table.memory_size())
+            } else {
+                0
+            }
+        },
+        ParkedTable::spill,
+    )
+}
 
 /// The aggregation of each spilled partition from its file, after the table's groups.
 struct PartitionReplay {
@@ -455,6 +512,8 @@ enum FinalHashAggregateState {
     MergingSpills {
         stream: SendableRecordBatchStream,
     },
+    /// The input is pending, and the table is parked for the pool: see [`AggregateReclaimer`].
+    Parked,
     Done,
     /// Sentinel state to use when returning error from any other states, because:
     /// - It explicitly releases state-owned resources immediately
@@ -1292,11 +1351,23 @@ impl FinalHashAggregateStream {
         let handed = handoff
             .as_ref()
             .and_then(|handoff| handoff.lock().unwrap_or_else(|e| e.into_inner()).take());
-        let reservation = match handed {
-            Some(reservation) => reservation,
-            None => MemoryConsumer::new(format!("FinalHashAggregateStream[{partition}]"))
-                .with_can_spill(can_spill)
-                .register(context.memory_pool()),
+        // The aggregation of the input, rather than of a spilled partition, lets the pool spill
+        // its table while it waits for input.
+        let reclaimer = (partition_spill.is_some() && handoff.is_none())
+            .then(aggregate_reclaimer)
+            .flatten();
+        let reservation = match (handed, &reclaimer) {
+            (Some(reservation), _) => reservation,
+            (None, Some(reclaimer)) => {
+                MemoryConsumer::new(format!("FinalHashAggregateStream[{partition}]"))
+                    .with_reclaimer(Arc::clone(reclaimer) as Arc<dyn MemoryReclaimer>)
+                    .register(context.memory_pool())
+            }
+            (None, None) => {
+                MemoryConsumer::new(format!("FinalHashAggregateStream[{partition}]"))
+                    .with_can_spill(can_spill)
+                    .register(context.memory_pool())
+            }
         };
         hash_table.reserve_expected_groups(agg, &reservation);
 
@@ -1334,6 +1405,7 @@ impl FinalHashAggregateStream {
             replays_partition: handoff.is_some(),
             pending: None,
             handoff,
+            reclaimer,
         })
     }
 
@@ -1442,13 +1514,30 @@ impl FinalHashAggregateStream {
             None => self.input.poll_next_unpin(cx),
         };
         match next {
-            Poll::Pending => ControlFlow::Break((
-                Poll::Pending,
-                FinalHashAggregateState::ReadingInput {
-                    hash_table,
-                    spill_context,
-                },
-            )),
+            Poll::Pending => {
+                // The table waits with the input: the pool may take it meanwhile.
+                if let Some(reclaimer) = &self.reclaimer
+                    && let Some(partition_spill) = self.partition_spill.take()
+                {
+                    reclaimer.park(ParkedTable {
+                        hash_table,
+                        spill_context,
+                        partition_spill,
+                        reservation: self.reservation.take(),
+                    });
+                    return ControlFlow::Break((
+                        Poll::Pending,
+                        FinalHashAggregateState::Parked,
+                    ));
+                }
+                ControlFlow::Break((
+                    Poll::Pending,
+                    FinalHashAggregateState::ReadingInput {
+                        hash_table,
+                        spill_context,
+                    },
+                ))
+            }
             Poll::Ready(Some(Ok(batch))) => {
                 let elapsed_compute = self.baseline_metrics.elapsed_compute().clone();
                 let timer = elapsed_compute.timer();
@@ -1842,6 +1931,33 @@ impl FinalHashAggregateStream {
         }
     }
 
+    /// Takes the table back from where it waited for input, once the pool is done with it if it
+    /// took it, and reads input again.
+    fn handle_parked(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> FinalHashAggregateStateTransition {
+        let Some(reclaimer) = self.reclaimer.clone() else {
+            return Self::break_with_internal_err(
+                "Final hash aggregate stream parked without a reclaimer",
+            );
+        };
+        match reclaimer.resume(cx) {
+            Poll::Pending => {
+                ControlFlow::Break((Poll::Pending, FinalHashAggregateState::Parked))
+            }
+            Poll::Ready(Err(e)) => Self::break_with_err(e),
+            Poll::Ready(Ok(table)) => {
+                self.partition_spill = Some(table.partition_spill);
+                self.reservation = table.reservation;
+                ControlFlow::Continue(FinalHashAggregateState::ReadingInput {
+                    hash_table: table.hash_table,
+                    spill_context: table.spill_context,
+                })
+            }
+        }
+    }
+
     /// What follows the table's groups: the aggregation of the spilled partitions, if any, which
     /// the table's reservation passes to with its bytes; or the end.
     fn after_table(&mut self) -> FinalHashAggregateState {
@@ -1854,6 +1970,14 @@ impl FinalHashAggregateStream {
                 FinalHashAggregateState::MergingSpills { stream }
             }
             None => FinalHashAggregateState::Done,
+        }
+    }
+}
+
+impl Drop for FinalHashAggregateStream {
+    fn drop(&mut self) {
+        if let Some(reclaimer) = &self.reclaimer {
+            reclaimer.clear();
         }
     }
 }
@@ -1947,6 +2071,7 @@ impl Stream for FinalHashAggregateStream {
                 state @ FinalHashAggregateState::ProducingOutput { .. } => {
                     self.handle_producing_output(state)
                 }
+                FinalHashAggregateState::Parked => self.handle_parked(cx),
                 state @ FinalHashAggregateState::Error => {
                     self.close_input();
                     self.reservation.free();
@@ -2022,7 +2147,7 @@ mod tests {
     use crate::streaming::{PartitionStream, StreamingTableExec};
     use crate::test::TestMemoryExec;
 
-    use arrow::array::{Int16Array, Int32Array, Int64Array};
+    use arrow::array::{AsArray, Int16Array, Int32Array, Int64Array};
     use arrow::datatypes::{DataType, Field, Schema};
     use datafusion_common::{Result, resources_datafusion_err};
     use datafusion_execution::config::SessionConfig;
@@ -2776,6 +2901,160 @@ mod tests {
         assert_eq!(counts.len() as i64, batches * 127 + 1);
         assert_eq!(counts[&0], batches);
         assert!(counts.iter().all(|(key, count)| *key == 0 || *count == 1));
+        Ok(())
+    }
+
+    /// A pool without a limit that keeps the reclaimers of the consumers registered with it.
+    #[derive(Debug, Default)]
+    struct ReclaimingPool {
+        reserved: AtomicUsize,
+        reclaimers: Mutex<Vec<Arc<dyn MemoryReclaimer>>>,
+    }
+
+    impl std::fmt::Display for ReclaimingPool {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "ReclaimingPool")
+        }
+    }
+
+    impl MemoryPool for ReclaimingPool {
+        fn name(&self) -> &str {
+            "reclaiming"
+        }
+
+        fn register(&self, consumer: &MemoryConsumer) {
+            if let Some(reclaimer) = consumer.reclaimer() {
+                self.reclaimers.lock().push(Arc::clone(reclaimer));
+            }
+        }
+
+        fn grow(&self, _reservation: &MemoryReservation, additional: usize) {
+            self.reserved.fetch_add(additional, Ordering::Relaxed);
+        }
+
+        fn shrink(&self, _reservation: &MemoryReservation, shrink: usize) {
+            self.reserved.fetch_sub(shrink, Ordering::Relaxed);
+        }
+
+        fn try_grow(
+            &self,
+            reservation: &MemoryReservation,
+            additional: usize,
+        ) -> Result<()> {
+            self.grow(reservation, additional);
+            Ok(())
+        }
+
+        fn reserved(&self) -> usize {
+            self.reserved.load(Ordering::Relaxed)
+        }
+    }
+
+    /// While its input is pending, a final aggregation's table is the pool's to take: the pool
+    /// has its partitions spilled, and every group still comes out once, with all its rows.
+    #[tokio::test]
+    async fn the_pool_spills_the_table_of_a_final_aggregation_that_waits() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let groups = PhysicalGroupBy::new_single(vec![(col("k", &schema)?, "k".into())]);
+        let aggregates = vec![Arc::new(
+            AggregateExprBuilder::new(count_udaf(), vec![col("v", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("count")
+                .build()?,
+        )];
+        let partial_schema = AggregateExec::try_new(
+            AggregateMode::Partial,
+            groups.clone(),
+            aggregates.clone(),
+            vec![None],
+            TestMemoryExec::try_new_exec(&[vec![]], Arc::clone(&schema), None)?,
+            Arc::clone(&schema),
+        )?
+        .schema();
+        let (sender, receiver) = unbounded();
+        let input = StreamingTableExec::try_new(
+            Arc::clone(&partial_schema),
+            vec![Arc::new(ChannelPartition {
+                schema: Arc::clone(&partial_schema),
+                receiver: Mutex::new(Some(receiver)),
+            })],
+            None,
+            vec![],
+            false,
+            None,
+        )?;
+        let aggregate = AggregateExec::try_new(
+            AggregateMode::Final,
+            groups.as_final(),
+            aggregates,
+            vec![None],
+            Arc::new(input),
+            schema,
+        )?;
+        let pool = Arc::new(ReclaimingPool::default());
+        let context = Arc::new(
+            TaskContext::default()
+                .with_session_config(SessionConfig::new().with_batch_size(128))
+                .with_runtime(
+                    RuntimeEnvBuilder::new()
+                        .with_memory_pool(Arc::clone(&pool) as _)
+                        .build_arc()?,
+                ),
+        );
+        let mut stream = FinalHashAggregateStream::new(&aggregate, &context, 0)?;
+        let reclaimer = Arc::clone(&pool.reclaimers.lock()[0]);
+        let make_batch = |start: i64| -> Result<RecordBatch> {
+            let keys = (start..start + 128).map(|k| if k % 128 == 0 { 0 } else { k });
+            Ok(RecordBatch::try_new(
+                Arc::clone(&partial_schema),
+                vec![
+                    Arc::new(Int64Array::from_iter_values(keys)),
+                    Arc::new(Int64Array::from(vec![1; 128])),
+                ],
+            )?)
+        };
+        let batches = 40;
+        for batch in 0..batches {
+            let mut input = make_batch(batch * 128)?;
+            if batch == 0 {
+                sender.unbounded_send(Ok(input.slice(0, 1))).unwrap();
+                assert!(stream.next().now_or_never().is_none());
+                assert_eq!(reclaimer.reclaimable(), 0);
+                assert_eq!(reclaimer.reclaim(usize::MAX), 0);
+                input = input.slice(1, input.num_rows() - 1);
+            }
+            sender.unbounded_send(Ok(input)).unwrap();
+            // The channel input returns Pending after each batch: the table is parked.
+            assert!(stream.next().now_or_never().is_none());
+            if batch == batches / 2 {
+                assert!(reclaimer.reclaimable() > 0);
+                assert!(reclaimer.reclaim(usize::MAX) > 0);
+                // Taken, it is no longer the pool's to take.
+                assert_eq!(reclaimer.reclaimable(), 0);
+            }
+        }
+        sender.close_channel();
+        let output = collect(Box::pin(stream)).await?;
+        assert!(aggregate.metrics().unwrap().spill_count().unwrap() > 0);
+        let mut counts = std::collections::BTreeMap::new();
+        for batch in &output {
+            let keys = batch
+                .column(0)
+                .as_primitive::<arrow::datatypes::Int64Type>();
+            let values = batch
+                .column(1)
+                .as_primitive::<arrow::datatypes::Int64Type>();
+            for (key, value) in keys.values().iter().zip(values.values()) {
+                assert!(counts.insert(*key, *value).is_none(), "key {key} twice");
+            }
+        }
+        assert_eq!(counts.len() as i64, batches * 127 + 1);
+        assert_eq!(counts[&0], batches);
+        assert!(counts.iter().all(|(key, count)| *key == 0 || *count == 1));
+        assert_eq!(pool.reserved(), 0);
         Ok(())
     }
 }

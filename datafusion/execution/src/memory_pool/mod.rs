@@ -293,6 +293,12 @@ pub struct MemoryConsumer {
 /// not wait for the operator: it takes the state only if the operator is not using it, and spills
 /// it on a task of its own; the bytes leave the pool once they are written.
 pub trait MemoryReclaimer: Send + Sync + std::fmt::Debug {
+    /// Whether the pool may ask this operator to spill before an allocation is refused.
+    /// Operators that must allocate a partitioning copy may defer until memory is needed.
+    fn can_reclaim_ahead(&self) -> bool {
+        true
+    }
+
     /// The bytes reclaiming could free now.
     fn reclaimable(&self) -> usize;
 
