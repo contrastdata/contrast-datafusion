@@ -10,7 +10,10 @@ use arrow::compute::kernels::cmp::{
 };
 use arrow::compute::{SortOptions, ilike, like, nilike, nlike};
 use arrow::error::ArrowError;
-use datafusion_common::float_semantics::{has_float_leaf, normalize_floats};
+use datafusion_common::float_semantics::{
+    has_float_leaf, normalize_floats, normalize_floats_for_equality,
+    normalize_scalar_for_equality,
+};
 use datafusion_common::{Result, ScalarValue};
 use datafusion_common::{arrow_datafusion_err, assert_or_internal_err, internal_err};
 use datafusion_expr_common::columnar_value::ColumnarValue;
@@ -72,18 +75,29 @@ pub fn apply_cmp(
             }
         };
 
-        // Arrow's comparison kernels use IEEE 754 totalOrder semantics for
-        // floats, which treats `-0.0` and `+0.0` as distinct. Normalize float
-        // operands so SQL semantics (`+0.0 == -0.0`) hold. No-op for
-        // non-float types.
-        let lhs = normalize_cmp_input(lhs);
-        let rhs = normalize_cmp_input(rhs);
+        // Arrow compares floats by totalOrder. SQL equality groups signed zeros
+        // together and treats every NaN sign and payload as the same value.
+        let equality = matches!(
+            op,
+            Operator::Eq
+                | Operator::NotEq
+                | Operator::IsDistinctFrom
+                | Operator::IsNotDistinctFrom
+        );
+        let lhs = normalize_cmp_input(lhs, equality);
+        let rhs = normalize_cmp_input(rhs, equality);
         apply(&lhs, &rhs, |l, r| Ok(Arc::new(f(l, r)?)))
     }
 }
 
-fn normalize_cmp_input(cv: &ColumnarValue) -> ColumnarValue {
+fn normalize_cmp_input(cv: &ColumnarValue, equality: bool) -> ColumnarValue {
     match cv {
+        ColumnarValue::Array(a) if equality => {
+            ColumnarValue::Array(normalize_floats_for_equality(a))
+        }
+        ColumnarValue::Scalar(s) if equality => {
+            ColumnarValue::Scalar(normalize_scalar_for_equality(s.clone()))
+        }
         ColumnarValue::Array(a) => ColumnarValue::Array(normalize_floats(a)),
         ColumnarValue::Scalar(s) => ColumnarValue::Scalar(s.clone().normalize()),
     }

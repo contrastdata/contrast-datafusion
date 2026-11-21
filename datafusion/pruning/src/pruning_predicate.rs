@@ -2348,6 +2348,22 @@ fn or_expr(
 fn build_eq_statistics_expr(
     expr_builder: &mut PruningExpressionBuilder,
 ) -> Result<Arc<dyn PhysicalExpr>> {
+    // Parquet bounds may omit NaNs. Even bounds that include a NaN can
+    // represent a different sign or payload from an equal NaN literal.
+    if let Some(literal) = expr_builder
+        .scalar_expr()
+        .downcast_ref::<phys_expr::Literal>()
+        && match literal.value() {
+            ScalarValue::Float16(Some(v)) => v.is_nan(),
+            ScalarValue::Float32(Some(v)) => v.is_nan(),
+            ScalarValue::Float64(Some(v)) => v.is_nan(),
+            _ => false,
+        }
+    {
+        return Ok(Arc::new(phys_expr::Literal::new(ScalarValue::Boolean(
+            Some(true),
+        ))));
+    }
     let min_column_expr = expr_builder.min_column_expr()?;
     let max_column_expr = expr_builder.max_column_expr()?;
     Ok(and_expr(

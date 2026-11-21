@@ -2799,6 +2799,8 @@ fn constant_value_from_stats(
 ) -> Option<ScalarValue> {
     if let (Precision::Exact(min), Precision::Exact(max)) =
         (&column_stats.min_value, &column_stats.max_value)
+        // Float bounds exclude NaNs, so equal endpoints do not imply a constant.
+        && !min.data_type().is_floating()
         && min == max
         && !min.is_null()
         && matches!(column_stats.null_count, Precision::Exact(0))

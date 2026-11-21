@@ -32,6 +32,8 @@ use arrow::datatypes::{
 };
 use half::f16;
 
+use crate::ScalarValue;
+
 /// The floating point types the functions in this module are defined for:
 /// [`f16`](struct@f16), [`f32`] and [`f64`].
 pub trait FloatSemantics: Copy {
@@ -163,6 +165,61 @@ where
         return Arc::clone(array);
     }
     Arc::new(arr.unary::<_, T>(normalize_float))
+}
+
+/// Like [`normalize_floats`], and for SQL equality also folds every NaN sign
+/// and payload into one NaN: arrow's comparison kernels compare float bits.
+/// Arrays without such values are shared rather than copied.
+pub fn normalize_floats_for_equality(array: &ArrayRef) -> ArrayRef {
+    match array.data_type() {
+        DataType::Float16 => normalize_primitive_for_equality::<Float16Type>(array),
+        DataType::Float32 => normalize_primitive_for_equality::<Float32Type>(array),
+        DataType::Float64 => normalize_primitive_for_equality::<Float64Type>(array),
+        _ => normalize_floats(array),
+    }
+}
+
+/// Scalar counterpart of [`normalize_floats_for_equality`].
+pub fn normalize_scalar_for_equality(scalar: ScalarValue) -> ScalarValue {
+    match scalar {
+        ScalarValue::Float16(Some(v)) if v.is_nan() => {
+            ScalarValue::Float16(Some(f16::NAN))
+        }
+        ScalarValue::Float32(Some(v)) if v.is_nan() => {
+            ScalarValue::Float32(Some(f32::NAN))
+        }
+        ScalarValue::Float64(Some(v)) if v.is_nan() => {
+            ScalarValue::Float64(Some(f64::NAN))
+        }
+        other => other.normalize(),
+    }
+}
+
+fn normalize_primitive_for_equality<T>(array: &ArrayRef) -> ArrayRef
+where
+    T: ArrowPrimitiveType,
+    T::Native: num_traits::Float,
+{
+    use arrow::array::ArrowNativeTypeOp;
+    use num_traits::{Float, Zero};
+
+    let values = array.as_primitive::<T>();
+    let zero = T::Native::zero();
+    let canonical = |v: T::Native| {
+        if v == zero {
+            zero
+        } else if v.is_nan() {
+            T::Native::nan()
+        } else {
+            v
+        }
+    };
+    // `is_eq` compares float bits, including signed zeros and NaN payloads.
+    if values.values().iter().any(|&v| !v.is_eq(canonical(v))) {
+        Arc::new(values.unary::<_, T>(canonical))
+    } else {
+        Arc::clone(array)
+    }
 }
 
 /// Whether `data_type` is a float or contains a float at any depth of its
