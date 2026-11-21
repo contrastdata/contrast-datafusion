@@ -17,7 +17,7 @@ use std::fmt::Debug;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use tempfile::{Builder, NamedTempFile, TempDir};
+use tempfile::{Builder, TempDir, TempPath};
 pub const DEFAULT_MAX_TEMP_DIRECTORY_SIZE: u64 = 100 * 1024 * 1024 * 1024; // 100GB
 pub const DEFAULT_MAX_SPILL_MERGE_FAN_IN: usize = 0;
 
@@ -373,7 +373,8 @@ impl DiskManager {
                 Builder::new()
                     .prefix(&escape_for_temp_file_name_prefix(request_description))
                     .tempfile_in(local_dirs[dir_index].as_ref())
-                    .map_err(DataFusionError::IoError)?,
+                    .map_err(DataFusionError::IoError)?
+                    .into_temp_path(),
             ),
             current_file_disk_usage: Arc::new(AtomicU64::new(0)),
             disk_manager: Arc::clone(self),
@@ -381,7 +382,7 @@ impl DiskManager {
     }
 }
 
-/// A wrapper around a [`NamedTempFile`] that also contains
+/// A wrapper around a temporary file's [`TempPath`] that also contains
 /// a reference to its parent temporary directory.
 ///
 /// This type is Clone-able, allowing multiple references to the same underlying file.
@@ -395,10 +396,12 @@ impl DiskManager {
 #[derive(Debug)]
 pub struct RefCountedTempFile {
     /// The reference to the directory in which temporary files are created to ensure
-    /// it is not cleaned up prior to the NamedTempFile
+    /// it is not cleaned up prior to the file
     parent_temp_dir: Arc<TempDir>,
-    /// The underlying temporary file, wrapped in Arc to allow cloning
-    tempfile: Arc<NamedTempFile>,
+    /// The path of the underlying temporary file, which is removed when the last clone is
+    /// dropped. The file is not held open: a query may spill thousands of files before it
+    /// reads them back, and its writers and readers open the file while they use it.
+    tempfile: Arc<TempPath>,
     /// Tracks the current disk usage of this temporary file.
     ///
     /// This is wrapped in `Arc<AtomicU64>` so that all clones share the same
@@ -421,10 +424,6 @@ impl Clone for RefCountedTempFile {
 
 impl RefCountedTempFile {
     pub fn path(&self) -> &Path {
-        self.tempfile.path()
-    }
-
-    pub fn inner(&self) -> &NamedTempFile {
         self.tempfile.as_ref()
     }
 
@@ -497,13 +496,15 @@ impl FileSpillWriter {
         disk_manager: Arc<DiskManager>,
         current_file_disk_usage: Arc<AtomicU64>,
     ) -> Self {
+        // A writer that appends to what earlier writers wrote starts where they ended.
+        let written = file.metadata().map_or(0, |metadata| metadata.len());
         Self {
             file,
             disk_manager,
             current_file_disk_usage,
             chunk: Vec::new(),
-            written: 0,
-            writing_back: 0,
+            written,
+            writing_back: written,
         }
     }
 
@@ -680,7 +681,7 @@ mod page_cache {
 
 impl SpillFile for RefCountedTempFile {
     fn path(&self) -> Option<&Path> {
-        Some(self.tempfile.path())
+        Some(self.tempfile.as_ref())
     }
 
     fn size(&self) -> Option<u64> {
@@ -749,10 +750,10 @@ impl SpillFile for RefCountedTempFile {
     }
 
     fn open_writer(&self) -> Result<Box<dyn SpillWriter>> {
-        let file = self
-            .tempfile
-            .as_file()
-            .try_clone()
+        // Appends to what earlier writers wrote, as a writer sharing their handle would.
+        let file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(self.path())
             .map_err(DataFusionError::IoError)?;
         Ok(Box::new(FileSpillWriter::new(
             file,
@@ -839,6 +840,35 @@ mod tests {
             path.map(std::fs::read).transpose()?,
             Some(b"first".to_vec())
         );
+        Ok(())
+    }
+
+    /// Spill files waiting to be read hold no open file: a query that spills thousands of them
+    /// would run out of file descriptors.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn spill_files_are_not_held_open() -> Result<()> {
+        use std::io::{Read, Write};
+        let open_files = || std::fs::read_dir("/proc/self/fd").unwrap().count();
+        let dm = Arc::new(DiskManagerBuilder::default().build()?);
+        let before = open_files();
+        let files = (0..1000)
+            .map(|i| {
+                let file = dm.create_tmp_file("Testing")?;
+                let mut writer = file.open_writer()?;
+                writer.write_all(format!("run {i}").as_bytes())?;
+                writer.finish()?;
+                Ok(file)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        assert!(open_files() < before + 10, "{} open files", open_files());
+        // A second writer appends to what the first wrote; a reader opens the file.
+        let mut writer = files[7].open_writer()?;
+        writer.write_all(b", again")?;
+        drop(writer);
+        let mut text = String::new();
+        std::fs::File::open(files[7].path().unwrap())?.read_to_string(&mut text)?;
+        assert_eq!(text, "run 7, again");
         Ok(())
     }
 
