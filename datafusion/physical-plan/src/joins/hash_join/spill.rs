@@ -311,7 +311,10 @@ impl SpillingBuild {
     }
 
     /// Writes the largest group in memory to its file; returns whether there was one.
-    fn spill_largest(&mut self, reservation: &mut MemoryReservation) -> Result<bool> {
+    pub(super) fn spill_largest(
+        &mut self,
+        reservation: &mut MemoryReservation,
+    ) -> Result<bool> {
         let Some(group) = (0..GROUPS)
             .filter(|group| self.files[*group].is_none())
             .max_by_key(|group| self.kept_bytes[*group])
@@ -731,7 +734,7 @@ impl PartitionStream for FilesPartition {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     use arrow::array::{Int32Array, RecordBatch};
     use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
@@ -739,17 +742,21 @@ mod tests {
     use datafusion_common::{JoinType, NullEquality, Result};
     use datafusion_execution::TaskContext;
     use datafusion_execution::memory_pool::{
-        GreedyMemoryPool, MemoryConsumer, MemoryPool, MemoryReservation,
+        GreedyMemoryPool, MemoryConsumer, MemoryPool, MemoryReclaimer, MemoryReservation,
     };
     use datafusion_execution::runtime_env::RuntimeEnvBuilder;
     use datafusion_physical_expr::PhysicalExprRef;
     use datafusion_physical_expr::expressions::Column;
+
+    use datafusion_execution::SendableRecordBatchStream;
+    use futures::StreamExt;
 
     use crate::ExecutionPlan;
     use crate::common::collect;
     use crate::joins::PartitionMode;
     use crate::joins::hash_join::exec::HashJoinExecBuilder;
     use crate::metrics::MetricsSet;
+    use crate::streaming::StreamingTableExec;
     use crate::test::TestMemoryExec;
 
     fn schema(prefix: &str) -> SchemaRef {
@@ -1081,6 +1088,156 @@ mod tests {
             counted < whole * 2,
             "the groups count {counted} bytes of {whole}"
         );
+        Ok(())
+    }
+
+    /// A pool without a limit that keeps the reclaimers of the consumers registered with it.
+    #[derive(Debug, Default)]
+    struct ReclaimingPool {
+        inner: Option<GreedyMemoryPool>,
+        reclaimers: Mutex<Vec<Arc<dyn MemoryReclaimer>>>,
+    }
+
+    impl std::fmt::Display for ReclaimingPool {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "ReclaimingPool")
+        }
+    }
+
+    impl MemoryPool for ReclaimingPool {
+        fn name(&self) -> &str {
+            "reclaiming"
+        }
+
+        fn register(&self, consumer: &MemoryConsumer) {
+            if let Some(reclaimer) = consumer.reclaimer() {
+                self.reclaimers.lock().unwrap().push(Arc::clone(reclaimer));
+            }
+        }
+
+        fn grow(&self, reservation: &MemoryReservation, additional: usize) {
+            if let Some(inner) = &self.inner {
+                inner.grow(reservation, additional);
+            }
+        }
+
+        fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
+            if let Some(inner) = &self.inner {
+                inner.shrink(reservation, shrink);
+            }
+        }
+
+        fn try_grow(
+            &self,
+            reservation: &MemoryReservation,
+            additional: usize,
+        ) -> Result<()> {
+            match &self.inner {
+                Some(inner) => inner.try_grow(reservation, additional),
+                None => Ok(()),
+            }
+        }
+
+        fn reserved(&self) -> usize {
+            self.inner.as_ref().map_or(0, |inner| inner.reserved())
+        }
+    }
+
+    /// A partition that streams the batches sent to it.
+    #[derive(Debug)]
+    struct ChannelPartition {
+        schema: SchemaRef,
+        receiver:
+            Mutex<Option<futures::channel::mpsc::UnboundedReceiver<Result<RecordBatch>>>>,
+    }
+
+    impl crate::streaming::PartitionStream for ChannelPartition {
+        fn schema(&self) -> &SchemaRef {
+            &self.schema
+        }
+
+        fn execute(&self, _context: Arc<TaskContext>) -> SendableRecordBatchStream {
+            let receiver = self.receiver.lock().unwrap().take().expect("executed once");
+            Box::pin(crate::stream::RecordBatchStreamAdapter::new(
+                Arc::clone(&self.schema),
+                receiver,
+            ))
+        }
+    }
+
+    /// While its input is pending, a join's build side is the pool's to take: the pool has it
+    /// split and its largest groups spilled, and the join gives the rows of one that fits.
+    #[tokio::test]
+    async fn the_pool_spills_the_build_side_of_a_join_that_waits() -> Result<()> {
+        use futures::FutureExt;
+
+        let probe = || table("r", 30, 6000, 1);
+        let (expected, _) = join_of(
+            table("l", 20, 4000, 1),
+            probe(),
+            JoinType::Inner,
+            PartitionMode::Partitioned,
+            false,
+            Arc::new(GreedyMemoryPool::new(usize::MAX)),
+        )
+        .await?;
+        // The same build rows, sent a batch at a time.
+        let build = table("l", 20, 4000, 1);
+        let mut batches = collect(build.execute(0, Arc::new(TaskContext::default()))?)
+            .await?
+            .into_iter();
+        let (sender, receiver) = futures::channel::mpsc::unbounded();
+        let left = Arc::new(StreamingTableExec::try_new(
+            schema("l"),
+            vec![Arc::new(ChannelPartition {
+                schema: schema("l"),
+                receiver: Mutex::new(Some(receiver)),
+            })],
+            None,
+            [],
+            false,
+            None,
+        )?);
+        let on: Vec<(PhysicalExprRef, PhysicalExprRef)> = vec![(
+            Arc::new(Column::new("l_key", 0)),
+            Arc::new(Column::new("r_key", 0)),
+        )];
+        let join = HashJoinExecBuilder::new(left, probe(), on, JoinType::Inner)
+            .with_partition_mode(PartitionMode::Partitioned)
+            .with_null_equality(NullEquality::NullEqualsNothing)
+            .with_spill_level(Some(0))
+            .build()?;
+        let pool = Arc::new(ReclaimingPool::default());
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&pool) as _)
+            .build_arc()?;
+        let context = Arc::new(TaskContext::default().with_runtime(runtime));
+        let mut stream = join.execute(0, context)?;
+        let reclaimer = Arc::clone(&pool.reclaimers.lock().unwrap()[0]);
+        for (sent, batch) in batches.by_ref().enumerate() {
+            sender.unbounded_send(Ok(batch)).unwrap();
+            assert!(stream.next().now_or_never().is_none());
+            if sent == 10 {
+                assert!(reclaimer.reclaimable() > 0);
+                assert!(reclaimer.reclaim(usize::MAX) > 0);
+                assert_eq!(reclaimer.reclaimable(), 0);
+                // The build waits for its side while the pool spills it, which leaves it
+                // holding little.
+                for _ in 0..100 {
+                    tokio::task::yield_now().await;
+                    assert!(stream.next().now_or_never().is_none());
+                }
+            }
+        }
+        sender.close_channel();
+        let output = collect(stream).await?;
+        let spilled = join
+            .metrics()
+            .as_ref()
+            .and_then(MetricsSet::spilled_bytes)
+            .unwrap_or(0);
+        assert!(spilled > 0, "the join did not spill");
+        assert_eq!(batches_to_sort_string(&output), expected);
         Ok(())
     }
 
