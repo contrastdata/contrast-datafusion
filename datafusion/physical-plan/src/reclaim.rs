@@ -123,6 +123,11 @@ impl<S> fmt::Debug for Parking<S> {
 }
 
 impl<S: Send + 'static> MemoryReclaimer for Parking<S> {
+    fn can_reclaim_ahead(&self) -> bool {
+        // Splitting a parked table or build side can allocate retained partitions.
+        false
+    }
+
     fn reclaimable(&self) -> usize {
         match self.slot.try_lock().as_deref() {
             Ok(Slot::Parked(state)) => (self.held)(state),
