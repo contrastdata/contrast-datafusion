@@ -19,6 +19,7 @@
 
 mod file_pruner;
 mod in_list_range;
+mod key_set_range;
 mod pruning_predicate;
 
 pub use file_pruner::{FilePruner, SharedPruningPredicate};

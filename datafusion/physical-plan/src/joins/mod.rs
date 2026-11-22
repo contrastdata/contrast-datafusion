@@ -22,7 +22,8 @@ pub use cross_join::CrossJoinExec;
 use datafusion_physical_expr::PhysicalExprRef;
 pub(crate) use hash_join::artifact_kind;
 pub use hash_join::{
-    HashExpr, HashJoinExec, HashJoinExecBuilder, HashTableLookupExpr, PartitionBuild,
+    BloomLookupExpr, BuildLookup, HASH_JOIN_SEED, HashExpr, HashJoinExec,
+    HashJoinExecBuilder, HashTableLookupExpr, JoinBloomFilter, PartitionBuild,
     SeededRandomState,
 };
 pub use nested_loop_join::{NestedLoopJoinExec, NestedLoopJoinExecBuilder};

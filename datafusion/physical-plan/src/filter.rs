@@ -34,7 +34,7 @@ use crate::common::can_project;
 use crate::execution_plan::{CardinalityEffect, replace_children_if_necessary};
 use crate::filter_pushdown::{
     ChildFilterDescription, ChildPushdownResult, FilterDescription, FilterPushdownPhase,
-    FilterPushdownPropagation, PushedDown,
+    FilterPushdownPropagation, FilterRemapper, PushedDown,
 };
 use crate::limit::LocalLimitExec;
 use crate::metrics::{MetricBuilder, MetricType};
@@ -58,7 +58,8 @@ use datafusion_common::config::ConfigOptions;
 use datafusion_common::stats::Precision;
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::{
-    DataFusionError, Result, ScalarValue, internal_err, plan_err, project_schema,
+    DataFusionError, Result, ScalarValue, internal_datafusion_err, internal_err,
+    plan_err, project_schema,
 };
 use datafusion_execution::TaskContext;
 use datafusion_expr::Operator;
@@ -67,7 +68,7 @@ use datafusion_physical_expr::expressions::{
     BinaryExpr, Column, InListExpr, IsNotNullExpr, Literal, lit,
 };
 use datafusion_physical_expr::intervals::utils::check_support;
-use datafusion_physical_expr::utils::{collect_columns, reassign_expr_columns};
+use datafusion_physical_expr::utils::collect_columns;
 use datafusion_physical_expr::{
     AcrossPartitions, AnalysisContext, ConstExpr, ExprBoundaries, PhysicalExpr, analyze,
     conjunction, conjunction_opt, split_conjunction,
@@ -313,6 +314,16 @@ impl FilterExec {
     /// Projection
     pub fn projection(&self) -> &Option<ProjectionRef> {
         &self.projection
+    }
+
+    /// The index in the input of each output column.
+    fn input_indices(&self) -> HashMap<usize, usize> {
+        match &self.projection {
+            Some(projection) => projection.iter().copied().enumerate().collect(),
+            None => (0..self.input.schema().fields().len())
+                .map(|i| (i, i))
+                .collect(),
+        }
     }
 
     /// Calculates `Statistics` for `FilterExec` by applying the filter's
@@ -726,19 +737,21 @@ impl ExecutionPlan for FilterExec {
         parent_filters: Vec<Arc<dyn PhysicalExpr>>,
         _config: &ConfigOptions,
     ) -> Result<FilterDescription> {
+        let child = ChildFilterDescription::from_child_with_indices(
+            &parent_filters,
+            self.input_indices(),
+            self.input(),
+        )?;
         if phase != FilterPushdownPhase::Pre {
-            let child =
-                ChildFilterDescription::from_child(&parent_filters, self.input())?;
             return Ok(FilterDescription::new().with_child(child));
         }
 
-        let child = ChildFilterDescription::from_child(&parent_filters, self.input())?
-            .with_self_filters(
-                split_conjunction(&self.predicate)
-                    .into_iter()
-                    .cloned()
-                    .collect(),
-            );
+        let child = child.with_self_filters(
+            split_conjunction(&self.predicate)
+                .into_iter()
+                .cloned()
+                .collect(),
+        );
 
         Ok(FilterDescription::new().with_child(child))
     }
@@ -766,10 +779,19 @@ impl ExecutionPlan for FilterExec {
         // are in the output schema (after projection) coordinates. We need to
         // remap them to the input schema coordinates before combining with self filters.
         if self.projection.is_some() {
-            let input_schema = self.input().schema();
+            let remapper = FilterRemapper::with_child_indices(
+                self.input().schema(),
+                self.input_indices(),
+            );
             unsupported_parent_filters = unsupported_parent_filters
                 .into_iter()
-                .map(|expr| reassign_expr_columns(expr, &input_schema))
+                .map(|expr| {
+                    remapper.try_remap(&expr)?.ok_or_else(|| {
+                        internal_datafusion_err!(
+                            "Filter {expr} refers to a column the filter does not output"
+                        )
+                    })
+                })
                 .collect::<Result<Vec<_>>>()?;
         }
 

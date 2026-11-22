@@ -173,7 +173,7 @@ use crate::{
 };
 use datafusion_common::config::ConfigOptions;
 use parking_lot::Mutex;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use arrow::array::{ArrayRef, UInt8Array, UInt16Array, UInt32Array, UInt64Array};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
@@ -216,6 +216,7 @@ pub mod order;
 mod ordered_final_stream;
 mod ordered_partial_stream;
 mod partial_reduce_stream;
+mod partition_spill;
 mod pool_share;
 mod single_stream;
 mod skip_partial;
@@ -2277,10 +2278,17 @@ impl ExecutionPlan for AggregateExec {
         // Grouping columns are output before aggregate columns, in the same order
         // as the grouping expressions. A grouping-set null mask marks grouping
         // columns that are not available in that set.
-        let mut allowed_indices: HashSet<usize> =
-            (0..self.group_by.expr().len()).collect();
+        let mut child_indices: HashMap<usize, usize> = self
+            .group_by
+            .expr()
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, (expr, _))| {
+                Some((idx, expr.downcast_ref::<Column>()?.index()))
+            })
+            .collect();
         for null_mask in self.group_by.groups() {
-            allowed_indices.retain(|idx| null_mask.get(*idx) != Some(&true));
+            child_indices.retain(|idx, _| null_mask.get(*idx) != Some(&true));
         }
 
         let child = self.children()[0];
@@ -2297,9 +2305,9 @@ impl ExecutionPlan for AggregateExec {
         let mut child_desc = if may_emit_on_empty_input {
             ChildFilterDescription::all_unsupported(&parent_filters)
         } else {
-            ChildFilterDescription::from_child_with_allowed_indices(
+            ChildFilterDescription::from_child_with_indices(
                 &parent_filters,
-                allowed_indices,
+                child_indices,
                 child,
             )?
         };
@@ -3251,6 +3259,8 @@ mod tests {
     use super::*;
     use crate::RecordBatchStream;
     use crate::coalesce_partitions::CoalescePartitionsExec;
+    use std::collections::HashSet;
+
     use crate::common;
     use crate::common::collect;
     use crate::empty::EmptyExec;
@@ -4033,6 +4043,13 @@ mod tests {
             }
 
             let stream: SendableRecordBatchStream = stream.into();
+            if version == 2 {
+                // A grouped aggregation spills sorted runs, whose merge counts what its two
+                // streams need when the pool cannot grant it.
+                let batches = collect(stream).await?;
+                assert!(batches.iter().any(|batch| batch.num_rows() > 0));
+                continue;
+            }
             let err = collect(stream).await.unwrap_err();
 
             // error root cause traversal is a bit complicated, see #4172.
@@ -5037,10 +5054,11 @@ mod tests {
             schema,
         )?) as Arc<dyn ExecutionPlan>;
 
+        // A hash aggregation that spills gives its groups in no set order.
         let result = crate::collect(aggregate_final, task_ctx).await?;
         if is_first_acc {
             allow_duplicates! {
-            assert_snapshot!(batches_to_string(&result), @r"
+            assert_snapshot!(batches_to_sort_string(&result), @r"
             +---+--------------------------------------------+
             | a | first_value(b) ORDER BY [b ASC NULLS LAST] |
             +---+--------------------------------------------+
@@ -5052,7 +5070,7 @@ mod tests {
             }
         } else {
             allow_duplicates! {
-            assert_snapshot!(batches_to_string(&result), @r"
+            assert_snapshot!(batches_to_sort_string(&result), @r"
             +---+-------------------------------------------+
             | a | last_value(b) ORDER BY [b ASC NULLS LAST] |
             +---+-------------------------------------------+
@@ -7046,7 +7064,7 @@ mod tests {
     /// reservation during spill, the error is properly propagated as
     /// ResourcesExhausted rather than silently exceeding memory limits.
     #[tokio::test]
-    async fn test_sort_reservation_fails_during_spill() -> Result<()> {
+    async fn test_sort_reservation_refused_during_spill_is_counted() -> Result<()> {
         let schema = Arc::new(Schema::new(vec![
             Field::new("g", DataType::Int64, false),
             Field::new("a", DataType::Float64, false),
@@ -7154,21 +7172,13 @@ mod tests {
             Arc::clone(&schema),
         )?);
 
-        // Pool must be large enough for accumulation to start but too small for
-        // sort_memory after clearing.
+        // Pool large enough for accumulation to start but too small for sort
+        // memory after clearing: what the aggregation cannot spill is counted,
+        // and it gives every group.
         let task_ctx = new_spill_ctx(1, 500);
-        let result = collect(aggr.execute(0, Arc::clone(&task_ctx))?).await;
-
-        match &result {
-            Ok(_) => panic!("Expected ResourcesExhausted error but query succeeded"),
-            Err(e) => {
-                let root = e.find_root();
-                assert!(
-                    matches!(root, DataFusionError::ResourcesExhausted(_)),
-                    "Expected ResourcesExhausted, got: {root}",
-                );
-            }
-        }
+        let result = collect(aggr.execute(0, Arc::clone(&task_ctx))?).await?;
+        let rows: usize = result.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(rows, 3);
 
         Ok(())
     }

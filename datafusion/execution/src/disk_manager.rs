@@ -30,7 +30,7 @@ use std::fmt::Debug;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use tempfile::{Builder, NamedTempFile, TempDir};
+use tempfile::{Builder, TempDir, TempPath};
 pub const DEFAULT_MAX_TEMP_DIRECTORY_SIZE: u64 = 100 * 1024 * 1024 * 1024; // 100GB
 pub const DEFAULT_MAX_SPILL_MERGE_FAN_IN: usize = 0;
 
@@ -374,7 +374,8 @@ impl DiskManager {
             tempfile: Arc::new(
                 Builder::new()
                     .tempfile_in(local_dirs[dir_index].as_ref())
-                    .map_err(DataFusionError::IoError)?,
+                    .map_err(DataFusionError::IoError)?
+                    .into_temp_path(),
             ),
             current_file_disk_usage: Arc::new(AtomicU64::new(0)),
             disk_manager: Arc::clone(self),
@@ -382,7 +383,7 @@ impl DiskManager {
     }
 }
 
-/// A wrapper around a [`NamedTempFile`] that also contains
+/// A wrapper around a temporary file's [`TempPath`] that also contains
 /// a reference to its parent temporary directory.
 ///
 /// This type is Clone-able, allowing multiple references to the same underlying file.
@@ -396,10 +397,12 @@ impl DiskManager {
 #[derive(Debug)]
 pub struct RefCountedTempFile {
     /// The reference to the directory in which temporary files are created to ensure
-    /// it is not cleaned up prior to the NamedTempFile
+    /// it is not cleaned up prior to the file
     parent_temp_dir: Arc<TempDir>,
-    /// The underlying temporary file, wrapped in Arc to allow cloning
-    tempfile: Arc<NamedTempFile>,
+    /// The path of the underlying temporary file, which is removed when the last clone is
+    /// dropped. The file is not held open: a query may spill thousands of files before it
+    /// reads them back, and its writers and readers open the file while they use it.
+    tempfile: Arc<TempPath>,
     /// Tracks the current disk usage of this temporary file.
     ///
     /// This is wrapped in `Arc<AtomicU64>` so that all clones share the same
@@ -422,10 +425,6 @@ impl Clone for RefCountedTempFile {
 
 impl RefCountedTempFile {
     pub fn path(&self) -> &Path {
-        self.tempfile.path()
-    }
-
-    pub fn inner(&self) -> &NamedTempFile {
         self.tempfile.as_ref()
     }
 
@@ -469,10 +468,66 @@ fn create_local_dirs(local_dirs: &[PathBuf]) -> Result<Vec<Arc<TempDir>>> {
         .collect()
 }
 
+/// Bytes a [`FileSpillWriter`] gathers before it writes them to its file.
+const SPILL_WRITE_CHUNK: usize = 1 << 20;
+
+/// Writes a spill file a chunk at a time, keeping the file out of the page cache.
+///
+/// Spilling happens when memory is short, and pages a spill leaves in the page cache count
+/// against a cgroup's memory as much as the batches they replaced: dirty pages cannot even be
+/// reclaimed until they are written back. So on Linux each chunk's write-back starts as soon as it
+/// is written, the writer waits for the chunk before it to reach the device, and drops that chunk
+/// from the page cache: an open spill file holds at most two chunks of the page cache, a finished
+/// one none.
 pub struct FileSpillWriter {
     file: std::fs::File,
     disk_manager: Arc<DiskManager>,
     current_file_disk_usage: Arc<AtomicU64>,
+    /// Bytes not yet written to the file.
+    chunk: Vec<u8>,
+    /// Where the file's written bytes end.
+    written: u64,
+    /// The start of the chunk whose write-back was started last, and not yet waited for.
+    writing_back: u64,
+}
+
+impl FileSpillWriter {
+    fn new(
+        file: std::fs::File,
+        disk_manager: Arc<DiskManager>,
+        current_file_disk_usage: Arc<AtomicU64>,
+    ) -> Self {
+        // A writer that appends to what earlier writers wrote starts where they ended.
+        let written = file.metadata().map_or(0, |metadata| metadata.len());
+        Self {
+            file,
+            disk_manager,
+            current_file_disk_usage,
+            chunk: Vec::new(),
+            written,
+            writing_back: written,
+        }
+    }
+
+    /// Writes the gathered bytes to the file, starts their write-back, and drops what was
+    /// written before them from the page cache.
+    fn write_chunk(&mut self) -> std::io::Result<()> {
+        if self.chunk.is_empty() {
+            return Ok(());
+        }
+        std::io::Write::write_all(&mut self.file, &self.chunk)?;
+        let start = self.written;
+        self.written += self.chunk.len() as u64;
+        self.chunk.clear();
+        page_cache::start_write_back(&self.file, start, self.written - start);
+        page_cache::drop_written(
+            &self.file,
+            self.writing_back,
+            start - self.writing_back,
+        );
+        self.writing_back = start;
+        Ok(())
+    }
 }
 
 impl std::io::Write for FileSpillWriter {
@@ -494,6 +549,9 @@ impl std::io::Write for FileSpillWriter {
             self.disk_manager
                 .used_disk_space
                 .fetch_sub(len, Ordering::Relaxed);
+            // What this writer accepted before is in the file, as callers that read a spill file
+            // back while writing it expect.
+            self.write_chunk()?;
 
             return Err(std::io::Error::other(format!(
                 "The used disk space during the spilling process has exceeded the allowable limit of {}. \
@@ -502,7 +560,13 @@ impl std::io::Write for FileSpillWriter {
             )));
         }
 
-        self.file.write_all(buf).map_err(DataFusionError::IoError)?;
+        if self.chunk.capacity() == 0 {
+            self.chunk.reserve_exact(SPILL_WRITE_CHUNK);
+        }
+        self.chunk.extend_from_slice(buf);
+        if self.chunk.len() >= SPILL_WRITE_CHUNK {
+            self.write_chunk()?;
+        }
 
         self.current_file_disk_usage
             .fetch_add(len, Ordering::Relaxed);
@@ -511,20 +575,114 @@ impl std::io::Write for FileSpillWriter {
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
+        self.write_chunk()?;
         self.file.flush()
+    }
+}
+
+impl Drop for FileSpillWriter {
+    fn drop(&mut self) {
+        // Bytes accepted and not flushed still reach the file.
+        let _ = self.write_chunk();
     }
 }
 
 impl SpillWriter for FileSpillWriter {
     fn finish(&mut self) -> Result<()> {
-        // flush() is handled by Arrow, nothing left to do here
+        std::io::Write::flush(self).map_err(DataFusionError::IoError)?;
+        // The file is read back later, maybe much later: none of it stays in the page cache.
+        page_cache::drop_written(
+            &self.file,
+            self.writing_back,
+            self.written - self.writing_back,
+        );
+        self.writing_back = self.written;
+        self.chunk = Vec::new();
         Ok(())
     }
 }
 
+/// Keeping spill files out of the page cache, on Linux; elsewhere the page cache is left alone.
+mod page_cache {
+    use std::fs::File;
+
+    /// Starts writing `len` bytes of `file` from `offset` back to the device, without waiting.
+    #[cfg(target_os = "linux")]
+    pub(super) fn start_write_back(file: &File, offset: u64, len: u64) {
+        use std::os::fd::AsRawFd;
+        if len == 0 {
+            return;
+        }
+        // SAFETY: the descriptor is open for the lifetime of `file`; the call reads no memory.
+        unsafe {
+            libc::sync_file_range(
+                file.as_raw_fd(),
+                offset as libc::off64_t,
+                len as libc::off64_t,
+                libc::SYNC_FILE_RANGE_WRITE,
+            );
+        }
+    }
+
+    /// Waits for `len` bytes of `file` from `offset` to reach the device, then drops them from
+    /// the page cache. Failures leave the pages to the kernel, as without this.
+    #[cfg(target_os = "linux")]
+    pub(super) fn drop_written(file: &File, offset: u64, len: u64) {
+        use std::os::fd::AsRawFd;
+        if len == 0 {
+            return;
+        }
+        let fd = file.as_raw_fd();
+        // SAFETY: as above.
+        unsafe {
+            libc::sync_file_range(
+                fd,
+                offset as libc::off64_t,
+                len as libc::off64_t,
+                libc::SYNC_FILE_RANGE_WAIT_BEFORE
+                    | libc::SYNC_FILE_RANGE_WRITE
+                    | libc::SYNC_FILE_RANGE_WAIT_AFTER,
+            );
+            libc::posix_fadvise(
+                fd,
+                offset as libc::off64_t,
+                len as libc::off64_t,
+                libc::POSIX_FADV_DONTNEED,
+            );
+        }
+    }
+
+    /// Drops `len` bytes of `file` from `offset`, which were read, from the page cache.
+    #[cfg(target_os = "linux")]
+    pub(super) fn drop_read(file: &File, offset: u64, len: u64) {
+        use std::os::fd::AsRawFd;
+        if len == 0 {
+            return;
+        }
+        // SAFETY: as above.
+        unsafe {
+            libc::posix_fadvise(
+                file.as_raw_fd(),
+                offset as libc::off64_t,
+                len as libc::off64_t,
+                libc::POSIX_FADV_DONTNEED,
+            );
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn start_write_back(_file: &File, _offset: u64, _len: u64) {}
+
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn drop_written(_file: &File, _offset: u64, _len: u64) {}
+
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn drop_read(_file: &File, _offset: u64, _len: u64) {}
+}
+
 impl SpillFile for RefCountedTempFile {
     fn path(&self) -> Option<&Path> {
-        Some(self.tempfile.path())
+        Some(self.tempfile.as_ref())
     }
 
     fn size(&self) -> Option<u64> {
@@ -536,28 +694,48 @@ impl SpillFile for RefCountedTempFile {
     ) -> Result<std::pin::Pin<Box<dyn futures::Stream<Item = Result<Bytes>> + Send>>>
     {
         let path = self.path().to_owned();
+        let advised = path.clone();
 
-        let stream =
-            futures::stream::once(async move {
-                tokio::fs::File::open(&path)
-                    .await
-                    .map_err(DataFusionError::IoError)
-            })
-            .flat_map(
-                |open_result| -> std::pin::Pin<
-                    Box<dyn futures::Stream<Item = Result<Bytes>> + Send>,
-                > {
-                    match open_result {
-                        Ok(file) => Box::pin(
+        let stream = futures::stream::once(async move {
+            tokio::fs::File::open(&path)
+                .await
+                .map_err(DataFusionError::IoError)
+        })
+        .flat_map(
+            move |open_result| -> std::pin::Pin<
+                Box<dyn futures::Stream<Item = Result<Bytes>> + Send>,
+            > {
+                match open_result {
+                    Ok(file) => {
+                        // What was read leaves the page cache as the stream goes, through
+                        // a handle of the same file: see `FileSpillWriter`.
+                        let advice = std::fs::File::open(&advised).ok();
+                        let (mut read, mut dropped) = (0u64, 0u64);
+                        Box::pin(
                             // Use a 128KB read buffer. The default 8KB causes excessive async
                             // poll overhead when reading multi-MB spill files back into memory.
                             tokio_util::io::ReaderStream::with_capacity(file, 128 * 1024)
-                                .map(|r| r.map_err(DataFusionError::IoError)),
-                        ),
-                        Err(e) => Box::pin(futures::stream::once(async move { Err(e) })),
+                                .map(move |r| {
+                                    let bytes = r.map_err(DataFusionError::IoError)?;
+                                    read += bytes.len() as u64;
+                                    if read - dropped >= SPILL_WRITE_CHUNK as u64 * 8
+                                        && let Some(advice) = &advice
+                                    {
+                                        page_cache::drop_read(
+                                            advice,
+                                            dropped,
+                                            read - dropped,
+                                        );
+                                        dropped = read;
+                                    }
+                                    Ok(bytes)
+                                }),
+                        )
                     }
-                },
-            );
+                    Err(e) => Box::pin(futures::stream::once(async move { Err(e) })),
+                }
+            },
+        );
 
         Ok(Box::pin(stream))
     }
@@ -573,21 +751,96 @@ impl SpillFile for RefCountedTempFile {
     }
 
     fn open_writer(&self) -> Result<Box<dyn SpillWriter>> {
-        let file = self
-            .tempfile
-            .as_file()
-            .try_clone()
+        // Appends to what earlier writers wrote, as a writer sharing their handle would.
+        let file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(self.path())
             .map_err(DataFusionError::IoError)?;
-        Ok(Box::new(FileSpillWriter {
+        Ok(Box::new(FileSpillWriter::new(
             file,
-            disk_manager: Arc::clone(&self.disk_manager),
-            current_file_disk_usage: Arc::clone(&self.current_file_disk_usage),
-        }))
+            Arc::clone(&self.disk_manager),
+            Arc::clone(&self.current_file_disk_usage),
+        )))
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn spill_files_written_in_chunks_read_back_whole() -> Result<()> {
+        use futures::TryStreamExt;
+        use std::io::Write;
+
+        let dm = Arc::new(DiskManagerBuilder::default().build()?);
+        let file = dm.create_tmp_file("Testing")?;
+        let mut writer = file.open_writer()?;
+        // Writes of uneven sizes that cross several chunks, and end inside one.
+        let mut expected = Vec::new();
+        for n in 0..300u32 {
+            let part: Vec<u8> = (0..(n * 97 % 40_000)).map(|i| (i ^ n) as u8).collect();
+            writer.write_all(&part).map_err(DataFusionError::IoError)?;
+            expected.extend_from_slice(&part);
+        }
+        writer.finish()?;
+        assert!(expected.len() > 3 * SPILL_WRITE_CHUNK);
+        assert_eq!(file.size(), Some(expected.len() as u64));
+        let read: Vec<Bytes> = file.read_stream()?.try_collect().await?;
+        assert_eq!(read.concat(), expected);
+        Ok(())
+    }
+
+    #[test]
+    fn bytes_written_before_the_disk_limit_reach_the_file() -> Result<()> {
+        use std::io::Write;
+
+        let dm = Arc::new(
+            DiskManagerBuilder::default()
+                .with_max_temp_directory_size(5)
+                .build()?,
+        );
+        let file = dm.create_tmp_file("Testing")?;
+        let mut writer = file.open_writer()?;
+        writer
+            .write_all(b"first")
+            .map_err(DataFusionError::IoError)?;
+        assert!(writer.write_all(b"second").is_err());
+        let path = file.path().map(Path::to_path_buf);
+        assert_eq!(
+            path.map(std::fs::read).transpose()?,
+            Some(b"first".to_vec())
+        );
+        Ok(())
+    }
+
+    /// Spill files waiting to be read hold no open file: a query that spills thousands of them
+    /// would run out of file descriptors.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn spill_files_are_not_held_open() -> Result<()> {
+        use std::io::{Read, Write};
+        let open_files = || std::fs::read_dir("/proc/self/fd").unwrap().count();
+        let dm = Arc::new(DiskManagerBuilder::default().build()?);
+        let before = open_files();
+        let files = (0..1000)
+            .map(|i| {
+                let file = dm.create_tmp_file("Testing")?;
+                let mut writer = file.open_writer()?;
+                writer.write_all(format!("run {i}").as_bytes())?;
+                writer.finish()?;
+                Ok(file)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        assert!(open_files() < before + 10, "{} open files", open_files());
+        // A second writer appends to what the first wrote; a reader opens the file.
+        let mut writer = files[7].open_writer()?;
+        writer.write_all(b", again")?;
+        drop(writer);
+        let mut text = String::new();
+        std::fs::File::open(files[7].path().unwrap())?.read_to_string(&mut text)?;
+        assert_eq!(text, "run 7, again");
+        Ok(())
+    }
 
     #[test]
     fn lazy_temp_dir_creation() -> Result<()> {

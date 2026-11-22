@@ -375,12 +375,15 @@ pub fn build_join_schema(
 /// Each output partition waits on the same `OnceAsync` before proceeding.
 pub(crate) struct OnceAsync<T> {
     fut: Mutex<Option<SharedResult<OnceFut<T>>>>,
+    /// How many callers of [`OnceAsync::try_once_for`] have the current computation.
+    handed: Mutex<usize>,
 }
 
 impl<T> Default for OnceAsync<T> {
     fn default() -> Self {
         Self {
             fut: Mutex::new(None),
+            handed: Mutex::new(0),
         }
     }
 }
@@ -409,6 +412,29 @@ impl<T: 'static> OnceAsync<T> {
             .get_or_insert_with(|| f().map(OnceFut::new).map_err(Arc::new))
             .clone()
             .map_err(DataFusionError::Shared)
+    }
+
+    /// As [`Self::try_once`], for a computation that `users` callers share: once the last of
+    /// them has its [`OnceFut`], this object lets go of the computation, so that its result
+    /// lives only as long as they hold it, as a join's build side should. A later call starts
+    /// it again.
+    pub(crate) fn try_once_for<F, Fut>(&self, users: usize, f: F) -> Result<OnceFut<T>>
+    where
+        F: FnOnce() -> Result<Fut>,
+        Fut: Future<Output = Result<T>> + Send + 'static,
+    {
+        let mut fut = self.fut.lock();
+        let once = fut
+            .get_or_insert_with(|| f().map(OnceFut::new).map_err(Arc::new))
+            .clone()
+            .map_err(DataFusionError::Shared);
+        let mut handed = self.handed.lock();
+        *handed += 1;
+        if *handed >= users {
+            *fut = None;
+            *handed = 0;
+        }
+        once
     }
 }
 

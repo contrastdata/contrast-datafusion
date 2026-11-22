@@ -931,6 +931,13 @@ mod tests {
             value(ScalarValue::Utf8(None)),
             value(ScalarValue::Float64(Some(0.0))),
             value(ScalarValue::Float64(Some(-0.0))),
+            // NaNs of either sign and of other payloads: equality takes them
+            // for one value, and orderings tell them apart.
+            value(ScalarValue::Float64(Some(f64::NAN))),
+            value(ScalarValue::Float64(Some(-f64::NAN))),
+            value(ScalarValue::Float64(Some(f64::from_bits(
+                f64::NAN.to_bits() | 1,
+            )))),
             value(ScalarValue::Decimal128(Some(100), 10, 2)),
             value(ScalarValue::Decimal128(Some(100), 10, 3)),
             value(ScalarValue::Decimal128(Some(100), 11, 2)),

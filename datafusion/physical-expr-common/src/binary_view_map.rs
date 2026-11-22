@@ -146,9 +146,6 @@ where
     null: Option<(V, usize)>,
 }
 
-/// The size, in number of entries, of the initial hash table
-const INITIAL_MAP_CAPACITY: usize = 512;
-
 impl<V> ArrowBytesViewMap<V>
 where
     V: Debug + PartialEq + Eq + Clone + Copy + Default,
@@ -156,7 +153,7 @@ where
     pub fn new(output_type: OutputType) -> Self {
         Self {
             output_type,
-            map: GroupHashTable::with_capacity(INITIAL_MAP_CAPACITY),
+            map: GroupHashTable::default(),
             views: Vec::new(),
             in_progress: Vec::new(),
             completed: Vec::new(),
