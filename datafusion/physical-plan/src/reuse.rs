@@ -1437,7 +1437,7 @@ pub(crate) mod tests {
         let spilled = make_join()?;
         let constrained = limited(Some(&kept), 256 << 10);
         assert_eq!(rows(&spilled, &constrained).await?, expected);
-        assert!(metric(&spilled, "spill_count") > 0);
+        assert!(spilled.metrics().unwrap().spilled_bytes().unwrap_or(0) > 0);
         assert_eq!(kept.len(), 0);
 
         let warm = context(Some(&kept));

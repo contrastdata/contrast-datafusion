@@ -40,11 +40,12 @@ use crate::function::{
     AccumulatorArgs, AggregateFunctionSimplification, StateFieldsArgs,
 };
 use crate::groups_accumulator::GroupsAccumulator;
-use crate::udf_eq::UdfEq;
+use crate::udf_eq::{ReuseRegistration, UdfEq};
 use crate::utils::AggregateOrderSensitivity;
 use crate::utils::format_state_name;
 use crate::{Accumulator, Expr, expr_vec_fmt};
 use crate::{Documentation, Signature};
+use datafusion_physical_expr_common::fingerprint::Fingerprinter;
 
 /// Logical representation of a user-defined [aggregate function] (UDAF).
 ///
@@ -77,9 +78,24 @@ use crate::{Documentation, Signature};
 /// [`create_udaf`]: crate::expr_fn::create_udaf
 /// [`simple_udaf.rs`]: https://github.com/apache/datafusion/blob/main/datafusion-examples/examples/udf/simple_udaf.rs
 /// [`advanced_udaf.rs`]: https://github.com/apache/datafusion/blob/main/datafusion-examples/examples/udf/advanced_udaf.rs
-#[derive(Debug, Clone, PartialOrd)]
+#[derive(Clone)]
 pub struct AggregateUDF {
     inner: Arc<dyn AggregateUDFImpl>,
+    registration: ReuseRegistration,
+}
+
+impl Debug for AggregateUDF {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AggregateUDF")
+            .field("inner", &self.inner)
+            .finish()
+    }
+}
+
+impl PartialOrd for AggregateUDF {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        self.inner.partial_cmp(&other.inner)
+    }
 }
 
 impl PartialEq for AggregateUDF {
@@ -120,6 +136,20 @@ pub struct StatisticsArgs<'a> {
 }
 
 impl AggregateUDF {
+    /// Name a singleton whose implementation is identical in every process
+    /// sharing the cache namespace. Include all configuration affecting its
+    /// result in the namespace. Ordinary registrations are process-local.
+    pub fn with_reuse_registration(mut self, name: &'static str) -> Self {
+        self.registration = ReuseRegistration::Singleton(name);
+        self
+    }
+
+    /// Include this registration in an artifact key. Unequal implementations
+    /// are allowed to produce identical Rust hashes.
+    pub fn fingerprint_registration(&self, state: &mut Fingerprinter) {
+        self.registration.fingerprint(state);
+    }
+
     /// Whether this function, including through aliases, identifies its implementation
     /// by a closure address that can be recycled between queries.
     pub fn is_closure_backed(&self) -> bool {
@@ -142,7 +172,10 @@ impl AggregateUDF {
 
     /// Create a new `AggregateUDF` from a `[AggregateUDFImpl]` trait object
     pub fn new_from_shared_impl(fun: Arc<dyn AggregateUDFImpl>) -> AggregateUDF {
-        Self { inner: fun }
+        Self {
+            inner: fun,
+            registration: ReuseRegistration::new(),
+        }
     }
 
     /// Return the underlying [`AggregateUDFImpl`] trait object for this function
@@ -289,7 +322,7 @@ impl AggregateUDF {
     ) -> Result<Option<AggregateUDF>> {
         self.inner
             .with_beneficial_ordering(beneficial_ordering)
-            .map(|updated_udf| updated_udf.map(|udf| Self { inner: udf }))
+            .map(|updated_udf| updated_udf.map(Self::new_from_shared_impl))
     }
 
     /// Gets the order sensitivity of the UDF. See [`AggregateOrderSensitivity`]

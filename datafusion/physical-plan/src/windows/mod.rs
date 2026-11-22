@@ -275,6 +275,7 @@ impl StandardWindowFunctionExpr for WindowUDFExpr {
         }
         state.write_str(name);
         state.write_str(fun.name());
+        fun.fingerprint_registration(state);
         state.write_hash(fun.as_ref());
         state.write_usize(args.len());
         for arg in args {

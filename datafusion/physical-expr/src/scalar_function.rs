@@ -251,6 +251,7 @@ impl PhysicalExpr for ScalarFunctionExpr {
         }
         state.write_str(name);
         state.write_str(fun.name());
+        fun.fingerprint_registration(state);
         state.write_hash(fun.as_ref());
         state.write_hash(return_field.as_ref());
         Ok(())

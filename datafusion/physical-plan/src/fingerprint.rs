@@ -866,6 +866,15 @@ mod tests {
     }
 
     #[test]
+    fn separate_registrations_with_the_same_udf_hash_have_distinct_keys() {
+        let first = call("registered", Volatility::Immutable);
+        let second = call("registered", Volatility::Immutable);
+        let key = projected(Arc::clone(&first)).unwrap();
+        assert_eq!(key, projected(first).unwrap());
+        assert_ne!(key, projected(second).unwrap());
+    }
+
+    #[test]
     fn every_parameter_of_an_expression_changes_the_fingerprint() {
         let schema = typed().schema();
         let a = || column("a", 0);

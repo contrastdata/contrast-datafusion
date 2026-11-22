@@ -731,6 +731,7 @@ impl AggregateFunctionExpr {
         }
         state.write_str(name);
         state.write_str(fun.name());
+        fun.fingerprint_registration(state);
         state.write_hash(fun);
         state.write_hash(return_field.as_ref());
         state.write_usize(args.len());
