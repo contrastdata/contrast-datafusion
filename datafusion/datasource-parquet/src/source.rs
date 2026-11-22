@@ -1638,6 +1638,30 @@ mod tests {
     }
 
     #[test]
+    fn a_scan_fetch_distinguishes_file_order_and_partition_boundaries() {
+        use datafusion_datasource::file_groups::FileGroup;
+        let key = |groups: &[&[&str]], limit| {
+            scan(&|builder| {
+                let groups = groups
+                    .iter()
+                    .map(|names| {
+                        FileGroup::new(names.iter().map(|name| file(name)).collect())
+                    })
+                    .collect();
+                builder.with_file_groups(groups).with_limit(limit)
+            })
+            .unwrap()
+        };
+        let ordered: &[&[&str]] = &[&["a", "b"]];
+        let reversed: &[&[&str]] = &[&["b", "a"]];
+        let split: &[&[&str]] = &[&["a"], &["b"]];
+        assert_eq!(key(ordered, None), key(split, None));
+        assert_eq!(key(ordered, None), key(reversed, None));
+        assert_ne!(key(ordered, Some(1)), key(split, Some(1)));
+        assert_ne!(key(ordered, Some(1)), key(reversed, Some(1)));
+    }
+
+    #[test]
     fn a_scan_with_a_limit_is_told_by_the_order_it_keeps_to() {
         let ordered = |name: &str, index: usize| {
             let column = Arc::new(Column::new(name, index));
