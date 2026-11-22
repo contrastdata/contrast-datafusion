@@ -40,9 +40,9 @@
 //!
 //! * The tables are open-addressing tables with linear probing, at most five
 //!   eighths full, so a probe ends within a cache line or two.
-//! * A byte value of up to 48 bytes, its hash and its first group are one
-//!   cache line. A row of a value that occurs in one group reads the slot of
-//!   its hash and that line, and nothing else.
+//! * Four byte-value records fit in 64 bytes. Each holds its first group
+//!   and either the value itself (up to eight bytes) or its location in an
+//!   arena. The table slot holds the hash bits used to filter candidates.
 //! * A batch is taken [`BLOCK`] rows at a time: the lines the rows will read
 //!   are asked for (prefetched) before the rows are looked up.
 //!
@@ -1259,9 +1259,7 @@ fn is_slot_of(slot: u64, hash: u64) -> bool {
 }
 
 /// The longest value a [`Record`] holds whole.
-const RECORD_BYTES: usize = 48;
-/// The bytes of a longer value that its record holds, after its place.
-const RECORD_PREFIX: usize = RECORD_BYTES - 8;
+const RECORD_BYTES: usize = 8;
 /// The records of a chunk, and the bits of an id that index it.
 const CHUNK_BITS: usize = 10;
 const CHUNK: usize = 1 << CHUNK_BITS;
@@ -1271,20 +1269,18 @@ const INLINE: usize = 12;
 const FIRST_BLOCK: usize = 8 * 1024;
 const LARGEST_BLOCK: usize = 2 * 1024 * 1024;
 
-/// A distinct value of an [`Interner`], in one cache line: a lookup that
-/// finds the value reads its hash, its bytes and its group at once.
+/// A distinct value and its first group. Short values fit in the space
+/// otherwise occupied by a block index and offset.
 #[derive(Debug, Clone, Copy)]
-#[repr(C, align(64))]
+#[repr(C)]
 struct Record {
-    hash: u64,
     /// The length of the value.
     len: u32,
     /// The first group the value was seen in, or [`NO_GROUP`]: see
     /// [`BytesDistinctCountGroupsAccumulator`].
     group: u32,
     /// A value of at most [`RECORD_BYTES`] bytes. Of a longer value, its
-    /// place in the blocks, as [`Interner::append`] returns it, then its
-    /// first [`RECORD_PREFIX`] bytes.
+    /// place in the blocks, as [`Interner::append`] returns it.
     bytes: [u8; RECORD_BYTES],
 }
 
@@ -1317,9 +1313,8 @@ impl Record {
 /// in the order they were first seen.
 ///
 /// The values are found through an open-addressing table with linear
-/// probing, of slots of eight bytes. A value is a [`Record`] of one cache
-/// line, which holds a value of at most [`RECORD_BYTES`] bytes whole; a
-/// longer value is in a block of bytes.
+/// probing, of slots of eight bytes. A [`Record`] holds a value of at most
+/// [`RECORD_BYTES`] bytes whole. Longer values live in byte blocks.
 #[derive(Debug)]
 struct Interner {
     /// A power of two of slots, or none. A slot is zero, empty, or holds the
@@ -1446,8 +1441,7 @@ impl Interner {
             // SAFETY: the value is as long as `bytes` and held whole.
             unsafe { record.bytes.get_unchecked(..bytes.len()) == bytes }
         } else {
-            record.bytes[8..] == bytes[..RECORD_PREFIX]
-                && self.long_bytes(record)[RECORD_PREFIX..] == bytes[RECORD_PREFIX..]
+            self.long_bytes(record) == bytes
         }
     }
 
@@ -1507,7 +1501,6 @@ impl Interner {
             ));
         }
         let mut record = Record {
-            hash,
             len: bytes.len() as u32,
             group: NO_GROUP,
             bytes: [0; RECORD_BYTES],
@@ -1518,7 +1511,6 @@ impl Interner {
             let (block, offset) = self.append(bytes);
             record.bytes[..4].copy_from_slice(&block.to_le_bytes());
             record.bytes[4..8].copy_from_slice(&offset.to_le_bytes());
-            record.bytes[8..].copy_from_slice(&bytes[..RECORD_PREFIX]);
         }
         if id & (CHUNK - 1) == 0 {
             self.chunks.push(Vec::with_capacity(CHUNK));
@@ -1567,8 +1559,9 @@ impl Interner {
             }
         } else {
             drop(old);
-            for (id, record) in self.records().enumerate() {
-                place(&mut table, record.hash, slot_of(record.hash, id));
+            for id in 0..self.len {
+                let hash = self.hash(self.bytes(id as u32));
+                place(&mut table, hash, slot_of(hash, id));
             }
         }
         self.slots = table;
@@ -1742,7 +1735,8 @@ impl Interner {
                 continue;
             }
             // The values are distinct, so each is new to `kept`.
-            let new = kept.intern(record.hash, self.bytes(id as u32))?;
+            let bytes = self.bytes(id as u32);
+            let new = kept.intern(kept.hash(bytes), bytes)?;
             kept.record_mut(new).group = record.group;
             ids.push(new);
         }
@@ -2700,9 +2694,10 @@ mod tests {
         let number_values: ArrayRef =
             Arc::new(Int64Array::from_iter_values(0..rows as i64));
         numbers.update_batch(&[number_values], &groups, None, 50)?;
-        // 64 bytes, a view, a hash, a slot and a pair for each value.
-        assert!(strings.size() > empty.0 + rows * (64 + 16 + 8 + 8 + 8));
-        assert!(strings.size() < empty.0 + rows * 64 * 4);
+        // Each value occupies 64 arena bytes, one record and at least one slot.
+        assert_eq!(size_of::<Record>(), 16);
+        assert!(strings.size() >= empty.0 + rows * (64 + 16 + 8));
+        assert!(strings.size() < empty.0 + rows * 128);
         // A pair of a group and a 64-bit value.
         assert!(numbers.size() > empty.1 + rows * 16);
         assert!(numbers.size() < empty.1 + rows * 16 * 4);
