@@ -521,6 +521,7 @@ pub struct WindowAggStream {
     batches: Vec<RecordBatch>,
     held: Vec<usize>,
     buffered_rows: usize,
+    evaluation_bytes_per_row: usize,
     /// What `batches` hold, and their copy in one batch to compute the windows over.
     reservation: MemoryReservation,
     finished: bool,
@@ -553,6 +554,19 @@ impl WindowAggStream {
             ordered_partition_by_indices.len(),
             "All partition by columns should have an ordering"
         );
+        // A projection may remove every input column while the window still produces
+        // one value per row. Ordered evaluators also materialize their peer ranges.
+        let output_bytes = schema
+            .fields()
+            .iter()
+            .skip(input.schema().fields().len())
+            .map(|f| f.data_type().primitive_width().unwrap_or(1))
+            .sum::<usize>();
+        let peer_bytes = if window_expr.iter().any(|e| !e.order_by().is_empty()) {
+            size_of::<std::ops::Range<usize>>()
+        } else {
+            0
+        };
         Ok(Self {
             schema,
             input,
@@ -563,6 +577,7 @@ impl WindowAggStream {
             batches: vec![],
             held: vec![],
             buffered_rows: 0,
+            evaluation_bytes_per_row: output_bytes + peer_bytes,
             reservation,
             finished: false,
             window_expr,
@@ -735,7 +750,13 @@ impl WindowAggStream {
                 Some(Ok(batch)) if batch.num_rows() == 0 => continue,
                 Some(Ok(batch)) => {
                     // The batch and its part of the copy computed over.
-                    let bytes = 2 * get_record_batch_memory_size(&batch);
+                    let bytes = get_record_batch_memory_size(&batch)
+                        .saturating_mul(2)
+                        .saturating_add(
+                            batch
+                                .num_rows()
+                                .saturating_mul(self.evaluation_bytes_per_row),
+                        );
                     if let Err(e) = self.reservation.try_grow(bytes) {
                         if self.starts_new_partition(&self.partition_keys(&batch)?)? {
                             self.remainder = Some(batch);
@@ -1008,6 +1029,50 @@ mod tests {
         assert!(matches!(error, DataFusionError::ResourcesExhausted(_)));
         Ok(())
     }
+    #[tokio::test]
+    async fn a_window_over_a_zero_column_projection_spills_its_output() -> Result<()> {
+        use arrow::record_batch::RecordBatchOptions;
+        use datafusion_execution::runtime_env::RuntimeEnvBuilder;
+        use datafusion_functions_window::cume_dist::cume_dist_udwf;
+
+        let schema = Arc::new(Schema::empty());
+        let batch = RecordBatch::try_new_with_options(
+            Arc::clone(&schema),
+            vec![],
+            &RecordBatchOptions::new().with_row_count(Some(32768)),
+        )?;
+        let input = TestMemoryExec::try_new(&[vec![batch]], Arc::clone(&schema), None)?;
+        let expr = create_window_expr(
+            &WindowFunctionDefinition::WindowUDF(cume_dist_udwf()),
+            "cume_dist".into(),
+            &[],
+            &[],
+            &[],
+            Arc::new(WindowFrame::new(None)),
+            schema,
+            false,
+            false,
+            None,
+        )?;
+        let window = WindowAggExec::try_new(vec![expr], Arc::new(input), true)?;
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_limit(65536, 1.0)
+            .build_arc()?;
+        let ctx = TaskContext::default().with_runtime(Arc::clone(&runtime));
+        let mut stream = window.execute(0, Arc::new(ctx))?;
+        let first = stream.next().await.transpose()?.unwrap();
+        assert!(runtime.disk_manager.used_disk_space() > 0);
+        let mut rows = first.num_rows();
+        while let Some(batch) = stream.next().await.transpose()? {
+            let values = datafusion_common::cast::as_float64_array(batch.column(0))?;
+            assert!(values.values().iter().all(|&v| v == 1.0));
+            rows += batch.num_rows();
+        }
+        assert_eq!(rows, 32768);
+        assert_eq!(runtime.disk_manager.used_disk_space(), 0);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn two_pass_windows_match_whole_partitions() -> Result<()> {
         use arrow::array::{BooleanArray, Int64Array};
