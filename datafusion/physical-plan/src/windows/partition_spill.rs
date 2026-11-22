@@ -390,7 +390,8 @@ impl Replay {
             }
         };
         let mut len = batch.num_rows();
-        let input_bytes = get_record_batch_memory_size(&batch);
+        let input_bytes =
+            get_record_batch_memory_size(&batch).max(self.max_batch.min(128 * 1024));
         loop {
             match self.memory.try_resize(
                 input_bytes.saturating_add(self.row_bytes.saturating_mul(len)),
@@ -452,7 +453,9 @@ pub(super) async fn spill_partition(
     let mut pending: VecDeque<_> = buffered.into_iter().zip(held).collect();
     pending.push_back((refused, 0));
     let state_memory = reservation.new_empty();
-    let mut max_batch = 0;
+    // Even a zero-column batch has IPC framing. Size the read buffer from the
+    // memory budget so that a narrow projection never degenerates into byte reads.
+    let mut max_batch = spill.batch_bytes.min(128 * 1024);
     let mut partition = None;
     let mut rows = 0;
     let mut tail = None;
