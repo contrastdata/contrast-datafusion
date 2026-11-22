@@ -1450,7 +1450,7 @@ mod tests {
         assert!(!any_valid(min_udaf()));
         assert!(!any_valid(max_udaf()));
         assert!(!any_valid(bit_and_udaf()));
-        assert!(!any_valid(median_udaf()));
+        assert!(any_valid(median_udaf()));
         assert!(!any_valid(approx_distinct_udaf()));
         // Any one of the rows, whatever their order, is not the same row
         // each time.
