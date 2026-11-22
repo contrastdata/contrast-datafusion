@@ -385,27 +385,12 @@ impl JoinBuild {
             .map(|s| s.size())
             .sum();
         let mut size = counter.count_batch(&self.batch) + self.map_size + summary_bytes;
-        // The values of a list for a dynamic filter are those of the keys.
-        let mut arrays = self.values.clone();
-        if let PushdownStrategy::InList(values) = &self.membership {
-            arrays.push(Arc::clone(values));
+        for key in &self.values {
+            size += counter.count_array(key.as_ref());
         }
-        let fields = arrays
-            .iter()
-            .map(|values| Field::new("key", values.data_type().clone(), true))
-            .collect::<Vec<_>>();
-        let rows = RecordBatchOptions::new().with_row_count(Some(self.batch.num_rows()));
-        size += match RecordBatch::try_new_with_options(
-            Arc::new(Schema::new(fields)),
-            arrays.clone(),
-            &rows,
-        ) {
-            Ok(arrays) => counter.count_batch(&arrays),
-            Err(_) => arrays
-                .iter()
-                .map(|values| values.get_array_memory_size())
-                .sum(),
-        };
+        if let PushdownStrategy::InList(list) = &self.membership {
+            size += counter.count_array(list.as_ref());
+        }
         size
     }
 
@@ -457,7 +442,6 @@ impl JoinBuild {
             membership,
             elapsed,
         } = self;
-        let list_is_keys = matches!(&membership, PushdownStrategy::InList(list) if values.len() == 1 && Arc::ptr_eq(list, &values[0]));
         let columns = batch.columns().iter().map(compact).collect::<Vec<_>>();
         // A key that is a column of the build side is that column, compacted
         // once.
@@ -478,9 +462,12 @@ impl JoinBuild {
                 drop(shared);
                 None
             }
-            PushdownStrategy::InList(_) if list_is_keys => {
-                Some(PushdownStrategy::InList(Arc::clone(&values[0])))
+            PushdownStrategy::InList(list) if list.len() == batch.num_rows() => {
+                build_struct_inlist_values(&values)?.map(PushdownStrategy::InList)
             }
+            // A deduplicated view can still retain the entire source buffer.
+            // The compact hash map already represents exactly this membership.
+            PushdownStrategy::InList(list) if compacted_size(&list).is_some() => None,
             PushdownStrategy::InList(list) => Some(PushdownStrategy::InList(list)),
             PushdownStrategy::Empty => Some(PushdownStrategy::Empty),
         };
