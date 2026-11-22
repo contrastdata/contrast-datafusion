@@ -39,6 +39,7 @@ use crate::hash_utils::create_hashes;
 use crate::metrics::{BaselineMetrics, SpillMetrics};
 use crate::projection::{ProjectionExec, all_columns, make_with_child, update_expr};
 use crate::sorts::streaming_merge::StreamingMergeBuilder;
+use crate::spill::gc_view_arrays;
 use crate::spill::spill_manager::SpillManager;
 use crate::spill::spill_pool::{self, SpillPoolSink, SpillPoolWriter};
 use crate::statistics::{ChildStats, StatisticsArgs};
@@ -48,7 +49,9 @@ use crate::{
     PlanProperties, ReplaceChildrenOptions, Statistics, validate_child_count,
 };
 
-use arrow::array::{Array, PrimitiveArray, RecordBatch, RecordBatchOptions, UInt64Array};
+use arrow::array::{
+    Array, AsArray, PrimitiveArray, RecordBatch, RecordBatchOptions, UInt64Array,
+};
 use arrow::compute::take_arrays;
 use arrow::datatypes::{DataType, Schema, SchemaRef, UInt32Type};
 use arrow_schema::SortOptions;
@@ -209,6 +212,28 @@ impl PartitionSpillWriters {
     }
 }
 
+/// A single row of an aggregate's list state can hold millions of values.
+/// The offsets describe the selected rows even when a slice shares a larger
+/// child array. Ordinary short lists follow the grouped-take and coalesce path.
+fn has_wide_lists(batch: &RecordBatch) -> bool {
+    const ELEMENTS_PER_ROW: usize = 8192;
+    let threshold = batch.num_rows().saturating_mul(ELEMENTS_PER_ROW);
+    batch.columns().iter().any(|column| {
+        let elements = match column.data_type() {
+            DataType::List(_) => {
+                let offsets = column.as_list::<i32>().value_offsets();
+                (offsets[offsets.len() - 1] - offsets[0]) as usize
+            }
+            DataType::LargeList(_) => {
+                let offsets = column.as_list::<i64>().value_offsets();
+                (offsets[offsets.len() - 1] - offsets[0]) as usize
+            }
+            _ => return false,
+        };
+        elements > threshold
+    })
+}
+
 impl OutputChannel {
     fn coalesce(&mut self, batch: RecordBatch) -> Result<Vec<RecordBatch>> {
         match &self.shared_coalescer {
@@ -289,9 +314,19 @@ impl SharedCoalescer {
     fn push_and_drain(&self, batch: RecordBatch) -> Result<Vec<RecordBatch>> {
         let mut acc = Vec::new();
         let mut c = self.inner.lock();
-        c.push_batch(batch)?;
-        while let Some(b) = c.next_completed_batch() {
-            acc.push(b);
+        if has_wide_lists(&batch) {
+            // Send wide states to the reservation gate immediately, after any
+            // smaller rows that were already buffered for this destination.
+            c.flush_buffered_batch()?;
+            while let Some(b) = c.next_completed_batch() {
+                acc.push(b);
+            }
+            acc.push(batch);
+        } else {
+            c.push_batch(batch)?;
+            while let Some(b) = c.next_completed_batch() {
+                acc.push(b);
+            }
         }
         Ok(acc)
     }
@@ -1216,7 +1251,8 @@ impl BatchPartitioner {
 
     /// Build repartitioned hash/range output batches using one `take` per input batch.
     ///
-    /// The routers first fills one index vector per output partition. This method
+    /// Very wide list rows are taken per destination so that each output owns
+    /// its selected values. For ordinary batches, the router fills one index vector per output partition. This method
     /// concatenates those index vectors, performs one grouped `take_arrays`, and
     /// then returns each output partition as a slice of the reordered batch.
     ///
@@ -1235,6 +1271,30 @@ impl BatchPartitioner {
         indices: &mut [Vec<u32>],
         timer: &metrics::Time,
     ) -> Result<Vec<Result<(usize, RecordBatch)>>> {
+        if has_wide_lists(batch) {
+            let _timer = timer.timer();
+            let mut batches = Vec::new();
+            for (partition, rows) in indices.iter_mut().enumerate() {
+                if rows.is_empty() {
+                    continue;
+                }
+                // Taking only this destination's rows gives lists their own
+                // child offsets and values. Byte views may still refer to other
+                // groups' backing buffers, so compact them before queueing.
+                let count = rows.len();
+                let selected = if count == batch.num_rows() {
+                    rows.clear();
+                    batch.clone()
+                } else {
+                    let indices =
+                        PrimitiveArray::<UInt32Type>::from_iter_values(rows.drain(..));
+                    let columns = take_arrays(batch.columns(), &indices, None)?;
+                    gc_view_arrays(&RecordBatch::try_new(batch.schema(), columns)?)?
+                };
+                batches.push(Ok((partition, selected)));
+            }
+            return Ok(batches);
+        }
         let mut partition_ranges = Vec::with_capacity(indices.len());
         let mut reordered_indices = Vec::with_capacity(batch.num_rows());
 
@@ -2513,6 +2573,67 @@ mod tests {
     use datafusion_execution::runtime_env::RuntimeEnvBuilder;
     use datafusion_physical_expr::{PhysicalSortExpr, RangePartitioning, SplitPoint};
     use insta::assert_snapshot;
+
+    #[test]
+    fn wide_list_state_keeps_only_its_partition_and_bypasses_row_coalescing() -> Result<()>
+    {
+        use arrow::array::{ListArray, StringViewArray};
+        use arrow::buffer::OffsetBuffer;
+
+        use datafusion_common::utils::memory::get_record_batch_memory_size;
+
+        const VALUES: usize = 9000;
+        let values = StringViewArray::from_iter_values(
+            (0..4 * VALUES).map(|i| format!("long-value-number-{i}")),
+        );
+        let field = Arc::new(Field::new_list_field(DataType::Utf8View, false));
+        let lists = ListArray::new(
+            field,
+            OffsetBuffer::from_lengths([VALUES; 4]),
+            Arc::new(values),
+            None,
+        );
+        let batch = RecordBatch::try_from_iter([("list", Arc::new(lists) as ArrayRef)])?;
+        let indices = UInt32Array::from(vec![0, 2, 1, 3]);
+        let grouped = RecordBatch::try_new(
+            batch.schema(),
+            take_arrays(batch.columns(), &indices, None)?,
+        )?;
+        let shared_slice_bytes = get_record_batch_memory_size(&grouped.slice(0, 2));
+        let mut indices = vec![vec![0, 2], vec![1, 3]];
+        let parts = BatchPartitioner::partition_grouped_take(
+            &batch,
+            &mut indices,
+            &metrics::Time::new(),
+        )?;
+        for part in parts {
+            let (partition, part) = part?;
+            let lists = part.column(0).as_list::<i32>();
+            assert_eq!(lists.values().len(), 2 * VALUES);
+            let values = lists.values().as_string_view();
+            assert_eq!(
+                values.value(0),
+                format!("long-value-number-{}", partition * VALUES)
+            );
+            assert_eq!(
+                values.value(VALUES),
+                format!("long-value-number-{}", (partition + 2) * VALUES)
+            );
+            assert!(get_record_batch_memory_size(&part) < shared_slice_bytes * 3 / 4);
+            let small_lists = ListArray::new(
+                Arc::new(Field::new_list_field(DataType::Utf8View, false)),
+                OffsetBuffer::from_lengths([1]),
+                lists.values().slice(0, 1),
+                None,
+            );
+            let small = RecordBatch::try_new(part.schema(), vec![Arc::new(small_lists)])?;
+            let coalescer = SharedCoalescer::new(part.schema(), 8192, 1);
+            assert!(coalescer.push_and_drain(small.clone())?.is_empty());
+            assert_eq!(coalescer.push_and_drain(part.clone())?, vec![small, part]);
+            assert!(coalescer.finalize()?.is_empty());
+        }
+        Ok(())
+    }
 
     #[derive(Debug)]
     struct UnboundedTestPartition {
