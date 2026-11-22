@@ -53,9 +53,9 @@
 //!
 //! * The tables are open-addressing tables with linear probing, at most five
 //!   eighths full, so a probe ends within a cache line or two.
-//! * A byte value of up to 48 bytes, its hash and its first group are one
-//!   cache line. A row of a value that occurs in one group reads the slot of
-//!   its hash and that line, and nothing else.
+//! * Four byte-value records fit in 64 bytes. Each holds its first group
+//!   and either the value itself (up to eight bytes) or its location in an
+//!   arena. The table slot holds the hash bits used to filter candidates.
 //! * A batch is taken [`BLOCK`] rows at a time: the lines the rows will read
 //!   are asked for (prefetched) before the rows are looked up.
 //!
@@ -1306,8 +1306,8 @@ impl Record {
 /// in the order they were first seen.
 ///
 /// The values are found through an open-addressing table with linear
-/// probing, of slots of eight bytes. A [`Record`] holds a value of at most [`RECORD_BYTES`] bytes whole; a
-/// longer value is in a block of bytes.
+/// probing, of slots of eight bytes. A [`Record`] holds a value of at most
+/// [`RECORD_BYTES`] bytes whole. Longer values live in byte blocks.
 #[derive(Debug)]
 struct Interner {
     /// A power of two of slots, or none. A slot is zero, empty, or holds the
