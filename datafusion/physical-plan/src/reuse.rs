@@ -39,6 +39,11 @@ use crate::ExecutionPlan;
 use crate::fingerprint::{Fingerprint, Fingerprinter, NodeFingerprint};
 
 /// Keeps the artifacts of plans for the queries of a process.
+///
+/// Scope the store (or the fingerprint salt) to sessions that resolve data
+/// through the same object-store bindings and access context. A scan key
+/// identifies an object by its store URL and version. Equal URLs in separate
+/// runtime registries can resolve to different stores.
 pub trait PlanArtifacts: Debug + Send + Sync {
     /// The fingerprint of `plan` for a query of a session with `config`:
     /// plans share one only if they return the same rows. `None` if the

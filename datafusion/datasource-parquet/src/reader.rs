@@ -47,6 +47,10 @@ use std::sync::Arc;
 /// [`AsyncFileReader`] can be used to provide custom data access operations
 /// such as pre-cached metadata, I/O coalescing, etc.
 ///
+/// With plan reuse enabled, a reader must serve the bytes of the file version
+/// identified by the scan. A runtime that redirects readers to another dataset
+/// must give that dataset a distinct artifact namespace.
+///
 /// See [`DefaultParquetFileReaderFactory`] for a simple implementation.
 pub trait ParquetFileReaderFactory: Debug + Send + Sync + 'static {
     /// Provides an `AsyncFileReader` for reading data from a parquet file specified
