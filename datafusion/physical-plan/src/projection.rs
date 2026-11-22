@@ -32,6 +32,7 @@ use crate::filter_pushdown::{
     ChildFilterDescription, ChildPushdownResult, FilterDescription, FilterPushdownPhase,
     FilterPushdownPropagation, FilterRemapper, PushedDownPredicate,
 };
+use crate::fingerprint::{Fingerprinter, NoFingerprint, NodeFingerprint};
 use crate::joins::utils::{ColumnIndex, JoinFilter, JoinOn, JoinOnRef};
 use crate::statistics::{ChildStats, StatisticsArgs};
 use crate::{
@@ -331,6 +332,22 @@ impl DisplayAs for ProjectionExec {
 }
 
 impl ExecutionPlan for ProjectionExec {
+    fn fingerprint(
+        &self,
+        state: &mut Fingerprinter,
+    ) -> Result<NodeFingerprint, NoFingerprint> {
+        let Self {
+            projector,
+            input: _,
+            metrics: _,
+            cache: _,
+            // Follows from the projection and the schema of the input.
+            overrides_metadata: _,
+        } = self;
+        projector.fingerprint(state)?;
+        Ok(NodeFingerprint::Deterministic)
+    }
+
     fn name(&self) -> &'static str {
         "ProjectionExec"
     }

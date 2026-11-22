@@ -2421,6 +2421,7 @@ name = "datafusion-physical-expr-common"
 version = "55.2.0"
 dependencies = [
  "arrow",
+ "blake3",
  "chrono",
  "criterion",
  "datafusion-common",

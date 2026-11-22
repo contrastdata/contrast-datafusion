@@ -21,12 +21,14 @@
 mod min_max_bytes;
 mod min_max_struct;
 
-use arrow::array::ArrayRef;
+use arrow::array::{ArrayRef, ArrowNativeTypeOp, AsArray};
+use arrow::compute;
 use arrow::datatypes::{
-    DataType, Decimal32Type, Decimal64Type, Decimal128Type, Decimal256Type,
-    DurationMicrosecondType, DurationMillisecondType, DurationNanosecondType,
-    DurationSecondType, Float16Type, Float32Type, Float64Type, Int8Type, Int16Type,
-    Int32Type, Int64Type, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+    ArrowNumericType, DataType, Decimal32Type, Decimal64Type, Decimal128Type,
+    Decimal256Type, DurationMicrosecondType, DurationMillisecondType,
+    DurationNanosecondType, DurationSecondType, Float16Type, Float32Type, Float64Type,
+    Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type, UInt32Type,
+    UInt64Type,
 };
 use datafusion_common::stats::Precision;
 use datafusion_common::{ColumnStatistics, Result, exec_err, internal_err};
@@ -132,18 +134,25 @@ macro_rules! primitive_max_accumulator {
     }};
 }
 
-/// Creates a [`PrimitiveGroupsAccumulator`] for computing `MAX` of floats, in which NaN is
-/// greater than any other value, as in the accumulator without groups and in Spark. Each group
-/// starts at negative infinity, so that a group of negative infinities keeps it.
+/// The order of floats in `MIN` and `MAX`, and in any aggregate that is to pick the values they
+/// pick: Spark's, in which NaN is greater than any other value, made total so that the least
+/// and the greatest are each one value whatever the order of the rows. Of the values that Spark holds equal, and of which it keeps whichever comes
+/// first, negative zero is less than zero and NaNs are ordered by their bits, both as in
+/// IEEE 754's totalOrder.
+pub fn float_order<T: ArrowNativeTypeOp>(a: T, b: T) -> Ordering {
+    let nan = |value: T| value.partial_cmp(&value).is_none();
+    nan(a).cmp(&nan(b)).then_with(|| a.compare(b))
+}
+
+/// Creates a [`PrimitiveGroupsAccumulator`] for computing `MAX` of floats in the order of
+/// [`float_order`]. Each group starts at negative infinity, the least float, so that a group
+/// of negative infinities keeps it.
 macro_rules! float_max_accumulator {
     ($DATA_TYPE:ident, $NATIVE:ident, $PRIMTYPE:ident) => {{
         Ok(Box::new(
             PrimitiveGroupsAccumulator::<$PRIMTYPE, _>::new($DATA_TYPE, |cur, new| {
-                match new.partial_cmp(cur) {
-                    Some(Ordering::Greater) => *cur = new,
-                    // One is NaN: a NaN `new` is the greater.
-                    None if new.partial_cmp(&new).is_none() => *cur = new,
-                    _ => {}
+                if float_order(new, *cur) == Ordering::Greater {
+                    *cur = new
                 }
             })
             .with_starting_value($NATIVE::NEG_INFINITY),
@@ -151,23 +160,116 @@ macro_rules! float_max_accumulator {
     }};
 }
 
-/// Creates a [`PrimitiveGroupsAccumulator`] for computing `MIN` of floats, in which NaN is
-/// greater than any other value. Each group starts at NaN, which any other value replaces, so
-/// that a group of infinities or of NaNs keeps them.
+/// Creates a [`PrimitiveGroupsAccumulator`] for computing `MIN` of floats in the order of
+/// [`float_order`]. Each group starts at the greatest float, the positive NaN of the greatest
+/// payload, so that a group of it keeps it.
 macro_rules! float_min_accumulator {
     ($DATA_TYPE:ident, $NATIVE:ident, $PRIMTYPE:ident) => {{
         Ok(Box::new(
             PrimitiveGroupsAccumulator::<$PRIMTYPE, _>::new(&$DATA_TYPE, |cur, new| {
-                match new.partial_cmp(cur) {
-                    Some(Ordering::Less) => *cur = new,
-                    // One is NaN: a NaN `cur` is the greater.
-                    None if (*cur).partial_cmp(&*cur).is_none() => *cur = new,
-                    _ => {}
+                if float_order(new, *cur) == Ordering::Less {
+                    *cur = new
                 }
             })
-            .with_starting_value($NATIVE::NAN),
+            .with_starting_value($NATIVE::from_bits(!0 >> 1)),
         ))
     }};
+}
+
+/// An accumulator of `MIN` or `MAX` of floats without groups, in the order of
+/// [`float_order`].
+#[derive(Debug)]
+struct FloatMinMaxAccumulator<T: ArrowNumericType> {
+    data_type: DataType,
+    /// How a value compares to the value kept if it replaces it: less for `MIN`.
+    replaces: Ordering,
+    value: Option<T::Native>,
+}
+
+impl<T: ArrowNumericType> FloatMinMaxAccumulator<T> {
+    fn new(data_type: &DataType, replaces: Ordering) -> Self {
+        Self {
+            data_type: data_type.clone(),
+            replaces,
+            value: None,
+        }
+    }
+}
+
+impl<T: ArrowNumericType + Debug> Accumulator for FloatMinMaxAccumulator<T> {
+    fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        let values = values[0].as_primitive::<T>();
+        let replaces = self.replaces;
+        let pick = move |kept: T::Native, value: T::Native| {
+            if float_order(value, kept) == replaces {
+                value
+            } else {
+                kept
+            }
+        };
+        // The kernels order floats by IEEE 754's totalOrder, which puts negative NaNs below
+        // every other value and is otherwise the order of `float_order`. Only negative NaNs,
+        // or NaNs alone, make the least of a batch a NaN.
+        let Some(least) = compute::min(values) else {
+            return Ok(());
+        };
+        let batch = if least.partial_cmp(&least).is_none() {
+            values.iter().flatten().reduce(pick)
+        } else if replaces == Ordering::Less {
+            Some(least)
+        } else {
+            compute::max(values)
+        };
+        self.value = match (self.value, batch) {
+            (Some(kept), Some(value)) => Some(pick(kept, value)),
+            (kept, value) => kept.or(value),
+        };
+        Ok(())
+    }
+
+    fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
+        self.update_batch(states)
+    }
+
+    fn state(&mut self) -> Result<Vec<ScalarValue>> {
+        Ok(vec![self.evaluate()?])
+    }
+
+    fn evaluate(&mut self) -> Result<ScalarValue> {
+        ScalarValue::new_primitive::<T>(self.value, &self.data_type)
+    }
+
+    fn size(&self) -> usize {
+        size_of_val(self)
+    }
+}
+
+/// A value in the order of `MIN` and `MAX`: that of [`ScalarValue`], but for floats that of
+/// [`float_order`].
+#[derive(Debug)]
+struct Ranked(ScalarValue);
+
+impl PartialEq for Ranked {
+    fn eq(&self, other: &Self) -> bool {
+        self.partial_cmp(other) == Some(Ordering::Equal)
+    }
+}
+
+impl PartialOrd for Ranked {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        match (&self.0, &other.0) {
+            (ScalarValue::Float16(Some(a)), ScalarValue::Float16(Some(b))) => {
+                Some(float_order(*a, *b))
+            }
+            (ScalarValue::Float32(Some(a)), ScalarValue::Float32(Some(b))) => {
+                Some(float_order(*a, *b))
+            }
+            (ScalarValue::Float64(Some(a)), ScalarValue::Float64(Some(b))) => {
+                Some(float_order(*a, *b))
+            }
+            (a, b) => a.partial_cmp(b),
+        }
+    }
 }
 
 /// Creates a [`PrimitiveGroupsAccumulator`] for computing `MIN`
@@ -254,9 +356,20 @@ impl AggregateUDFImpl for Max {
     }
 
     fn accumulator(&self, acc_args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
-        Ok(Box::new(MaxAccumulator::try_new(
-            acc_args.return_field.data_type(),
-        )?))
+        let data_type = acc_args.return_field.data_type();
+        let greater = Ordering::Greater;
+        Ok(match data_type {
+            DataType::Float16 => Box::new(FloatMinMaxAccumulator::<Float16Type>::new(
+                data_type, greater,
+            )),
+            DataType::Float32 => Box::new(FloatMinMaxAccumulator::<Float32Type>::new(
+                data_type, greater,
+            )),
+            DataType::Float64 => Box::new(FloatMinMaxAccumulator::<Float64Type>::new(
+                data_type, greater,
+            )),
+            _ => Box::new(MaxAccumulator::try_new(data_type)?),
+        })
     }
 
     fn groups_accumulator_supported(&self, args: AccumulatorArgs) -> bool {
@@ -396,6 +509,11 @@ impl AggregateUDFImpl for Max {
         datafusion_expr::utils::AggregateOrderSensitivity::Insensitive
     }
 
+    fn follows_from_rows(&self) -> bool {
+        // Floats are compared in a total order (see `float_order`).
+        true
+    }
+
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
         get_min_max_result_type(arg_types)
     }
@@ -421,7 +539,7 @@ impl AggregateUDFImpl for Max {
 pub struct SlidingMaxAccumulator {
     /// Typed NULL returned when the window contains no non-null values
     empty_value: ScalarValue,
-    moving_max: MovingMax<ScalarValue>,
+    moving_max: MovingMax<Ranked>,
 }
 
 impl SlidingMaxAccumulator {
@@ -429,13 +547,13 @@ impl SlidingMaxAccumulator {
     pub fn try_new(datatype: &DataType) -> Result<Self> {
         Ok(Self {
             empty_value: ScalarValue::try_from(datatype)?,
-            moving_max: MovingMax::<ScalarValue>::new(),
+            moving_max: MovingMax::<Ranked>::new(),
         })
     }
 
     fn current_max(&self) -> ScalarValue {
         match self.moving_max.max() {
-            Some(res) => res.clone(),
+            Some(Ranked(res)) => res.clone(),
             None => self.empty_value.clone(),
         }
     }
@@ -446,7 +564,7 @@ impl Accumulator for SlidingMaxAccumulator {
         for idx in 0..values[0].len() {
             let val = ScalarValue::try_from_array(&values[0], idx)?;
             if !val.is_null() {
-                self.moving_max.push(val);
+                self.moving_max.push(Ranked(val));
             }
         }
         Ok(())
@@ -483,7 +601,9 @@ impl Accumulator for SlidingMaxAccumulator {
     fn size(&self) -> usize {
         size_of_val(self) - size_of_val(&self.empty_value)
             + self.empty_value.size()
-            + self.moving_max.heap_size(|sv| sv.size() - size_of_val(sv))
+            + self
+                .moving_max
+                .heap_size(|Ranked(sv)| sv.size() - size_of_val(sv))
     }
 }
 
@@ -548,9 +668,20 @@ impl AggregateUDFImpl for Min {
     }
 
     fn accumulator(&self, acc_args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
-        Ok(Box::new(MinAccumulator::try_new(
-            acc_args.return_field.data_type(),
-        )?))
+        let data_type = acc_args.return_field.data_type();
+        let less = Ordering::Less;
+        Ok(match data_type {
+            DataType::Float16 => {
+                Box::new(FloatMinMaxAccumulator::<Float16Type>::new(data_type, less))
+            }
+            DataType::Float32 => {
+                Box::new(FloatMinMaxAccumulator::<Float32Type>::new(data_type, less))
+            }
+            DataType::Float64 => {
+                Box::new(FloatMinMaxAccumulator::<Float64Type>::new(data_type, less))
+            }
+            _ => Box::new(MinAccumulator::try_new(data_type)?),
+        })
     }
 
     fn groups_accumulator_supported(&self, args: AccumulatorArgs) -> bool {
@@ -693,6 +824,11 @@ impl AggregateUDFImpl for Min {
         datafusion_expr::utils::AggregateOrderSensitivity::Insensitive
     }
 
+    fn follows_from_rows(&self) -> bool {
+        // Floats are compared in a total order (see `float_order`).
+        true
+    }
+
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
         get_min_max_result_type(arg_types)
     }
@@ -716,20 +852,20 @@ impl AggregateUDFImpl for Min {
 pub struct SlidingMinAccumulator {
     /// Typed NULL returned when the window contains no non-null values
     empty_value: ScalarValue,
-    moving_min: MovingMin<ScalarValue>,
+    moving_min: MovingMin<Ranked>,
 }
 
 impl SlidingMinAccumulator {
     pub fn try_new(datatype: &DataType) -> Result<Self> {
         Ok(Self {
             empty_value: ScalarValue::try_from(datatype)?,
-            moving_min: MovingMin::<ScalarValue>::new(),
+            moving_min: MovingMin::<Ranked>::new(),
         })
     }
 
     fn current_min(&self) -> ScalarValue {
         match self.moving_min.min() {
-            Some(res) => res.clone(),
+            Some(Ranked(res)) => res.clone(),
             None => self.empty_value.clone(),
         }
     }
@@ -744,7 +880,7 @@ impl Accumulator for SlidingMinAccumulator {
         for idx in 0..values[0].len() {
             let val = ScalarValue::try_from_array(&values[0], idx)?;
             if !val.is_null() {
-                self.moving_min.push(val);
+                self.moving_min.push(Ranked(val));
             }
         }
         Ok(())
@@ -777,7 +913,9 @@ impl Accumulator for SlidingMinAccumulator {
     fn size(&self) -> usize {
         size_of_val(self) - size_of_val(&self.empty_value)
             + self.empty_value.size()
-            + self.moving_min.heap_size(|sv| sv.size() - size_of_val(sv))
+            + self
+                .moving_min
+                .heap_size(|Ranked(sv)| sv.size() - size_of_val(sv))
     }
 }
 
@@ -1102,6 +1240,131 @@ mod tests {
         assert_eq!((min[0], min[1]), (-0.5, 2.0));
         assert_eq!((min[2], min[4]), (f64::INFINITY, f64::NEG_INFINITY));
         assert!(min[3].is_nan());
+        Ok(())
+    }
+
+    /// MIN and MAX of floats are one value, to the bit, whatever the order of their rows and
+    /// however the rows are split into batches and partitions, with groups, without, and over a
+    /// sliding window. Of zero and negative zero the least is negative zero and the greatest is
+    /// zero, and NaN, of either sign, is greater than any other value, as in Spark.
+    #[test]
+    fn float_min_max_are_one_value_in_any_order() -> Result<()> {
+        use arrow::array::{AsArray, Float64Array};
+        use datafusion_expr::{EmitTo, GroupsAccumulator};
+
+        fn permutations(values: &[f64]) -> Vec<Vec<f64>> {
+            if values.len() <= 1 {
+                return vec![values.to_vec()];
+            }
+            let mut all = vec![];
+            for i in 0..values.len() {
+                let mut rest = values.to_vec();
+                let first = rest.remove(i);
+                for mut permutation in permutations(&rest) {
+                    permutation.insert(0, first);
+                    all.push(permutation);
+                }
+            }
+            all
+        }
+        let array = |values: &[f64]| -> ArrayRef {
+            Arc::new(Float64Array::from(values.to_vec()))
+        };
+        let value = |scalar: ScalarValue| match scalar {
+            ScalarValue::Float64(Some(value)) => value,
+            scalar => panic!("not a float: {scalar:?}"),
+        };
+        // Each part of the rows in batches of two, then the states of the parts merged.
+        let ungrouped = |parts: [&[f64]; 2], replaces: Ordering| -> Result<f64> {
+            let data_type = &DataType::Float64;
+            let mut merged =
+                FloatMinMaxAccumulator::<Float64Type>::new(data_type, replaces);
+            for part in parts {
+                let mut accumulator =
+                    FloatMinMaxAccumulator::<Float64Type>::new(data_type, replaces);
+                for batch in part.chunks(2) {
+                    accumulator.update_batch(&[array(batch)])?;
+                }
+                merged.merge_batch(&[accumulator.state()?[0].to_array()?])?;
+            }
+            Ok(value(merged.evaluate()?))
+        };
+        let grouped = |parts: [&[f64]; 2], replaces: Ordering| -> Result<f64> {
+            let data_type = &DataType::Float64;
+            let new = || -> Result<Box<dyn GroupsAccumulator>> {
+                if replaces == Ordering::Greater {
+                    float_max_accumulator!(data_type, f64, Float64Type)
+                } else {
+                    float_min_accumulator!(data_type, f64, Float64Type)
+                }
+            };
+            let mut merged = new()?;
+            for part in parts.into_iter().filter(|part| !part.is_empty()) {
+                let mut accumulator = new()?;
+                for batch in part.chunks(2) {
+                    let groups = vec![0; batch.len()];
+                    accumulator.update_batch(&[array(batch)], &groups, None, 1)?;
+                }
+                let state = accumulator.state(EmitTo::All)?;
+                merged.merge_batch(&state, &[0], 1)?;
+            }
+            let values = merged.evaluate(EmitTo::All)?;
+            Ok(values.as_primitive::<Float64Type>().value(0))
+        };
+        // Over a window of all the rows, then of all but the first.
+        let sliding = |values: &[f64], replaces: Ordering| -> Result<(f64, f64)> {
+            let data_type = &DataType::Float64;
+            let mut accumulator: Box<dyn Accumulator> = if replaces == Ordering::Greater {
+                Box::new(SlidingMaxAccumulator::try_new(data_type)?)
+            } else {
+                Box::new(SlidingMinAccumulator::try_new(data_type)?)
+            };
+            accumulator.update_batch(&[array(values)])?;
+            let all = value(accumulator.evaluate()?);
+            accumulator.retract_batch(&[array(&values[..1])])?;
+            Ok((all, value(accumulator.evaluate()?)))
+        };
+
+        let nan = f64::NAN;
+        let negative_nan = -f64::NAN;
+        let other_nan = f64::from_bits(nan.to_bits() + 1);
+        // Rows, their least and their greatest.
+        let cases: &[(&[f64], f64, f64)] = &[
+            (&[0.0, -0.0, -0.0], -0.0, 0.0),
+            (&[nan, other_nan, negative_nan], negative_nan, other_nan),
+            (&[1.0, negative_nan], 1.0, negative_nan),
+            (
+                &[negative_nan, -0.0, nan, 0.0, f64::NEG_INFINITY],
+                f64::NEG_INFINITY,
+                nan,
+            ),
+            (&[f64::INFINITY, other_nan, 0.0, nan, -0.0], -0.0, other_nan),
+        ];
+        for (rows, least, greatest) in cases {
+            for rows in permutations(rows) {
+                for (replaces, expected) in
+                    [(Ordering::Less, least), (Ordering::Greater, greatest)]
+                {
+                    for split in 0..=rows.len() {
+                        let parts = [&rows[..split], &rows[split..]];
+                        for (path, result) in [
+                            ("ungrouped", ungrouped(parts, replaces)?),
+                            ("grouped", grouped(parts, replaces)?),
+                            ("sliding", sliding(&rows, replaces)?.0),
+                        ] {
+                            assert_eq!(
+                                result.to_bits(),
+                                expected.to_bits(),
+                                "{path} {replaces:?} of {rows:?} split at {split}: {result}"
+                            );
+                        }
+                    }
+                    let rest = ungrouped([&rows[1..], &[]], replaces)?;
+                    let (_, sliding_rest) = sliding(&rows, replaces)?;
+                    assert_eq!(sliding_rest.to_bits(), rest.to_bits(), "{rows:?}");
+                }
+            }
+        }
         Ok(())
     }
 

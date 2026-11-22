@@ -17,7 +17,8 @@
 
 //! [`HashJoinExec`] Partitioned Hash Join Operator
 
-pub use exec::{HashJoinExec, HashJoinExecBuilder};
+pub(crate) use exec::artifact_kind;
+pub use exec::{HashJoinExec, HashJoinExecBuilder, PartitionBuild};
 pub use partitioned_hash_eval::{HashExpr, HashTableLookupExpr, SeededRandomState};
 
 mod bloom;

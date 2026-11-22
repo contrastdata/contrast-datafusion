@@ -19,6 +19,7 @@
 //! partitions to M output partitions based on a partitioning scheme, optionally
 //! maintaining the order of the input rows in the output.
 
+use crate::fingerprint::{Fingerprinter, NoFingerprint, NodeFingerprint};
 use std::cmp::Ordering;
 use std::fmt::{Debug, Display, Formatter};
 use std::pin::Pin;
@@ -1537,6 +1538,22 @@ impl DisplayAs for RepartitionExec {
 }
 
 impl ExecutionPlan for RepartitionExec {
+    fn fingerprint(
+        &self,
+        _state: &mut Fingerprinter,
+    ) -> Result<NodeFingerprint, NoFingerprint> {
+        // Which partition a row goes to, which the partitioning in the properties
+        // decides, does not change the row.
+        let Self {
+            input: _,
+            state: _,
+            metrics: _,
+            preserve_order: _,
+            cache: _,
+        } = self;
+        Ok(NodeFingerprint::Transparent)
+    }
+
     fn name(&self) -> &'static str {
         "RepartitionExec"
     }

@@ -135,6 +135,16 @@ pub struct ScalarSubqueryResults {
 }
 
 impl ScalarSubqueryResults {
+    /// A number that tells the result at `index` from every other result
+    /// of this and of any other plan in the process, while the plan lives:
+    /// where the result is kept. It is no number that a dynamic filter has:
+    /// the highest bit is set, as `Fingerprinter::write_dynamic` of
+    /// `datafusion-physical-expr-common` says of the ranges of such numbers.
+    pub fn slot_id(&self, index: SubqueryIndex) -> Option<u64> {
+        let slot = self.slots.get(index.as_usize())?;
+        Some(std::ptr::from_ref(slot) as u64 | 1 << 63)
+    }
+
     /// Creates a new shared results container with `n` empty slots.
     pub fn new(n: usize) -> Self {
         Self {

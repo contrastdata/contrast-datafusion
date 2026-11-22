@@ -42,8 +42,33 @@ use datafusion_expr::window_state::{
 use datafusion_expr::{Accumulator, PartitionEvaluator, WindowFrame, WindowFrameBound};
 use datafusion_physical_expr_common::sort_expr::PhysicalSortExpr;
 
+use datafusion_physical_expr_common::fingerprint::{Fingerprinter, NoFingerprint};
 use datafusion_physical_expr_common::utils::evaluate_expressions_to_arrays;
 use indexmap::IndexMap;
+
+/// Writes `frame`: its units and its bounds, each value with its type. The
+/// hash of a bound feeds the value without the type, so that five seconds and
+/// five milliseconds before the current row would be written alike.
+pub(crate) fn fingerprint_frame(
+    frame: &WindowFrame,
+    state: &mut Fingerprinter,
+) -> std::result::Result<(), NoFingerprint> {
+    state.write_hash(&frame.units);
+    for bound in [&frame.start_bound, &frame.end_bound] {
+        match bound {
+            WindowFrameBound::Preceding(value) => {
+                state.write_u8(0);
+                state.write_scalar(value)?;
+            }
+            WindowFrameBound::CurrentRow => state.write_u8(1),
+            WindowFrameBound::Following(value) => {
+                state.write_u8(2);
+                state.write_scalar(value)?;
+            }
+        }
+    }
+    Ok(())
+}
 
 /// Common trait for [window function] implementations
 ///
@@ -74,6 +99,17 @@ pub trait WindowExpr: Send + Sync + Debug {
     /// Returns the window expression as [`Any`] so that it can be
     /// downcast to a specific implementation.
     fn as_any(&self) -> &dyn Any;
+
+    /// Writes to `state` what tells the values of this window expression
+    /// from those of any other over the same rows: its function, its
+    /// arguments, its partitions, their order and its frame. An expression
+    /// without a rule has no fingerprint, which is the default.
+    fn fingerprint(
+        &self,
+        _state: &mut Fingerprinter,
+    ) -> std::result::Result<(), NoFingerprint> {
+        Err(NoFingerprint::no_rule::<Self>())
+    }
 
     /// The field of the final result of this window function.
     fn field(&self) -> Result<FieldRef>;

@@ -712,6 +712,10 @@ impl AggregateUDFImpl for ApproxDistinct {
         &self.signature
     }
 
+    fn order_sensitivity(&self) -> datafusion_expr::utils::AggregateOrderSensitivity {
+        datafusion_expr::utils::AggregateOrderSensitivity::Insensitive
+    }
+
     fn return_type(&self, _: &[DataType]) -> Result<DataType> {
         Ok(DataType::UInt64)
     }

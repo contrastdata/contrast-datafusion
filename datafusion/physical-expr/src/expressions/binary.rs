@@ -20,6 +20,7 @@ mod kernels;
 
 use crate::PhysicalExpr;
 use crate::intervals::cp_solver::{propagate_arithmetic, propagate_comparison};
+use datafusion_physical_expr_common::fingerprint::{Fingerprinter, NoFingerprint};
 use std::cmp::Ordering;
 use std::hash::Hash;
 use std::sync::Arc;
@@ -519,6 +520,18 @@ where
 }
 
 impl PhysicalExpr for BinaryExpr {
+    fn fingerprint(&self, state: &mut Fingerprinter) -> Result<(), NoFingerprint> {
+        let Self {
+            left: _,
+            op,
+            right: _,
+            fail_on_overflow,
+        } = self;
+        state.write_hash(op);
+        state.write_bool(*fail_on_overflow);
+        Ok(())
+    }
+
     fn data_type(&self, input_schema: &Schema) -> Result<DataType> {
         BinaryTypeCoercer::new(
             &self.left.data_type(input_schema)?,

@@ -324,6 +324,22 @@ impl AggregateUDF {
         self.inner.is_descending()
     }
 
+    /// Whether the value of this function is one of several that are all
+    /// valid, whatever the order of its rows.
+    ///
+    /// See [`AggregateUDFImpl::any_valid`] for more details.
+    pub fn any_valid(&self) -> bool {
+        self.inner.any_valid()
+    }
+
+    /// Whether the value of this function follows from the bag of its rows
+    /// and its call, whatever their order and whatever their types.
+    ///
+    /// See [`AggregateUDFImpl::follows_from_rows`] for more details.
+    pub fn follows_from_rows(&self) -> bool {
+        self.inner.follows_from_rows()
+    }
+
     /// Return the value of this aggregate function if it can be determined
     /// entirely from statistics and arguments.
     ///
@@ -807,6 +823,33 @@ pub trait AggregateUDFImpl: Debug + DynEq + DynHash + Send + Sync + Any {
     /// Note: this is used to use special aggregate implementations in certain conditions
     fn is_descending(&self) -> Option<bool> {
         None
+    }
+
+    /// Whether the value of this function is one of several that are all
+    /// valid, whatever the order of its rows: the value of any one row, say,
+    /// which is that of the row the function comes to first. Such a function
+    /// may be indifferent to the order of its rows (see
+    /// [`Self::order_sensitivity`]) and still return another value the next
+    /// time it runs over the same rows. A function whose value follows from
+    /// its rows, or from its rows and their order, returns false, which is
+    /// the default.
+    fn any_valid(&self) -> bool {
+        false
+    }
+
+    /// Whether the value of this function follows from the bag of its rows
+    /// and its call (arguments, `DISTINCT`, the `ORDER BY` written in it),
+    /// whatever order the rows come in, even where the function computes with
+    /// floating-point numbers or asks for its rows in an order (see
+    /// [`Self::order_sensitivity`]). A function that compares, counts or
+    /// sorts its values, and computes only from the values that a rank picks,
+    /// returns true; one that adds floating-point numbers as they come does
+    /// not, as the last digits of a sum depend on the order of its terms.
+    /// The default, false, leaves the function to be taken as following from
+    /// its rows only if it is indifferent to their order and neither its
+    /// state nor its value holds floating-point numbers.
+    fn follows_from_rows(&self) -> bool {
+        false
     }
 
     /// Return the value of this aggregate function if it can be determined
@@ -1368,6 +1411,14 @@ impl AggregateUDFImpl for AliasedAggregateUDFImpl {
 
     fn is_descending(&self) -> Option<bool> {
         self.inner.is_descending()
+    }
+
+    fn any_valid(&self) -> bool {
+        self.inner.any_valid()
+    }
+
+    fn follows_from_rows(&self) -> bool {
+        self.inner.follows_from_rows()
     }
 
     fn value_from_stats(&self, statistics_args: &StatisticsArgs) -> Option<ScalarValue> {

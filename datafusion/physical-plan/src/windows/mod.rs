@@ -247,6 +247,46 @@ impl StandardWindowFunctionExpr for WindowUDFExpr {
         self
     }
 
+    fn fingerprint(
+        &self,
+        state: &mut crate::fingerprint::Fingerprinter,
+    ) -> std::result::Result<(), crate::fingerprint::NoFingerprint> {
+        let Self {
+            fun,
+            args,
+            name,
+            // Follow from the arguments and the rows.
+            input_fields: _,
+            is_reversed,
+            ignore_nulls,
+        } = self;
+        // A stable function returns the same values within one query only.
+        if fun.signature().volatility != datafusion_expr::Volatility::Immutable {
+            return Err(crate::fingerprint::NoFingerprint::new(format!(
+                "{name} is not an immutable function"
+            )));
+        }
+        // A function made of a closure is told from another by the address
+        // of the closure, which another closure has once this one is freed.
+        if (fun.inner().as_ref() as &dyn std::any::Any)
+            .is::<datafusion_expr::expr_fn::SimpleWindowUDF>()
+        {
+            return Err(crate::fingerprint::NoFingerprint::new(format!(
+                "{name} is a closure, which nothing tells from another"
+            )));
+        }
+        state.write_str(name);
+        state.write_str(fun.name());
+        state.write_hash(fun.as_ref());
+        state.write_usize(args.len());
+        for arg in args {
+            state.write_expr(arg)?;
+        }
+        state.write_bool(*is_reversed);
+        state.write_bool(*ignore_nulls);
+        Ok(())
+    }
+
     fn field(&self) -> Result<FieldRef> {
         self.fun
             .field(WindowUDFFieldArgs::new(&self.input_fields, &self.name))

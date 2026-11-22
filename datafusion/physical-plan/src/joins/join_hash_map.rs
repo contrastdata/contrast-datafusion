@@ -142,6 +142,13 @@ pub trait JoinHashMapType: Send + Sync {
 
     /// Returns the number of entries in the join hash map.
     fn len(&self) -> usize;
+
+    /// Shrinks the map to what the hashes that it holds need, for a map that
+    /// is kept beyond the join that built it, and returns the bytes that it
+    /// then takes; `None` for a map that does not shrink.
+    fn shrink_to_fit(&mut self) -> Option<usize> {
+        None
+    }
 }
 
 pub struct JoinHashMapU32 {
@@ -220,6 +227,11 @@ impl JoinHashMapType for JoinHashMapU32 {
     fn len(&self) -> usize {
         self.table.len()
     }
+
+    fn shrink_to_fit(&mut self) -> Option<usize> {
+        self.table.shrink_to_fit();
+        Some(size_of::<Self>() + self.table.size())
+    }
 }
 
 pub struct JoinHashMapU64 {
@@ -297,6 +309,11 @@ impl JoinHashMapType for JoinHashMapU64 {
 
     fn len(&self) -> usize {
         self.table.len()
+    }
+
+    fn shrink_to_fit(&mut self) -> Option<usize> {
+        self.table.shrink_to_fit();
+        Some(size_of::<Self>() + self.table.size())
     }
 }
 
