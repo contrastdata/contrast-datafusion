@@ -358,7 +358,7 @@ impl PushDecoderStreamState {
         {
             let beyond = plan.after(ranges);
             // What the prefetch has no room for is left to a later row group.
-            if beyond.ranges.is_empty() || prefetch.prefetch(&beyond.ranges) {
+            if beyond.ranges.is_empty() || prefetch.prefetch_ahead(&beyond.ranges) {
                 plan.commit(beyond);
             }
         }
