@@ -70,6 +70,7 @@
 //! The optimizer rule currently checks the plan for exchange-like operators and leave operators
 //! that report [`SchedulingType::NonCooperative`] in their [plan properties](ExecutionPlan::properties).
 
+use crate::fingerprint::{Fingerprinter, NoFingerprint, NodeFingerprint};
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_physical_expr::PhysicalExpr;
@@ -249,6 +250,18 @@ impl DisplayAs for CooperativeExec {
 }
 
 impl ExecutionPlan for CooperativeExec {
+    fn fingerprint(
+        &self,
+        _state: &mut Fingerprinter,
+    ) -> Result<NodeFingerprint, NoFingerprint> {
+        // Yields to the runtime between batches.
+        let Self {
+            input: _,
+            properties: _,
+        } = self;
+        Ok(NodeFingerprint::Transparent)
+    }
+
     fn name(&self) -> &str {
         "CooperativeExec"
     }

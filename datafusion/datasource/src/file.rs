@@ -17,6 +17,7 @@
 
 //! Common behaviors that every file format needs to implement
 
+use datafusion_physical_expr_common::fingerprint::{Fingerprinter, NoFingerprint};
 use std::any::Any;
 use std::fmt;
 use std::fmt::Formatter;
@@ -106,6 +107,14 @@ pub trait FileSource: Any + Send + Sync {
 
     /// Initialize new type with batch size configuration
     fn with_batch_size(&self, batch_size: usize) -> Arc<dyn FileSource>;
+
+    /// Writes to `state` what tells the rows this source reads from a file
+    /// from those any other source of its kind reads from it: what it reads
+    /// the file as, the filter it applies and the projection. A source without
+    /// a rule has no fingerprint, which is the default.
+    fn fingerprint(&self, _state: &mut Fingerprinter) -> Result<(), NoFingerprint> {
+        Err(NoFingerprint::no_rule::<Self>())
+    }
 
     /// Returns the filter expression that will be applied *during* the file scan.
     ///

@@ -37,6 +37,7 @@ use datafusion_common::{
 use datafusion_expr::ColumnarValue;
 use datafusion_expr_common::interval_arithmetic::NullableInterval;
 use datafusion_expr_common::operator::Operator;
+use datafusion_physical_expr_common::fingerprint::{Fingerprinter, NoFingerprint};
 use indexmap::IndexMap;
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -1250,6 +1251,23 @@ impl CaseExpr {
 }
 
 impl PhysicalExpr for CaseExpr {
+    fn fingerprint(&self, state: &mut Fingerprinter) -> Result<(), NoFingerprint> {
+        let Self {
+            body:
+                CaseBody {
+                    expr,
+                    when_then_expr,
+                    else_expr,
+                },
+            // How the body is evaluated.
+            eval_method: _,
+        } = self;
+        state.write_bool(expr.is_some());
+        state.write_usize(when_then_expr.len());
+        state.write_bool(else_expr.is_some());
+        Ok(())
+    }
+
     fn data_type(&self, input_schema: &Schema) -> Result<DataType> {
         self.body.data_type(input_schema)
     }

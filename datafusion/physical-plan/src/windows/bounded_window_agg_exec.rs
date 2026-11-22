@@ -410,6 +410,41 @@ impl DisplayAs for BoundedWindowAggExec {
 }
 
 impl ExecutionPlan for BoundedWindowAggExec {
+    fn fingerprint(
+        &self,
+        state: &mut crate::fingerprint::Fingerprinter,
+    ) -> Result<crate::fingerprint::NodeFingerprint, crate::fingerprint::NoFingerprint>
+    {
+        let Self {
+            input: _,
+            window_expr,
+            // Follows from the input and the window expressions.
+            schema: _,
+            metrics: _,
+            // How the node finds the partitions of rows that reach it in
+            // order: no row changes.
+            input_order_mode: _,
+            ordered_partition_by_indices: _,
+            state_observer,
+            cache: _,
+            can_repartition: _,
+        } = self;
+        if state_observer.is_some() {
+            return Err(crate::fingerprint::NoFingerprint::new(
+                "the window node publishes the state of its partitions",
+            ));
+        }
+        state.write_usize(window_expr.len());
+        for expr in window_expr {
+            // Two kinds of window expression never share a fingerprint.
+            state.write_hash(&expr.as_any().type_id());
+            expr.fingerprint(state)?;
+        }
+        // Rows that sort alike within a partition take one another's place in
+        // a frame of rows, and in what numbers them.
+        Ok(crate::fingerprint::NodeFingerprint::AnyValid)
+    }
+
     fn name(&self) -> &'static str {
         "BoundedWindowAggExec"
     }

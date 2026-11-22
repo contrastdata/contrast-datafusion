@@ -302,6 +302,11 @@ impl AggregateUDFImpl for Count {
         &self.signature
     }
 
+    fn follows_from_rows(&self) -> bool {
+        // Distinct floats are told apart by their bits, whatever order they come in.
+        true
+    }
+
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
         Ok(DataType::Int64)
     }

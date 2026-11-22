@@ -34,6 +34,7 @@ pub mod binary_map;
 pub mod binary_view_map;
 pub mod datum;
 pub mod distinct_views;
+pub mod fingerprint;
 pub mod group_hash_table;
 pub mod metrics;
 pub mod packed_keys;

@@ -84,6 +84,35 @@ impl WindowExpr for SlidingAggregateWindowExpr {
         self
     }
 
+    fn fingerprint(
+        &self,
+        state: &mut datafusion_physical_expr_common::fingerprint::Fingerprinter,
+    ) -> std::result::Result<
+        (),
+        datafusion_physical_expr_common::fingerprint::NoFingerprint,
+    > {
+        let Self {
+            aggregate,
+            partition_by,
+            order_by,
+            window_frame,
+            filter,
+        } = self;
+        // Whether the values are those of every valid result is the node's to
+        // say, for all of its window expressions.
+        aggregate.fingerprint(state)?;
+        state.write_bool(filter.is_some());
+        if let Some(filter) = filter {
+            state.write_expr(filter)?;
+        }
+        state.write_usize(partition_by.len());
+        for expr in partition_by {
+            state.write_expr(expr)?;
+        }
+        state.write_sort_exprs(order_by)?;
+        crate::window::window_expr::fingerprint_frame(window_frame, state)
+    }
+
     fn field(&self) -> Result<FieldRef> {
         Ok(self.aggregate.field())
     }

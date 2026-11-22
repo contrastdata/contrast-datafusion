@@ -17,6 +17,9 @@
 
 //! [`DataSource`] and [`DataSourceExec`]
 
+use datafusion_physical_plan::fingerprint::{
+    Fingerprinter, NoFingerprint, NodeFingerprint,
+};
 use std::any::Any;
 use std::fmt;
 use std::fmt::{Debug, Formatter};
@@ -128,6 +131,16 @@ use datafusion_physical_plan::filter_pushdown::{
 ///    └─────────────────────┘
 /// ```
 pub trait DataSource: Any + Send + Sync + Debug {
+    /// Writes to `state` what tells the rows of this source from those of any
+    /// other source of its kind: see [`ExecutionPlan::fingerprint`]. A source
+    /// without a rule has no fingerprint, which is the default.
+    fn fingerprint(
+        &self,
+        _state: &mut Fingerprinter,
+    ) -> Result<NodeFingerprint, NoFingerprint> {
+        Err(NoFingerprint::no_rule::<Self>())
+    }
+
     /// Open the specified output partition and return its stream of
     /// [`RecordBatch`]es.
     ///
@@ -391,6 +404,19 @@ impl DisplayAs for DataSourceExec {
 }
 
 impl ExecutionPlan for DataSourceExec {
+    fn fingerprint(
+        &self,
+        state: &mut Fingerprinter,
+    ) -> Result<NodeFingerprint, NoFingerprint> {
+        let Self {
+            data_source,
+            cache: _,
+            execution_state: _,
+        } = self;
+        state.write_hash(&(data_source.as_ref() as &dyn Any).type_id());
+        data_source.fingerprint(state)
+    }
+
     fn name(&self) -> &'static str {
         "DataSourceExec"
     }

@@ -17,6 +17,7 @@
 
 //! [`CoalesceBatchesExec`] combines small batches into larger batches.
 
+use crate::fingerprint::{Fingerprinter, NoFingerprint, NodeFingerprint};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -153,6 +154,26 @@ impl DisplayAs for CoalesceBatchesExec {
 
 #[expect(deprecated)]
 impl ExecutionPlan for CoalesceBatchesExec {
+    fn fingerprint(
+        &self,
+        state: &mut Fingerprinter,
+    ) -> Result<NodeFingerprint, NoFingerprint> {
+        let Self {
+            input: _,
+            target_batch_size: _,
+            fetch,
+            metrics: _,
+            cache: _,
+        } = self;
+        Ok(match fetch {
+            Some(fetch) => {
+                state.write_usize(*fetch);
+                NodeFingerprint::AnyValid
+            }
+            None => NodeFingerprint::Transparent,
+        })
+    }
+
     fn name(&self) -> &'static str {
         "CoalesceBatchesExec"
     }

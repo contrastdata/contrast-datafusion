@@ -20,6 +20,7 @@ use arrow::datatypes::Schema;
 use async_trait::async_trait;
 use datafusion_common::{Result, assert_eq_or_internal_err, exec_err};
 use datafusion_physical_expr::expressions::Column;
+use datafusion_physical_expr_common::fingerprint::{Fingerprinter, NoFingerprint};
 use datafusion_physical_expr_common::sort_expr::LexOrdering;
 use log::debug;
 use parquet::arrow::arrow_reader::statistics::StatisticsConverter;
@@ -158,6 +159,13 @@ pub trait ParquetRowSelector: Any + Debug + Send + Sync {
         &self,
         metadata: &ParquetMetaData,
     ) -> Result<Option<RowSelection>>;
+
+    /// Writes to `state` what tells the rows this selector chooses of a file
+    /// from those any other selector of its kind chooses of it. A selector
+    /// without a rule has no fingerprint, which is the default.
+    fn fingerprint(&self, _state: &mut Fingerprinter) -> Result<(), NoFingerprint> {
+        Err(NoFingerprint::no_rule::<Self>())
+    }
 }
 
 /// A file-level row selection for a parquet scan that is computed when the
