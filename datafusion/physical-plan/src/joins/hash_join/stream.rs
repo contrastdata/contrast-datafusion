@@ -719,6 +719,10 @@ impl HashJoinStream {
                     handle_state!(ready!(self.fetch_probe_batch(cx)))
                 }
                 HashJoinStreamState::ProcessProbeBatch(_) => {
+                    // A single probe batch can expand into many chunks of candidates,
+                    // even when a residual predicate rejects every row.
+                    let budget = ready!(tokio::task::coop::poll_proceed(cx));
+                    budget.made_progress();
                     handle_state!(self.process_probe_batch())
                 }
                 HashJoinStreamState::ExhaustedProbeSide => {
