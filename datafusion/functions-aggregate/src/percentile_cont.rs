@@ -262,6 +262,13 @@ impl AggregateUDFImpl for PercentileCont {
         true
     }
 
+    fn follows_from_rows(&self) -> bool {
+        // The values are ordered by IEEE 754's totalOrder, and the percentile is read from the
+        // ranks the percentile and the direction of the ORDER BY of the call pick. The function
+        // keeps the default order sensitivity so that its ORDER BY stays in the plan.
+        true
+    }
+
     fn documentation(&self) -> Option<&Documentation> {
         self.doc()
     }

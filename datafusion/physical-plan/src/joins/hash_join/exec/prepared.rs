@@ -56,6 +56,7 @@ impl PreparedHashJoinBuild {
     /// Create independent mutable state for one consuming join.
     pub(super) fn probe_data(&self, probe_threads: usize) -> JoinLeftData {
         JoinLeftData {
+            bounds: self.build.bounds.clone(),
             build: Arc::clone(&self.build),
             // Prepared builds exclude null-aware joins.
             not_in: None,
@@ -184,6 +185,7 @@ impl HashJoinExec {
             count,
             BuildMode::Prepared,
             1,
+            None,
             None,
             None,
             None,

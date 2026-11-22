@@ -123,6 +123,42 @@ impl PartialEq for ScalarSubqueryExpr {
 impl Eq for ScalarSubqueryExpr {}
 
 impl PhysicalExpr for ScalarSubqueryExpr {
+    fn fingerprint(
+        &self,
+        state: &mut datafusion_physical_expr_common::fingerprint::Fingerprinter,
+    ) -> std::result::Result<
+        (),
+        datafusion_physical_expr_common::fingerprint::NoFingerprint,
+    > {
+        let Self {
+            field,
+            index,
+            results,
+        } = self;
+        // The type, the nullability and the metadata of the value.
+        state.write_hash(field.as_ref());
+        // Once the subquery has returned, the expression is its value,
+        // wherever a plan reads it.
+        if let Some(value) = results.get(*index) {
+            state.write_bool(true);
+            return state.write_scalar(&value);
+        }
+        state.write_bool(false);
+        state.pending();
+        // Until then, the value is that of the subquery which the node that
+        // evaluates it has at this place: the expression is told, as a
+        // dynamic filter is, by where the plan reads it under that node.
+        let Some(id) = results.slot_id(*index) else {
+            return Err(
+                datafusion_physical_expr_common::fingerprint::NoFingerprint::new(
+                    "the scalar subquery has no place for its result",
+                ),
+            );
+        };
+        state.write_dynamic(id);
+        Ok(())
+    }
+
     fn return_field(&self, _input_schema: &Schema) -> Result<FieldRef> {
         Ok(Arc::clone(&self.field))
     }

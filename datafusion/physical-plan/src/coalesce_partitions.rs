@@ -5,6 +5,7 @@
 //! Defines the merge plan for executing partitions in parallel and then merging the results
 //! into a single partition
 
+use crate::fingerprint::{Fingerprinter, NoFingerprint, NodeFingerprint};
 use std::sync::Arc;
 
 use super::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
@@ -120,6 +121,25 @@ impl DisplayAs for CoalescePartitionsExec {
 }
 
 impl ExecutionPlan for CoalescePartitionsExec {
+    fn fingerprint(
+        &self,
+        state: &mut Fingerprinter,
+    ) -> Result<NodeFingerprint, NoFingerprint> {
+        let Self {
+            input: _,
+            metrics: _,
+            cache: _,
+            fetch,
+        } = self;
+        Ok(match fetch {
+            Some(fetch) => {
+                state.write_usize(*fetch);
+                NodeFingerprint::AnyValid
+            }
+            None => NodeFingerprint::Transparent,
+        })
+    }
+
     fn name(&self) -> &'static str {
         "CoalescePartitionsExec"
     }

@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+use crate::fingerprint::{Fingerprinter, NoFingerprint};
 use crate::joins::utils::ColumnIndex;
 use arrow::datatypes::SchemaRef;
 use datafusion_common::JoinSide;
@@ -29,6 +30,28 @@ impl Display for JoinFilter {
 }
 
 impl JoinFilter {
+    /// Writes the filter: its expression, and where in the inputs of the join
+    /// each column the expression reads comes from.
+    pub fn fingerprint(&self, state: &mut Fingerprinter) -> Result<(), NoFingerprint> {
+        let Self {
+            expression,
+            column_indices,
+            schema,
+        } = self;
+        state.write_expr(expression)?;
+        state.write_usize(column_indices.len());
+        for ColumnIndex { index, side } in column_indices {
+            state.write_usize(*index);
+            state.write_u8(match side {
+                JoinSide::Left => 0,
+                JoinSide::Right => 1,
+                JoinSide::None => 2,
+            });
+        }
+        state.write_schema(schema);
+        Ok(())
+    }
+
     /// Creates new JoinFilter
     pub fn new(
         expression: Arc<dyn PhysicalExpr>,

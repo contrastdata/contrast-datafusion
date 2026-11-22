@@ -850,6 +850,80 @@ mod tests {
         Ok((batches_to_sort_string(&batches), spilled))
     }
 
+    /// A join that spilled built its table of the groups it kept in memory: the table is not
+    /// kept for later queries, and in a partitioned join neither are the tables of the other
+    /// partitions. A join that takes the table an earlier query kept builds nothing, so it
+    /// spills nothing, however little memory it has, and gives the same rows.
+    #[tokio::test]
+    async fn a_spilled_table_is_not_kept_and_a_taken_one_is_not_spilled() -> Result<()> {
+        use crate::repartition::RepartitionExec;
+        use crate::reuse::tests::{Kept, session};
+
+        for mode in [PartitionMode::CollectLeft, PartitionMode::Partitioned] {
+            let kept = Arc::new(Kept::default());
+            let run = async |memory: usize| -> Result<(String, usize, MetricsSet)> {
+                let (mut left, mut right) =
+                    (table("l", 20, 4000, 1), table("r", 30, 6000, 3));
+                if mode == PartitionMode::Partitioned {
+                    let hashed = |plan, key: &str| -> Result<Arc<dyn ExecutionPlan>> {
+                        let key = Arc::new(Column::new(key, 0)) as PhysicalExprRef;
+                        let hash = crate::Partitioning::Hash(vec![key], 2);
+                        Ok(Arc::new(RepartitionExec::try_new(plan, hash)?))
+                    };
+                    left = hashed(left, "l_key")?;
+                    right = hashed(right, "r_key")?;
+                }
+                let on: Vec<(PhysicalExprRef, PhysicalExprRef)> = vec![(
+                    Arc::new(Column::new("l_key", 0)),
+                    Arc::new(Column::new("r_key", 0)),
+                )];
+                let join = HashJoinExecBuilder::new(left, right, on, JoinType::Inner)
+                    .with_partition_mode(mode)
+                    .with_null_equality(NullEquality::NullEqualsNothing)
+                    .with_spill_level(Some(0))
+                    .build()?;
+                let runtime = RuntimeEnvBuilder::new()
+                    .with_memory_pool(Arc::new(GreedyMemoryPool::new(memory)))
+                    .build_arc()?;
+                let context = TaskContext::default()
+                    .with_session_config(session(Some(&kept)))
+                    .with_runtime(runtime);
+                let context = Arc::new(context);
+                let mut batches = vec![];
+                let partitions =
+                    join.properties().output_partitioning().partition_count();
+                for partition in 0..partitions {
+                    let stream = join.execute(partition, Arc::clone(&context))?;
+                    batches.extend(collect(stream).await?);
+                }
+                let metrics = join.metrics().unwrap();
+                let spilled = metrics.spilled_bytes().unwrap_or(0);
+                Ok((batches_to_sort_string(&batches), spilled, metrics))
+            };
+            let sum = |metrics: &MetricsSet, name: &str| {
+                metrics
+                    .sum_by_name(name)
+                    .map_or(0, |value| value.as_usize())
+            };
+
+            let (spilling, spilled, metrics) = run(256 << 10).await?;
+            assert!(spilled > 0, "{mode:?} did not spill");
+            assert_eq!(sum(&metrics, "build_kept"), 0, "{mode:?}");
+
+            let (expected, spilled, metrics) = run(usize::MAX).await?;
+            assert_eq!(spilled, 0, "{mode:?}");
+            assert_eq!(spilling, expected, "{mode:?}");
+            assert!(sum(&metrics, "build_kept") > 0, "{mode:?}");
+
+            let (taking, spilled, metrics) = run(16 << 10).await?;
+            assert_eq!(spilled, 0, "{mode:?}");
+            assert!(sum(&metrics, "build_reused") > 0, "{mode:?}");
+            assert_eq!(sum(&metrics, "build_input_rows"), 0, "{mode:?}");
+            assert_eq!(taking, expected, "{mode:?}");
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn a_spilling_join_gives_the_rows_of_one_that_fits() -> Result<()> {
         for mode in [PartitionMode::Partitioned, PartitionMode::CollectLeft] {

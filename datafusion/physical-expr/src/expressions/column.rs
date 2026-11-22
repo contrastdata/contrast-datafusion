@@ -4,6 +4,7 @@
 
 //! Physical column reference: [`Column`]
 
+use datafusion_physical_expr_common::fingerprint::{Fingerprinter, NoFingerprint};
 use std::hash::Hash;
 use std::sync::Arc;
 
@@ -92,6 +93,13 @@ impl std::fmt::Display for Column {
 }
 
 impl PhysicalExpr for Column {
+    fn fingerprint(&self, state: &mut Fingerprinter) -> Result<(), NoFingerprint> {
+        let Self { name, index } = self;
+        state.write_str(name);
+        state.write_usize(*index);
+        Ok(())
+    }
+
     /// Get the data type of this expression, given the schema of the input
     fn data_type(&self, input_schema: &Schema) -> Result<DataType> {
         self.bounds_check(input_schema)?;

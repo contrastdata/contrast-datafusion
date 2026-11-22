@@ -59,7 +59,7 @@ macro_rules! create_func {
                 // Singleton instance of [$UDAF], ensures the UDAF is only created once
                 static INSTANCE: std::sync::LazyLock<std::sync::Arc<datafusion_expr::AggregateUDF>> =
                     std::sync::LazyLock::new(|| {
-                        std::sync::Arc::new(datafusion_expr::AggregateUDF::from($CREATE))
+                        std::sync::Arc::new(datafusion_expr::AggregateUDF::from($CREATE).with_reuse_registration(concat!(module_path!(), "::", stringify!($AGGREGATE_UDF_FN))))
                     });
                 std::sync::Arc::clone(&INSTANCE)
         }

@@ -8,6 +8,7 @@ use std::fmt::{Debug, Display, Formatter};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
+use crate::fingerprint::{Fingerprinter, NoFingerprint};
 use crate::utils::scatter;
 
 use arrow::array::{Array, ArrayRef, BooleanArray, new_empty_array};
@@ -455,6 +456,17 @@ pub trait PhysicalExpr: Any + Send + Sync + Display + Debug + DynEq + DynHash {
     /// eat the cost of the breaking change and require all implementers to make a choice.
     fn is_volatile_node(&self) -> bool {
         false
+    }
+
+    /// Writes to `state` what tells this node's values from those of any other
+    /// node of its kind over the same children: every parameter that changes a
+    /// value it returns, and not its children, which
+    /// [`Fingerprinter::write_expr`] writes after it. An expression that
+    /// returns different values for the same input, or that reads anything but
+    /// its input and its parameters, has no fingerprint, and neither has one
+    /// without a rule, which is the default.
+    fn fingerprint(&self, _state: &mut Fingerprinter) -> Result<(), NoFingerprint> {
+        Err(NoFingerprint::no_rule::<Self>())
     }
 
     /// Returns placement information for this expression.

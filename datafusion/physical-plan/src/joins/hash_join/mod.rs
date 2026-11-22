@@ -6,8 +6,10 @@
 
 pub use bloom::{BloomLookupExpr, JoinBloomFilter};
 pub use build_lookup::BuildLookup;
+pub(crate) use exec::artifact_kind;
 pub use exec::{
-    HASH_JOIN_SEED, HashJoinExec, HashJoinExecBuilder, PreparedHashJoinBuild,
+    HASH_JOIN_SEED, HashJoinExec, HashJoinExecBuilder, PartitionBuild,
+    PreparedHashJoinBuild,
 };
 /// # Public Only for Internal Use:
 ///

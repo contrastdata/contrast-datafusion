@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+use datafusion_physical_expr_common::fingerprint::{Fingerprinter, NoFingerprint};
 use std::fmt;
 use std::hash::Hash;
 use std::sync::Arc;
@@ -564,6 +565,26 @@ impl fmt::Display for CastExpr {
 }
 
 impl PhysicalExpr for CastExpr {
+    fn fingerprint(&self, state: &mut Fingerprinter) -> Result<(), NoFingerprint> {
+        let Self {
+            expr: _,
+            target_field,
+            explicit_target,
+            cast_options,
+        } = self;
+        // A formatter is told apart by its address, which tells nothing from
+        // one process to the next.
+        if cast_options.formatter_factory.is_some() {
+            return Err(NoFingerprint::new(
+                "no rule for a cast with a custom formatter",
+            ));
+        }
+        state.write_hash(target_field.as_ref());
+        state.write_bool(*explicit_target);
+        state.write_hash(cast_options);
+        Ok(())
+    }
+
     fn data_type(&self, _input_schema: &Schema) -> Result<DataType> {
         Ok(self.cast_type().clone())
     }
@@ -2403,6 +2424,26 @@ mod proto_tests {
     }
 
     static TEST_FORMATTER_FACTORY: TestFormatterFactory = TestFormatterFactory;
+
+    /// A cast with a formatter of its own has no fingerprint: a formatter is
+    /// told apart by its address alone.
+    #[test]
+    fn a_cast_with_a_custom_formatter_has_no_fingerprint() {
+        let schema = Schema::new(vec![Field::new("a", Int32, false)]);
+        let cast = |format_options: FormatOptions<'static>| {
+            let options = CastOptions {
+                safe: false,
+                format_options,
+            };
+            let cast = CastExpr::new(col("a", &schema).unwrap(), Utf8, Some(options));
+            cast.fingerprint(&mut Fingerprinter::part())
+        };
+        assert!(cast(DEFAULT_FORMAT_OPTIONS).is_ok());
+        let formatted =
+            DEFAULT_FORMAT_OPTIONS.with_formatter_factory(Some(&TEST_FORMATTER_FACTORY));
+        let reason = cast(formatted).unwrap_err();
+        assert!(reason.reason().contains("formatter"), "{reason}");
+    }
 
     /// A `CastExpr` over an `Int32` column, casting to `Int64`.
     fn proto_cast_fixture() -> CastExpr {

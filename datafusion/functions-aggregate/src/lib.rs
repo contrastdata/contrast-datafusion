@@ -199,10 +199,130 @@ mod tests {
     use crate::approx_distinct::approx_distinct_udaf;
     use crate::count::count_udaf;
     use crate::regr::{regr_count_udaf, regr_slope_udaf};
-    use arrow::datatypes::{DataType, Field};
+    use arrow::datatypes::{DataType, Field, Schema};
     use datafusion_common::Result;
+    use datafusion_physical_expr::aggregate::AggregateExprBuilder;
+    use datafusion_physical_expr::expressions::{Column, lit};
+    use datafusion_physical_expr_common::fingerprint::Fingerprinter;
+    use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
     use std::collections::HashSet;
     use std::sync::Arc;
+
+    #[test]
+    fn every_function_is_told_to_follow_from_its_rows_or_not() {
+        let columns = [
+            ("i", DataType::Int64),
+            ("f", DataType::Float64),
+            ("d", DataType::Decimal128(10, 2)),
+            ("s", DataType::Utf8),
+            ("b", DataType::Boolean),
+        ];
+        let fields = columns
+            .iter()
+            .map(|(name, data_type)| Field::new(*name, data_type.clone(), true));
+        let schema = Arc::new(Schema::new(fields.collect::<Vec<_>>()));
+        let column = |name: &str| -> Arc<dyn PhysicalExpr> {
+            Arc::new(Column::new(name, schema.index_of(name).unwrap()))
+        };
+        // Each function over the columns named, or with `.` a number or
+        // with `,` a separator, and whether its value follows from the bag
+        // of its rows: if not, it is one of several valid results.
+        let functions: &[(&str, &[&str], bool)] = &[
+            // The value of whichever row comes first.
+            ("any_value", &["i"], false),
+            ("first_value", &["i"], false),
+            ("last_value", &["i"], false),
+            ("nth_value", &["i", "."], false),
+            // Values in the order of their rows.
+            ("array_agg", &["i"], false),
+            ("string_agg", &["s", ","], false),
+            // Sums that wrap, in whatever order.
+            ("sum", &["i"], true),
+            ("sum", &["d"], true),
+            ("sum", &["f"], false),
+            // A sum of decimals over their count, which says since DataFusion
+            // 56 that the order of its rows leaves it indifferent.
+            ("avg", &["d"], true),
+            // An average of integers is one of floating-point numbers.
+            ("avg", &["i"], false),
+            ("avg", &["f"], false),
+            ("count", &["i"], true),
+            ("count", &["f"], true),
+            ("grouping", &["i"], true),
+            // Preserve the existing float kernels, including NaN and signed-zero behavior.
+            ("min", &["i"], true),
+            ("min", &["s"], true),
+            ("min", &["f"], false),
+            ("max", &["i"], true),
+            ("max", &["d"], true),
+            ("max", &["f"], false),
+            ("median", &["i"], false),
+            ("median", &["f"], false),
+            // A function that keeps the ORDER BY of its call, which tells
+            // the direction in which the rank is read.
+            ("percentile_cont", &["i", "."], true),
+            ("percentile_cont", &["f", "."], true),
+            ("bit_and", &["i"], true),
+            ("bit_or", &["i"], true),
+            ("bit_xor", &["i"], true),
+            ("bool_and", &["b"], true),
+            ("bool_or", &["b"], true),
+            // A sketch whose registers are the greatest of what each value
+            // hashes to, under a seed that does not change.
+            ("approx_distinct", &["i"], true),
+            ("approx_distinct", &["s"], true),
+            // Digests that depend on the order their values are added in.
+            ("approx_median", &["i"], false),
+            ("approx_percentile_cont", &["i", "."], false),
+            (
+                "approx_percentile_cont_with_weight",
+                &["i", "i", "."],
+                false,
+            ),
+            // Statistics in floating-point numbers.
+            ("var", &["f"], false),
+            ("var_pop", &["f"], false),
+            ("stddev", &["f"], false),
+            ("stddev_pop", &["f"], false),
+            ("covar_samp", &["f", "f"], false),
+            ("covar_pop", &["f", "f"], false),
+            ("corr", &["f", "f"], false),
+            ("regr_slope", &["f", "f"], false),
+            ("regr_intercept", &["f", "f"], false),
+            ("regr_count", &["f", "f"], false),
+            ("regr_r2", &["f", "f"], false),
+            ("regr_avgx", &["f", "f"], false),
+            ("regr_avgy", &["f", "f"], false),
+            ("regr_sxx", &["f", "f"], false),
+            ("regr_syy", &["f", "f"], false),
+            ("regr_sxy", &["f", "f"], false),
+        ];
+        let all = all_default_aggregate_functions();
+        for (name, over, exact) in functions {
+            let function = all.iter().find(|function| function.name() == *name);
+            let function = function.unwrap_or_else(|| panic!("no function {name}"));
+            let args = over.iter().map(|arg| match *arg {
+                "." => lit(0.5),
+                "," => lit(","),
+                name => column(name),
+            });
+            let aggregate =
+                AggregateExprBuilder::new(Arc::clone(function), args.collect())
+                    .schema(Arc::clone(&schema))
+                    .alias("x")
+                    .build()
+                    .unwrap_or_else(|e| panic!("{name}: {e}"));
+            let follows = aggregate.fingerprint(&mut Fingerprinter::part());
+            assert_eq!(follows.as_ref(), Ok(exact), "{name}({over:?})");
+        }
+        // No function is left to be told by a default.
+        let told = functions
+            .iter()
+            .map(|(name, ..)| *name)
+            .collect::<HashSet<_>>();
+        let all = all.iter().map(|function| function.name());
+        assert_eq!(told, all.collect::<HashSet<_>>());
+    }
 
     #[test]
     fn test_no_duplicate_name() -> Result<()> {

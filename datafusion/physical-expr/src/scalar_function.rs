@@ -16,6 +16,7 @@
 //! This module also has a set of coercion rules to improve user experience: if an argument i32 is passed
 //! to a function that supports f64, it is coerced to f64.
 
+use datafusion_physical_expr_common::fingerprint::{Fingerprinter, NoFingerprint};
 use std::fmt::{self, Debug, Formatter};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -236,6 +237,37 @@ fn sorted_config_entries(config_options: &ConfigOptions) -> Vec<ConfigEntry> {
 }
 
 impl PhysicalExpr for ScalarFunctionExpr {
+    fn fingerprint(&self, state: &mut Fingerprinter) -> Result<(), NoFingerprint> {
+        let Self {
+            fun,
+            name,
+            args: _,
+            return_field,
+            // The options of the session that planned the function, which the
+            // salt of the fingerprint stands for.
+            config_options: _,
+        } = self;
+        // A stable function returns the same values within one query only.
+        if fun.signature().volatility != Volatility::Immutable {
+            return Err(NoFingerprint::new(format!(
+                "{name} is not an immutable function"
+            )));
+        }
+        // A function made of a closure is told from another by the address
+        // of the closure, which another closure has once this one is freed.
+        if fun.is_closure_backed() {
+            return Err(NoFingerprint::new(format!(
+                "{name} is a closure, which nothing tells from another"
+            )));
+        }
+        state.write_str(name);
+        state.write_str(fun.name());
+        fun.fingerprint_registration(state);
+        state.write_hash(fun.as_ref());
+        state.write_hash(return_field.as_ref());
+        Ok(())
+    }
+
     fn data_type(&self, _input_schema: &Schema) -> Result<DataType> {
         Ok(self.return_field.data_type().clone())
     }

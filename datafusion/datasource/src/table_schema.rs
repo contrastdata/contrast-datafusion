@@ -5,6 +5,7 @@
 //! Helper struct to manage table schemas with partition columns
 
 use arrow::datatypes::{FieldRef, Fields, SchemaBuilder, SchemaRef};
+use datafusion_physical_expr_common::fingerprint::Fingerprinter;
 use std::sync::Arc;
 
 /// The overall schema for potentially partitioned data sources.
@@ -99,6 +100,22 @@ pub struct TableSchema {
 }
 
 impl TableSchema {
+    /// Writes the schema: the columns of the files, the partition columns
+    /// and the virtual columns.
+    pub fn fingerprint(&self, state: &mut Fingerprinter) {
+        let Self {
+            file_schema,
+            table_partition_cols,
+            virtual_columns,
+            // The three together, and the first two.
+            table_schema: _,
+            schema_without_virtual_columns: _,
+        } = self;
+        state.write_schema(file_schema);
+        state.write_hash(table_partition_cols);
+        state.write_hash(virtual_columns);
+    }
+
     /// Start building a [`TableSchema`] from its (required) file schema.
     ///
     /// Partition columns are optional and added with

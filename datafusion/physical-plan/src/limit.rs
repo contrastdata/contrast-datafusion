@@ -4,6 +4,7 @@
 
 //! Defines the LIMIT plan
 
+use crate::fingerprint::{Fingerprinter, NoFingerprint, NodeFingerprint};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -144,6 +145,35 @@ impl DisplayAs for GlobalLimitExec {
 }
 
 impl ExecutionPlan for GlobalLimitExec {
+    fn fingerprint(
+        &self,
+        state: &mut Fingerprinter,
+    ) -> Result<NodeFingerprint, NoFingerprint> {
+        let Self {
+            input: _,
+            skip,
+            fetch,
+            metrics: _,
+            cache: _,
+        } = self;
+        state.write_usize(*skip);
+        state.write_hash(fetch);
+        // The order that tells which rows the limit returns is that of its
+        // input, which the walk writes for a node with a fetch: here for one
+        // that only skips.
+        if fetch.is_none() && *skip > 0 {
+            for ordering in self.input.equivalence_properties().oeq_class().iter() {
+                state.write_bool(true);
+                state.write_sort_exprs(ordering.iter())?;
+            }
+            state.write_bool(false);
+        }
+        Ok(match (skip, fetch) {
+            (0, None) => NodeFingerprint::Deterministic,
+            _ => NodeFingerprint::AnyValid,
+        })
+    }
+
     fn name(&self) -> &'static str {
         "GlobalLimitExec"
     }
@@ -442,6 +472,22 @@ impl DisplayAs for LocalLimitExec {
 }
 
 impl ExecutionPlan for LocalLimitExec {
+    fn fingerprint(
+        &self,
+        state: &mut Fingerprinter,
+    ) -> Result<NodeFingerprint, NoFingerprint> {
+        let Self {
+            input: _,
+            fetch,
+            metrics: _,
+            cache: _,
+        } = self;
+        state.write_usize(*fetch);
+        // As for a global limit, the walk writes the order that tells which
+        // rows of each partition the limit returns.
+        Ok(NodeFingerprint::AnyValid)
+    }
+
     fn name(&self) -> &'static str {
         "LocalLimitExec"
     }

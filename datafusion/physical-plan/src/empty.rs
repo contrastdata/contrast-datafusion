@@ -4,6 +4,7 @@
 
 //! EmptyRelation with produce_one_row=false execution plan
 
+use crate::fingerprint::{Fingerprinter, NoFingerprint, NodeFingerprint};
 use std::sync::Arc;
 
 use crate::memory::MemoryStream;
@@ -97,6 +98,20 @@ impl DisplayAs for EmptyExec {
 }
 
 impl ExecutionPlan for EmptyExec {
+    fn fingerprint(
+        &self,
+        state: &mut Fingerprinter,
+    ) -> Result<NodeFingerprint, NoFingerprint> {
+        let Self {
+            schema,
+            // Each of them empty.
+            partitions: _,
+            cache: _,
+        } = self;
+        state.write_schema(schema);
+        Ok(NodeFingerprint::Deterministic)
+    }
+
     fn name(&self) -> &'static str {
         "EmptyExec"
     }

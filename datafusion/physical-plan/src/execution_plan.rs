@@ -8,6 +8,7 @@ use crate::filter_pushdown::{
     ChildPushdownResult, FilterDescription, FilterPushdownPhase,
     FilterPushdownPropagation,
 };
+use crate::fingerprint::{Fingerprinter, NoFingerprint, NodeFingerprint};
 pub use crate::metrics::Metric;
 pub use crate::ordering::InputOrderMode;
 use crate::sort_pushdown::SortOrderPushdownResult;
@@ -254,6 +255,57 @@ pub trait ExecutionPlan: Any + Debug + DisplayAs + Send + Sync {
             .per_child_distributions()
             .map(|dist| !matches!(dist, Distribution::SinglePartition))
             .collect()
+    }
+
+    /// Writes to `state` what tells this node's rows from those of any other
+    /// node of its kind over the same inputs: every parameter that changes a
+    /// row it returns, and not its inputs, whose fingerprints
+    /// [`fingerprint_plan`] writes after it. The rows are told apart as a
+    /// set with repeats, whatever their order and however they are laid out in
+    /// partitions and batches. A node that returns different rows for the same
+    /// inputs, or that reads anything but its inputs and its parameters, has
+    /// no fingerprint, and neither has one without a rule, which is the
+    /// default.
+    ///
+    /// [`fingerprint_plan`]: crate::fingerprint::fingerprint_plan
+    fn fingerprint(
+        &self,
+        _state: &mut Fingerprinter,
+    ) -> Result<NodeFingerprint, NoFingerprint> {
+        Err(NoFingerprint::no_rule::<Self>())
+    }
+
+    /// Tells this node that a consumer took its rows from what an earlier
+    /// query kept of the same plan over the same data, and does not run it:
+    /// `rows` are all the rows of all its partitions, in no order and in
+    /// any number of batches. A node that does more with its rows than
+    /// return them, such as one that collects their keys for a filter, does
+    /// it here with `rows`; the default does nothing.
+    fn output_reused(
+        &self,
+        _rows: &[RecordBatch],
+        _context: &Arc<TaskContext>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// Tells this node that it does not run in this execution of its plan: a
+    /// node above it took the rows that it would have read of it from what
+    /// an earlier query kept. A node that others wait for, such as one that
+    /// reads what another process sends it, lets them know here; the default
+    /// does nothing.
+    fn not_run(&self, _context: &Arc<TaskContext>) -> Result<()> {
+        Ok(())
+    }
+
+    /// Whether the rows that each partition of this node returns follow from
+    /// the fingerprint of its plan: true of a node that reads the partitions
+    /// that its fingerprint names of rows that another process laid out, and
+    /// of a node above one that returns the partitions of its input as they
+    /// are. The fingerprint of a plan otherwise covers its rows and not the
+    /// partitions they come in, which is the default.
+    fn partitions_by_fingerprint(&self) -> bool {
+        false
     }
 
     /// Get a list of children `ExecutionPlan`s that act as inputs to this plan.

@@ -18,9 +18,11 @@ use datafusion_physical_expr::PhysicalExprRef;
 /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
 #[doc(hidden)]
 pub use hash_join::HashTableLookupExpr;
+pub(crate) use hash_join::artifact_kind;
 pub use hash_join::{
     BloomLookupExpr, BuildLookup, HASH_JOIN_SEED, HashExpr, HashJoinExec,
-    HashJoinExecBuilder, JoinBloomFilter, PreparedHashJoinBuild, SeededRandomState,
+    HashJoinExecBuilder, JoinBloomFilter, PartitionBuild, PreparedHashJoinBuild,
+    SeededRandomState,
 };
 pub use nested_loop_join::{NestedLoopJoinExec, NestedLoopJoinExecBuilder};
 use parking_lot::Mutex;

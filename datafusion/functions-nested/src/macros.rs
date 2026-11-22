@@ -88,7 +88,7 @@ macro_rules! create_func {
                     std::sync::LazyLock::new(|| {
                         std::sync::Arc::new(datafusion_expr::ScalarUDF::new_from_impl(
                             $CTOR(),
-                        ))
+                        ).with_reuse_registration(concat!(module_path!(), "::", stringify!($SCALAR_UDF_FN))))
                     });
                 std::sync::Arc::clone(&INSTANCE)
             }

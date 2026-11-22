@@ -894,3 +894,27 @@ async fn prepared_byte_keys_use_hash_membership() -> Result<()> {
     }
     Ok(())
 }
+
+/// A join that probes a prepared build has no fingerprint: its left side is a
+/// placeholder, and which rows the build holds is the caller's to know.
+#[tokio::test]
+async fn a_join_with_a_prepared_build_has_no_fingerprint() -> Result<()> {
+    use crate::fingerprint::{Fingerprint, fingerprint_plan, no_rule};
+    let probe = batch(vec![Some(1), Some(2)]);
+    let join = join(probe.schema(), probe.clone())?;
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+    let prepared = prepare(&join, vec![batch(vec![Some(1)])], pool).await?;
+    let fingerprint = |plan: Arc<dyn ExecutionPlan>| {
+        fingerprint_plan(plan.as_ref(), &Fingerprint::from_bytes([1; 16]), &no_rule)
+            .fingerprint
+    };
+    // The test's inputs have no rule: the join alone is asked.
+    let mut state = Fingerprinter::part();
+    assert!(join.fingerprint(&mut state).is_ok());
+    let attached = join.builder().with_prepared_build(prepared).build()?;
+    let mut state = Fingerprinter::part();
+    let reason = attached.fingerprint(&mut state).unwrap_err();
+    assert!(reason.reason().contains("prepared build"), "{reason}");
+    assert!(fingerprint(Arc::new(attached)).is_err());
+    Ok(())
+}

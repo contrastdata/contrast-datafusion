@@ -4,6 +4,7 @@
 
 //! Not expression
 
+use datafusion_physical_expr_common::fingerprint::{Fingerprinter, NoFingerprint};
 use std::fmt;
 use std::hash::Hash;
 use std::sync::Arc;
@@ -57,6 +58,11 @@ impl fmt::Display for NotExpr {
 }
 
 impl PhysicalExpr for NotExpr {
+    fn fingerprint(&self, _state: &mut Fingerprinter) -> Result<(), NoFingerprint> {
+        let Self { arg: _ } = self;
+        Ok(())
+    }
+
     fn data_type(&self, _input_schema: &Schema) -> Result<DataType> {
         Ok(DataType::Boolean)
     }

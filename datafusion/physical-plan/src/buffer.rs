@@ -13,6 +13,7 @@ use crate::filter_pushdown::{
     ChildPushdownResult, FilterDescription, FilterPushdownPhase,
     FilterPushdownPropagation,
 };
+use crate::fingerprint::{Fingerprinter, NoFingerprint, NodeFingerprint};
 use crate::projection::ProjectionExec;
 use crate::statistics::{ChildStats, StatisticsArgs};
 use crate::stream::RecordBatchStreamAdapter;
@@ -130,6 +131,20 @@ impl DisplayAs for BufferExec {
 }
 
 impl ExecutionPlan for BufferExec {
+    fn fingerprint(
+        &self,
+        _state: &mut Fingerprinter,
+    ) -> Result<NodeFingerprint, NoFingerprint> {
+        // Holds batches of its input ahead of whoever reads them.
+        let Self {
+            input: _,
+            properties: _,
+            capacity: _,
+            metrics: _,
+        } = self;
+        Ok(NodeFingerprint::Transparent)
+    }
+
     fn name(&self) -> &str {
         "BufferExec"
     }

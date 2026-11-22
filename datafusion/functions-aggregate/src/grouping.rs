@@ -74,6 +74,10 @@ impl AggregateUDFImpl for Grouping {
         &self.signature
     }
 
+    fn follows_from_rows(&self) -> bool {
+        true
+    }
+
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
         Ok(DataType::Int32)
     }

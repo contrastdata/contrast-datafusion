@@ -6,6 +6,8 @@
 //! [`PhysicalExprAdapterFactory`], default implementations,
 //! and [`replace_columns_with_literals`].
 
+use datafusion_physical_expr_common::fingerprint::{Fingerprinter, NoFingerprint};
+use std::any::Any;
 use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -196,7 +198,7 @@ pub trait PhysicalExprAdapter: Send + Sync + std::fmt::Debug {
 /// Creates instances of [`PhysicalExprAdapter`] for given logical and physical schemas.
 ///
 /// See [`DefaultPhysicalExprAdapterFactory`] for the default implementation.
-pub trait PhysicalExprAdapterFactory: Send + Sync + std::fmt::Debug {
+pub trait PhysicalExprAdapterFactory: Any + Send + Sync + std::fmt::Debug {
     /// Create a new instance of the physical expression adapter.
     fn create(
         &self,
@@ -210,12 +212,23 @@ pub trait PhysicalExprAdapterFactory: Send + Sync + std::fmt::Debug {
     fn is_equivalent_to_default(&self) -> bool {
         false
     }
+
+    /// Writes to `state` what tells the adapters this factory creates from
+    /// those of any other factory of its kind over the same schemas. A factory
+    /// without a rule has no fingerprint, which is the default.
+    fn fingerprint(&self, _state: &mut Fingerprinter) -> Result<(), NoFingerprint> {
+        Err(NoFingerprint::no_rule::<Self>())
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct DefaultPhysicalExprAdapterFactory;
 
 impl PhysicalExprAdapterFactory for DefaultPhysicalExprAdapterFactory {
+    fn fingerprint(&self, _state: &mut Fingerprinter) -> Result<(), NoFingerprint> {
+        Ok(())
+    }
+
     fn create(
         &self,
         logical_file_schema: SchemaRef,

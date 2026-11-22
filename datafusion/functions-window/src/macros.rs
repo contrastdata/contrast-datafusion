@@ -90,7 +90,7 @@ macro_rules! get_or_init_udwf {
                 // Singleton instance of UDWF, ensures it is only created once.
                 static INSTANCE: std::sync::LazyLock<std::sync::Arc<datafusion_expr::WindowUDF>> =
                     std::sync::LazyLock::new(|| {
-                        std::sync::Arc::new(datafusion_expr::WindowUDF::from($CTOR()))
+                        std::sync::Arc::new(datafusion_expr::WindowUDF::from($CTOR()).with_reuse_registration(concat!(module_path!(), "::", stringify!($UDWF_FN))))
                     });
                 std::sync::Arc::clone(&INSTANCE)
             }

@@ -209,6 +209,29 @@ impl DisplayAs for SortPreservingMergeExec {
 }
 
 impl ExecutionPlan for SortPreservingMergeExec {
+    fn fingerprint(
+        &self,
+        state: &mut crate::fingerprint::Fingerprinter,
+    ) -> Result<crate::fingerprint::NodeFingerprint, crate::fingerprint::NoFingerprint>
+    {
+        use crate::fingerprint::NodeFingerprint;
+        let Self {
+            input: _,
+            expr,
+            metrics: _,
+            fetch,
+            cache: _,
+            // How rows are read from the partitions that are merged.
+            enable_round_robin_repartition: _,
+        } = self;
+        state.write_sort_exprs(expr.iter())?;
+        state.write_hash(fetch);
+        Ok(match fetch {
+            Some(_) => NodeFingerprint::AnyValid,
+            None => NodeFingerprint::Deterministic,
+        })
+    }
+
     fn name(&self) -> &'static str {
         "SortPreservingMergeExec"
     }

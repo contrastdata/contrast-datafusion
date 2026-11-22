@@ -725,6 +725,10 @@ impl AggregateUDFImpl for ApproxDistinct {
         &self.signature
     }
 
+    fn follows_from_rows(&self) -> bool {
+        true
+    }
+
     fn return_type(&self, _: &[DataType]) -> Result<DataType> {
         Ok(DataType::UInt64)
     }
