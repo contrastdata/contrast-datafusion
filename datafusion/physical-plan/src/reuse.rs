@@ -24,13 +24,15 @@
 use std::any::Any;
 use std::collections::HashMap;
 use std::fmt::Debug;
+use std::hash::BuildHasher;
 use std::sync::Arc;
 use std::time::Duration;
 
 use arrow::array::RecordBatch;
+use arrow::row::{RowConverter, SortField};
 use datafusion_common::Result;
 use datafusion_common::config::ConfigOptions;
-use datafusion_common::hash_utils::{RandomState, create_hashes};
+use datafusion_common::hash_utils::RandomState;
 use datafusion_execution::TaskContext;
 use datafusion_execution::config::SessionConfig;
 use parking_lot::Mutex;
@@ -142,13 +144,27 @@ impl RowsDigest {
     pub fn add(&mut self, batch: &RecordBatch) -> Result<()> {
         let rows = batch.num_rows();
         if batch.num_columns() > 0 {
-            let mut hashes = vec![0; rows];
-            create_hashes(batch.columns(), &RandomState::with_seed(0), &mut hashes)
-                .map_err(|e| e.context("cannot digest rows"))?;
-            for hash in hashes {
-                self.sum = self.sum.wrapping_add(hash);
-                self.xor ^= hash.rotate_left(17);
+            // Validate row values independently of the join hash implementation.
+            // Chunk encoding bounds temporary memory for a whole cached build batch.
+            let fields = batch
+                .columns()
+                .iter()
+                .map(|c| SortField::new(c.data_type().clone()));
+            let converter = RowConverter::new(fields.collect())?;
+            let hasher = RandomState::with_seed(0);
+            let mut sum = 0u64;
+            let mut xor = 0u64;
+            for offset in (0..rows).step_by(1024) {
+                let chunk = batch.slice(offset, (rows - offset).min(1024));
+                let encoded = converter.convert_columns(chunk.columns())?;
+                for row in &encoded {
+                    let hash = hasher.hash_one(row.as_ref());
+                    sum = sum.wrapping_add(hash);
+                    xor ^= hash.rotate_left(17);
+                }
             }
+            self.sum = self.sum.wrapping_add(sum);
+            self.xor ^= xor;
         }
         self.rows += rows;
         Ok(())
