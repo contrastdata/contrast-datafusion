@@ -4974,7 +4974,7 @@ impl ScalarValue {
             ScalarValue::LargeListView(arr) => {
                 compact_array!(arr, LargeListViewArray, as_list_view::<i64>())
             }
-            ScalarValue::Struct(arr) => compact_array!(arr, StructArray, as_struct()),
+            ScalarValue::Struct(arr) => *arr = Arc::new(compact_struct(arr)),
             ScalarValue::Map(arr) => compact_array!(arr, MapArray, as_map()),
             ScalarValue::Union(val, _, _) => {
                 if let Some((_, value)) = val.as_mut() {
@@ -5009,7 +5009,7 @@ impl ScalarValue {
     /// `LargeListView`, `Struct`, `Map`) are handled by recursing into their
     /// child / values arrays and reconstructing the parent with the compacted
     /// children.  All other types are returned unchanged.
-    fn compact_view_buffers(array: ArrayRef) -> ArrayRef {
+    pub fn compact_view_buffers(array: ArrayRef) -> ArrayRef {
         // Macro for the i32/i64-offset list pair (List / LargeList).
         macro_rules! gc_list {
             ($field:expr, $offset_type:ty, $array_type:ty) => {{
@@ -5320,6 +5320,16 @@ pub fn copy_array_data(src_data: &ArrayData) -> ArrayData {
     copy.try_extend(0, 0, src_data.len())
         .expect("copy_array_data failed due to offset overflow");
     copy.freeze()
+}
+
+/// Copies the selected struct rows and repacks nested string and binary views
+/// so that the result can outlive its input without retaining its buffers.
+pub fn compact_struct(array: &StructArray) -> StructArray {
+    ScalarValue::compact_view_buffers(Arc::new(StructArray::from(copy_array_data(
+        &array.to_data(),
+    ))))
+    .as_struct()
+    .clone()
 }
 
 macro_rules! impl_scalar {

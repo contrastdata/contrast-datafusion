@@ -502,7 +502,7 @@ impl<S: ValueState> FirstLastGroupsAccumulator<S> {
     fn update_state(
         &mut self,
         group_idx: usize,
-        orderings: &[ScalarValue],
+        orderings: &mut Vec<ScalarValue>,
         array: &ArrayRef,
         idx: usize,
     ) -> Result<()> {
@@ -512,7 +512,9 @@ impl<S: ValueState> FirstLastGroupsAccumulator<S> {
         debug_assert!(orderings.len() == self.ordering_req.len());
         let old_size = ScalarValue::size_of_vec(&self.orderings[group_idx]);
         self.orderings[group_idx].clear();
-        self.orderings[group_idx].extend_from_slice(orderings);
+        // A nested ordering scalar can be a slice of the entire input batch.
+        // Keep only the winning row before charging its buffers to this group.
+        self.orderings[group_idx].extend(orderings.drain(..).map(ScalarValue::compacted));
         let new_size = ScalarValue::size_of_vec(&self.orderings[group_idx]);
         self.size_of_orderings = self.size_of_orderings - old_size + new_size;
         Ok(())
@@ -658,7 +660,7 @@ impl<S: ValueState + 'static> GroupsAccumulator for FirstLastGroupsAccumulator<S
             )?;
 
             if self.should_update_state(group_idx, &ordering_buf)? {
-                self.update_state(group_idx, &ordering_buf, vals, idx)?;
+                self.update_state(group_idx, &mut ordering_buf, vals, idx)?;
             }
         }
 
@@ -690,7 +692,14 @@ impl<S: ValueState + 'static> GroupsAccumulator for FirstLastGroupsAccumulator<S
             ordering_cols
         };
         for ordering_col in ordering_cols {
-            result.push(ScalarValue::iter_to_array(ordering_col)?);
+            // Concatenating one-row nested values preserves each winner's view
+            // buffer. Pack them once before the next stage slices this batch.
+            let ordering = ScalarValue::iter_to_array(ordering_col)?;
+            result.push(if ordering.data_type().is_nested() {
+                ScalarValue::compact_view_buffers(ordering)
+            } else {
+                ordering
+            });
         }
 
         result.push(Arc::new(BooleanArray::new(is_sets, None)));
@@ -729,7 +738,7 @@ impl<S: ValueState + 'static> GroupsAccumulator for FirstLastGroupsAccumulator<S
             extract_row_at_idx_to_buf(&val_and_order_cols[1..], idx, &mut ordering_buf)?;
 
             if self.should_update_state(group_idx, &ordering_buf)? {
-                self.update_state(group_idx, &ordering_buf, vals, idx)?;
+                self.update_state(group_idx, &mut ordering_buf, vals, idx)?;
             }
         }
 
@@ -1923,6 +1932,103 @@ mod tests {
         let expect: PrimitiveArray<Int64Type> = Int64Array::from(vec![Some(20)]);
         assert_eq!(eval_result, &expect);
 
+        Ok(())
+    }
+
+    #[test]
+    fn grouped_struct_ordering_owns_only_the_winning_row() -> Result<()> {
+        use arrow::array::{AsArray, StringViewArray, StructArray};
+
+        fn state_size(rows: usize, merge: bool) -> Result<usize> {
+            let strings = StringViewArray::from_iter_values(
+                (0..rows).map(|_| "a string stored outside the inline view"),
+            );
+            let field = Arc::new(Field::new("text", DataType::Utf8View, false));
+            let keys = StructArray::from(vec![(field, Arc::new(strings) as ArrayRef)]);
+            let key_type = keys.data_type().clone();
+            let schema = Schema::new(vec![Field::new("k", key_type.clone(), false)]);
+            let sort = PhysicalSortExpr {
+                expr: col("k", &schema)?,
+                options: SortOptions::default(),
+            };
+            let mut acc = FirstLastGroupsAccumulator::try_new(
+                PrimitiveValueState::<Int64Type>::new(DataType::Int64),
+                [sort].into(),
+                false,
+                &[key_type],
+                true,
+            )?;
+            let mut arrays: Vec<ArrayRef> = vec![
+                Arc::new(Int64Array::from(vec![42])),
+                Arc::new(keys.slice(0, 1)),
+            ];
+            if merge {
+                arrays.push(Arc::new(BooleanArray::from(vec![true])));
+                acc.merge_batch(&arrays, &[0], 1)?;
+            } else {
+                acc.update_batch(&arrays, &[0], None, 1)?;
+            }
+            let size = acc.size();
+            assert_eq!(
+                acc.evaluate(EmitTo::All)?
+                    .as_primitive::<Int64Type>()
+                    .value(0),
+                42
+            );
+            Ok(size)
+        }
+
+        for merge in [false, true] {
+            assert_eq!(state_size(1, merge)?, state_size(1024, merge)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn grouped_struct_state_packs_view_buffers_for_merge() -> Result<()> {
+        use arrow::array::{AsArray, StringViewArray, StructArray};
+
+        let values = StringViewArray::from_iter_values(
+            (0..128).map(|i| format!("long string for group {i}")),
+        );
+        let field = Arc::new(Field::new("key", DataType::Utf8View, false));
+        let input: ArrayRef = Arc::new(StructArray::from(vec![(
+            field,
+            Arc::new(values) as ArrayRef,
+        )]));
+        let key_type = input.data_type();
+        let schema = Schema::new(vec![Field::new("k", key_type.clone(), false)]);
+        let sort = PhysicalSortExpr {
+            expr: col("k", &schema)?,
+            options: SortOptions::default(),
+        };
+        let mut acc = FirstLastGroupsAccumulator::try_new(
+            GenericValueState::new(key_type.clone()),
+            [sort].into(),
+            false,
+            std::slice::from_ref(key_type),
+            true,
+        )?;
+        let groups: Vec<_> = (0..input.len()).collect();
+        acc.update_batch(
+            &[Arc::clone(&input), Arc::clone(&input)],
+            &groups,
+            None,
+            groups.len(),
+        )?;
+        let state = acc.state(EmitTo::All)?;
+        for column in &state[..2] {
+            assert_eq!(column, &input);
+            assert_eq!(
+                column
+                    .as_struct()
+                    .column(0)
+                    .as_string_view()
+                    .data_buffers()
+                    .len(),
+                1
+            );
+        }
         Ok(())
     }
 
