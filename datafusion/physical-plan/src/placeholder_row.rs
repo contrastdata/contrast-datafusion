@@ -17,6 +17,7 @@
 
 //! EmptyRelation produce_one_row=true execution plan
 
+use crate::fingerprint::{Fingerprinter, NoFingerprint, NodeFingerprint};
 use std::sync::Arc;
 
 use crate::coop::cooperative;
@@ -126,6 +127,21 @@ impl DisplayAs for PlaceholderRowExec {
 }
 
 impl ExecutionPlan for PlaceholderRowExec {
+    fn fingerprint(
+        &self,
+        state: &mut Fingerprinter,
+    ) -> Result<NodeFingerprint, NoFingerprint> {
+        let Self {
+            schema,
+            partitions,
+            cache: _,
+        } = self;
+        state.write_schema(schema);
+        // One row for each partition.
+        state.write_usize(*partitions);
+        Ok(NodeFingerprint::Deterministic)
+    }
+
     fn name(&self) -> &'static str {
         "PlaceholderRowExec"
     }

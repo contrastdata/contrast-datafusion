@@ -24,6 +24,7 @@ use arrow::record_batch::RecordBatch;
 use datafusion_common::{Result, assert_or_internal_err};
 use datafusion_expr::{ColumnarValue, Operator};
 use datafusion_physical_expr_common::datum::apply_cmp;
+use datafusion_physical_expr_common::fingerprint::{Fingerprinter, NoFingerprint};
 use memchr::memmem::Finder;
 use std::hash::Hash;
 use std::sync::Arc;
@@ -206,6 +207,20 @@ impl std::fmt::Display for LikeExpr {
 }
 
 impl PhysicalExpr for LikeExpr {
+    fn fingerprint(&self, state: &mut Fingerprinter) -> Result<(), NoFingerprint> {
+        let Self {
+            negated,
+            case_insensitive,
+            expr: _,
+            pattern: _,
+            // What a literal pattern compiles to.
+            segments: _,
+        } = self;
+        state.write_bool(*negated);
+        state.write_bool(*case_insensitive);
+        Ok(())
+    }
+
     fn data_type(&self, _input_schema: &Schema) -> Result<DataType> {
         Ok(DataType::Boolean)
     }

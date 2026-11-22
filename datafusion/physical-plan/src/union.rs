@@ -21,6 +21,7 @@
 
 //! The Union operator combines multiple inputs with the same schema
 
+use crate::fingerprint::{Fingerprinter, NoFingerprint, NodeFingerprint};
 use std::borrow::Borrow;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -273,6 +274,18 @@ impl DisplayAs for UnionExec {
 }
 
 impl ExecutionPlan for UnionExec {
+    fn fingerprint(
+        &self,
+        _state: &mut Fingerprinter,
+    ) -> Result<NodeFingerprint, NoFingerprint> {
+        let Self {
+            inputs: _,
+            metrics: _,
+            cache: _,
+        } = self;
+        Ok(NodeFingerprint::Deterministic)
+    }
+
     fn name(&self) -> &'static str {
         "UnionExec"
     }
@@ -709,6 +722,18 @@ impl DisplayAs for InterleaveExec {
 }
 
 impl ExecutionPlan for InterleaveExec {
+    fn fingerprint(
+        &self,
+        _state: &mut Fingerprinter,
+    ) -> Result<NodeFingerprint, NoFingerprint> {
+        let Self {
+            inputs: _,
+            metrics: _,
+            cache: _,
+        } = self;
+        Ok(NodeFingerprint::Deterministic)
+    }
+
     fn name(&self) -> &'static str {
         "InterleaveExec"
     }

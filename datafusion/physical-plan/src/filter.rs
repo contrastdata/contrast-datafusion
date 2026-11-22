@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use crate::fingerprint::{Fingerprinter, NoFingerprint, NodeFingerprint};
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
@@ -558,6 +559,30 @@ impl DisplayAs for FilterExec {
 }
 
 impl ExecutionPlan for FilterExec {
+    fn fingerprint(
+        &self,
+        state: &mut Fingerprinter,
+    ) -> Result<NodeFingerprint, NoFingerprint> {
+        let Self {
+            predicate,
+            input: _,
+            metrics: _,
+            // An estimate of how many rows the predicate keeps.
+            default_selectivity: _,
+            cache: _,
+            projection,
+            batch_size: _,
+            fetch,
+        } = self;
+        state.write_expr(predicate)?;
+        state.write_hash(projection);
+        state.write_hash(fetch);
+        Ok(match fetch {
+            Some(_) => NodeFingerprint::AnyValid,
+            None => NodeFingerprint::Deterministic,
+        })
+    }
+
     fn name(&self) -> &'static str {
         "FilterExec"
     }

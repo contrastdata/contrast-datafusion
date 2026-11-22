@@ -40,11 +40,12 @@ use crate::function::{
     AccumulatorArgs, AggregateFunctionSimplification, StateFieldsArgs,
 };
 use crate::groups_accumulator::GroupsAccumulator;
-use crate::udf_eq::UdfEq;
+use crate::udf_eq::{ReuseRegistration, UdfEq};
 use crate::utils::AggregateOrderSensitivity;
 use crate::utils::format_state_name;
 use crate::{Accumulator, Expr, expr_vec_fmt};
 use crate::{Documentation, Signature};
+use datafusion_physical_expr_common::fingerprint::Fingerprinter;
 
 /// Logical representation of a user-defined [aggregate function] (UDAF).
 ///
@@ -77,9 +78,24 @@ use crate::{Documentation, Signature};
 /// [`create_udaf`]: crate::expr_fn::create_udaf
 /// [`simple_udaf.rs`]: https://github.com/apache/datafusion/blob/main/datafusion-examples/examples/udf/simple_udaf.rs
 /// [`advanced_udaf.rs`]: https://github.com/apache/datafusion/blob/main/datafusion-examples/examples/udf/advanced_udaf.rs
-#[derive(Debug, Clone, PartialOrd)]
+#[derive(Clone)]
 pub struct AggregateUDF {
     inner: Arc<dyn AggregateUDFImpl>,
+    registration: ReuseRegistration,
+}
+
+impl Debug for AggregateUDF {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AggregateUDF")
+            .field("inner", &self.inner)
+            .finish()
+    }
+}
+
+impl PartialOrd for AggregateUDF {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        self.inner.partial_cmp(&other.inner)
+    }
 }
 
 impl PartialEq for AggregateUDF {
@@ -120,6 +136,30 @@ pub struct StatisticsArgs<'a> {
 }
 
 impl AggregateUDF {
+    /// Name a singleton whose implementation is identical in every process
+    /// sharing the cache namespace. Include all configuration affecting its
+    /// result in the namespace. Ordinary registrations are process-local.
+    pub fn with_reuse_registration(mut self, name: &'static str) -> Self {
+        self.registration = ReuseRegistration::Singleton(name);
+        self
+    }
+
+    /// Include this registration in an artifact key. Unequal implementations
+    /// are allowed to produce identical Rust hashes.
+    pub fn fingerprint_registration(&self, state: &mut Fingerprinter) {
+        self.registration.fingerprint(state);
+    }
+
+    /// Whether this function, including through aliases, identifies its implementation
+    /// by a closure address that can be recycled between queries.
+    pub fn is_closure_backed(&self) -> bool {
+        let mut implementation = self.inner.as_ref();
+        while let Some(alias) = implementation.downcast_ref::<AliasedAggregateUDFImpl>() {
+            implementation = alias.inner.as_ref();
+        }
+        implementation.is::<crate::expr_fn::SimpleAggregateUDF>()
+    }
+
     /// Create a new `AggregateUDF` from a `[AggregateUDFImpl]` trait object
     ///
     /// Note this is the same as using the `From` impl (`AggregateUDF::from`)
@@ -132,7 +172,10 @@ impl AggregateUDF {
 
     /// Create a new `AggregateUDF` from a `[AggregateUDFImpl]` trait object
     pub fn new_from_shared_impl(fun: Arc<dyn AggregateUDFImpl>) -> AggregateUDF {
-        Self { inner: fun }
+        Self {
+            inner: fun,
+            registration: ReuseRegistration::new(),
+        }
     }
 
     /// Return the underlying [`AggregateUDFImpl`] trait object for this function
@@ -279,7 +322,7 @@ impl AggregateUDF {
     ) -> Result<Option<AggregateUDF>> {
         self.inner
             .with_beneficial_ordering(beneficial_ordering)
-            .map(|updated_udf| updated_udf.map(|udf| Self { inner: udf }))
+            .map(|updated_udf| updated_udf.map(Self::new_from_shared_impl))
     }
 
     /// Gets the order sensitivity of the UDF. See [`AggregateOrderSensitivity`]
@@ -322,6 +365,22 @@ impl AggregateUDF {
     /// or aggregate
     pub fn is_descending(&self) -> Option<bool> {
         self.inner.is_descending()
+    }
+
+    /// Whether the value of this function is one of several that are all
+    /// valid, whatever the order of its rows.
+    ///
+    /// See [`AggregateUDFImpl::any_valid`] for more details.
+    pub fn any_valid(&self) -> bool {
+        self.inner.any_valid()
+    }
+
+    /// Whether the value of this function follows from the bag of its rows
+    /// and its call, whatever their order and whatever their types.
+    ///
+    /// See [`AggregateUDFImpl::follows_from_rows`] for more details.
+    pub fn follows_from_rows(&self) -> bool {
+        self.inner.follows_from_rows()
     }
 
     /// Return the value of this aggregate function if it can be determined
@@ -807,6 +866,33 @@ pub trait AggregateUDFImpl: Debug + DynEq + DynHash + Send + Sync + Any {
     /// Note: this is used to use special aggregate implementations in certain conditions
     fn is_descending(&self) -> Option<bool> {
         None
+    }
+
+    /// Whether the value of this function is one of several that are all
+    /// valid, whatever the order of its rows: the value of any one row, say,
+    /// which is that of the row the function comes to first. Such a function
+    /// may be indifferent to the order of its rows (see
+    /// [`Self::order_sensitivity`]) and still return another value the next
+    /// time it runs over the same rows. A function whose value follows from
+    /// its rows, or from its rows and their order, returns false, which is
+    /// the default.
+    fn any_valid(&self) -> bool {
+        false
+    }
+
+    /// Whether the value of this function follows from the bag of its rows
+    /// and its call (arguments, `DISTINCT`, the `ORDER BY` written in it),
+    /// whatever order the rows come in, even where the function computes with
+    /// floating-point numbers or asks for its rows in an order (see
+    /// [`Self::order_sensitivity`]). A function that compares, counts or
+    /// sorts its values, and computes only from the values that a rank picks,
+    /// returns true; one that adds floating-point numbers as they come does
+    /// not, as the last digits of a sum depend on the order of its terms.
+    /// The default, false, leaves the function to be taken as following from
+    /// its rows only if it is indifferent to their order and neither its
+    /// state nor its value holds floating-point numbers.
+    fn follows_from_rows(&self) -> bool {
+        false
     }
 
     /// Return the value of this aggregate function if it can be determined
@@ -1368,6 +1454,14 @@ impl AggregateUDFImpl for AliasedAggregateUDFImpl {
 
     fn is_descending(&self) -> Option<bool> {
         self.inner.is_descending()
+    }
+
+    fn any_valid(&self) -> bool {
+        self.inner.any_valid()
+    }
+
+    fn follows_from_rows(&self) -> bool {
+        self.inner.follows_from_rows()
     }
 
     fn value_from_stats(&self, statistics_args: &StatisticsArgs) -> Option<ScalarValue> {

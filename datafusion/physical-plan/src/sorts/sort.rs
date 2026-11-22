@@ -1418,6 +1418,44 @@ impl DisplayAs for SortExec {
 }
 
 impl ExecutionPlan for SortExec {
+    fn fingerprint(
+        &self,
+        state: &mut crate::fingerprint::Fingerprinter,
+    ) -> Result<crate::fingerprint::NodeFingerprint, crate::fingerprint::NoFingerprint>
+    {
+        use crate::fingerprint::{NoFingerprint, NodeFingerprint};
+        let Self {
+            input: _,
+            expr,
+            metrics_set: _,
+            preserve_partitioning,
+            fetch,
+            // Follows from the order of the input and of the sort.
+            common_sort_prefix: _,
+            cache: _,
+            filter,
+        } = self;
+        state.write_sort_exprs(expr.iter())?;
+        state.write_hash(fetch);
+        if let Some(filter) = filter {
+            let Some(id) = filter.read().expr().expression_id() else {
+                return Err(NoFingerprint::new(
+                    "the dynamic filter of the sort has no expression id",
+                ));
+            };
+            state.produce_dynamic(id);
+        }
+        Ok(match fetch {
+            // The first rows of each partition, or of all of them: rows that
+            // sort alike stand in for one another.
+            Some(_) => {
+                state.write_bool(*preserve_partitioning);
+                NodeFingerprint::AnyValid
+            }
+            None => NodeFingerprint::Deterministic,
+        })
+    }
+
     fn name(&self) -> &'static str {
         match self.fetch {
             Some(_) => "SortExec(TopK)",

@@ -255,6 +255,23 @@ impl DisplayAs for CrossJoinExec {
 }
 
 impl ExecutionPlan for CrossJoinExec {
+    fn fingerprint(
+        &self,
+        _state: &mut crate::fingerprint::Fingerprinter,
+    ) -> Result<crate::fingerprint::NodeFingerprint, crate::fingerprint::NoFingerprint>
+    {
+        // Every row of the left side with every row of the right side.
+        let Self {
+            left: _,
+            right: _,
+            schema: _,
+            left_fut: _,
+            metrics: _,
+            cache: _,
+        } = self;
+        Ok(crate::fingerprint::NodeFingerprint::Deterministic)
+    }
+
     fn name(&self) -> &'static str {
         "CrossJoinExec"
     }

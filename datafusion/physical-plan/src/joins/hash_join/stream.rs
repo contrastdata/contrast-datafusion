@@ -904,10 +904,18 @@ impl HashJoinStream {
                 &mut self.build_indices_buffer,
             )?,
             Map::ArrayMap(array_map) => {
+                // A residual predicate may only pass for a later build row. Without
+                // one, these joins need only the first row for each probe key.
+                let existence_only = self.filter.is_none()
+                    && matches!(
+                        self.join_type,
+                        JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark
+                    );
                 let next_offset = array_map.get_matched_indices_with_limit_offset(
                     &state.values,
                     self.batch_size,
                     state.offset,
+                    existence_only,
                     &mut self.probe_indices_buffer,
                     &mut self.build_indices_buffer,
                 )?;

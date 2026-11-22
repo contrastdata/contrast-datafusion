@@ -210,6 +210,32 @@ impl DisplayAs for WindowAggExec {
 }
 
 impl ExecutionPlan for WindowAggExec {
+    fn fingerprint(
+        &self,
+        state: &mut crate::fingerprint::Fingerprinter,
+    ) -> Result<crate::fingerprint::NodeFingerprint, crate::fingerprint::NoFingerprint>
+    {
+        let Self {
+            input: _,
+            window_expr,
+            // Follows from the input and the window expressions.
+            schema: _,
+            metrics: _,
+            ordered_partition_by_indices: _,
+            cache: _,
+            can_repartition: _,
+        } = self;
+        state.write_usize(window_expr.len());
+        for expr in window_expr {
+            // Two kinds of window expression never share a fingerprint.
+            state.write_hash(&expr.as_any().type_id());
+            expr.fingerprint(state)?;
+        }
+        // Rows that sort alike within a partition take one another's place in
+        // a frame of rows, and in what numbers them.
+        Ok(crate::fingerprint::NodeFingerprint::AnyValid)
+    }
+
     fn name(&self) -> &'static str {
         "WindowAggExec"
     }

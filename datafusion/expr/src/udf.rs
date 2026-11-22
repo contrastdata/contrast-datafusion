@@ -22,7 +22,7 @@ use crate::expr::schema_name_from_exprs_comma_separated_without_space;
 use crate::preimage::PreimageResult;
 use crate::simplify::{ExprSimplifyResult, SimplifyContext};
 use crate::sort_properties::{ExprProperties, SortProperties};
-use crate::udf_eq::UdfEq;
+use crate::udf_eq::{ReuseRegistration, UdfEq};
 use crate::{ColumnarValue, Documentation, Expr, Signature};
 use arrow::datatypes::{DataType, Field, FieldRef};
 #[cfg(debug_assertions)]
@@ -32,6 +32,7 @@ use datafusion_common::{ExprSchema, Result, ScalarValue, not_impl_err};
 use datafusion_expr_common::dyn_eq::{DynEq, DynHash};
 use datafusion_expr_common::interval_arithmetic::Interval;
 use datafusion_expr_common::placement::ExpressionPlacement;
+use datafusion_physical_expr_common::fingerprint::Fingerprinter;
 use std::any::Any;
 use std::cmp::Ordering;
 use std::fmt::Debug;
@@ -79,9 +80,18 @@ pub struct StructFieldMapping {
 /// [`create_udf`]: crate::expr_fn::create_udf
 /// [`simple_udf.rs`]: https://github.com/apache/datafusion/blob/main/datafusion-examples/examples/udf/simple_udf.rs
 /// [`advanced_udf.rs`]: https://github.com/apache/datafusion/blob/main/datafusion-examples/examples/udf/advanced_udf.rs
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ScalarUDF {
     inner: Arc<dyn ScalarUDFImpl>,
+    registration: ReuseRegistration,
+}
+
+impl Debug for ScalarUDF {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScalarUDF")
+            .field("inner", &self.inner)
+            .finish()
+    }
 }
 
 impl PartialEq for ScalarUDF {
@@ -128,6 +138,30 @@ impl Hash for ScalarUDF {
 }
 
 impl ScalarUDF {
+    /// Name a singleton whose implementation is identical in every process
+    /// sharing the cache namespace. Include all configuration affecting its
+    /// result in the namespace. Ordinary registrations are process-local.
+    pub fn with_reuse_registration(mut self, name: &'static str) -> Self {
+        self.registration = ReuseRegistration::Singleton(name);
+        self
+    }
+
+    /// Include this registration in an artifact key. Unequal implementations
+    /// are allowed to produce identical Rust hashes.
+    pub fn fingerprint_registration(&self, state: &mut Fingerprinter) {
+        self.registration.fingerprint(state);
+    }
+
+    /// Whether this function, including through aliases, identifies its implementation
+    /// by a closure address that can be recycled between queries.
+    pub fn is_closure_backed(&self) -> bool {
+        let mut implementation = self.inner.as_ref();
+        while let Some(alias) = implementation.downcast_ref::<AliasedScalarUDFImpl>() {
+            implementation = alias.inner.as_ref();
+        }
+        implementation.is::<crate::expr_fn::SimpleScalarUDF>()
+    }
+
     /// Create a new `ScalarUDF` from a `[ScalarUDFImpl]` trait object
     ///
     /// Note this is the same as using the `From` impl (`ScalarUDF::from`)
@@ -140,7 +174,10 @@ impl ScalarUDF {
 
     /// Create a new `ScalarUDF` from a `[ScalarUDFImpl]` trait object
     pub fn new_from_shared_impl(fun: Arc<dyn ScalarUDFImpl>) -> ScalarUDF {
-        Self { inner: fun }
+        Self {
+            inner: fun,
+            registration: ReuseRegistration::new(),
+        }
     }
 
     /// Return the underlying [`ScalarUDFImpl`] trait object for this function
