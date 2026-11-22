@@ -38,11 +38,13 @@ use crate::joins::hash_join::partitioned_hash_eval::{
 use crate::joins::hash_join::partitioned_lookup::{
     PartitionMembership, PartitionedLookupExpr,
 };
+use crate::metrics::Time;
 use crate::repartition::RangeExpr;
 use crate::statistics::{StatisticsArgs, StatisticsContext};
 use arrow::array::ArrayRef;
 use arrow::datatypes::{DataType, Field, Schema};
 use datafusion_common::config::ConfigOptions;
+use datafusion_common::instant::Instant;
 use datafusion_common::key_summary::{DEFAULT_MAX_INTERVALS, KeySummary};
 use datafusion_common::{
     DataFusionError, NullEquality, Result, ScalarValue, SharedResult,
@@ -454,6 +456,8 @@ pub(crate) struct SharedBuildAccumulator {
     /// result, then broadcasts), so late subscribers simply re-check the
     /// state under the mutex and return immediately.
     completion_notify: Notify,
+    /// Once per join execution, from first partition setup to publishing a predicate.
+    publish_time: (Instant, Time),
     /// Dynamic filter for pushdown to probe side
     dynamic_filter: Arc<DynamicFilterPhysicalExpr>,
     /// Right side join expressions needed for creating filter expressions
@@ -601,6 +605,7 @@ impl SharedBuildAccumulator {
         null_aware: bool,
         bloom_max_size: usize,
         bloom_reservation: MemoryReservation,
+        publish_time: Time,
     ) -> Self {
         let mode_data = match partition_mode {
             PartitionMode::Partitioned => AccumulatedBuildData::Partitioned {
@@ -638,6 +643,7 @@ impl SharedBuildAccumulator {
                 completion: CompletionState::Pending,
             }),
             completion_notify: Notify::new(),
+            publish_time: (Instant::now(), publish_time),
             dynamic_filter,
             on_right,
             repartition_random_state,
@@ -853,6 +859,17 @@ impl SharedBuildAccumulator {
         }
     }
 
+    fn publish(&self, expr: PhysicalExprRef) -> Result<()> {
+        let selective = !expr
+            .downcast_ref::<datafusion_physical_expr::expressions::Literal>()
+            .is_some_and(|literal| literal.value() == &ScalarValue::Boolean(Some(true)));
+        self.dynamic_filter.update(expr)?;
+        if selective {
+            self.publish_time.1.add_elapsed(self.publish_time.0);
+        }
+        Ok(())
+    }
+
     fn build_filter(&self, finalize_input: FinalizeInput) -> Result<()> {
         match finalize_input {
             FinalizeInput::CollectLeft(partition) => match partition {
@@ -892,7 +909,7 @@ impl SharedBuildAccumulator {
                     if let Some(filter_expr) =
                         combine_membership_and_bounds(membership_expr, bounds_expr)
                     {
-                        self.dynamic_filter.update(self.preserve_probe_nulls(
+                        self.publish(self.preserve_probe_nulls(
                             filter_expr,
                             partition_data.keys_have_null,
                         )?)?;
@@ -1098,8 +1115,7 @@ impl SharedBuildAccumulator {
                     _ => filter_expr,
                 };
 
-                self.dynamic_filter
-                    .update(self.preserve_probe_nulls(filter_expr, keys_have_null)?)?;
+                self.publish(self.preserve_probe_nulls(filter_expr, keys_have_null)?)?;
             }
         }
 
@@ -1358,6 +1374,7 @@ pub(super) fn make_partitioned_accumulator_for_test(
             completion: CompletionState::Pending,
         }),
         completion_notify: Notify::new(),
+        publish_time: (Instant::now(), Time::new()),
         dynamic_filter,
         on_right: vec![],
         repartition_random_state: SeededRandomState::with_seed(1),
@@ -1430,6 +1447,7 @@ mod tests {
                 completion: CompletionState::Pending,
             }),
             completion_notify: Notify::new(),
+            publish_time: (Instant::now(), Time::new()),
             dynamic_filter,
             on_right,
             repartition_random_state: SeededRandomState::with_seed(1),
@@ -1611,6 +1629,7 @@ mod tests {
 
         let expr = current_expr(&acc);
         assert_in_list_column_values(&expr, "probe_key", 0, &[1, 2, 3]);
+        assert!(acc.publish_time.1.value() > 0);
     }
 
     #[test]
@@ -1643,6 +1662,7 @@ mod tests {
             initial_generation,
             "empty CollectLeft input must not update with a no-op filter"
         );
+        assert_eq!(acc.publish_time.1.value(), 0);
         let expr = current_expr(&acc);
         assert_literal_bool(&expr, true);
     }
@@ -2167,6 +2187,7 @@ mod tests {
                 completion: CompletionState::Pending,
             }),
             completion_notify: Notify::new(),
+            publish_time: (Instant::now(), Time::new()),
             dynamic_filter: Arc::new(DynamicFilterPhysicalExpr::new(vec![], lit(true))),
             on_right,
             repartition_random_state: SeededRandomState::with_seed(1),
