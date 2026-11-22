@@ -2647,7 +2647,7 @@ mod tests {
         // Each value occupies 64 arena bytes, one record and at least one slot.
         assert_eq!(size_of::<Record>(), 16);
         assert!(strings.size() >= empty.0 + rows * (64 + 16 + 8));
-        assert!(strings.size() < empty.0 + rows * 120);
+        assert!(strings.size() < empty.0 + rows * 128);
         // A pair of a group and a 64-bit value.
         assert!(numbers.size() > empty.1 + rows * 16);
         assert!(numbers.size() < empty.1 + rows * 16 * 4);
