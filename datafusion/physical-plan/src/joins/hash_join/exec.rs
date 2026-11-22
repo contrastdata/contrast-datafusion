@@ -141,6 +141,7 @@ fn try_create_array_map(
     perfect_hash_join_min_key_density: f64,
     null_equality: NullEquality,
     build_partitions: usize,
+    existence_only: bool,
 ) -> Result<Option<(ArrayMap, RecordBatch, Vec<ArrayRef>)>> {
     if on_left.len() != 1 {
         return Ok(None);
@@ -209,7 +210,8 @@ fn try_create_array_map(
         return Ok(None);
     }
 
-    let mem_size = ArrayMap::estimate_memory_size(min_val, max_val, num_row);
+    let chain_rows = if existence_only { 0 } else { num_row };
+    let mem_size = ArrayMap::estimate_memory_size(min_val, max_val, chain_rows);
     // The array map only speeds the join up: without room for it, the join uses a hash map.
     if grow_into(reservation, headroom, None, mem_size).is_err() {
         return Ok(None);
@@ -218,7 +220,7 @@ fn try_create_array_map(
     let batch = concat_build_batches(schema, batches)?;
     let left_values = evaluate_expressions_to_arrays(on_left, &batch)?;
 
-    let array_map = ArrayMap::try_new(&left_values[0], min_val, max_val)?;
+    let array_map = ArrayMap::try_new(&left_values[0], min_val, max_val, existence_only)?;
 
     Ok(Some((array_map, batch, left_values)))
 }
@@ -1738,6 +1740,14 @@ impl ExecutionPlan for HashJoinExec {
             })
         });
 
+        // A probe-side existence join without a residual predicate needs just one
+        // representative of each build key. With a predicate, a later duplicate
+        // may be the first one that passes.
+        let existence_only = self.filter.is_none()
+            && matches!(
+                self.join_type,
+                JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark
+            );
         let left_fut = match self.mode {
             // The build side is shared by every probe partition, and lives only as long as their
             // streams hold it.
@@ -1769,6 +1779,7 @@ impl ExecutionPlan for HashJoinExec {
                         Arc::clone(context.session_config().options()),
                         self.null_equality,
                         array_map_created_count,
+                        existence_only,
                         1,
                         spill.clone(),
                         self.build_room.clone(),
@@ -1801,6 +1812,7 @@ impl ExecutionPlan for HashJoinExec {
                     Arc::clone(context.session_config().options()),
                     self.null_equality,
                     array_map_created_count,
+                    existence_only,
                     self.left.output_partitioning().partition_count(),
                     spill.clone(),
                     self.build_room.clone(),
@@ -2683,6 +2695,7 @@ async fn collect_left_input(
     config: Arc<ConfigOptions>,
     null_equality: NullEquality,
     array_map_created_count: Count,
+    existence_only: bool,
     build_partitions: usize,
     spill: Option<JoinSpill>,
     room: Option<Arc<Room>>,
@@ -2884,6 +2897,7 @@ async fn collect_left_input(
                     config.execution.perfect_hash_join_min_key_density,
                     null_equality,
                     build_partitions,
+                    existence_only,
                 )? {
                     array_map_created_count.add(1);
                     metrics.build_mem_used.add(array_map.size());
@@ -3155,6 +3169,7 @@ mod tests {
                 0.5,
                 NullEquality::NullEqualsNothing,
                 1,
+                false,
             )?;
             Ok(map.is_some())
         };

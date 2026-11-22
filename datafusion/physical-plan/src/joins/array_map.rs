@@ -172,7 +172,12 @@ impl ArrayMap {
     /// Note: This function processes only the non-null values in the input `array`,
     /// ignoring any rows where the key is `NULL`.
     ///
-    pub(crate) fn try_new(array: &ArrayRef, min_val: u64, max_val: u64) -> Result<Self> {
+    pub(crate) fn try_new(
+        array: &ArrayRef,
+        min_val: u64,
+        max_val: u64,
+        existence_only: bool,
+    ) -> Result<Self> {
         let range = Self::calculate_range(min_val, max_val);
         if range >= usize::MAX as u64 {
             return internal_err!("ArrayMap key range is too large to be allocated.");
@@ -190,7 +195,8 @@ impl ArrayMap {
                 min_val,
                 &mut data,
                 &mut next,
-                &mut num_of_distinct_key
+                &mut num_of_distinct_key,
+                existence_only
             )
         )?;
 
@@ -208,6 +214,7 @@ impl ArrayMap {
         data: &mut [u32],
         next: &mut Vec<u32>,
         num_of_distinct_key: &mut usize,
+        existence_only: bool,
     ) -> Result<()>
     where
         T::Native: AsPrimitive<u64>,
@@ -222,6 +229,9 @@ impl ArrayMap {
                 };
 
                 if data[idx] != 0 {
+                    if existence_only {
+                        continue;
+                    }
                     if next.is_empty() {
                         *next = vec![0; array.len()]
                     }
@@ -436,9 +446,37 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn existence_map_keeps_one_row_per_key_without_a_duplicate_chain() -> Result<()> {
+        let build: ArrayRef =
+            Arc::new(Int32Array::from(vec![Some(1), Some(1), None, Some(2)]));
+        let map = ArrayMap::try_new(&build, 1, 2, true)?;
+        assert_eq!(map.num_of_distinct_key(), 2);
+        assert!(map.next.is_empty());
+        let probe = [Arc::new(Int32Array::from(vec![
+            Some(1),
+            Some(1),
+            None,
+            Some(3),
+            Some(2),
+        ])) as ArrayRef];
+        let mut probes = vec![];
+        let mut builds = vec![];
+        let next = map.get_matched_indices_with_limit_offset(
+            &probe,
+            8,
+            (0, None),
+            &mut probes,
+            &mut builds,
+        )?;
+        assert_eq!(next, None);
+        assert_eq!(probes, vec![0, 1, 4]);
+        Ok(())
+    }
+
+    #[test]
     fn test_array_map_limit_offset_duplicate_elements() -> Result<()> {
         let build: ArrayRef = Arc::new(Int32Array::from(vec![1, 1, 2]));
-        let map = ArrayMap::try_new(&build, 1, 2)?;
+        let map = ArrayMap::try_new(&build, 1, 2, false)?;
         let probe = [Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef];
 
         let mut prob_idx = Vec::new();
@@ -469,7 +507,7 @@ mod tests {
     #[test]
     fn test_array_map_with_limit_and_misses() -> Result<()> {
         let build: ArrayRef = Arc::new(Int32Array::from(vec![1, 2]));
-        let map = ArrayMap::try_new(&build, 1, 2)?;
+        let map = ArrayMap::try_new(&build, 1, 2, false)?;
         let probe = [Arc::new(Int32Array::from(vec![10, 1, 2])) as ArrayRef];
 
         let (mut p_idx, mut b_idx) = (vec![], vec![]);
@@ -502,7 +540,7 @@ mod tests {
     #[test]
     fn test_array_map_with_build_duplicates_and_misses() -> Result<()> {
         let build_array: ArrayRef = Arc::new(Int32Array::from(vec![1, 1]));
-        let array_map = ArrayMap::try_new(&build_array, 1, 1)?;
+        let array_map = ArrayMap::try_new(&build_array, 1, 1, false)?;
         // prob: 10(m), 1(h1, h2), 20(m), 1(h1, h2)
         let probe_array: ArrayRef = Arc::new(Int32Array::from(vec![10, 1, 20, 1]));
         let prob_side_keys = [probe_array];
@@ -529,7 +567,7 @@ mod tests {
     fn test_array_map_rejects_large_out_of_range_probe_key() -> Result<()> {
         let build: ArrayRef =
             Arc::new(UInt64Array::from(vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]));
-        let map = ArrayMap::try_new(&build, 0, 10)?;
+        let map = ArrayMap::try_new(&build, 0, 10, false)?;
 
         assert_eq!(ArrayMap::key_to_index(3, 0, 11), Some(3));
 
@@ -576,7 +614,8 @@ mod tests {
         let min_val = -5_i128;
         let max_val = 10_i128;
 
-        let array_map = ArrayMap::try_new(&build_array, min_val as u64, max_val as u64)?;
+        let array_map =
+            ArrayMap::try_new(&build_array, min_val as u64, max_val as u64, false)?;
 
         // Probe array
         let probe_array: ArrayRef = Arc::new(Int64Array::from(vec![0, -5, 10, -1]));
