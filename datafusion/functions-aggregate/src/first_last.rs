@@ -692,7 +692,14 @@ impl<S: ValueState + 'static> GroupsAccumulator for FirstLastGroupsAccumulator<S
             ordering_cols
         };
         for ordering_col in ordering_cols {
-            result.push(ScalarValue::iter_to_array(ordering_col)?);
+            // Concatenating one-row nested values preserves each winner's view
+            // buffer. Pack them once before the next stage slices this batch.
+            let ordering = ScalarValue::iter_to_array(ordering_col)?;
+            result.push(if ordering.data_type().is_nested() {
+                ScalarValue::compact_view_buffers(ordering)
+            } else {
+                ordering
+            });
         }
 
         result.push(Arc::new(BooleanArray::new(is_sets, None)));
@@ -1973,6 +1980,54 @@ mod tests {
 
         for merge in [false, true] {
             assert_eq!(state_size(1, merge)?, state_size(1024, merge)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn grouped_struct_state_packs_view_buffers_for_merge() -> Result<()> {
+        use arrow::array::{AsArray, StringViewArray, StructArray};
+
+        let values = StringViewArray::from_iter_values(
+            (0..128).map(|i| format!("long string for group {i}")),
+        );
+        let field = Arc::new(Field::new("key", DataType::Utf8View, false));
+        let input: ArrayRef = Arc::new(StructArray::from(vec![(
+            field,
+            Arc::new(values) as ArrayRef,
+        )]));
+        let key_type = input.data_type();
+        let schema = Schema::new(vec![Field::new("k", key_type.clone(), false)]);
+        let sort = PhysicalSortExpr {
+            expr: col("k", &schema)?,
+            options: SortOptions::default(),
+        };
+        let mut acc = FirstLastGroupsAccumulator::try_new(
+            GenericValueState::new(key_type.clone()),
+            [sort].into(),
+            false,
+            std::slice::from_ref(key_type),
+            true,
+        )?;
+        let groups: Vec<_> = (0..input.len()).collect();
+        acc.update_batch(
+            &[Arc::clone(&input), Arc::clone(&input)],
+            &groups,
+            None,
+            groups.len(),
+        )?;
+        let state = acc.state(EmitTo::All)?;
+        for column in &state[..2] {
+            assert_eq!(column, &input);
+            assert_eq!(
+                column
+                    .as_struct()
+                    .column(0)
+                    .as_string_view()
+                    .data_buffers()
+                    .len(),
+                1
+            );
         }
         Ok(())
     }

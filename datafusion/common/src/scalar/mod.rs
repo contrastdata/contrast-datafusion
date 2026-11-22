@@ -5009,7 +5009,7 @@ impl ScalarValue {
     /// `LargeListView`, `Struct`, `Map`) are handled by recursing into their
     /// child / values arrays and reconstructing the parent with the compacted
     /// children.  All other types are returned unchanged.
-    fn compact_view_buffers(array: ArrayRef) -> ArrayRef {
+    pub fn compact_view_buffers(array: ArrayRef) -> ArrayRef {
         // Macro for the i32/i64-offset list pair (List / LargeList).
         macro_rules! gc_list {
             ($field:expr, $offset_type:ty, $array_type:ty) => {{

@@ -24,7 +24,7 @@ use arrow::{
     datatypes::DataType,
 };
 use datafusion_common::{
-    Result, internal_err,
+    Result, ScalarValue, internal_err,
     scalar::{compact_struct, partial_cmp_struct},
 };
 use datafusion_expr::{EmitTo, GroupsAccumulator};
@@ -122,7 +122,9 @@ impl GroupsAccumulator for MinMaxStructAccumulator {
         }
         let result = copy.freeze();
         assert_eq!(&self.inner.data_type, result.data_type());
-        Ok(Arc::new(StructArray::from(result)))
+        Ok(ScalarValue::compact_view_buffers(Arc::new(
+            StructArray::from(result),
+        )))
     }
 
     fn state(&mut self, emit_to: EmitTo) -> Result<Vec<ArrayRef>> {
@@ -355,6 +357,35 @@ mod tests {
         for min in [false, true] {
             assert_eq!(state_size(1, min)?, state_size(1024, min)?);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn struct_extreme_state_packs_view_buffers_for_merge() -> Result<()> {
+        use arrow::array::StringViewArray;
+
+        let values = StringViewArray::from_iter_values(
+            (0..128).map(|i| format!("long string for group {i}")),
+        );
+        let field = Arc::new(Field::new("text", DataType::Utf8View, false));
+        let input: ArrayRef = Arc::new(StructArray::from(vec![(
+            field,
+            Arc::new(values) as ArrayRef,
+        )]));
+        let groups: Vec<_> = (0..input.len()).collect();
+        let mut acc = MinMaxStructAccumulator::new_min(input.data_type().clone());
+        acc.update_batch(std::slice::from_ref(&input), &groups, None, groups.len())?;
+        let state = acc.state(EmitTo::All)?;
+        assert_eq!(&state[0], &input);
+        assert_eq!(
+            state[0]
+                .as_struct()
+                .column(0)
+                .as_string_view()
+                .data_buffers()
+                .len(),
+            1
+        );
         Ok(())
     }
 
