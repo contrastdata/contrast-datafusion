@@ -2667,6 +2667,12 @@ impl ExecutionPlan for HashJoinExec {
                                 self.bloom_max_size(context.session_config().options()),
                                 MemoryConsumer::new("HashJoinBloom")
                                     .register(context.memory_pool()),
+                                MetricBuilder::new(&self.metrics)
+                                    .with_type(crate::metrics::MetricType::Summary)
+                                    .subset_time(
+                                        "dynamic_filter_publish_time",
+                                        partition,
+                                    ),
                             )
                             .with_key_summary_max_intervals(
                                 context
