@@ -1497,6 +1497,16 @@ config_namespace! {
         /// emitting groups once the limit is reached, before all rows in the group are read.
         pub enable_distinct_aggregation_soft_limit: bool, default = true
 
+        /// When set to true, an aggregate whose distinct aggregates share one argument,
+        /// such as `count(DISTINCT x)` alone or beside `count(*)`, `sum`, `min` or `max`,
+        /// is rewritten to an aggregate on the group keys and the argument, which finds
+        /// the distinct values, below an aggregate on the group keys. All partitions
+        /// share evenly in finding the distinct values, however few groups there are.
+        /// When set to false, the distinct values of each group are kept in the
+        /// accumulator of the distinct aggregate, as for the aggregates that are not
+        /// rewritten.
+        pub enable_single_distinct_to_group_by: bool, default = true
+
         /// When set to true, the physical plan optimizer will try to add round robin
         /// repartitioning to increase parallelism to leverage more CPU cores
         pub enable_round_robin_repartition: bool, default = true
@@ -1752,7 +1762,20 @@ config_namespace! {
         /// Maximum size in bytes of a bloom filter over the build side's join keys to
         /// push down for dynamic filtering instead of hash table lookups. Set to 0 to
         /// always use hash table lookups.
-        pub hash_join_bloom_filter_pushdown_max_size: usize, default = 8 * 1024 * 1024
+        pub hash_join_bloom_filter_pushdown_max_size: usize, default = 32 * 1024 * 1024
+
+        /// When true, the dynamic filter a hash join pushes to its probe side carries a summary
+        /// of each build key: the exact set of keys as runs of consecutive values while there are
+        /// at most `hash_join_key_summary_max_intervals` runs, and beyond that the runs joined
+        /// across all but the largest gaps between them. Row-group, page-index and file
+        /// statistics are tested against it, so that units holding no key are skipped for any
+        /// number of keys, not only within the keys' overall range. Rows are still tested by the
+        /// filter's IN list, hash table or Bloom filter.
+        pub hash_join_key_summary_pushdown: bool, default = false
+
+        /// The most intervals a hash join's summary of each build key keeps. See
+        /// `hash_join_key_summary_pushdown`.
+        pub hash_join_key_summary_max_intervals: usize, default = 16384
 
         /// The default filter selectivity used by Filter Statistics
         /// when an exact selectivity cannot be determined. Valid values are

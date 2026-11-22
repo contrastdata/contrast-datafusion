@@ -38,6 +38,7 @@ use datafusion_physical_expr_common::physical_expr::{
 };
 use datafusion_physical_expr_common::utils::evaluate_expressions_to_arrays;
 
+use crate::joins::hash_join::build_lookup::BuildLookup;
 use crate::joins::hash_join::partitioned_hash_eval::SeededRandomState;
 
 /// The largest filter that stays in a core's L2 cache.
@@ -61,24 +62,20 @@ const SALT: [u32; 8] = [
 struct Block([u32; 8]);
 
 /// A split-block bloom filter over 64-bit key hashes.
-pub(crate) struct JoinBloomFilter {
+pub struct JoinBloomFilter {
     blocks: Vec<Block>,
 }
 
 impl JoinBloomFilter {
     /// The bytes a filter for `keys` distinct keys takes.
-    pub(crate) fn size_for(keys: usize) -> usize {
+    pub fn size_for(keys: usize) -> usize {
         Self::blocks_for(keys) * size_of::<Block>()
     }
 
     /// The blocks of a filter for `keys` distinct keys: 16 bits per key while
-    /// the filter stays in cache, otherwise 10, rounded up to a power of two.
+    /// the filter stays in cache, otherwise 10.
     fn blocks_for(keys: usize) -> usize {
-        let blocks = |bits_per_key: usize| {
-            (keys.max(1) * bits_per_key)
-                .div_ceil(256)
-                .next_power_of_two()
-        };
+        let blocks = |bits_per_key: usize| (keys.max(1) * bits_per_key).div_ceil(256);
         let in_cache = blocks(BITS_PER_KEY_IN_CACHE);
         if in_cache * size_of::<Block>() <= IN_CACHE_BYTES {
             in_cache
@@ -88,7 +85,7 @@ impl JoinBloomFilter {
     }
 
     /// A filter sized for `keys` distinct keys.
-    pub(crate) fn with_keys(keys: usize) -> Self {
+    pub fn with_keys(keys: usize) -> Self {
         Self {
             blocks: vec![Block::default(); Self::blocks_for(keys)],
         }
@@ -103,7 +100,7 @@ impl JoinBloomFilter {
         SALT.map(|salt| 1 << (key.wrapping_mul(salt) >> 27))
     }
 
-    pub(crate) fn insert(&mut self, hash: u64) {
+    pub fn insert(&mut self, hash: u64) {
         let index = self.block(hash);
         let block = &mut self.blocks[index].0;
         for (word, bit) in block.iter_mut().zip(Self::mask(hash)) {
@@ -114,7 +111,7 @@ impl JoinBloomFilter {
     /// Whether each of `hashes` may be in the filter. A filter larger than the
     /// cache prefetches the blocks of rows ahead, so that their memory accesses
     /// overlap.
-    pub(crate) fn contains_each(&self, hashes: &[u64]) -> BooleanBuffer {
+    pub fn contains_each(&self, hashes: &[u64]) -> BooleanBuffer {
         if self.size() <= IN_CACHE_BYTES {
             return BooleanBuffer::collect_bool(hashes.len(), |row| {
                 self.contains(hashes[row])
@@ -131,7 +128,7 @@ impl JoinBloomFilter {
     /// Whether `hash` may be in the filter. It checks every word without a
     /// branch: the filters worth checking reject most keys, on which an early
     /// exit would mispredict.
-    pub(crate) fn contains(&self, hash: u64) -> bool {
+    pub fn contains(&self, hash: u64) -> bool {
         let block = &self.blocks[self.block(hash)].0;
         let mask = Self::mask(hash);
         let mut missing = 0;
@@ -141,7 +138,7 @@ impl JoinBloomFilter {
         missing == 0
     }
 
-    pub(crate) fn size(&self) -> usize {
+    pub fn size(&self) -> usize {
         self.blocks.len() * size_of::<Block>()
     }
 }
@@ -149,19 +146,20 @@ impl JoinBloomFilter {
 /// Physical expression that keeps the rows whose join keys may be in a hash
 /// join's build side, by a [`JoinBloomFilter`] over the build's key hashes. A row
 /// with a NULL key does not match.
-pub(crate) struct BloomLookupExpr {
+pub struct BloomLookupExpr {
     /// Columns in the ON clause used to compute the join key
     on_columns: Vec<PhysicalExprRef>,
     /// Random state the build side hashed its keys with
     random_state: SeededRandomState,
-    bloom: Arc<JoinBloomFilter>,
+    /// The filter, which the join lets go once its probe side is done
+    bloom: Arc<BuildLookup<JoinBloomFilter>>,
 }
 
 impl BloomLookupExpr {
-    pub(crate) fn new(
+    pub fn new(
         on_columns: Vec<PhysicalExprRef>,
         random_state: SeededRandomState,
-        bloom: Arc<JoinBloomFilter>,
+        bloom: Arc<BuildLookup<JoinBloomFilter>>,
     ) -> Self {
         Self {
             on_columns,
@@ -179,7 +177,8 @@ impl std::fmt::Debug for BloomLookupExpr {
             .map(|e| e.to_string())
             .collect::<Vec<_>>()
             .join(", ");
-        write!(f, "{self}({columns}; {} bytes)", self.bloom.size())
+        let bytes = self.bloom.get().map_or(0, |bloom| bloom.size());
+        write!(f, "{self}({columns}; {bytes} bytes)")
     }
 }
 
@@ -233,10 +232,17 @@ impl PhysicalExpr for BloomLookupExpr {
     }
 
     fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
+        let Some(bloom) = self.bloom.get() else {
+            // The join's probe side is done: let every row through.
+            return Ok(ColumnarValue::Array(Arc::new(BooleanArray::from(vec![
+                true;
+                batch.num_rows()
+            ]))));
+        };
         let keys = evaluate_expressions_to_arrays(&self.on_columns, batch)?;
         let mut matched =
             with_hashes(&keys, self.random_state.random_state(), |hashes| {
-                Ok(self.bloom.contains_each(hashes))
+                Ok(bloom.contains_each(hashes))
             })?;
         for key in &keys {
             if let Some(nulls) = key.logical_nulls() {

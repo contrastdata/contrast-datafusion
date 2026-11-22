@@ -18,10 +18,11 @@
 use crate::fingerprint::{Fingerprint, Fingerprinter, NoFingerprint, NodeFingerprint};
 use crate::reuse::{PlanArtifacts, RowsDigest, artifact_key, output_reused};
 use std::any::Any;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::task::Poll;
 use std::time::Duration;
 use std::vec;
 
@@ -35,9 +36,11 @@ use crate::filter_pushdown::{
 };
 use crate::joins::Map;
 use crate::joins::array_map::ArrayMap;
+use crate::joins::hash_join::build_concat::concat_build_batches;
+use crate::joins::hash_join::build_lookup::BuildLookup;
 use crate::joins::hash_join::inlist_builder::build_struct_inlist_values;
 use crate::joins::hash_join::shared_bounds::{
-    ColumnBounds, PartitionBounds, PushdownStrategy, SharedBuildAccumulator,
+    ColumnBounds, KeySummaries, PartitionBounds, PushdownStrategy, SharedBuildAccumulator,
 };
 use crate::joins::hash_join::stream::{
     BuildSide, BuildSideInitialState, HashJoinStream, HashJoinStreamState,
@@ -48,12 +51,13 @@ use crate::joins::utils::{
     swap_join_projection, update_hash,
 };
 use crate::joins::{JoinOn, JoinOnRef, PartitionMode, SharedBitmapBuilder};
-use crate::metrics::{Count, MetricBuilder, MetricCategory, Time};
+use crate::metrics::{Count, MetricBuilder, MetricCategory, SpillMetrics, Time};
 use crate::projection::{
     EmbeddedProjection, JoinData, ProjectionExec, try_embed_projection,
     try_pushdown_through_join_with_column_indices,
 };
 use crate::repartition::REPARTITION_RANDOM_STATE;
+use crate::spill::spill_manager::SpillManager;
 use crate::statistics::{ChildStats, StatisticsArgs};
 use crate::{
     ChildrenPropertiesMode, ExecutionPlanProperties, ReplaceChildrenOptions,
@@ -73,22 +77,29 @@ use crate::{
 };
 
 use arrow::array::{
-    Array, ArrayRef, AsArray, BooleanBufferBuilder, GenericByteViewArray, new_empty_array,
+    Array, ArrayRef, AsArray, BooleanBufferBuilder, GenericByteViewArray, UInt32Array,
+    UInt64Array, new_empty_array,
 };
-use arrow::compute::{concat, concat_batches};
+use arrow::compute::concat;
+use arrow::compute::{kernels::cmp::not_distinct, take};
 use arrow::datatypes::{ByteViewType, SchemaRef};
 use arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use arrow::util::bit_util;
 use arrow_schema::{DataType, Field, Schema};
 use datafusion_common::config::ConfigOptions;
+use datafusion_common::key_summary::KeySummary;
 use datafusion_common::tree_node::TreeNodeRecursion;
-use datafusion_common::utils::memory::RecordBatchMemoryCounter;
+use datafusion_common::utils::memory::{
+    RecordBatchMemoryCounter, get_record_batch_memory_size,
+};
 use datafusion_common::{
     JoinSide, JoinType, NullEquality, Result, assert_or_internal_err, exec_err,
-    internal_err, plan_err, project_schema,
+    internal_datafusion_err, internal_err, plan_err, project_schema,
 };
 use datafusion_execution::TaskContext;
-use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
+use datafusion_execution::memory_pool::{
+    MemoryConsumer, MemoryReclaimer, MemoryReservation,
+};
 use datafusion_expr::Accumulator;
 use datafusion_functions_aggregate_common::min_max::{MaxAccumulator, MinAccumulator};
 use datafusion_physical_expr::equivalence::{
@@ -100,16 +111,20 @@ use datafusion_physical_expr::{PhysicalExpr, PhysicalExprRef};
 
 use datafusion_common::hash_utils::RandomState;
 use datafusion_common::instant::Instant;
-use datafusion_physical_expr_common::physical_expr::fmt_sql;
+use datafusion_physical_expr_common::physical_expr::{fmt_sql, is_volatile};
 use datafusion_physical_expr_common::utils::evaluate_expressions_to_arrays;
-use futures::TryStreamExt;
+use futures::StreamExt;
 use futures::future::{Either, ready};
 use parking_lot::Mutex;
 
 use super::partitioned_hash_eval::SeededRandomState;
+use super::spill::{
+    GroupJoin, JoinSpill, Room, SpilledBuild, SpillingBuild, grow_or_fund,
+};
+use crate::reclaim::{ClearOnDrop, Parking};
 
 /// Hard-coded seed to ensure hash values from the hash join differ from `RepartitionExec`, avoiding collisions.
-pub(crate) const HASH_JOIN_SEED: SeededRandomState =
+pub const HASH_JOIN_SEED: SeededRandomState =
     SeededRandomState::with_seed(12210250226015887276);
 
 const ARRAY_MAP_CREATED_COUNT_METRIC_NAME: &str = "array_map_created_count";
@@ -130,11 +145,11 @@ fn try_create_array_map(
     batches: &[RecordBatch],
     on_left: &[PhysicalExprRef],
     reservation: &mut MemoryReservation,
+    headroom: &mut usize,
     perfect_hash_join_small_build_threshold: usize,
     perfect_hash_join_min_key_density: f64,
     null_equality: NullEquality,
     build_partitions: usize,
-    partition: Option<&PartitionBuild>,
 ) -> Result<Option<(ArrayMap, RecordBatch, Vec<ArrayRef>)>> {
     if on_left.len() != 1 {
         return Ok(None);
@@ -204,14 +219,90 @@ fn try_create_array_map(
     }
 
     let mem_size = ArrayMap::estimate_memory_size(min_val, max_val, num_row);
-    try_grow(reservation, mem_size, partition)?;
+    // The array map only speeds the join up: without room for it, the join uses a hash map.
+    if grow_into(reservation, headroom, None, None, mem_size).is_err() {
+        return Ok(None);
+    }
 
-    let batch = concat_batches(schema, batches)?;
+    let batch = concat_build_batches(schema, batches)?;
     let left_values = evaluate_expressions_to_arrays(on_left, &batch)?;
 
     let array_map = ArrayMap::try_new(&left_values[0], min_val, max_val)?;
 
     Ok(Some((array_map, batch, left_values)))
+}
+
+/// The build side's join key values with each distinct key once, from one row of
+/// each key the map holds; `None` if the map cannot tell its keys' rows, or if two
+/// keys share a hash, which the rows of each hash are checked for. Rows with a key
+/// the map omits, such as a NULL one that matches nothing, are left out.
+fn distinct_key_values(map: &Map, values: &[ArrayRef]) -> Result<Option<Vec<ArrayRef>>> {
+    let take_rows = |rows: Vec<u64>| -> Result<Vec<ArrayRef>> {
+        let rows = UInt64Array::from(rows);
+        Ok(values
+            .iter()
+            .map(|array| take(array.as_ref(), &rows, None))
+            .collect::<std::result::Result<_, _>>()?)
+    };
+    let rows = match map {
+        Map::ArrayMap(array_map) => return take_rows(array_map.first_rows()).map(Some),
+        Map::HashMap(hash_map) => match hash_map.rows_by_hash() {
+            Some(rows) => rows,
+            None => return Ok(None),
+        },
+    };
+    let distinct = take_rows(rows.first)?;
+    if !rows.others.is_empty() {
+        let others = UInt64Array::from(rows.others);
+        let owners = UInt32Array::from(rows.owners);
+        for (array, keys) in values.iter().zip(&distinct) {
+            let other = take(array.as_ref(), &others, None)?;
+            let owner = take(keys.as_ref(), &owners, None)?;
+            match not_distinct(&other, &owner) {
+                Ok(same) if same.true_count() == same.len() => {}
+                _ => return Ok(None),
+            }
+        }
+    }
+    Ok(Some(distinct))
+}
+
+#[cfg(test)]
+mod distinct_key_tests {
+    use super::*;
+    use crate::joins::join_hash_map::JoinHashMapU32;
+    use arrow::array::{AsArray, Int32Array};
+    use arrow::datatypes::Int32Type;
+
+    /// A map of rows with `hashes`, added as the hash join adds them.
+    fn map(hashes: &[u64]) -> Map {
+        let mut map = JoinHashMapU32::with_capacity(hashes.len());
+        map.update_from_iter(Box::new(hashes.iter().enumerate().rev()), 0);
+        Map::HashMap(Box::new(map))
+    }
+
+    #[test]
+    fn duplicate_keys_are_listed_once() {
+        let keys: ArrayRef = Arc::new(Int32Array::from(vec![3, 3, 8, 3, 8, 8, 8]));
+        let hashes: Vec<u64> = vec![30, 30, 80, 30, 80, 80, 80];
+        let listed = distinct_key_values(&map(&hashes), &[keys])
+            .unwrap()
+            .unwrap();
+        let mut values: Vec<i32> =
+            listed[0].as_primitive::<Int32Type>().values().to_vec();
+        values.sort_unstable();
+        assert_eq!(values, vec![3, 8]);
+    }
+
+    #[test]
+    fn keys_that_share_a_hash_are_not_listed() {
+        let keys: ArrayRef = Arc::new(Int32Array::from(vec![3, 4, 3]));
+        assert!(
+            distinct_key_values(&map(&[1, 1, 1]), &[keys])
+                .unwrap()
+                .is_none()
+        );
+    }
 }
 
 /// A column is copied to buffers of its size if that frees at least this many
@@ -286,7 +377,14 @@ impl JoinBuild {
     /// rows and its key values share.
     fn size(&self) -> usize {
         let mut counter = RecordBatchMemoryCounter::new();
-        let mut size = counter.count_batch(&self.batch) + self.map_size;
+        let summaries = self.bounds.as_ref().and_then(PartitionBounds::summaries);
+        let summary_bytes: usize = summaries
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|s| s.size())
+            .sum();
+        let mut size = counter.count_batch(&self.batch) + self.map_size + summary_bytes;
         // The values of a list for a dynamic filter are those of the keys.
         let mut arrays = self.values.clone();
         if let PushdownStrategy::InList(values) = &self.membership {
@@ -379,10 +477,7 @@ impl JoinBuild {
                 drop(shared);
                 None
             }
-            PushdownStrategy::InList(list) => Some(
-                build_struct_inlist_values(&values)?
-                    .map_or(PushdownStrategy::InList(list), PushdownStrategy::InList),
-            ),
+            PushdownStrategy::InList(list) => Some(PushdownStrategy::InList(list)),
             PushdownStrategy::Empty => Some(PushdownStrategy::Empty),
         };
         if let Some(Map::HashMap(hash_map)) = Arc::get_mut(&mut map)
@@ -390,8 +485,8 @@ impl JoinBuild {
         {
             map_size = size;
         }
-        let membership =
-            membership.unwrap_or_else(|| PushdownStrategy::Map(Arc::clone(&map)));
+        let membership = membership
+            .unwrap_or_else(|| PushdownStrategy::Map(BuildLookup::new(Arc::clone(&map))));
         Ok(JoinBuild {
             map,
             map_size,
@@ -823,10 +918,8 @@ pub(super) struct JoinLeftData {
     /// Counter of running probe-threads, potentially
     /// able to update `visited_indices_bitmap`
     probe_threads_counter: AtomicUsize,
-    /// We need to keep this field to maintain accurate memory accounting, even though we don't directly use it.
-    /// Without holding onto this reservation, the recorded memory usage would become inconsistent with actual usage.
-    /// This could hide potential out-of-memory issues, especially when upstream operators increase their memory consumption.
-    /// The MemoryReservation ensures proper tracking of memory resources throughout the join operation's lifecycle.
+    /// What the table holds, for the join's lifetime; once the table is gone, it goes to the
+    /// joins of the spilled groups or back to the room this join was funded from.
     reservation: MemoryReservation,
     /// Bounds computed from the build side for dynamic filter pushdown.
     /// If the partition is empty (no rows) this will be None.
@@ -837,12 +930,26 @@ pub(super) struct JoinLeftData {
     pub(super) probe_side_non_empty: AtomicBool,
     /// Shared atomic flag indicating if any probe partition saw NULL in join keys (for null-aware anti joins)
     pub(super) probe_side_has_null: AtomicBool,
+    /// The groups of the build side the join spilled, if it did.
+    pub(super) spilled: Option<SpilledBuild>,
+    /// The room a spilled parent's table left that this join's build side took bytes from.
+    funded_by: Option<Arc<Room>>,
 }
 
+/// Once its table is gone, a join's bytes stay for the joins of its spilled groups, if it spilled
+/// any, or else go back to the room it took them from, for the next of its parent's groups.
 impl Drop for JoinLeftData {
     fn drop(&mut self) {
         if let Some(partition) = self.held_as.take() {
             partition.hold_memory(self.reservation.take());
+            return;
+        }
+        let room = match &self.spilled {
+            Some(spilled) => Some(&spilled.room),
+            None => self.funded_by.as_ref(),
+        };
+        if let Some(room) = room {
+            room.keep(&self.reservation);
         }
     }
 }
@@ -878,6 +985,8 @@ impl JoinLeftData {
         Ok(Self {
             bounds: with_bounds.then(|| build.bounds.clone()).flatten(),
             build,
+            spilled: None,
+            funded_by: None,
             held_as: None,
             taken_as: None,
             visited_indices_bitmap: Mutex::new(visited_indices_bitmap),
@@ -994,6 +1103,8 @@ impl HashJoinExecBuilder {
                 null_equality: NullEquality::NullEqualsNothing,
                 null_aware: false,
                 dynamic_filter: None,
+                spill_level: None,
+                build_room: None,
                 // Will be computed at when plan will be built.
                 cache: stub_properties(),
                 join_schema: Arc::new(Schema::empty()),
@@ -1151,6 +1262,8 @@ impl HashJoinExecBuilder {
             null_aware,
             dynamic_filter,
             fetch,
+            spill_level,
+            build_room,
             // Recomputed.
             join_schema: _,
             column_indices: _,
@@ -1183,6 +1296,7 @@ impl HashJoinExecBuilder {
             &on,
             mode,
             projection.as_deref(),
+            spill_level.is_some(),
         )?;
 
         Ok(HashJoinExec {
@@ -1205,6 +1319,8 @@ impl HashJoinExecBuilder {
             cache: Arc::new(cache),
             dynamic_filter,
             fetch,
+            spill_level,
+            build_room,
         })
     }
 
@@ -1217,6 +1333,21 @@ impl HashJoinExecBuilder {
     /// [`HashJoinExec::partition_build`].
     pub fn with_partition_build(mut self, build: Option<PartitionBuild>) -> Self {
         self.exec.as_partition = build;
+        self
+    }
+
+    /// Has the join spill what does not fit, at `level` of splitting, or not at all: a join that
+    /// may spill does not keep its probe side's order, nor, joining broadcast, its partitioning.
+    pub fn with_spill_level(mut self, level: Option<usize>) -> Self {
+        self.exec.spill_level = level;
+        self.preserve_properties = false;
+        self
+    }
+
+    /// Has the join take its build side's bytes from `room` before asking the pool: the room a
+    /// spilled join's table left for the joins of its spilled groups.
+    pub(super) fn with_build_room(mut self, room: Arc<Room>) -> Self {
+        self.exec.build_room = Some(room);
         self
     }
 
@@ -1249,6 +1380,8 @@ impl From<&HashJoinExec> for HashJoinExecBuilder {
                 cache: Arc::clone(&exec.cache),
                 dynamic_filter: exec.dynamic_filter.clone(),
                 fetch: exec.fetch,
+                spill_level: exec.spill_level,
+                build_room: exec.build_room.clone(),
             },
             preserve_properties: true,
         }
@@ -1496,6 +1629,12 @@ pub struct HashJoinExec {
     dynamic_filter: Option<HashJoinExecDynamicFilter>,
     /// Maximum number of rows to return
     fetch: Option<usize>,
+    /// Whether the join spills what does not fit, and at which level of splitting: see
+    /// [`spill`](super::spill).
+    spill_level: Option<usize>,
+    /// The room a spilled join's table left, which this join of one of its groups takes its
+    /// build side's bytes from before the pool.
+    build_room: Option<Arc<Room>>,
 }
 
 #[derive(Clone)]
@@ -1693,6 +1832,11 @@ impl HashJoinExec {
         self.null_equality
     }
 
+    /// The level of splitting at which the join spills what does not fit, if it does.
+    pub fn spill_level(&self) -> Option<usize> {
+        self.spill_level
+    }
+
     /// Returns the dynamic filter expression produced by this hash join, if set.
     #[deprecated(
         since = "55.0.0",
@@ -1762,6 +1906,7 @@ impl HashJoinExec {
     }
 
     /// This function creates the cache object that stores the plan properties such as schema, equivalence properties, ordering, partitioning, etc.
+    #[expect(clippy::too_many_arguments)]
     fn compute_properties(
         left: &Arc<dyn ExecutionPlan>,
         right: &Arc<dyn ExecutionPlan>,
@@ -1770,19 +1915,31 @@ impl HashJoinExec {
         on: JoinOnRef,
         mode: PartitionMode,
         projection: Option<&[usize]>,
+        spilling: bool,
     ) -> Result<PlanProperties> {
-        // Calculate equivalence properties:
+        // Calculate equivalence properties: a join that may spill emits the rows of the groups it
+        // spilled last, in no order.
+        let maintains_input_order = if spilling {
+            vec![false, false]
+        } else {
+            Self::maintains_input_order(join_type)
+        };
         let mut eq_properties = join_equivalence_properties(
             left.equivalence_properties().clone(),
             right.equivalence_properties().clone(),
             &join_type,
             Arc::clone(schema),
-            &Self::maintains_input_order(join_type),
+            &maintains_input_order,
             Some(Self::probe_side()),
             on,
         )?;
 
         let mut output_partitioning = match mode {
+            // The last probe stream of a broadcast join that spills joins every group it spilled,
+            // with the probe rows of all streams: its output does not keep their partitioning.
+            PartitionMode::CollectLeft if spilling => Partitioning::UnknownPartitioning(
+                right.output_partitioning().partition_count(),
+            ),
             PartitionMode::CollectLeft => {
                 asymmetric_join_output_partitioning(left, right, &join_type)?
             }
@@ -2176,6 +2333,8 @@ impl ExecutionPlan for HashJoinExec {
             left_fut: _,
             partition_tables: _,
             as_partition: _,
+            spill_level: _,
+            build_room: _,
             // How the rows of the build side are hashed, and whether it is
             // collected or partitioned: neither changes a row.
             random_state: _,
@@ -2273,6 +2432,9 @@ impl ExecutionPlan for HashJoinExec {
     // are processed sequentially in the probe phase, and unmatched rows are directly output
     // as results, these results tend to retain the order of the probe side table.
     fn maintains_input_order(&self) -> Vec<bool> {
+        if self.spill_level.is_some() {
+            return vec![false, false];
+        }
         Self::maintains_input_order(self.join_type)
     }
 
@@ -2406,80 +2568,150 @@ impl ExecutionPlan for HashJoinExec {
                         .map(|(_, right_expr)| Arc::clone(right_expr))
                         .collect::<Vec<_>>();
                     Some(Arc::clone(df.build_accumulator.get_or_init(|| {
-                        Arc::new(SharedBuildAccumulator::new_from_partition_mode(
-                            self.mode,
-                            self.left.as_ref(),
-                            self.right.as_ref(),
-                            filter,
-                            on_right,
-                            repartition_random_state,
-                            self.null_equality,
-                            self.null_aware,
-                            self.bloom_max_size(context.session_config().options()),
-                            MemoryConsumer::new("HashJoinBloom")
-                                .register(context.memory_pool()),
-                        ))
+                        Arc::new(
+                            SharedBuildAccumulator::new_from_partition_mode(
+                                self.mode,
+                                self.left.as_ref(),
+                                self.right.as_ref(),
+                                filter,
+                                on_right,
+                                repartition_random_state,
+                                self.null_equality,
+                                self.null_aware,
+                                self.bloom_max_size(context.session_config().options()),
+                                MemoryConsumer::new("HashJoinBloom")
+                                    .register(context.memory_pool()),
+                            )
+                            .with_key_summary_max_intervals(
+                                context
+                                    .session_config()
+                                    .options()
+                                    .optimizer
+                                    .hash_join_key_summary_max_intervals,
+                            ),
+                        )
                     })))
                 })
             })
             .flatten()
             .flatten();
 
-        let left_fut = match self.mode {
-            PartitionMode::CollectLeft => self.left_fut.try_once(|| {
-                let reservation =
-                    MemoryConsumer::new("HashJoinInput").register(context.memory_pool());
-                let with_visited_indices_bitmap =
-                    need_produce_result_in_final(self.join_type);
-                let probe_threads_count =
-                    self.right().output_partitioning().partition_count();
-
-                // The build side that an earlier query kept stands in for the
-                // left side, which then does not run.
-                let mut reuse = self.build_reuse(&context, partition);
-                if let Some(reuse) = &mut reuse
-                    && let Some(build) = reuse.collected()
-                {
-                    if reuse.verifies() {
-                        reuse.expected = Some(build);
-                    } else {
-                        let rows = std::slice::from_ref(&build.batch);
-                        output_reused(&self.left, rows, &context)?;
-                        reuse.taken(&build);
-                        return Ok(Either::Left(ready(JoinLeftData::try_new(
-                            build,
-                            reservation,
-                            &join_metrics,
-                            with_visited_indices_bitmap,
-                            probe_threads_count,
-                            enable_dynamic_filter_pushdown,
-                            None,
-                        ))));
-                    }
+        // A join that may spill writes what does not fit to disk. A null-aware join, whose
+        // result depends on every build row, does not spill, nor does one with a fetch, whose
+        // streams may stop before all of them hand their spilled rows over.
+        let spill = self
+            .spill_level
+            .filter(|_| !self.null_aware && self.fetch.is_none())
+            .map(|level| {
+                let metrics = SpillMetrics::new(&self.metrics, partition);
+                let compression = context.session_config().spill_compression();
+                JoinSpill {
+                    level,
+                    build: SpillManager::new(
+                        context.runtime_env(),
+                        metrics.clone(),
+                        self.left.schema(),
+                    )
+                    .with_compression_type(compression),
+                    probe: SpillManager::new(
+                        context.runtime_env(),
+                        metrics,
+                        self.right.schema(),
+                    )
+                    .with_compression_type(compression),
                 }
+            });
+        let group_join = spill.as_ref().map(|_| {
+            Arc::new(GroupJoin {
+                build_schema: self.left.schema(),
+                probe_schema: self.right.schema(),
+                on: self.on.clone(),
+                filter: self.filter.clone(),
+                join_type: self.join_type,
+                projection: self.projection.clone(),
+                null_equality: self.null_equality,
+                context: Arc::clone(&context),
+            })
+        });
 
-                let left_stream = self.left.execute(0, Arc::clone(&context))?;
+        let left_fut = match self.mode {
+            PartitionMode::CollectLeft => self.left_fut.try_once_for(
+                self.right.output_partitioning().partition_count(),
+                || {
+                    let parking = spill
+                        .as_ref()
+                        .filter(|_| self.build_room.is_none())
+                        .and_then(|_| build_parking());
+                    let reservation = build_consumer(
+                        "HashJoinInput".to_string(),
+                        spill.is_some(),
+                        &parking,
+                    )
+                    .register(context.memory_pool());
 
-                Ok(Either::Right(collect_left_input(
-                    self.random_state.random_state().clone(),
-                    left_stream,
-                    on_left.clone(),
-                    join_metrics.clone(),
-                    reservation,
-                    with_visited_indices_bitmap,
-                    probe_threads_count,
-                    enable_dynamic_filter_pushdown,
-                    Arc::clone(context.session_config().options()),
-                    self.null_equality,
-                    array_map_created_count,
-                    1,
-                    reuse,
-                )))
-            })?,
+                    let with_visited_indices_bitmap =
+                        need_produce_result_in_final(self.join_type);
+                    let probe_threads_count =
+                        self.right().output_partitioning().partition_count();
+
+                    // The build side that an earlier query kept stands in for the
+                    // left side, which then does not run.
+                    let mut reuse = self.build_reuse(&context, partition);
+                    if let Some(reuse) = &mut reuse
+                        && let Some(build) = reuse.collected()
+                    {
+                        if reuse.verifies() {
+                            reuse.expected = Some(build);
+                        } else {
+                            let rows = std::slice::from_ref(&build.batch);
+                            output_reused(&self.left, rows, &context)?;
+                            reuse.taken(&build);
+                            return Ok(Either::Left(ready(JoinLeftData::try_new(
+                                build,
+                                reservation,
+                                &join_metrics,
+                                with_visited_indices_bitmap,
+                                probe_threads_count,
+                                enable_dynamic_filter_pushdown,
+                                None,
+                            ))));
+                        }
+                    }
+
+                    let left_stream = self.left.execute(0, Arc::clone(&context))?;
+
+                    Ok(Either::Right(collect_left_input(
+                        self.random_state.random_state().clone(),
+                        left_stream,
+                        on_left.clone(),
+                        join_metrics.clone(),
+                        reservation,
+                        with_visited_indices_bitmap,
+                        probe_threads_count,
+                        enable_dynamic_filter_pushdown,
+                        Arc::clone(context.session_config().options()),
+                        self.null_equality,
+                        array_map_created_count,
+                        1,
+                        reuse,
+                        spill.clone(),
+                        self.build_room.clone(),
+                        parking,
+                    )))
+                },
+            )?,
             PartitionMode::Partitioned => {
-                let reservation =
-                    MemoryConsumer::new(format!("HashJoinInput[{partition}]"))
-                        .register(context.memory_pool());
+                let parking = spill
+                    .as_ref()
+                    .filter(|_| self.build_room.is_none())
+                    .and_then(|_| build_parking());
+                let reservation = build_consumer(
+                    format!("HashJoinInput[{partition}]"),
+                    spill.is_some(),
+                    &parking,
+                )
+                .register(context.memory_pool());
+
                 let with_visited_indices_bitmap =
                     need_produce_result_in_final(self.join_type);
 
@@ -2526,6 +2758,9 @@ impl ExecutionPlan for HashJoinExec {
                             array_map_created_count,
                             self.left.output_partitioning().partition_count(),
                             reuse,
+                            spill.clone(),
+                            self.build_room.clone(),
+                            parking,
                         ))
                     }
                 })
@@ -2579,6 +2814,7 @@ impl ExecutionPlan for HashJoinExec {
             self.mode,
             self.null_aware,
             self.fetch,
+            group_join,
         )))
     }
 
@@ -2702,59 +2938,50 @@ impl ExecutionPlan for HashJoinExec {
             None => self.column_indices.clone(),
         };
 
-        let (mut left_allowed, mut right_allowed) = (HashSet::new(), HashSet::new());
+        let (mut left_indices, mut right_indices) = (HashMap::new(), HashMap::new());
         column_indices
             .iter()
             .enumerate()
             .for_each(|(output_idx, ci)| {
                 match ci.side {
-                    JoinSide::Left => left_allowed.insert(output_idx),
-                    JoinSide::Right => right_allowed.insert(output_idx),
+                    JoinSide::Left => left_indices.insert(output_idx, ci.index),
+                    JoinSide::Right => right_indices.insert(output_idx, ci.index),
                     // Mark columns - don't allow pushdown to either side
-                    JoinSide::None => false,
+                    JoinSide::None => None,
                 };
             });
 
         // For semi joins, filters on output join keys can also be pushed to the
-        // non-output side: every emitted row has an equal key there. This is not
-        // true for anti joins, whose emitted rows have no match.
-        match self.join_type {
-            JoinType::LeftSemi => {
-                let left_key_indices: HashSet<usize> = self
-                    .on
-                    .iter()
-                    .filter_map(|(left_key, _)| {
-                        left_key.downcast_ref::<Column>().map(|c| c.index())
-                    })
-                    .collect();
-                for (output_idx, ci) in column_indices.iter().enumerate() {
-                    if ci.side == JoinSide::Left && left_key_indices.contains(&ci.index) {
-                        right_allowed.insert(output_idx);
+        // non-output side, onto its key: every emitted row has an equal key there.
+        // This is not true for anti joins, whose emitted rows have no match.
+        let key_columns = self
+            .on
+            .iter()
+            .filter_map(|(left_key, right_key)| {
+                Some((
+                    left_key.downcast_ref::<Column>()?.index(),
+                    right_key.downcast_ref::<Column>()?.index(),
+                ))
+            })
+            .collect::<Vec<_>>();
+        for (output_idx, ci) in column_indices.iter().enumerate() {
+            for &(left_key, right_key) in &key_columns {
+                match (self.join_type, ci.side) {
+                    (JoinType::LeftSemi, JoinSide::Left) if ci.index == left_key => {
+                        right_indices.insert(output_idx, right_key);
                     }
+                    (JoinType::RightSemi, JoinSide::Right) if ci.index == right_key => {
+                        left_indices.insert(output_idx, left_key);
+                    }
+                    _ => {}
                 }
             }
-            JoinType::RightSemi => {
-                let right_key_indices: HashSet<usize> = self
-                    .on
-                    .iter()
-                    .filter_map(|(_, right_key)| {
-                        right_key.downcast_ref::<Column>().map(|c| c.index())
-                    })
-                    .collect();
-                for (output_idx, ci) in column_indices.iter().enumerate() {
-                    if ci.side == JoinSide::Right && right_key_indices.contains(&ci.index)
-                    {
-                        left_allowed.insert(output_idx);
-                    }
-                }
-            }
-            _ => {}
         }
 
         let left_child = if left_preserved {
-            ChildFilterDescription::from_child_with_allowed_indices(
+            ChildFilterDescription::from_child_with_indices(
                 &parent_filters,
-                left_allowed,
+                left_indices,
                 self.left(),
             )?
         } else {
@@ -2762,9 +2989,9 @@ impl ExecutionPlan for HashJoinExec {
         };
 
         let mut right_child = if right_preserved {
-            ChildFilterDescription::from_child_with_allowed_indices(
+            ChildFilterDescription::from_child_with_indices(
                 &parent_filters,
-                right_allowed,
+                right_indices,
                 self.right(),
             )?
         } else {
@@ -3165,6 +3392,15 @@ struct BuildSideState {
     metrics: BuildProbeJoinMetrics,
     reservation: MemoryReservation,
     bounds_accumulators: Option<Vec<CollectLeftAccumulator>>,
+    /// How the build side spills once a reservation is refused, if it may.
+    spill: Option<JoinSpill>,
+    /// The build side split by group, once it spills.
+    spilling: Option<SpillingBuild>,
+    /// What the build side may take its bytes from besides the pool: the room a spilled parent's
+    /// table left, if this join joins one of its groups.
+    room: Option<Arc<Room>>,
+    random_state: RandomState,
+    on_left: Vec<PhysicalExprRef>,
     /// Counts the memory of `batches` for `reservation`. Batches can share
     /// underlying buffers (e.g. when the input emits zero-copy slices of one
     /// larger batch), so each buffer must be reserved only once.
@@ -3185,6 +3421,11 @@ impl BuildSideState {
             num_rows: 0,
             metrics,
             reservation,
+            spill: None,
+            spilling: None,
+            room: None,
+            random_state: RandomState::default(),
+            on_left: on_left.clone(),
             memory_counter: RecordBatchMemoryCounter::new(),
             bounds_accumulators: should_compute_dynamic_filters
                 .then(|| {
@@ -3198,6 +3439,42 @@ impl BuildSideState {
     }
 }
 
+/// Gives `bytes` of what `reservation` holds back: to the room of the join's spilled groups, if
+/// it spilled any, or else to the room it was funded from, if any, or else to the pool.
+fn release(
+    reservation: &MemoryReservation,
+    spilled: Option<&SpilledBuild>,
+    funded_by: Option<&Room>,
+    bytes: usize,
+) {
+    match spilled.map(|spilled| spilled.room.as_ref()).or(funded_by) {
+        Some(room) => room.keep_part(reservation, bytes),
+        None => reservation.shrink(bytes.min(reservation.size())),
+    }
+}
+
+/// Grows `reservation` by `bytes`, first out of `headroom`, bytes it already holds for them,
+/// then from the pool or `room`; leaves both as they were if it cannot.
+fn grow_into(
+    reservation: &mut MemoryReservation,
+    headroom: &mut usize,
+    room: Option<&Room>,
+    partition: Option<&PartitionBuild>,
+    bytes: usize,
+) -> Result<()> {
+    let held = bytes.min(*headroom);
+    if bytes > held
+        && let Err(e) = try_grow(reservation, bytes - held, partition)
+        && !room.is_some_and(|room| room.fund(reservation, bytes - held))
+    {
+        return Err(e);
+    }
+    *headroom -= held;
+    // What it reserved ahead for them is about to be allocated.
+    reservation.backed(held);
+    Ok(())
+}
+
 fn should_collect_min_max_for_perfect_hash(
     on_left: &[PhysicalExprRef],
     schema: &SchemaRef,
@@ -3209,6 +3486,120 @@ fn should_collect_min_max_for_perfect_hash(
     let expr = &on_left[0];
     let data_type = expr.data_type(schema)?;
     Ok(ArrayMap::is_supported_type(&data_type))
+}
+
+/// Builds of at least this many rows summarize their keys on a thread of their own, beside the
+/// building of the hash table; smaller ones in line, which costs less than starting a thread.
+const SUMMARY_BESIDE_BUILD_ROWS: usize = 1 << 16;
+
+/// Adds `batch` to a build side, spilling by group once its reservation is refused, if the join
+/// may spill.
+fn add_build_batch(
+    mut state: BuildSideState,
+    batch: RecordBatch,
+    partition: Option<&PartitionBuild>,
+) -> Result<BuildSideState> {
+    // Update accumulators if computing bounds: over every build row, spilled or not.
+    if let Some(ref mut accumulators) = state.bounds_accumulators {
+        for accumulator in accumulators {
+            accumulator.update_batch(&batch)?;
+        }
+    }
+    state.metrics.build_input_batches.add(1);
+    state.metrics.build_input_rows.add(batch.num_rows());
+    if let Some(spilling) = &mut state.spilling {
+        return spilling.add(&batch, &mut state.reservation).map(|()| state);
+    }
+
+    // Decide if we spill or not
+    let batch_size = state.memory_counter.count_batch(&batch);
+    // Reserve memory for incoming batch
+    let refused = match try_grow(&state.reservation, batch_size, partition) {
+        Err(_)
+            if state
+                .room
+                .as_deref()
+                .is_some_and(|room| room.fund(&state.reservation, batch_size)) =>
+        {
+            None
+        }
+        grown => grown.err(),
+    };
+    if let Some(refused) = refused {
+        let Some(spill) = state.spill.take() else {
+            return Err(refused);
+        };
+        let mut spilling = SpillingBuild::split(
+            spill,
+            state.on_left.clone(),
+            state.random_state.clone(),
+            std::mem::take(&mut state.batches),
+            &mut state.reservation,
+            state.room.clone(),
+        )?;
+        spilling.add(&batch, &mut state.reservation)?;
+        state.spilling = Some(spilling);
+        return Ok(state);
+    }
+    // Update metrics
+    state.metrics.build_mem_used.add(batch_size);
+    // Update row count
+    state.num_rows += batch.num_rows();
+    // Push batch to output
+    state.batches.push(batch);
+    Ok(state)
+}
+
+/// Spills the largest groups of a build side that waits for input until it holds `bytes` fewer,
+/// splitting it by group first if it has not yet: what the pool's reclaims do with it.
+fn give_back(mut state: BuildSideState, bytes: usize) -> Result<BuildSideState> {
+    let target = state.reservation.size().saturating_sub(bytes);
+    if state.spilling.is_none() {
+        let Some(spill) = state.spill.take() else {
+            return Ok(state);
+        };
+        state.spilling = Some(SpillingBuild::split(
+            spill,
+            state.on_left.clone(),
+            state.random_state.clone(),
+            std::mem::take(&mut state.batches),
+            &mut state.reservation,
+            state.room.clone(),
+        )?);
+        state.num_rows = 0;
+    }
+    if let Some(spilling) = &mut state.spilling {
+        while state.reservation.size() > target
+            && spilling.spill_largest(&mut state.reservation)?
+        {}
+    }
+    Ok(state)
+}
+
+/// The consumer of a join's build side `name`, which the pool may take back from while it waits
+/// for input, through `parking`, if it may spill.
+fn build_consumer(
+    name: String,
+    can_spill: bool,
+    parking: &Option<Arc<Parking<BuildSideState>>>,
+) -> MemoryConsumer {
+    match parking {
+        Some(parking) => MemoryConsumer::new(name)
+            .with_reclaimer(Arc::clone(parking) as Arc<dyn MemoryReclaimer>),
+        None => MemoryConsumer::new(name).with_can_spill(can_spill),
+    }
+}
+
+/// A parking for a build side that may spill, if there is a runtime to spill it on.
+fn build_parking() -> Option<Arc<Parking<BuildSideState>>> {
+    Parking::start(
+        |state: &BuildSideState| match &state.spilling {
+            Some(build) => build.kept_bytes().min(state.reservation.size()),
+            None if !state.batches.is_empty() => state.reservation.size(),
+            None => 0,
+        },
+        give_back,
+    )
 }
 
 /// Collects all batches from the left (build) side stream and creates a hash map for joining.
@@ -3254,6 +3645,9 @@ async fn collect_left_input(
     array_map_created_count: Count,
     build_partitions: usize,
     reuse: Option<BuildReuse>,
+    spill: Option<JoinSpill>,
+    room: Option<Arc<Room>>,
+    parking: Option<Arc<Parking<BuildSideState>>>,
 ) -> Result<JoinLeftData> {
     let started = Instant::now();
     let schema = left_stream.schema();
@@ -3275,39 +3669,95 @@ async fn collect_left_input(
         shared
     });
     let partition = reuse.as_ref().and_then(BuildReuse::partition);
-
-    let initial = BuildSideState::try_new(
+    let mut initial = BuildSideState::try_new(
         metrics,
         reservation,
         on_left.clone(),
         &schema,
         compute_bounds || reuse.is_some(),
     )?;
+    initial.spill = spill;
+    initial.room = room;
+    initial.random_state = random_state.clone();
 
-    let state = left_stream
-        .try_fold(initial, |mut state, batch| async move {
-            // Update accumulators if computing bounds
-            if let Some(ref mut accumulators) = state.bounds_accumulators {
-                for accumulator in accumulators {
-                    accumulator.update_batch(&batch)?;
-                }
+    // While the input is pending, the build side is the pool's to take: see [`Parking`].
+    let _clear = parking.clone().map(ClearOnDrop);
+    let mut left_stream = left_stream;
+    let mut state = initial;
+    loop {
+        let next = match &parking {
+            Some(parking) => {
+                let mut held = Some(state);
+                let next = futures::future::poll_fn(|cx| {
+                    if held.is_none() {
+                        match parking.resume(cx) {
+                            Poll::Ready(Ok(state)) => held = Some(state),
+                            Poll::Ready(Err(e)) => return Poll::Ready(Some(Err(e))),
+                            Poll::Pending => return Poll::Pending,
+                        }
+                    }
+                    let next = left_stream.poll_next_unpin(cx);
+                    if next.is_pending()
+                        && let Some(state) = held.take()
+                    {
+                        parking.park(state);
+                    }
+                    next
+                })
+                .await;
+                let batch = next.transpose()?;
+                state = held.ok_or_else(|| {
+                    internal_datafusion_err!("a build side was not back from parking")
+                })?;
+                batch
             }
+            None => left_stream.next().await.transpose()?,
+        };
+        let Some(batch) = next else {
+            break;
+        };
+        state = add_build_batch(state, batch, partition)?;
+    }
 
-            // Decide if we spill or not
-            let batch_size = state.memory_counter.count_batch(&batch);
-            // Reserve memory for incoming batch
-            try_grow(&state.reservation, batch_size, partition)?;
-            // Update metrics
-            state.metrics.build_mem_used.add(batch_size);
-            state.metrics.build_input_batches.add(1);
-            state.metrics.build_input_rows.add(batch.num_rows());
-            // Update row count
-            state.num_rows += batch.num_rows();
-            // Push batch to output
-            state.batches.push(batch);
-            Ok(state)
-        })
-        .await?;
+    // A join that may spill makes room for the copy of its rows, their table and their bitmap
+    // now, spilling the largest groups if they do not fit.
+    let needed = |bytes: usize, rows: usize| {
+        let table = if rows > u32::MAX as usize {
+            JoinHashMapU64::size_for(rows)
+        } else {
+            JoinHashMapU32::size_for(rows)
+        };
+        bytes + table + bit_util::ceil(rows, 8)
+    };
+    // What the join reserved ahead for its table, which it builds in.
+    let mut headroom = 0;
+    if let Some(spill) = state.spill.take() {
+        let bytes = needed(state.reservation.size(), state.num_rows);
+        if grow_or_fund(&state.reservation, state.room.as_deref(), bytes, true) {
+            headroom = bytes;
+        } else {
+            state.spilling = Some(SpillingBuild::split(
+                spill,
+                state.on_left.clone(),
+                state.random_state.clone(),
+                std::mem::take(&mut state.batches),
+                &mut state.reservation,
+                state.room.clone(),
+            )?);
+        }
+    }
+    let spilled = match state.spilling.take() {
+        Some(mut spilling) => {
+            headroom = spilling.make_room(&mut state.reservation, needed)?;
+            let (batches, spilled) = spilling.finish(&state.reservation)?;
+            state.num_rows = batches.iter().map(RecordBatch::num_rows).sum();
+            state.batches = batches;
+            // What the kept groups' table may take, which their joins take once it is gone.
+            let room = state.reservation.size();
+            Some(spilled.with_streams(probe_threads_count, room, needed))
+        }
+        None => None,
+    };
 
     // Extract fields from state
     let BuildSideState {
@@ -3316,11 +3766,12 @@ async fn collect_left_input(
         metrics,
         mut reservation,
         bounds_accumulators,
-        memory_counter: _,
+        room,
+        ..
     } = state;
 
     // Compute bounds
-    let bounds = match bounds_accumulators {
+    let mut bounds = match bounds_accumulators {
         Some(accumulators) if num_rows > 0 => {
             let bounds = accumulators
                 .into_iter()
@@ -3336,105 +3787,251 @@ async fn collect_left_input(
     // Either map indexes one concatenated copy of the batches, which exists beside them until
     // they are dropped. Reserve the copy before it is made, so that the pool sees the build
     // side's peak and a build side that does not fit fails here instead of exceeding the pool.
-    let collected = reservation.size();
-    try_grow(&reservation, collected, partition)?;
-    let (join_hash_map, map_size, batch, left_values) =
-        if let Some((array_map, batch, left_value)) = try_create_array_map(
-            &bounds,
-            &schema,
-            &batches,
-            &on_left,
-            &mut reservation,
-            config.execution.perfect_hash_join_small_build_threshold,
-            config.execution.perfect_hash_join_min_key_density,
-            null_equality,
-            build_partitions,
-            partition,
-        )? {
-            array_map_created_count.add(1);
-            let map_size = array_map.size();
-            metrics.build_mem_used.add(map_size);
-
-            (Map::ArrayMap(array_map), map_size, batch, left_value)
-        } else {
-            // Use `u32` indices for the JoinHashMap when num_rows ≤ u32::MAX, otherwise use the
-            // `u64` indice variant
-            // Arc is used instead of Box to allow sharing with SharedBuildAccumulator for hash map pushdown
-            let hashtable_size = if num_rows > u32::MAX as usize {
-                JoinHashMapU64::size_for(num_rows)
-            } else {
-                JoinHashMapU32::size_for(num_rows)
-            };
-            try_grow(&reservation, hashtable_size, partition)?;
-            metrics.build_mem_used.add(hashtable_size);
-            let mut hashmap: Box<dyn JoinHashMapType> = if num_rows > u32::MAX as usize {
-                Box::new(JoinHashMapU64::with_capacity(num_rows))
-            } else {
-                Box::new(JoinHashMapU32::with_capacity(num_rows))
-            };
-
-            let mut hashes_buffer = Vec::new();
-            let mut offset = 0;
-
-            let batches_iter = batches.iter().rev();
-
-            // Updating hashmap starting from the last batch
-            for batch in batches_iter.clone() {
-                hashes_buffer.clear();
-                hashes_buffer.resize(batch.num_rows(), 0);
-                update_hash(
+    // What the batches hold, not the room reserved ahead for their copy and table. The
+    // reservation counts buffers that batches share once; it may not hold more than the
+    // batches, counted apart, do, as when the groups a spilling join kept are none.
+    let held = reservation.size().saturating_sub(headroom);
+    let collected = held.min(batches.iter().map(get_record_batch_memory_size).sum());
+    release(&reservation, None, room.as_deref(), held - collected);
+    grow_into(
+        &mut reservation,
+        &mut headroom,
+        room.as_deref(),
+        partition,
+        collected,
+    )?;
+    // The bitmap is reserved before the map, so that an array map, which may take more than the
+    // hash map the room was reserved for, cannot leave it without room.
+    let bitmap_size = if with_visited_indices_bitmap {
+        bit_util::ceil(num_rows, 8)
+    } else {
+        0
+    };
+    grow_into(
+        &mut reservation,
+        &mut headroom,
+        room.as_deref(),
+        partition,
+        bitmap_size,
+    )?;
+    // The summary of each key's values, which the filter's statistics pruning tests: from the
+    // range of the keys, one pass that places them in a bitmap, a sort of few keys, or buckets of
+    // the range; never a sort of many. A large build summarizes on a thread of its own while this
+    // one builds the hash table from the same rows.
+    let summary_intervals = (should_compute_dynamic_filters
+        && spilled.is_none()
+        && config.optimizer.hash_join_key_summary_pushdown
+        && num_rows > 0
+        && !on_left.iter().any(is_volatile))
+    .then_some(config.optimizer.hash_join_key_summary_max_intervals);
+    let summary_inputs = match summary_intervals {
+        Some(_) => on_left
+            .iter()
+            .map(|key| {
+                batches
+                    .iter()
+                    .map(|batch| key.evaluate(batch)?.into_array(batch.num_rows()))
+                    .collect::<Result<Vec<_>>>()
+            })
+            .collect::<Result<Vec<_>>>()?,
+        None => vec![],
+    };
+    let summarize = |max_intervals: usize| -> Result<Option<KeySummaries>> {
+        let summaries = summary_inputs
+            .iter()
+            .map(|arrays| {
+                KeySummary::try_new(arrays, max_intervals)
+                    .map(|summary| summary.map(Arc::new))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(summaries.iter().any(Option::is_some).then_some(summaries))
+    };
+    let (built, summaries) = std::thread::scope(|scope| {
+        let beside = summary_intervals
+            .filter(|_| num_rows >= SUMMARY_BESIDE_BUILD_ROWS)
+            .and_then(|max_intervals| {
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, move || summarize(max_intervals))
+                    .ok()
+            });
+        let built = (|| -> Result<_> {
+            Ok(
+                if let Some((array_map, batch, left_value)) = try_create_array_map(
+                    &bounds,
+                    &schema,
+                    &batches,
                     &on_left,
-                    batch,
-                    &mut *hashmap,
-                    offset,
-                    &random_state,
-                    &mut hashes_buffer,
-                    0,
-                    true,
+                    &mut reservation,
+                    &mut headroom,
+                    config.execution.perfect_hash_join_small_build_threshold,
+                    config.execution.perfect_hash_join_min_key_density,
                     null_equality,
-                )?;
-                offset += batch.num_rows();
-            }
+                    build_partitions,
+                )? {
+                    array_map_created_count.add(1);
+                    metrics.build_mem_used.add(array_map.size());
 
-            // Merge all batches into a single batch, so we can directly index into the arrays
-            let batch = concat_batches(&schema, batches_iter.clone())?;
+                    (Map::ArrayMap(array_map), batch, left_value)
+                } else {
+                    // Use `u32` indices for the JoinHashMap when num_rows ≤ u32::MAX, otherwise use the
+                    // `u64` indice variant
+                    // Arc is used instead of Box to allow sharing with SharedBuildAccumulator for hash map pushdown
+                    let mut hashmap: Box<dyn JoinHashMapType> =
+                        if num_rows > u32::MAX as usize {
+                            let hashtable_size = JoinHashMapU64::size_for(num_rows);
+                            grow_into(
+                                &mut reservation,
+                                &mut headroom,
+                                room.as_deref(),
+                                partition,
+                                hashtable_size,
+                            )?;
+                            metrics.build_mem_used.add(hashtable_size);
+                            Box::new(JoinHashMapU64::with_capacity(num_rows))
+                        } else {
+                            let hashtable_size = JoinHashMapU32::size_for(num_rows);
+                            grow_into(
+                                &mut reservation,
+                                &mut headroom,
+                                room.as_deref(),
+                                partition,
+                                hashtable_size,
+                            )?;
+                            metrics.build_mem_used.add(hashtable_size);
+                            Box::new(JoinHashMapU32::with_capacity(num_rows))
+                        };
 
-            let left_values = evaluate_expressions_to_arrays(&on_left, &batch)?;
+                    let mut hashes_buffer = Vec::new();
+                    let mut offset = 0;
 
-            (Map::HashMap(hashmap), hashtable_size, batch, left_values)
+                    let batches_iter = batches.iter().rev();
+
+                    // Updating hashmap starting from the last batch
+                    for batch in batches_iter.clone() {
+                        hashes_buffer.clear();
+                        hashes_buffer.resize(batch.num_rows(), 0);
+                        update_hash(
+                            &on_left,
+                            batch,
+                            &mut *hashmap,
+                            offset,
+                            &random_state,
+                            &mut hashes_buffer,
+                            0,
+                            true,
+                            null_equality,
+                        )?;
+                        offset += batch.num_rows();
+                    }
+
+                    // Merge all batches into a single batch, so we can directly index into the arrays
+                    let batch = concat_build_batches(&schema, batches_iter.clone())?;
+
+                    let left_values = evaluate_expressions_to_arrays(&on_left, &batch)?;
+
+                    (Map::HashMap(hashmap), batch, left_values)
+                },
+            )
+        })();
+        let summaries = match (beside, summary_intervals) {
+            (Some(beside), _) => beside.join().unwrap_or_else(|_| {
+                datafusion_common::internal_err!("summarizing the build keys panicked")
+            }),
+            (None, Some(max_intervals)) => summarize(max_intervals),
+            (None, None) => Ok(None),
         };
-    // Only the copy is kept.
+        (built, summaries)
+    });
+    let (join_hash_map, batch, left_values) = built?;
+    let summaries = summaries?;
+    // Only the copy is kept. A join that spilled keeps what its batches held for the joins of its
+    // spilled groups, which need as much again for each group as the table needed for each it
+    // kept.
     drop(batches);
-    reservation.shrink(collected);
+    release(&reservation, spilled.as_ref(), room.as_deref(), collected);
 
+    // Create the visited indices bitmap, reserved above, and its shared builder
+    let visited_indices_bitmap = if with_visited_indices_bitmap {
+        metrics.build_mem_used.add(bitmap_size);
+
+        let mut bitmap_buffer = BooleanBufferBuilder::new(batch.num_rows());
+        bitmap_buffer.append_n(num_rows, false);
+        bitmap_buffer
+    } else {
+        BooleanBufferBuilder::new(0)
+    };
+
+    let map_size = match &join_hash_map {
+        Map::ArrayMap(m) => m.size(),
+        Map::HashMap(_) if num_rows > u32::MAX as usize => {
+            JoinHashMapU64::size_for(num_rows)
+        }
+        Map::HashMap(_) => JoinHashMapU32::size_for(num_rows),
+    };
     let map = Arc::new(join_hash_map);
 
     let membership = if num_rows == 0 {
         PushdownStrategy::Empty
     } else {
-        // If the build side is small enough we can use IN list pushdown.
-        // If it's too big we fall back to pushing down a reference to the hash table.
-        // See `PushdownStrategy` for more details.
-        let estimated_size = left_values
-            .iter()
-            .map(|arr| arr.get_array_memory_size())
-            .sum::<usize>();
-        if left_values.is_empty()
+        // If the build side has few enough distinct keys, we can use IN list pushdown,
+        // listing each key once. If it's too big we fall back to pushing down a reference
+        // to the hash table. See `PushdownStrategy` for more details.
+        let listed = if left_values.is_empty()
             || left_values[0].is_empty()
-            || estimated_size > config.optimizer.hash_join_inlist_pushdown_max_size
             || map.num_of_distinct_key()
                 > config
                     .optimizer
                     .hash_join_inlist_pushdown_max_distinct_values
         {
-            PushdownStrategy::Map(Arc::clone(&map))
-        } else if let Some(in_list_values) = build_struct_inlist_values(&left_values)? {
-            PushdownStrategy::InList(in_list_values)
+            None
+        } else if map.num_of_distinct_key() < left_values[0].len() {
+            // Keys that share a hash cannot be told apart by the map: every row's key
+            // is listed then, as many times as it occurs.
+            distinct_key_values(&map, &left_values)?.or_else(|| Some(left_values.clone()))
         } else {
-            PushdownStrategy::Map(Arc::clone(&map))
+            Some(left_values.clone())
+        };
+        let in_list_values = match listed {
+            Some(values)
+                if values
+                    .iter()
+                    .map(|arr| arr.get_array_memory_size())
+                    .sum::<usize>()
+                    <= config.optimizer.hash_join_inlist_pushdown_max_size =>
+            {
+                build_struct_inlist_values(&values)?
+            }
+            _ => None,
+        };
+        match in_list_values {
+            Some(in_list_values) => PushdownStrategy::InList(in_list_values),
+            None => PushdownStrategy::Map(BuildLookup::new(Arc::clone(&map))),
         }
     };
 
+    if should_collect_min_max_for_phj
+        && !should_compute_dynamic_filters
+        && reuse.is_none()
+    {
+        bounds = None;
+    }
+
+    // What the table did not take of what was reserved ahead goes back.
+    reservation.backed(headroom);
+    release(&reservation, spilled.as_ref(), room.as_deref(), headroom);
+    if let Some(partition_bounds) = bounds.take() {
+        bounds = Some(partition_bounds.with_summaries(summaries));
+    }
+
+    // Only a complete build can satisfy a later query. Spilled groups run separately.
+    let reuse = if spilled.is_some() || room.is_some() {
+        if let Some(partition) = reuse.as_ref().and_then(BuildReuse::partition) {
+            partition.abandon();
+        }
+        None
+    } else {
+        reuse
+    };
     let mut build = JoinBuild {
         map,
         map_size,
@@ -3461,15 +4058,21 @@ async fn collect_left_input(
         None => false,
     };
     let partition = reuse.and_then(BuildReuse::into_partition);
-    let data = JoinLeftData::try_new(
+    let data = JoinLeftData {
+        bounds: should_compute_dynamic_filters
+            .then(|| build.bounds.clone())
+            .flatten(),
         build,
+        held_as: None,
+        taken_as: None,
+        visited_indices_bitmap: Mutex::new(visited_indices_bitmap),
+        probe_threads_counter: AtomicUsize::new(probe_threads_count),
         reservation,
-        &metrics,
-        with_visited_indices_bitmap,
-        probe_threads_count,
-        should_compute_dynamic_filters,
-        partition.as_ref(),
-    )?;
+        probe_side_non_empty: AtomicBool::new(false),
+        probe_side_has_null: AtomicBool::new(false),
+        spilled,
+        funded_by: room,
+    };
     // A table that is held to be kept with those of the other partitions of
     // the join is held with the memory reserved for it.
     Ok(data.held_as(partition.filter(|_| held)))
@@ -3587,7 +4190,7 @@ mod tests {
         let values = evaluate_expressions_to_arrays(&on, &batch)?;
         let map = Arc::new(Map::HashMap(Box::new(map)));
         let membership = match in_map {
-            true => PushdownStrategy::Map(Arc::clone(&map)),
+            true => PushdownStrategy::Map(BuildLookup::new(Arc::clone(&map))),
             false => PushdownStrategy::InList(Arc::clone(&values[0])),
         };
         Ok(JoinBuild {
@@ -3639,7 +4242,7 @@ mod tests {
             )?;
             let mut columns = vec![Arc::new(probe_rows) as ArrayRef];
             for column in build.batch.columns() {
-                columns.push(arrow::compute::take(column.as_ref(), &build_rows, None)?);
+                columns.push(take(column.as_ref(), &build_rows, None)?);
             }
             found.push(RecordBatch::try_from_iter(
                 columns
@@ -3683,7 +4286,7 @@ mod tests {
             // The filter of the build, of its table or of its keys.
             match &compacted.membership {
                 PushdownStrategy::Map(map) => {
-                    assert!(in_map && Arc::ptr_eq(map, &compacted.map))
+                    assert!(in_map && Arc::ptr_eq(&map.get().unwrap(), &compacted.map))
                 }
                 PushdownStrategy::InList(list) => {
                     assert!(!in_map && Arc::ptr_eq(list, &compacted.values[0]))
@@ -3745,6 +4348,45 @@ mod tests {
     #[derive(Debug)]
     struct PartitionedTestExec {
         cache: Arc<PlanProperties>,
+    }
+
+    /// The array map only speeds a join up: a build side without room for one gets a hash map
+    /// instead of an error.
+    #[test]
+    fn a_build_side_without_room_for_an_array_map_gets_a_hash_map() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int32Array::from_iter_values(0..1000))],
+        )?;
+        let bounds = Some(PartitionBounds::new(vec![ColumnBounds::new(
+            ScalarValue::Int32(Some(0)),
+            ScalarValue::Int32(Some(999)),
+        )]));
+        let on: Vec<PhysicalExprRef> = vec![Arc::new(Column::new("k", 0))];
+        let array_map = |memory: usize| -> Result<bool> {
+            let pool: Arc<dyn datafusion_execution::memory_pool::MemoryPool> = Arc::new(
+                datafusion_execution::memory_pool::GreedyMemoryPool::new(memory),
+            );
+            let mut reservation = MemoryConsumer::new("build").register(&pool);
+            let mut headroom = 0;
+            let map = try_create_array_map(
+                &bounds,
+                &schema,
+                std::slice::from_ref(&batch),
+                &on,
+                &mut reservation,
+                &mut headroom,
+                1 << 20,
+                0.5,
+                NullEquality::NullEqualsNothing,
+                1,
+            )?;
+            Ok(map.is_some())
+        };
+        assert!(array_map(1 << 20)?);
+        assert!(!array_map(0)?);
+        Ok(())
     }
 
     impl PartitionedTestExec {
@@ -7543,6 +8185,249 @@ mod tests {
         Ok(())
     }
 
+    /// The summaries of the build keys in `expr`, if it holds a key set.
+    fn key_summaries_in(
+        expr: &Arc<dyn PhysicalExpr>,
+    ) -> Option<Vec<Option<Arc<KeySummary>>>> {
+        use datafusion_common::tree_node::TreeNode;
+        use datafusion_physical_expr::expressions::KeySetExpr;
+        let mut found = None;
+        expr.apply(|node| {
+            if let Some(key_set) = node.downcast_ref::<KeySetExpr>() {
+                found = Some(key_set.summaries().to_vec());
+                return Ok(TreeNodeRecursion::Stop);
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+        found
+    }
+
+    /// A join's dynamic filter carries the summary of its build keys, collected or
+    /// partitioned, beyond the IN list's 150 keys and within it, and none when the option is
+    /// off; its display is the join's own test of its keys.
+    #[tokio::test]
+    async fn test_dynamic_filter_carries_key_summaries() -> Result<()> {
+        use crate::repartition::RepartitionExec;
+        for (mode, keys, on) in [
+            // Summarized beside the hash table's build.
+            (PartitionMode::CollectLeft, 70_000, true),
+            (PartitionMode::CollectLeft, 300, true),
+            (PartitionMode::CollectLeft, 20, true),
+            (PartitionMode::CollectLeft, 300, false),
+            (PartitionMode::Partitioned, 300, true),
+            (PartitionMode::Partitioned, 300, false),
+        ] {
+            let mut session_config = SessionConfig::default();
+            session_config
+                .options_mut()
+                .optimizer
+                .hash_join_key_summary_pushdown = on;
+            let task_ctx =
+                Arc::new(TaskContext::default().with_session_config(session_config));
+            let values: Vec<i32> = (0..keys).map(|key| key * 10).collect();
+            let table = |values: &[i32]| {
+                build_table_i32(
+                    ("a1", &values.to_vec()),
+                    ("b1", &values.to_vec()),
+                    ("c1", &values.to_vec()),
+                )
+            };
+            let build = table(&values);
+            let schema = build.schema();
+            let b1: Arc<dyn PhysicalExpr> =
+                Arc::new(Column::new_with_schema("b1", &schema)?);
+            let side = |batch: RecordBatch| -> Result<Arc<dyn ExecutionPlan>> {
+                let scan = TestMemoryExec::try_new_exec(
+                    &[vec![batch]],
+                    Arc::clone(&schema),
+                    None,
+                )?;
+                Ok(match mode {
+                    // Both sides hash-partitioned by the key, as the planner partitions them.
+                    PartitionMode::Partitioned => Arc::new(RepartitionExec::try_new(
+                        scan,
+                        Partitioning::Hash(vec![Arc::clone(&b1)], 2),
+                    )?),
+                    _ => scan,
+                })
+            };
+            let left = side(build)?;
+            let right = side(table(&[5, 10, 2990]))?;
+            let on_keys = vec![(Arc::clone(&b1), Arc::clone(&b1))];
+            let (join, dynamic_filter) = hash_join_with_dynamic_filter_and_mode(
+                left,
+                right,
+                on_keys,
+                JoinType::Inner,
+                mode,
+            )?;
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                crate::execution_plan::collect(Arc::new(join), Arc::clone(&task_ctx)),
+            )
+            .await
+            .expect("the join should not hang")?;
+            let current = dynamic_filter.current()?;
+            assert!(!current.to_string().contains("key_set"), "{current}");
+            let summaries = key_summaries_in(&current);
+            if !on {
+                assert!(summaries.is_none(), "{mode:?}: {current}");
+                continue;
+            }
+            let summaries = summaries.unwrap_or_else(|| panic!("{mode:?}: {current}"));
+            assert_eq!(summaries.len(), 1);
+            let summary = summaries[0].as_ref().unwrap();
+            let budget = task_ctx
+                .session_config()
+                .options()
+                .optimizer
+                .hash_join_key_summary_max_intervals;
+            if keys as usize <= budget {
+                assert!(summary.is_exact());
+                assert_eq!(summary.num_keys(), Some(keys as u128), "{mode:?}");
+            } else {
+                // Keys 10 apart: more runs than intervals.
+                assert!(!summary.is_exact());
+                assert_eq!(summary.num_intervals(), budget);
+            }
+        }
+        Ok(())
+    }
+
+    /// What summarizing the build keys costs against the hash join's own build, for builds of
+    /// 10^3 to 10^7 rows of several shapes. Prints a table; run with
+    /// `cargo test --profile fast-release -p datafusion-physical-plan --lib
+    /// bench_key_summary_build_cost -- --ignored --nocapture`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[ignore]
+    async fn bench_key_summary_build_cost() -> Result<()> {
+        use arrow::array::{Int64Array, StringArray};
+        use datafusion_common::instant::Instant;
+
+        let mut state = 0x2545f4914f6cdd1du64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let rows_list = [1_000usize, 10_000, 100_000, 1_000_000, 10_000_000];
+        println!(
+            "| shape | build rows | join build off ms | join build on ms | on/off | summary alone ms | intervals | exact |"
+        );
+        println!("|---|---|---|---|---|---|---|---|");
+        for shape in ["dense", "runs", "sparse", "strings"] {
+            for &rows in &rows_list {
+                let keys: ArrayRef = match shape {
+                    // A shuffled range: the bitmap.
+                    "dense" => {
+                        let mut values: Vec<i64> = (0..rows as i64).collect();
+                        for index in (1..values.len()).rev() {
+                            values.swap(index, next() as usize % (index + 1));
+                        }
+                        Arc::new(Int64Array::from(values))
+                    }
+                    // Ids in 100 runs over a wide range, as ingestion order makes them.
+                    "runs" => Arc::new(Int64Array::from(
+                        (0..rows as i64)
+                            .map(|i| (i % 100) * 1_000_000_000_000 + i / 100)
+                            .collect::<Vec<_>>(),
+                    )),
+                    // Random over 2^48: the sort below 8,192 keys, else buckets.
+                    "sparse" => Arc::new(Int64Array::from(
+                        (0..rows).map(|_| (next() >> 16) as i64).collect::<Vec<_>>(),
+                    )),
+                    _ => Arc::new(StringArray::from(
+                        (0..rows)
+                            .map(|_| {
+                                format!("Customer#{:012}", next() % 1_000_000_000_000)
+                            })
+                            .collect::<Vec<_>>(),
+                    )),
+                };
+                let schema = Arc::new(Schema::new(vec![Field::new(
+                    "k",
+                    keys.data_type().clone(),
+                    false,
+                )]));
+                let batches: Vec<RecordBatch> = (0..rows)
+                    .step_by(8192)
+                    .map(|offset| {
+                        RecordBatch::try_new(
+                            Arc::clone(&schema),
+                            vec![keys.slice(offset, 8192.min(rows - offset))],
+                        )
+                        .unwrap()
+                    })
+                    .collect();
+                let probe =
+                    RecordBatch::try_new(Arc::clone(&schema), vec![keys.slice(0, 1)])?;
+                let mut timings = vec![];
+                for on in [false, true] {
+                    let mut runs = vec![];
+                    for _ in 0..5 {
+                        let mut config = SessionConfig::default();
+                        config
+                            .options_mut()
+                            .optimizer
+                            .hash_join_key_summary_pushdown = on;
+                        let task_ctx =
+                            Arc::new(TaskContext::default().with_session_config(config));
+                        let left = TestMemoryExec::try_new_exec(
+                            std::slice::from_ref(&batches),
+                            Arc::clone(&schema),
+                            None,
+                        )?;
+                        let right = TestMemoryExec::try_new_exec(
+                            &[vec![probe.clone()]],
+                            Arc::clone(&schema),
+                            None,
+                        )?;
+                        let k: Arc<dyn PhysicalExpr> =
+                            Arc::new(Column::new_with_schema("k", &schema)?);
+                        let (join, _filter) = hash_join_with_dynamic_filter(
+                            left,
+                            right,
+                            vec![(Arc::clone(&k), k)],
+                            JoinType::Inner,
+                        )?;
+                        let started = Instant::now();
+                        common::collect(join.execute(0, task_ctx)?).await?;
+                        runs.push(started.elapsed().as_secs_f64() * 1000.0);
+                    }
+                    runs.sort_by(f64::total_cmp);
+                    timings.push(runs[2]);
+                }
+                let mut alone = vec![];
+                let mut summary = None;
+                for _ in 0..5 {
+                    let started = Instant::now();
+                    summary = KeySummary::try_new(
+                        std::slice::from_ref(&keys),
+                        SessionConfig::default()
+                            .options()
+                            .optimizer
+                            .hash_join_key_summary_max_intervals,
+                    )?;
+                    alone.push(started.elapsed().as_secs_f64() * 1000.0);
+                }
+                alone.sort_by(f64::total_cmp);
+                let summary = summary.unwrap();
+                println!(
+                    "| {shape} | {rows} | {:.2} | {:.2} | {:.3} | {:.2} | {} | {} |",
+                    timings[0],
+                    timings[1],
+                    timings[1] / timings[0],
+                    alone[2],
+                    summary.num_intervals(),
+                    summary.is_exact()
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// This test verifies that the dynamic filter is marked as complete even when the build side is empty.
     #[tokio::test]
     async fn test_hash_join_marks_filter_complete_empty_build_side() -> Result<()> {
@@ -7845,6 +8730,73 @@ mod tests {
             &batches
         );
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_dynamic_filter_lets_go_of_the_hash_table_once_the_probe_side_is_done()
+    -> Result<()> {
+        use datafusion_common::cast::as_boolean_array;
+        use futures::StreamExt;
+
+        let mut session_config = SessionConfig::default();
+        let optimizer = &mut session_config.options_mut().optimizer;
+        optimizer.enable_dynamic_filter_pushdown = true;
+        // No IN list fits: the filter looks keys up in the hash table.
+        optimizer.hash_join_inlist_pushdown_max_size = 0;
+        let task_ctx =
+            Arc::new(TaskContext::default().with_session_config(session_config));
+        let left = build_table(
+            ("a1", &vec![1, 2, 3]),
+            ("b1", &vec![4, 6, 8]),
+            ("c1", &vec![7, 8, 9]),
+        );
+        let right = build_table(
+            ("a2", &vec![10, 20, 30, 40, 50]),
+            ("b1", &vec![4, 5, 6, 7, 8]),
+            ("c2", &vec![70, 80, 90, 100, 110]),
+        );
+        let probe_schema = right.schema();
+        let on = vec![(
+            Arc::new(Column::new_with_schema("b1", &left.schema())?) as _,
+            Arc::new(Column::new_with_schema("b1", &probe_schema)?) as _,
+        )];
+        let (join, dynamic_filter) = hash_join_with_dynamic_filter_and_mode(
+            left,
+            right,
+            on,
+            JoinType::Inner,
+            PartitionMode::CollectLeft,
+        )?;
+        // Keys within the build side's bounds but not in it.
+        let missing = RecordBatch::try_new(
+            Arc::clone(&probe_schema),
+            vec![
+                Arc::new(Int32Array::from(vec![0, 0])),
+                Arc::new(Int32Array::from(vec![5, 7])),
+                Arc::new(Int32Array::from(vec![0, 0])),
+            ],
+        )?;
+        let kept = |filter: &DynamicFilterPhysicalExpr| -> Result<usize> {
+            let kept = filter
+                .current()?
+                .evaluate(&missing)?
+                .into_array(missing.num_rows())?;
+            Ok(as_boolean_array(&kept)?.true_count())
+        };
+
+        let mut stream = join.execute(0, Arc::clone(&task_ctx))?;
+        let mut rows = 0;
+        while let Some(batch) = stream.next().await {
+            rows += batch?.num_rows();
+            // While the probe side reads, the filter checks the hash table.
+            assert_eq!(kept(&dynamic_filter)?, 0);
+        }
+        assert_eq!(rows, 3);
+        drop(stream);
+        // The probe side is done: the hash table is let go, and the filter, which plans
+        // keep, lets every row through.
+        assert_eq!(kept(&dynamic_filter)?, 2);
         Ok(())
     }
 

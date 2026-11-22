@@ -340,8 +340,8 @@ RESET datafusion.runtime.temp_directory
 statement ok
 SET datafusion.runtime.memory_limit = '1K'
 
-# This query should fail with low memory
-statement error Not enough memory to continue external sort
+# With little memory, the sort spills, down to a batch at a time
+statement ok
 EXPLAIN ANALYZE SELECT * FROM generate_series(1, 1000) AS t1(v1) ORDER BY v1 DESC
 
 statement ok

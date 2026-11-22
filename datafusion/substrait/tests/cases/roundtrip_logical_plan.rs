@@ -333,8 +333,21 @@ async fn simple_aggregate() -> Result<()> {
 
 #[tokio::test]
 async fn aggregate_distinct_with_having() -> Result<()> {
-    roundtrip("SELECT a, count(distinct b) FROM data GROUP BY a, c HAVING count(b) > 100")
-        .await
+    // The distinct rewrite names its inner aggregates `alias1` and `alias2`, which a Substrait
+    // round trip does not keep: this round trip is of the plan without the rewrite.
+    let ctx = create_context().await?;
+    ctx.state_ref()
+        .write()
+        .config_mut()
+        .options_mut()
+        .optimizer
+        .enable_single_distinct_to_group_by = false;
+    roundtrip_with_ctx(
+        "SELECT a, count(distinct b) FROM data GROUP BY a, c HAVING count(b) > 100",
+        ctx,
+    )
+    .await?;
+    Ok(())
 }
 
 #[tokio::test]

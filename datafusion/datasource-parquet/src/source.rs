@@ -331,6 +331,10 @@ pub struct ParquetSource {
     /// The plans that the files of a schema open by in the scan the source
     /// runs, shared by the scan's partitions.
     file_plans: Arc<FileSchemaPlans>,
+    /// Whether the files' inexact column minimums and maximums bound every
+    /// value of the files, so that a file is skipped by them before it is
+    /// opened. See [`Self::with_statistics_bounds`].
+    statistics_bounds: bool,
 }
 
 impl ParquetSource {
@@ -359,7 +363,23 @@ impl ParquetSource {
             sort_order_for_reorder: None,
             adaptive_filter_counts: Arc::default(),
             file_plans: Arc::default(),
+            statistics_bounds: false,
         }
+    }
+
+    /// Declares that the column minimums and maximums of the files' statistics
+    /// bound every value of each file even where they are inexact, as the
+    /// metrics a table format keeps for its data files do: the scan then
+    /// prunes files by them when it opens them, as it does by exact ones.
+    pub fn with_statistics_bounds(mut self, statistics_bounds: bool) -> Self {
+        self.statistics_bounds = statistics_bounds;
+        self
+    }
+
+    /// Whether the files' inexact minimums and maximums bound their values.
+    /// See [`Self::with_statistics_bounds`].
+    pub fn statistics_bounds(&self) -> bool {
+        self.statistics_bounds
     }
 
     /// Set the `TableParquetOptions` for this ParquetSource.
@@ -768,6 +788,7 @@ impl FileSource for ParquetSource {
             .global_counter("num_predicate_creation_errors");
 
         Ok(Box::new(ParquetMorselizer {
+            late_reads: Arc::default(),
             partition_index: partition,
             output_schema: Arc::new(
                 self.projection
@@ -802,6 +823,7 @@ impl FileSource for ParquetSource {
             encryption_factory: self.get_encryption_factory_with_config(),
             max_predicate_cache_size: self.max_predicate_cache_size(),
             max_in_list_size: self.max_in_list_size(),
+            statistics_bounds: self.statistics_bounds,
             reverse_row_groups: self.reverse_row_groups,
             sort_order_for_reorder: self.sort_order_for_reorder.clone(),
             virtual_state,

@@ -18,8 +18,10 @@
 //! Utilities for shared build-side information. Used in dynamic filter pushdown in Hash Joins.
 // TODO: include the link to the Dynamic Filter blog post.
 
+use std::cmp::Ordering as CmpOrdering;
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicIsize, Ordering};
 
 use crate::ExecutionPlan;
 use crate::ExecutionPlanProperties;
@@ -27,6 +29,7 @@ use crate::Partitioning;
 use crate::joins::Map;
 use crate::joins::PartitionMode;
 use crate::joins::hash_join::bloom::{BloomLookupExpr, JoinBloomFilter};
+use crate::joins::hash_join::build_lookup::BuildLookup;
 use crate::joins::hash_join::exec::HASH_JOIN_SEED;
 use crate::joins::hash_join::inlist_builder::build_struct_fields;
 use crate::joins::hash_join::partitioned_hash_eval::{
@@ -36,9 +39,11 @@ use crate::joins::hash_join::partitioned_lookup::{
     PartitionMembership, PartitionedLookupExpr,
 };
 use crate::repartition::RangeExpr;
+use crate::statistics::{StatisticsArgs, StatisticsContext};
 use arrow::array::ArrayRef;
 use arrow::datatypes::{DataType, Field, Schema};
 use datafusion_common::config::ConfigOptions;
+use datafusion_common::key_summary::{DEFAULT_MAX_INTERVALS, KeySummary};
 use datafusion_common::{
     DataFusionError, NullEquality, Result, ScalarValue, SharedResult,
     assert_or_internal_err,
@@ -47,7 +52,8 @@ use datafusion_execution::memory_pool::MemoryReservation;
 use datafusion_expr::Operator;
 use datafusion_functions::core::r#struct as struct_func;
 use datafusion_physical_expr::expressions::{
-    BinaryExpr, CaseExpr, DynamicFilterPhysicalExpr, InListExpr, IsNullExpr, lit,
+    BinaryExpr, CaseExpr, Column, DynamicFilterPhysicalExpr, InListExpr, IsNullExpr,
+    KeySetExpr, lit,
 };
 use datafusion_physical_expr::{
     PhysicalExpr, PhysicalExprRef, RangePartitioning, ScalarFunctionExpr,
@@ -79,16 +85,85 @@ pub(crate) struct PartitionBounds {
     /// Min/max bounds for each join key column in this partition.
     /// Index corresponds to the join key expression index.
     column_bounds: Vec<ColumnBounds>,
+    /// The summary of each join key's values in this partition, for pruning
+    /// by statistics, if `hash_join_key_summary_pushdown` is on; a key whose
+    /// type has no summary has none.
+    summaries: Option<KeySummaries>,
 }
+
+/// The summary of the build side's values of each join key, in the join's order.
+pub(crate) type KeySummaries = Vec<Option<Arc<KeySummary>>>;
 
 impl PartitionBounds {
     pub(crate) fn new(column_bounds: Vec<ColumnBounds>) -> Self {
-        Self { column_bounds }
+        Self {
+            column_bounds,
+            summaries: None,
+        }
+    }
+
+    /// These bounds with the summaries of the keys.
+    pub(crate) fn with_summaries(mut self, summaries: Option<KeySummaries>) -> Self {
+        self.summaries = summaries;
+        self
     }
 
     pub(crate) fn get_column_bounds(&self, index: usize) -> Option<&ColumnBounds> {
         self.column_bounds.get(index)
     }
+
+    /// The summary of each key's values, if they were summarized.
+    pub(crate) fn summaries(&self) -> Option<&KeySummaries> {
+        self.summaries.as_ref()
+    }
+}
+
+/// `filter`, a join's filter of its probe rows, with the test of its keys (the right
+/// side of its top conjunction, or else all of it) wrapped in a [`KeySetExpr`] of
+/// `summaries`, which statistics are tested against.
+fn with_key_summaries(
+    filter: Arc<dyn PhysicalExpr>,
+    on_right: &[PhysicalExprRef],
+    summaries: KeySummaries,
+) -> Result<Arc<dyn PhysicalExpr>> {
+    if let Some(binary) = filter.downcast_ref::<BinaryExpr>()
+        && *binary.op() == Operator::And
+    {
+        let right = with_key_summaries(Arc::clone(binary.right()), on_right, summaries)?;
+        return Ok(Arc::new(BinaryExpr::new(
+            Arc::clone(binary.left()),
+            Operator::And,
+            right,
+        )));
+    }
+    Ok(Arc::new(KeySetExpr::try_new(
+        on_right.to_vec(),
+        summaries,
+        Some(filter),
+    )?))
+}
+
+/// The summary of each key's values over the partitions with rows, if every one of
+/// them summarized its keys and some key's summaries have a union.
+fn union_key_summaries(
+    partitions: &[&PartitionData],
+    keys: usize,
+    max_intervals: usize,
+) -> Option<KeySummaries> {
+    let mut parts = Vec::with_capacity(partitions.len());
+    for partition in partitions {
+        parts.push(partition.bounds.summaries()?);
+    }
+    let summaries: KeySummaries = (0..keys)
+        .map(|key| {
+            let summaries = parts
+                .iter()
+                .map(|part| part.get(key)?.as_deref())
+                .collect::<Option<Vec<&KeySummary>>>()?;
+            KeySummary::union(&summaries, max_intervals).map(Arc::new)
+        })
+        .collect();
+    summaries.iter().any(Option::is_some).then_some(summaries)
 }
 
 /// Creates a membership predicate for filter pushdown.
@@ -141,12 +216,14 @@ fn create_membership_predicate(
             )?)))
         }
         // Use hash table lookup for large build sides
-        PushdownStrategy::Map(hash_map) => Ok(Some(Arc::new(HashTableLookupExpr::new(
-            on_right.to_vec(),
-            random_state.clone(),
-            hash_map,
-            "hash_lookup".to_string(),
-        )) as Arc<dyn PhysicalExpr>)),
+        PushdownStrategy::Map(hash_map) => {
+            Ok(Some(Arc::new(HashTableLookupExpr::shared(
+                on_right.to_vec(),
+                random_state.clone(),
+                hash_map,
+                "hash_lookup".to_string(),
+            )) as Arc<dyn PhysicalExpr>))
+        }
         // Empty partition - should not create a filter for this
         PushdownStrategy::Empty => Ok(None),
     }
@@ -156,44 +233,94 @@ fn create_membership_predicate(
 ///
 /// Returns `None` if no column bounds are available.
 /// Returns a combined predicate (col >= min AND col <= max) for all columns with bounds.
+/// The share of the probe side's range of a key that a build side bound must
+/// cut off for the dynamic filter to check it.
+const MIN_BOUND_CUT: f64 = 0.01;
+
 fn create_bounds_predicate(
     on_right: &[PhysicalExprRef],
     bounds: &PartitionBounds,
+    probe_ranges: &[Option<ColumnBounds>],
 ) -> Option<Arc<dyn PhysicalExpr>> {
     let mut column_predicates = Vec::new();
 
     for (col_idx, right_expr) in on_right.iter().enumerate() {
-        if let Some(column_bounds) = bounds.get_column_bounds(col_idx) {
-            // Create predicate: col >= min AND col <= max
-            let min_expr = Arc::new(BinaryExpr::new(
+        let Some(column_bounds) = bounds.get_column_bounds(col_idx) else {
+            continue;
+        };
+        // A bound that cuts off none or a sliver of the probe side's own range
+        // rejects few rows and prunes few row groups: mostly its evaluation costs.
+        let probe = probe_ranges.get(col_idx).and_then(Option::as_ref);
+        let narrows = |bound: &ScalarValue, probe_bound: Option<&ScalarValue>, op| {
+            let Some(probe) = probe else {
+                return true;
+            };
+            let Some(probe_bound) = probe_bound else {
+                return true;
+            };
+            match bound.partial_cmp(probe_bound) {
+                Some(ordering) if ordering != op => false,
+                None => true,
+                Some(_) => {
+                    match (bound.distance(probe_bound), probe.max.distance(&probe.min)) {
+                        (Some(cut), Some(span)) => {
+                            cut as f64 >= span as f64 * MIN_BOUND_CUT
+                        }
+                        _ => true,
+                    }
+                }
+            }
+        };
+        let mut range = vec![];
+        if narrows(
+            &column_bounds.min,
+            probe.map(|p| &p.min),
+            CmpOrdering::Greater,
+        ) {
+            range.push(Arc::new(BinaryExpr::new(
                 Arc::clone(right_expr),
                 Operator::GtEq,
                 lit(column_bounds.min.clone()),
-            )) as Arc<dyn PhysicalExpr>;
-            let max_expr = Arc::new(BinaryExpr::new(
+            )) as Arc<dyn PhysicalExpr>);
+        }
+        if narrows(&column_bounds.max, probe.map(|p| &p.max), CmpOrdering::Less) {
+            range.push(Arc::new(BinaryExpr::new(
                 Arc::clone(right_expr),
                 Operator::LtEq,
                 lit(column_bounds.max.clone()),
-            )) as Arc<dyn PhysicalExpr>;
-            let range_expr = Arc::new(BinaryExpr::new(min_expr, Operator::And, max_expr))
-                as Arc<dyn PhysicalExpr>;
-            column_predicates.push(range_expr);
+            )) as Arc<dyn PhysicalExpr>);
         }
+        column_predicates.extend(range);
     }
 
-    if column_predicates.is_empty() {
-        None
-    } else {
-        Some(
-            column_predicates
-                .into_iter()
-                .reduce(|acc, pred| {
-                    Arc::new(BinaryExpr::new(acc, Operator::And, pred))
-                        as Arc<dyn PhysicalExpr>
-                })
-                .unwrap(),
-        )
-    }
+    column_predicates.into_iter().reduce(|acc, pred| {
+        Arc::new(BinaryExpr::new(acc, Operator::And, pred)) as Arc<dyn PhysicalExpr>
+    })
+}
+
+/// The range of each of `on_right`'s columns on the probe side, by `probe`'s
+/// statistics, where they tell it.
+fn probe_ranges(
+    probe: &dyn ExecutionPlan,
+    on_right: &[PhysicalExprRef],
+) -> Vec<Option<ColumnBounds>> {
+    let Ok(statistics) = StatisticsContext::new().compute(probe, &StatisticsArgs::new())
+    else {
+        return vec![None; on_right.len()];
+    };
+    on_right
+        .iter()
+        .map(|expr| {
+            let column = expr.downcast_ref::<Column>()?;
+            let column = statistics.column_statistics.get(column.index())?;
+            match (column.min_value.get_value(), column.max_value.get_value()) {
+                (Some(min), Some(max)) if !min.is_null() && !max.is_null() => {
+                    Some(ColumnBounds::new(min.clone(), max.clone()))
+                }
+                _ => None,
+            }
+        })
+        .collect()
 }
 
 // TODO: DataFusion 56 merges the bounds of all partitions (apache/datafusion#26249);
@@ -336,6 +463,9 @@ pub(crate) struct SharedBuildAccumulator {
     repartition_random_state: SeededRandomState,
     /// Schema of the probe (right) side for evaluating filter expressions
     probe_schema: Arc<Schema>,
+    /// The range of each probe key column, by the probe side's statistics: see
+    /// [`create_bounds_predicate`].
+    probe_ranges: Vec<Option<ColumnBounds>>,
     /// Probe-side Range routing metadata for partitioned dynamic filters.
     probe_range_partitioning: Option<RangePartitioning>,
     /// Whether the probe side's partitions are source-declared key groups, which no
@@ -352,6 +482,13 @@ pub(crate) struct SharedBuildAccumulator {
     bloom_max_size: usize,
     /// The memory of the published bloom filter.
     bloom_reservation: MemoryReservation,
+    /// The published bloom filter, let go with the build side's maps.
+    bloom: Mutex<Option<Arc<BuildLookup<JoinBloomFilter>>>>,
+    /// The probe-side streams that may still evaluate the filter: once the last has ended,
+    /// the lookups the filter holds are let go.
+    probing: AtomicIsize,
+    /// The most intervals of the union of the partitions' summaries of a key.
+    key_summary_max_intervals: usize,
 }
 
 /// Strategy for filter pushdown (decided at collection time)
@@ -359,8 +496,9 @@ pub(crate) struct SharedBuildAccumulator {
 pub(crate) enum PushdownStrategy {
     /// Use InList for small build sides (< 128MB)
     InList(ArrayRef),
-    /// Use map lookup for large build sides
-    Map(Arc<Map>),
+    /// Use map lookup for large build sides; the join lets the map go once its probe side
+    /// is done
+    Map(Arc<BuildLookup<Map>>),
     /// There was no data in this partition, do not build a dynamic filter for it
     Empty,
 }
@@ -480,6 +618,7 @@ impl SharedBuildAccumulator {
             ),
         };
 
+        let probe_ranges = probe_ranges(right_child, &on_right);
         let probe_range_partitioning =
             match (partition_mode, right_child.output_partitioning()) {
                 (PartitionMode::Partitioned, Partitioning::Range(range)) => {
@@ -503,13 +642,25 @@ impl SharedBuildAccumulator {
             on_right,
             repartition_random_state,
             probe_schema: right_child.schema(),
+            probe_ranges,
             probe_range_partitioning,
             probe_key_grouped,
             null_equality,
             null_aware,
             bloom_max_size,
             bloom_reservation,
+            bloom: Mutex::new(None),
+            probing: AtomicIsize::new(
+                right_child.output_partitioning().partition_count() as isize,
+            ),
+            key_summary_max_intervals: DEFAULT_MAX_INTERVALS,
         }
+    }
+
+    /// The most intervals of the union of the partitions' summaries of a key.
+    pub(crate) fn with_key_summary_max_intervals(mut self, max_intervals: usize) -> Self {
+        self.key_summary_max_intervals = max_intervals;
+        self
     }
 
     /// Report build-side data from a partition
@@ -653,6 +804,37 @@ impl SharedBuildAccumulator {
         self.completion_notify.notify_waiters();
     }
 
+    /// Counts a probe-side stream of the join that has ended. Once the last has, nothing
+    /// evaluates the filter for the join: the build side's maps and bloom filter that it holds
+    /// are let go, freeing them wherever the filter is still held.
+    pub(crate) fn probe_finished(&self) {
+        // Only the last: a stream more, of a plan run again unreset, counts below zero.
+        if self.probing.fetch_sub(1, Ordering::AcqRel) != 1 {
+            return;
+        }
+        let guard = self.inner.lock();
+        let reported = match &guard.data {
+            AccumulatedBuildData::Partitioned { partitions, .. } => {
+                partitions.iter().collect()
+            }
+            AccumulatedBuildData::CollectLeft { data } => vec![data],
+        };
+        for partition in reported {
+            if let PartitionStatus::Reported(PartitionData {
+                pushdown: PushdownStrategy::Map(map),
+                ..
+            }) = partition
+            {
+                map.release();
+            }
+        }
+        drop(guard);
+        if let Some(bloom) = self.bloom.lock().take() {
+            bloom.release();
+        }
+        self.bloom_reservation.free();
+    }
+
     async fn wait_for_completion(&self) -> Result<()> {
         loop {
             let notified = {
@@ -676,7 +858,9 @@ impl SharedBuildAccumulator {
             FinalizeInput::CollectLeft(partition) => match partition {
                 PartitionStatus::Reported(partition_data) => {
                     let bloom = match &partition_data.pushdown {
-                        PushdownStrategy::Map(map) => self.bloom_lookup(&[map.as_ref()]),
+                        PushdownStrategy::Map(map) => {
+                            map.get().and_then(|map| self.bloom_lookup(&[map.as_ref()]))
+                        }
                         _ => None,
                     };
                     let membership_expr = match bloom {
@@ -688,8 +872,22 @@ impl SharedBuildAccumulator {
                             self.probe_schema.as_ref(),
                         )?,
                     };
-                    let bounds_expr =
-                        create_bounds_predicate(&self.on_right, &partition_data.bounds);
+                    let membership_expr =
+                        match (membership_expr, partition_data.bounds.summaries()) {
+                            (Some(membership), Some(summaries)) => {
+                                Some(with_key_summaries(
+                                    membership,
+                                    &self.on_right,
+                                    summaries.clone(),
+                                )?)
+                            }
+                            (membership, _) => membership,
+                        };
+                    let bounds_expr = create_bounds_predicate(
+                        &self.on_right,
+                        &partition_data.bounds,
+                        &self.probe_ranges,
+                    );
 
                     if let Some(filter_expr) =
                         combine_membership_and_bounds(membership_expr, bounds_expr)
@@ -739,6 +937,7 @@ impl SharedBuildAccumulator {
                             let bounds_expr = create_bounds_predicate(
                                 &self.on_right,
                                 &partition.bounds,
+                                &self.probe_ranges,
                             );
                             let then_expr = combine_membership_and_bounds(
                                 membership_expr,
@@ -828,6 +1027,7 @@ impl SharedBuildAccumulator {
                         create_bounds_predicate(
                             &self.on_right,
                             &merged_bounds(&partitions),
+                            &self.probe_ranges,
                         ),
                     )
                     .unwrap_or(membership)
@@ -874,6 +1074,30 @@ impl SharedBuildAccumulator {
                     )?) as Arc<dyn PhysicalExpr>
                 };
 
+                // Statistics are tested against the union of the partitions' summaries,
+                // when every partition is known and each with rows summarized its keys.
+                let reported: Vec<&PartitionData> = partitions
+                    .iter()
+                    .filter_map(|partition| match partition {
+                        PartitionStatus::Reported(data)
+                            if !matches!(data.pushdown, PushdownStrategy::Empty) =>
+                        {
+                            Some(data)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                let filter_expr = match union_key_summaries(
+                    &reported,
+                    self.on_right.len(),
+                    self.key_summary_max_intervals,
+                ) {
+                    Some(summaries) if !has_canceled_unknown && !reported.is_empty() => {
+                        with_key_summaries(filter_expr, &self.on_right, summaries)?
+                    }
+                    _ => filter_expr,
+                };
+
                 self.dynamic_filter
                     .update(self.preserve_probe_nulls(filter_expr, keys_have_null)?)?;
             }
@@ -903,7 +1127,11 @@ impl SharedBuildAccumulator {
         };
         Ok(combine_membership_and_bounds(
             membership,
-            create_bounds_predicate(&self.on_right, &merged_bounds(partitions)),
+            create_bounds_predicate(
+                &self.on_right,
+                &merged_bounds(partitions),
+                &self.probe_ranges,
+            ),
         ))
     }
 
@@ -949,7 +1177,11 @@ impl SharedBuildAccumulator {
             .or_else(|| self.partitioned_lookup(partitions))?;
         combine_membership_and_bounds(
             Some(membership),
-            create_bounds_predicate(&self.on_right, &merged_bounds(partitions)),
+            create_bounds_predicate(
+                &self.on_right,
+                &merged_bounds(partitions),
+                &self.probe_ranges,
+            ),
         )
     }
 
@@ -977,10 +1209,12 @@ impl SharedBuildAccumulator {
                 map.for_each_hash(&mut |hash| filter.insert(hash));
             }
         }
+        let bloom = BuildLookup::new(Arc::new(filter));
+        *self.bloom.lock() = Some(Arc::clone(&bloom));
         Some(Arc::new(BloomLookupExpr::new(
             self.on_right.clone(),
             HASH_JOIN_SEED,
-            Arc::new(filter),
+            bloom,
         )))
     }
 
@@ -994,7 +1228,7 @@ impl SharedBuildAccumulator {
         for partition in partitions {
             match partition {
                 PartitionStatus::Reported(data) => match &data.pushdown {
-                    PushdownStrategy::Map(map) => maps.push(map.as_ref()),
+                    PushdownStrategy::Map(map) => maps.push(map.get()?),
                     PushdownStrategy::Empty => {}
                     PushdownStrategy::InList(_) => return None,
                 },
@@ -1003,7 +1237,7 @@ impl SharedBuildAccumulator {
                 }
             }
         }
-        self.bloom_lookup(&maps)
+        self.bloom_lookup(&maps.iter().map(Arc::as_ref).collect::<Vec<_>>())
     }
 
     /// A [`PartitionedLookupExpr`] over the partitions' hash tables, if some
@@ -1128,12 +1362,16 @@ pub(super) fn make_partitioned_accumulator_for_test(
         on_right: vec![],
         repartition_random_state: SeededRandomState::with_seed(1),
         probe_schema,
+        probe_ranges: vec![],
         probe_range_partitioning: None,
         probe_key_grouped: false,
         null_equality: NullEquality::NullEqualsNothing,
         null_aware: false,
         bloom_max_size: 0,
         bloom_reservation: test_bloom_reservation(),
+        bloom: Mutex::new(None),
+        probing: AtomicIsize::new(1),
+        key_summary_max_intervals: DEFAULT_MAX_INTERVALS,
     }
 }
 
@@ -1196,12 +1434,16 @@ mod tests {
             on_right,
             repartition_random_state: SeededRandomState::with_seed(1),
             probe_schema: test_probe_schema(),
+            probe_ranges: vec![],
             probe_range_partitioning: None,
             probe_key_grouped: false,
             null_equality: NullEquality::NullEqualsNothing,
             null_aware: false,
             bloom_max_size: 0,
             bloom_reservation: test_bloom_reservation(),
+            bloom: Mutex::new(None),
+            probing: AtomicIsize::new(1),
+            key_summary_max_intervals: DEFAULT_MAX_INTERVALS,
         }
     }
 
@@ -1324,6 +1566,40 @@ mod tests {
     }
 
     #[test]
+    fn bounds_the_probe_range_lies_within_are_left_out() {
+        let probe = |min, max| {
+            vec![Some(ColumnBounds::new(
+                ScalarValue::Int32(Some(min)),
+                ScalarValue::Int32(Some(max)),
+            ))]
+        };
+        let on_right = test_on_right();
+        let predicate = |probe_ranges: &[Option<ColumnBounds>]| {
+            create_bounds_predicate(&on_right, &bounds(10, 20), probe_ranges)
+                .map(|expr| expr.to_string())
+        };
+        assert_eq!(
+            predicate(&[None]).as_deref(),
+            Some("probe_key@0 >= 10 AND probe_key@0 <= 20")
+        );
+        assert_eq!(
+            predicate(&probe(10, 30)).as_deref(),
+            Some("probe_key@0 <= 20")
+        );
+        assert_eq!(
+            predicate(&probe(0, 20)).as_deref(),
+            Some("probe_key@0 >= 10")
+        );
+        assert_eq!(predicate(&probe(12, 18)), None);
+        // A bound that cuts off under 1% of the probe range is left out too.
+        let slivers =
+            create_bounds_predicate(&on_right, &bounds(10, 1990), &probe(0, 2000));
+        assert!(slivers.is_none());
+        let cut = create_bounds_predicate(&on_right, &bounds(30, 1990), &probe(0, 2000));
+        assert_eq!(cut.unwrap().to_string(), "probe_key@0 >= 30");
+    }
+
+    #[test]
     fn collect_left_updates_with_membership_only() {
         let acc = make_collect_left_accumulator_for_test();
 
@@ -1418,7 +1694,9 @@ mod tests {
         map.update_from_iter(Box::new(held.into_iter()), 0);
         acc.build_filter(FinalizeInput::Partitioned(vec![
             reported(
-                PushdownStrategy::Map(Arc::new(Map::HashMap(Box::new(map)))),
+                PushdownStrategy::Map(BuildLookup::new(Arc::new(Map::HashMap(
+                    Box::new(map),
+                )))),
                 bounds(0, 62),
             ),
             reported(PushdownStrategy::Empty, no_bounds()),
@@ -1475,7 +1753,9 @@ mod tests {
                 .collect();
             map.update_from_iter(Box::new(rows.into_iter()), 0);
             reported(
-                PushdownStrategy::Map(Arc::new(Map::HashMap(Box::new(map)))),
+                PushdownStrategy::Map(BuildLookup::new(Arc::new(Map::HashMap(
+                    Box::new(map),
+                )))),
                 bounds(0, 29_900),
             )
         };
@@ -1891,12 +2171,16 @@ mod tests {
             on_right,
             repartition_random_state: SeededRandomState::with_seed(1),
             probe_schema,
+            probe_ranges: vec![],
             probe_range_partitioning: None,
             probe_key_grouped: false,
             null_equality,
             null_aware,
             bloom_max_size: 0,
             bloom_reservation: test_bloom_reservation(),
+            bloom: Mutex::new(None),
+            probing: AtomicIsize::new(1),
+            key_summary_max_intervals: DEFAULT_MAX_INTERVALS,
         }
     }
 

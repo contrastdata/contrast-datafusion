@@ -239,6 +239,15 @@ impl ArrayMap {
         self.num_of_distinct_key
     }
 
+    /// One build row of each distinct key.
+    pub fn first_rows(&self) -> Vec<u64> {
+        self.data
+            .iter()
+            .filter(|&&index| index != 0)
+            .map(|&index| u64::from(index) - 1)
+            .collect()
+    }
+
     /// Returns the memory usage of this [`ArrayMap`] in bytes.
     pub fn size(&self) -> usize {
         self.data.capacity() * size_of::<u32>() + self.next.capacity() * size_of::<u32>()

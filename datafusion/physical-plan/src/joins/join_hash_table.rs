@@ -517,6 +517,45 @@ where
             .filter(|slot| slot.first != T::default())
             .for_each(|slot| f(slot.hash));
     }
+
+    /// The rows grouped by hash: one row of each distinct hash, and each other
+    /// row with the position of its hash's row among those.
+    pub(crate) fn rows_by_hash(&self) -> RowsByHash {
+        let mut rows = RowsByHash::default();
+        let chain = |index: T| -> Option<usize> {
+            let index: u64 = index.into();
+            (index != 0).then(|| index as usize - 1)
+        };
+        for slot in self.groups.iter().flatten() {
+            let Some(first) = chain(slot.first) else {
+                continue;
+            };
+            let owner = rows.first.len() as u32;
+            rows.first.push(first as u64);
+            if !slot.chained {
+                continue;
+            }
+            let mut row = chain(self.next[first]);
+            while let Some(other) = row {
+                rows.others.push(other as u64);
+                rows.owners.push(owner);
+                row = chain(self.next[other]);
+            }
+        }
+        rows
+    }
+}
+
+/// The rows of a join hash table grouped by hash: one row of each distinct hash, and the others
+/// with the position of their hash's row.
+#[derive(Debug, Default)]
+pub struct RowsByHash {
+    /// One row of each distinct hash.
+    pub first: Vec<u64>,
+    /// The other rows.
+    pub others: Vec<u64>,
+    /// For each of the other rows, the position in `first` of its hash's row.
+    pub owners: Vec<u32>,
 }
 
 #[cfg(test)]
@@ -556,6 +595,26 @@ mod tests {
             pairs.extend(input.iter().copied().zip(matched.iter().copied()));
         }
         pairs
+    }
+
+    #[test]
+    fn rows_by_hash_groups_every_row_under_one_of_its_hash() {
+        let hashes = [5, 7, 5, 5, 9, 7];
+        let rows = table(&hashes).rows_by_hash();
+        let mut firsts: Vec<u64> =
+            rows.first.iter().map(|&r| hashes[r as usize]).collect();
+        firsts.sort_unstable();
+        assert_eq!(firsts, vec![5, 7, 9]);
+        assert_eq!(rows.others.len(), hashes.len() - 3);
+        for (&other, &owner) in rows.others.iter().zip(&rows.owners) {
+            assert_eq!(
+                hashes[other as usize],
+                hashes[rows.first[owner as usize] as usize]
+            );
+        }
+        let mut all: Vec<u64> = rows.first.iter().chain(&rows.others).copied().collect();
+        all.sort_unstable();
+        assert_eq!(all, (0..hashes.len() as u64).collect::<Vec<_>>());
     }
 
     #[test]

@@ -24,6 +24,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::task::Poll;
 
+use super::spill::{GroupJoin, SpillingProbe};
 use crate::coalesce::{LimitedBatchCoalescer, PushBatchStatus};
 use crate::joins::Map;
 use crate::joins::MapOffset;
@@ -67,6 +68,9 @@ pub(super) enum BuildSide {
     Initial(BuildSideInitialState),
     /// Indicates that build-side data has been collected
     Ready(BuildSideReadyState),
+    /// The stream is done with the build side: a join that spills lets it go before it joins
+    /// the groups it spilled, which take the memory.
+    Released,
 }
 
 /// Container for BuildSide::Initial related data
@@ -281,6 +285,10 @@ impl BuildReportHandle {
 impl Drop for BuildReportHandle {
     fn drop(&mut self) {
         self.cancel_pending();
+        // The partition's probe side no longer evaluates the join's filter.
+        if let Some(build_accumulator) = &self.build_accumulator {
+            build_accumulator.probe_finished();
+        }
     }
 }
 
@@ -337,6 +345,12 @@ pub(super) struct HashJoinStream {
     output_buffer: LimitedBatchCoalescer,
     /// Whether this is a null-aware anti join
     null_aware: bool,
+    /// Joins the groups of the build side that spilled, if the join may spill.
+    group_join: Option<Arc<GroupJoin>>,
+    /// The probe rows of spilled groups, as this stream writes them.
+    spilling_probe: Option<SpillingProbe>,
+    /// The joins of the spilled groups, once the probe side is done, in the stream that runs them.
+    spilled_groups: Option<SendableRecordBatchStream>,
 }
 
 impl RecordBatchStream for HashJoinStream {
@@ -488,6 +502,7 @@ impl HashJoinStream {
         mode: PartitionMode,
         null_aware: bool,
         fetch: Option<usize>,
+        group_join: Option<Arc<GroupJoin>>,
     ) -> Self {
         // Create output buffer with coalescing and optional fetch limit.
         let output_buffer =
@@ -515,6 +530,9 @@ impl HashJoinStream {
             mode,
             output_buffer,
             null_aware,
+            group_join,
+            spilling_probe: None,
+            spilled_groups: None,
         }
     }
 
@@ -551,6 +569,17 @@ impl HashJoinStream {
         &mut self,
         left_data: &Arc<JoinLeftData>,
     ) -> HashJoinStreamState {
+        if left_data.spilled.is_some() {
+            // The hash table holds only the groups kept in memory, so the filter cannot know
+            // which keys match: it lets every row through. Even an empty table has spilled
+            // groups to join.
+            self.build_report.cancel_pending();
+            self.spilling_probe = Some(SpillingProbe::new(
+                self.on_right.clone(),
+                self.random_state.clone(),
+            ));
+            return HashJoinStreamState::FetchProbeBatch;
+        }
         if !self.build_report.has_accumulator() {
             return Self::state_after_build_ready(self.join_type, left_data.as_ref());
         }
@@ -621,7 +650,37 @@ impl HashJoinStream {
                     handle_state!(self.process_probe_batch())
                 }
                 HashJoinStreamState::ExhaustedProbeSide => {
+                    if let Err(e) = self.hand_over_spilled_probe() {
+                        return Poll::Ready(Some(Err(e)));
+                    }
                     handle_state!(self.process_unmatched_build_batch())
+                }
+                HashJoinStreamState::Completed if self.spilled_groups.is_some() => {
+                    self.build_side = BuildSide::Released;
+                    let Some(groups) = self.spilled_groups.as_mut() else {
+                        continue;
+                    };
+                    match ready!(groups.poll_next_unpin(cx)) {
+                        Some(Ok(batch)) => {
+                            if self.output_buffer.push_batch(batch)?
+                                == PushBatchStatus::LimitReached
+                            {
+                                self.output_buffer.finish()?;
+                                self.spilled_groups = None;
+                            }
+                        }
+                        Some(Err(e)) => return Poll::Ready(Some(Err(e))),
+                        None => self.spilled_groups = None,
+                    }
+                    continue;
+                }
+                HashJoinStreamState::Completed
+                    if self.group_join.is_some()
+                        && matches!(self.build_side, BuildSide::Ready(_)) =>
+                {
+                    // The table of the groups kept in memory goes once every stream is done.
+                    self.build_side = BuildSide::Released;
+                    continue;
                 }
                 HashJoinStreamState::Completed if !self.output_buffer.is_empty() => {
                     // Flush any remaining buffered data
@@ -699,6 +758,25 @@ impl HashJoinStream {
                 self.state = HashJoinStreamState::ExhaustedProbeSide;
             }
             Some(Ok(batch)) => {
+                // Rows of groups the build side spilled go to their files.
+                let batch = match &mut self.spilling_probe {
+                    Some(probe) => {
+                        let left_data =
+                            Arc::clone(&self.build_side.try_as_ready()?.left_data);
+                        let spilled = left_data.spilled.as_ref().ok_or_else(|| {
+                            internal_datafusion_err!(
+                                "a spilling probe without spilled groups"
+                            )
+                        })?;
+                        match probe.route(&batch, spilled)? {
+                            Some(kept) => kept,
+                            None => {
+                                return Poll::Ready(Ok(StatefulStreamResult::Continue));
+                            }
+                        }
+                    }
+                    None => batch,
+                };
                 // Precalculate hash values for fetched batch
                 let keys_values = evaluate_expressions_to_arrays(&self.on_right, &batch)?;
 
@@ -973,6 +1051,30 @@ impl HashJoinStream {
     /// Processes unmatched build-side rows for certain join types and produces output batch
     ///
     /// Updates state to `Completed`
+    /// Hands the probe rows this stream wrote for the spilled groups over to the build side, and
+    /// in the last stream to finish, starts joining the spilled groups.
+    fn hand_over_spilled_probe(&mut self) -> Result<()> {
+        let Some(probe) = self.spilling_probe.take() else {
+            return Ok(());
+        };
+        let left_data = Arc::clone(&self.build_side.try_as_ready()?.left_data);
+        let Some(spilled) = left_data.spilled.as_ref() else {
+            return Ok(());
+        };
+        if spilled.hand_over(probe.finish()?)
+            && let Some(group_join) = &self.group_join
+        {
+            self.spilled_groups = Some(Arc::clone(group_join).join_groups(
+                spilled.take_groups(),
+                &spilled.spill,
+                spilled.parallelism(),
+                Arc::clone(&self.schema),
+                Arc::clone(&spilled.room),
+            ));
+        }
+        Ok(())
+    }
+
     fn process_unmatched_build_batch(
         &mut self,
     ) -> Result<StatefulStreamResult<Option<RecordBatch>>> {

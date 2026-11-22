@@ -20,7 +20,7 @@
 use std::{fmt::Display, hash::Hash, sync::Arc};
 
 use arrow::{
-    array::{ArrayRef, UInt64Array},
+    array::{ArrayRef, BooleanArray, UInt64Array},
     datatypes::{DataType, Schema},
     record_batch::RecordBatch,
 };
@@ -34,6 +34,7 @@ use datafusion_physical_expr_common::physical_expr::{
     DynHash, PhysicalExpr, PhysicalExprRef,
 };
 
+use super::build_lookup::BuildLookup;
 use crate::joins::Map;
 
 /// RandomState wrapper that preserves the seed used to create it.
@@ -254,15 +255,15 @@ impl HashExpr {
 
 /// Physical expression that checks join keys in a [`Map`] (hash table or array map).
 ///
-/// Returns a [`BooleanArray`](arrow::array::BooleanArray) indicating if join keys (from `on_columns`) exist in the map.
+/// Returns a [`BooleanArray`] indicating if join keys (from `on_columns`) exist in the map.
 // TODO: rename to MapLookupExpr
 pub struct HashTableLookupExpr {
     /// Columns in the ON clause used to compute the join key for lookups
     on_columns: Vec<PhysicalExprRef>,
     /// Random state for hashing (with seeds preserved for serialization)
     random_state: SeededRandomState,
-    /// Map to check against (hash table or array map)
-    map: Arc<Map>,
+    /// Map to check against (hash table or array map), shared with the join that built it
+    map: Arc<BuildLookup<Map>>,
     /// Description for display
     description: String,
 }
@@ -281,6 +282,16 @@ impl HashTableLookupExpr {
         on_columns: Vec<PhysicalExprRef>,
         random_state: SeededRandomState,
         map: Arc<Map>,
+        description: String,
+    ) -> Self {
+        Self::shared(on_columns, random_state, BuildLookup::new(map), description)
+    }
+
+    /// A lookup in `map`, which the join that built it lets go once its probe side is done.
+    pub(crate) fn shared(
+        on_columns: Vec<PhysicalExprRef>,
+        random_state: SeededRandomState,
+        map: Arc<BuildLookup<Map>>,
         description: String,
     ) -> Self {
         Self {
@@ -316,7 +327,7 @@ impl Hash for HashTableLookupExpr {
         // hash maps to have the same content in practice.
         // Theoretically this is a public API and users could create identical hash maps,
         // but that seems unlikely and not worth paying the cost of deep comparison all the time.
-        Arc::as_ptr(&self.map).hash(state);
+        self.map.id().hash(state);
     }
 }
 
@@ -332,7 +343,7 @@ impl PartialEq for HashTableLookupExpr {
         self.on_columns == other.on_columns
             && self.description == other.description
             && self.random_state.seed() == other.random_state.seed()
-            && Arc::ptr_eq(&self.map, &other.map)
+            && self.map.id() == other.map.id()
     }
 }
 
@@ -353,7 +364,7 @@ impl PhysicalExpr for HashTableLookupExpr {
         self: Arc<Self>,
         children: Vec<Arc<dyn PhysicalExpr>>,
     ) -> Result<Arc<dyn PhysicalExpr>> {
-        Ok(Arc::new(HashTableLookupExpr::new(
+        Ok(Arc::new(HashTableLookupExpr::shared(
             children,
             self.random_state.clone(),
             Arc::clone(&self.map),
@@ -370,10 +381,17 @@ impl PhysicalExpr for HashTableLookupExpr {
     }
 
     fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
+        let Some(map) = self.map.get() else {
+            // The join's probe side is done: let every row through.
+            return Ok(ColumnarValue::Array(Arc::new(BooleanArray::from(vec![
+                true;
+                batch.num_rows()
+            ]))));
+        };
         // Evaluate columns
         let join_keys = evaluate_columns(&self.on_columns, batch)?;
 
-        match self.map.as_ref() {
+        match map.as_ref() {
             Map::HashMap(map) => {
                 with_hashes(&join_keys, self.random_state.random_state(), |hashes| {
                     let array = map.contain_hashes(hashes);

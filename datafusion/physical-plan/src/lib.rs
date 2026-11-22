@@ -96,6 +96,7 @@ pub mod placeholder_row;
 pub mod projection;
 #[cfg(feature = "proto")]
 pub mod proto;
+pub(crate) mod reclaim;
 pub mod recursive_query;
 pub mod repartition;
 pub mod reuse;

@@ -408,7 +408,7 @@ fn require_top_ordering(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn Executio
 
 /// Which child (if any) `require_top_ordering_helper` should descend into when
 /// searching for the operator that establishes the global ordering.
-fn output_requirement_child(plan: &dyn ExecutionPlan) -> Option<usize> {
+pub(crate) fn output_requirement_child(plan: &dyn ExecutionPlan) -> Option<usize> {
     if plan.children().len() == 1 {
         Some(0)
     } else if plan.downcast_ref::<ScalarSubqueryExec>().is_some() {
