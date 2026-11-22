@@ -502,7 +502,7 @@ impl<S: ValueState> FirstLastGroupsAccumulator<S> {
     fn update_state(
         &mut self,
         group_idx: usize,
-        orderings: &[ScalarValue],
+        orderings: &mut Vec<ScalarValue>,
         array: &ArrayRef,
         idx: usize,
     ) -> Result<()> {
@@ -512,7 +512,9 @@ impl<S: ValueState> FirstLastGroupsAccumulator<S> {
         debug_assert!(orderings.len() == self.ordering_req.len());
         let old_size = ScalarValue::size_of_vec(&self.orderings[group_idx]);
         self.orderings[group_idx].clear();
-        self.orderings[group_idx].extend_from_slice(orderings);
+        // A nested ordering scalar can be a slice of the entire input batch.
+        // Keep only the winning row before charging its buffers to this group.
+        self.orderings[group_idx].extend(orderings.drain(..).map(ScalarValue::compacted));
         let new_size = ScalarValue::size_of_vec(&self.orderings[group_idx]);
         self.size_of_orderings = self.size_of_orderings - old_size + new_size;
         Ok(())
@@ -658,7 +660,7 @@ impl<S: ValueState + 'static> GroupsAccumulator for FirstLastGroupsAccumulator<S
             )?;
 
             if self.should_update_state(group_idx, &ordering_buf)? {
-                self.update_state(group_idx, &ordering_buf, vals, idx)?;
+                self.update_state(group_idx, &mut ordering_buf, vals, idx)?;
             }
         }
 
@@ -729,7 +731,7 @@ impl<S: ValueState + 'static> GroupsAccumulator for FirstLastGroupsAccumulator<S
             extract_row_at_idx_to_buf(&val_and_order_cols[1..], idx, &mut ordering_buf)?;
 
             if self.should_update_state(group_idx, &ordering_buf)? {
-                self.update_state(group_idx, &ordering_buf, vals, idx)?;
+                self.update_state(group_idx, &mut ordering_buf, vals, idx)?;
             }
         }
 
@@ -1923,6 +1925,55 @@ mod tests {
         let expect: PrimitiveArray<Int64Type> = Int64Array::from(vec![Some(20)]);
         assert_eq!(eval_result, &expect);
 
+        Ok(())
+    }
+
+    #[test]
+    fn grouped_struct_ordering_owns_only_the_winning_row() -> Result<()> {
+        use arrow::array::{AsArray, StringViewArray, StructArray};
+
+        fn state_size(rows: usize, merge: bool) -> Result<usize> {
+            let strings = StringViewArray::from_iter_values(
+                (0..rows).map(|_| "a string stored outside the inline view"),
+            );
+            let field = Arc::new(Field::new("text", DataType::Utf8View, false));
+            let keys = StructArray::from(vec![(field, Arc::new(strings) as ArrayRef)]);
+            let key_type = keys.data_type().clone();
+            let schema = Schema::new(vec![Field::new("k", key_type.clone(), false)]);
+            let sort = PhysicalSortExpr {
+                expr: col("k", &schema)?,
+                options: SortOptions::default(),
+            };
+            let mut acc = FirstLastGroupsAccumulator::try_new(
+                PrimitiveValueState::<Int64Type>::new(DataType::Int64),
+                [sort].into(),
+                false,
+                &[key_type],
+                true,
+            )?;
+            let mut arrays: Vec<ArrayRef> = vec![
+                Arc::new(Int64Array::from(vec![42])),
+                Arc::new(keys.slice(0, 1)),
+            ];
+            if merge {
+                arrays.push(Arc::new(BooleanArray::from(vec![true])));
+                acc.merge_batch(&arrays, &[0], 1)?;
+            } else {
+                acc.update_batch(&arrays, &[0], None, 1)?;
+            }
+            let size = acc.size();
+            assert_eq!(
+                acc.evaluate(EmitTo::All)?
+                    .as_primitive::<Int64Type>()
+                    .value(0),
+                42
+            );
+            Ok(size)
+        }
+
+        for merge in [false, true] {
+            assert_eq!(state_size(1, merge)?, state_size(1024, merge)?);
+        }
         Ok(())
     }
 
