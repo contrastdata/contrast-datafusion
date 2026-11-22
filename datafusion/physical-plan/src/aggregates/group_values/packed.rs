@@ -342,6 +342,29 @@ impl<K: TableKey> GroupValuesPacked<K> {
             hashes: vec![],
         }
     }
+
+    #[inline]
+    fn group(&mut self, key: K, hash: u64) -> usize {
+        let word = key.word(hash);
+        let keys = &self.keys;
+        let found = self.map.find(hash, |&(found, group)| {
+            found == word && (!K::APART || keys[group as usize] == key)
+        });
+        match found {
+            Some(&(_, group)) => group as usize,
+            None => {
+                let group = self.len;
+                self.len += 1;
+                if K::APART {
+                    self.keys.push(key);
+                }
+                self.map.insert(hash, (word, group as u32), |&(word, _)| {
+                    word_hash::<K>(word)
+                });
+                group
+            }
+        }
+    }
 }
 
 impl<K: TableKey> GroupValues for GroupValuesPacked<K> {
@@ -350,34 +373,40 @@ impl<K: TableKey> GroupValues for GroupValuesPacked<K> {
         if self.len + self.batch.len() > u32::MAX as usize {
             return internal_err!("more than {} groups of packed keys", u32::MAX);
         }
-        self.hashes.clear();
-        self.hashes.extend(self.batch.iter().map(|key| key.hash()));
         groups.clear();
         groups.try_reserve(self.batch.len()).map_err(|e| {
             exec_datafusion_err!("failed to reserve {} groups: {e}", self.batch.len())
         })?;
-        for (row, (&key, &hash)) in self.batch.iter().zip(&self.hashes).enumerate() {
-            self.map.prefetch_ahead(&self.hashes, row);
-            let word = key.word(hash);
-            let keys = &self.keys;
-            let found = self.map.find(hash, |&(found, group)| {
-                found == word && (!K::APART || keys[group as usize] == key)
-            });
-            let group = match found {
-                Some(&(_, group)) => group as usize,
-                None => {
-                    let group = self.len;
-                    self.len += 1;
-                    if K::APART {
-                        self.keys.push(key);
-                    }
-                    self.map.insert(hash, (word, group as u32), |&(word, _)| {
-                        word_hash::<K>(word)
-                    });
-                    group
-                }
-            };
-            groups.push(group);
+        // Clustered columns often keep the same packed key over many rows. Probe
+        // across the batch before trading prefetched lookups for a scan of runs.
+        let stride = self.batch.len() / 8;
+        if stride >= 8
+            && (0..8)
+                .filter(|i| {
+                    let row = i * stride;
+                    self.batch[row] == self.batch[row + 1]
+                })
+                .count()
+                >= 6
+        {
+            let mut row = 0;
+            while row < self.batch.len() {
+                let key = self.batch[row];
+                let end = self.batch[row + 1..]
+                    .iter()
+                    .position(|&next| next != key)
+                    .map_or(self.batch.len(), |n| row + 1 + n);
+                let group = self.group(key, key.hash());
+                groups.resize(end, group);
+                row = end;
+            }
+        } else {
+            self.hashes.clear();
+            self.hashes.extend(self.batch.iter().map(|key| key.hash()));
+            for row in 0..self.batch.len() {
+                self.map.prefetch_ahead(&self.hashes, row);
+                groups.push(self.group(self.batch[row], self.hashes[row]));
+            }
         }
         Ok(())
     }
@@ -530,6 +559,12 @@ mod tests {
             batch(
                 vec![Some(1), None, Some(1), Some(-1), Some(0), None],
                 vec![Some(2), Some(2), Some(2), None, Some(0), None],
+            ),
+            batch(
+                (0..1031).map(|row| Some((row / 83) % 7 - 3)).collect(),
+                (0..1031)
+                    .map(|row| (row / 83 % 3 != 0).then_some(-2))
+                    .collect(),
             ),
             batch(
                 (0..1000).map(|row| Some(row % 7 - 3)).collect(),
