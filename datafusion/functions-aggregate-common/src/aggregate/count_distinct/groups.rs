@@ -32,7 +32,8 @@
 //!   stored in the pair itself, as their bits. Floating-point values are
 //!   distinct when their bits are, as in the accumulators without groups.
 //! * Integers ([`IntegerDistinctCountGroupsAccumulator`]) keep the hash set
-//!   of pairs they had before the other types were counted so.
+//!   of pairs or per-group sets. For integers up to 32 bits, a sparse first
+//!   batch can select one inline value per group with additional pairs in a hash set.
 //! * Byte values ([`BytesDistinctCountGroupsAccumulator`]: strings, binary,
 //!   their view and fixed-size forms, and dictionaries of them) are interned
 //!   first ([`Interner`]): each distinct value is stored once, whatever the
@@ -101,6 +102,9 @@ use datafusion_common::{
     Result, exec_datafusion_err, internal_datafusion_err, internal_err,
 };
 use datafusion_expr_common::groups_accumulator::{EmitTo, GroupsAccumulator};
+
+mod sparse_integers;
+use sparse_integers::AdaptiveIntegerGroups;
 
 /// Multipliers of the hash functions: odd 64-bit constants.
 const K0: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -2393,27 +2397,15 @@ fn primitive_accumulator(data_type: &DataType) -> Option<Box<dyn GroupsAccumulat
         };
     }
     match data_type {
-        DataType::Int8 => Some(Box::new(
-            IntegerDistinctCountGroupsAccumulator::<Int8Type>::new(),
-        )),
-        DataType::Int16 => Some(Box::new(IntegerDistinctCountGroupsAccumulator::<
-            Int16Type,
-        >::new())),
-        DataType::Int32 => Some(Box::new(IntegerDistinctCountGroupsAccumulator::<
-            Int32Type,
-        >::new())),
+        DataType::Int8 => Some(Box::new(AdaptiveIntegerGroups::<Int8Type>::new())),
+        DataType::Int16 => Some(Box::new(AdaptiveIntegerGroups::<Int16Type>::new())),
+        DataType::Int32 => Some(Box::new(AdaptiveIntegerGroups::<Int32Type>::new())),
         DataType::Int64 => Some(Box::new(IntegerDistinctCountGroupsAccumulator::<
             Int64Type,
         >::new())),
-        DataType::UInt8 => Some(Box::new(IntegerDistinctCountGroupsAccumulator::<
-            UInt8Type,
-        >::new())),
-        DataType::UInt16 => Some(Box::new(IntegerDistinctCountGroupsAccumulator::<
-            UInt16Type,
-        >::new())),
-        DataType::UInt32 => Some(Box::new(IntegerDistinctCountGroupsAccumulator::<
-            UInt32Type,
-        >::new())),
+        DataType::UInt8 => Some(Box::new(AdaptiveIntegerGroups::<UInt8Type>::new())),
+        DataType::UInt16 => Some(Box::new(AdaptiveIntegerGroups::<UInt16Type>::new())),
+        DataType::UInt32 => Some(Box::new(AdaptiveIntegerGroups::<UInt32Type>::new())),
         DataType::UInt64 => Some(Box::new(IntegerDistinctCountGroupsAccumulator::<
             UInt64Type,
         >::new())),
