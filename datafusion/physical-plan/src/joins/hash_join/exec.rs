@@ -4357,11 +4357,12 @@ mod tests {
         let (rows, distinct) = (4000, 10);
         for in_map in [true, false] {
             let built = cut_build(rows, distinct, in_map)?;
+            let hashes = built.map.num_of_distinct_key();
             // What compacting it allocates: the views, the strings and the
             // numbers in buffers of their size, and the groups of a table of
-            // ten hashes.
-            let copies = rows * (16 + 22 + 8) + JoinHashMapU32::size_for(distinct)
-                - distinct * size_of::<u32>();
+            // distinct hashes.
+            let copies = rows * (16 + 22 + 8) + JoinHashMapU32::size_for(hashes)
+                - hashes * size_of::<u32>();
             assert_eq!(built.copies(), copies);
             let compacted = cut_build(rows, distinct, in_map)?.compacted()?;
             assert_eq!(compacted.copies(), 0);
@@ -4373,10 +4374,10 @@ mod tests {
             assert_eq!(probed(&compacted, &probe)?, probed(&built, &probe)?);
 
             // Its rows in buffers of their size, a view, a string of 22 bytes
-            // and a number each, and a table of slots for ten hashes and of a
+            // and a number each, and a table of slots for its hashes and of a
             // chain of the rows.
             let rows_bytes = rows * (16 + 22 + 8);
-            let table = JoinHashMapU32::size_for(distinct) + (rows - distinct) * 4;
+            let table = JoinHashMapU32::size_for(hashes) + (rows - hashes) * 4;
             assert_eq!(compacted.map_size, table);
             assert_eq!(compacted.size(), rows_bytes + table);
             assert!(4 * compacted.size() < built.size(), "{}", built.size());
@@ -4405,8 +4406,9 @@ mod tests {
         let (rows, distinct) = (4000, 10);
         let build = || -> Result<JoinBuild> {
             let mut build = cut_build(rows, distinct, false)?;
-            let listed = distinct_key_values(&build.map, &build.values)?.unwrap();
-            let list = build_struct_inlist_values(&listed)?.unwrap();
+            // The first cycle contains every key once, even when table hashes collide.
+            let indices = UInt32Array::from_iter_values(0..distinct as u32);
+            let list = take(&build.values[0], &indices, None)?;
             build.membership = PushdownStrategy::InList(list);
             Ok(build)
         };
@@ -4424,8 +4426,9 @@ mod tests {
             panic!("a build of a list");
         };
         assert_eq!(list.len(), distinct);
-        let rows_copies = rows * (16 + 22 + 8) + JoinHashMapU32::size_for(distinct)
-            - distinct * size_of::<u32>();
+        let hashes = built.map.num_of_distinct_key();
+        let rows_copies = rows * (16 + 22 + 8) + JoinHashMapU32::size_for(hashes)
+            - hashes * size_of::<u32>();
         assert_eq!(built.copies(), rows_copies + compacted_size(list).unwrap());
 
         let compacted = build()?.compacted()?;
