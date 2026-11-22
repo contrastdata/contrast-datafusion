@@ -393,10 +393,8 @@ struct FirstLastGroupsAccumulator<S: ValueState> {
     // to avoid calling `ScalarValue::size_of_vec` by Self.size.
     size_of_orderings: usize,
 
-    // buffer for `get_filtered_extreme_of_each_group`
-    // filter_min_of_each_group_buf.0[group_idx] -> idx_in_val
-    // only valid if filter_min_of_each_group_buf.1[group_idx] == true
-    extreme_of_each_group_buf: (Vec<usize>, BooleanBufferBuilder),
+    // Index into this batch's winners, or usize::MAX for an untouched group.
+    batch_positions: Vec<usize>,
 
     // =========== option ============
 
@@ -436,7 +434,7 @@ impl<S: ValueState> FirstLastGroupsAccumulator<S> {
             orderings: Vec::new(),
             is_sets: BooleanBufferBuilder::new(0),
             size_of_orderings: 0,
-            extreme_of_each_group_buf: (Vec::new(), BooleanBufferBuilder::new(0)),
+            batch_positions: Vec::new(),
             pick_first_in_group,
         })
     }
@@ -495,8 +493,7 @@ impl<S: ValueState> FirstLastGroupsAccumulator<S> {
 
         self.is_sets.resize(new_size);
 
-        self.extreme_of_each_group_buf.0.resize(new_size, 0);
-        self.extreme_of_each_group_buf.1.resize(new_size);
+        self.batch_positions.resize(new_size, usize::MAX);
     }
 
     fn update_state(
@@ -524,10 +521,7 @@ impl<S: ValueState> FirstLastGroupsAccumulator<S> {
         &mut self,
         emit_to: EmitTo,
     ) -> Result<(ArrayRef, Vec<Vec<ScalarValue>>, BooleanBuffer)> {
-        emit_to.take_needed(&mut self.extreme_of_each_group_buf.0);
-        self.extreme_of_each_group_buf
-            .1
-            .truncate(self.extreme_of_each_group_buf.0.len());
+        emit_to.take_needed(&mut self.batch_positions);
 
         Ok((
             self.state.take(emit_to)?,
@@ -555,15 +549,7 @@ impl<S: ValueState> FirstLastGroupsAccumulator<S> {
         vals: &ArrayRef,
         is_set_arr: Option<&BooleanArray>,
     ) -> Result<Vec<(usize, usize)>> {
-        // Set all values in min_of_each_group_buf.1 to false.
-        self.extreme_of_each_group_buf.1.truncate(0);
-        self.extreme_of_each_group_buf
-            .1
-            .append_n(self.is_sets.len(), false);
-
-        // No need to call `clear` since `self.min_of_each_group_buf.0[group_idx]`
-        // is only valid when `self.min_of_each_group_buf.1[group_idx] == true`.
-
+        let mut winners: Vec<(usize, usize)> = Vec::new();
         let comparator = {
             assert_eq!(orderings.len(), self.ordering_req.len());
             let sort_columns = orderings
@@ -599,31 +585,25 @@ impl<S: ValueState> FirstLastGroupsAccumulator<S> {
                 continue;
             }
 
-            let is_valid = self.extreme_of_each_group_buf.1.get_bit(group_idx);
-
-            if !is_valid {
-                self.extreme_of_each_group_buf.1.set_bit(group_idx, true);
-                self.extreme_of_each_group_buf.0[group_idx] = idx_in_val;
+            let position = &mut self.batch_positions[group_idx];
+            if *position == usize::MAX {
+                *position = winners.len();
+                winners.push((group_idx, idx_in_val));
             } else {
-                let ordering = comparator
-                    .compare(self.extreme_of_each_group_buf.0[group_idx], idx_in_val);
-
+                let best = &mut winners[*position].1;
+                let ordering = comparator.compare(*best, idx_in_val);
                 if (ordering.is_gt() && self.pick_first_in_group)
                     || (ordering.is_lt() && !self.pick_first_in_group)
                 {
-                    self.extreme_of_each_group_buf.0[group_idx] = idx_in_val;
+                    *best = idx_in_val;
                 }
             }
         }
 
-        Ok(self
-            .extreme_of_each_group_buf
-            .0
-            .iter()
-            .enumerate()
-            .filter(|(group_idx, _)| self.extreme_of_each_group_buf.1.get_bit(*group_idx))
-            .map(|(group_idx, idx_in_val)| (group_idx, *idx_in_val))
-            .collect::<Vec<_>>())
+        for &(group_idx, _) in &winners {
+            self.batch_positions[group_idx] = usize::MAX;
+        }
+        Ok(winners)
     }
 }
 
@@ -673,14 +653,14 @@ impl<S: ValueState + 'static> GroupsAccumulator for FirstLastGroupsAccumulator<S
 
     fn state(&mut self, emit_to: EmitTo) -> Result<Vec<ArrayRef>> {
         let (val_arr, orderings, is_sets) = self.take_state(emit_to)?;
-        let mut result = Vec::with_capacity(self.orderings.len() + 2);
+        let mut result = Vec::with_capacity(self.ordering_req.len() + 2);
 
         result.push(val_arr);
 
         let ordering_cols = {
             let mut ordering_cols = Vec::with_capacity(self.ordering_req.len());
             for _ in 0..self.ordering_req.len() {
-                ordering_cols.push(Vec::with_capacity(self.orderings.len()));
+                ordering_cols.push(Vec::with_capacity(orderings.len()));
             }
             for row in orderings.into_iter() {
                 debug_assert!(row.len() == self.ordering_req.len());
@@ -749,8 +729,7 @@ impl<S: ValueState + 'static> GroupsAccumulator for FirstLastGroupsAccumulator<S
         self.state.size()
             + self.is_sets.capacity() / 8 // capacity is in bits, so convert to bytes
             + self.size_of_orderings
-            + self.extreme_of_each_group_buf.0.capacity() * size_of::<usize>()
-            + self.extreme_of_each_group_buf.1.capacity() / 8
+            + self.batch_positions.capacity() * size_of::<usize>()
     }
     fn convert_to_state(
         &self,
