@@ -22,7 +22,7 @@ use self::proven::unproven_in_rows;
 use crate::access_plan::PreparedAccessPlan;
 use crate::adaptive_row_filter::{
     AdaptiveRowFilters, ConjunctProofs, FileFilters, Recording, awaits_dynamic_filter,
-    coalesce_batches, unproven_conjuncts,
+    coalesce_batches, dynamic_conjunct_pending, unproven_conjuncts,
 };
 use crate::bloom_filter_probe::load_probed;
 use crate::byte_strings::ByteStrings;
@@ -81,7 +81,7 @@ use datafusion_physical_expr_adapter::PhysicalExprAdapterFactory;
 use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
 use datafusion_physical_expr_common::sort_expr::LexOrdering;
 use datafusion_physical_plan::metrics::{
-    BaselineMetrics, Count, ExecutionPlanMetricsSet,
+    BaselineMetrics, Count, ExecutionPlanMetricsSet, MetricBuilder, MetricType,
 };
 use datafusion_pruning::{FilePruner, PruningPredicate, PruningPredicateBuilder};
 
@@ -89,7 +89,7 @@ use datafusion_pruning::{FilePruner, PruningPredicate, PruningPredicateBuilder};
 use datafusion_common::config::EncryptionFactoryOptions;
 #[cfg(feature = "parquet_encryption")]
 use datafusion_execution::parquet_encryption::EncryptionFactory;
-use futures::{FutureExt, StreamExt, future::BoxFuture, stream::BoxStream};
+use futures::{FutureExt, StreamExt, TryStreamExt, future::BoxFuture, stream::BoxStream};
 use log::debug;
 use parquet::arrow::ParquetRecordBatchStreamBuilder;
 use parquet::arrow::arrow_reader::metrics::ArrowReaderMetrics;
@@ -2711,6 +2711,38 @@ impl RowGroupsPrunedParquetOpen {
             }
             _ => stream,
         };
+        // Count at the scan output, before any downstream exchange. A batch
+        // counts once even when several pushed filters are pending.
+        let mut dynamic: Vec<_> = prepared
+            .predicate
+            .iter()
+            .flat_map(split_conjunction)
+            .filter(|expr| expr.downcast_ref::<DynamicFilterPhysicalExpr>().is_some())
+            .cloned()
+            .collect();
+        let stream = if dynamic.is_empty() {
+            stream
+        } else {
+            let rows = MetricBuilder::new(&prepared.metrics)
+                .with_type(MetricType::Summary)
+                .counter(
+                    "output_rows_with_pending_dynamic_filter",
+                    prepared.partition_index,
+                );
+            dynamic.retain(dynamic_conjunct_pending);
+            if dynamic.is_empty() {
+                stream
+            } else {
+                stream
+                    .inspect_ok(move |batch| {
+                        dynamic.retain(dynamic_conjunct_pending);
+                        if !dynamic.is_empty() {
+                            rows.add(batch.num_rows());
+                        }
+                    })
+                    .boxed()
+            }
+        };
         // Outside the early stop: what a TopK filter ends early has no row
         // that passes it.
         Ok(match recorder {
@@ -4664,6 +4696,37 @@ mod test {
             make_dynamic_expr(Arc::new(Literal::new(ScalarValue::Boolean(Some(true)))));
         let num_rows = count_adaptive_scan_rows(&batch, &pending, &[0, 1], None).await;
         assert_eq!(num_rows, 8);
+    }
+
+    #[tokio::test]
+    async fn pending_rows_count_only_batches_emitted_before_publication() {
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let batch = record_batch!(("a", Int32, vec![Some(1), Some(2), Some(3)])).unwrap();
+        let size =
+            write_parquet(Arc::clone(&store), "pending.parquet", batch.clone()).await;
+        let filter =
+            make_dynamic_expr(Arc::new(Literal::new(ScalarValue::Boolean(Some(true)))));
+        let metrics = ExecutionPlanMetricsSet::new();
+        let mut builder = ParquetMorselizerBuilder::new()
+            .with_store(store)
+            .with_schema(batch.schema())
+            .with_projection_indices(&[0])
+            .with_predicate(Arc::clone(&filter))
+            .with_metrics(metrics.clone());
+        builder.batch_size = 1;
+        let file = PartitionedFile::new("pending.parquet".to_string(), size as u64);
+        let mut stream = open_file(&builder.build(), file).await.unwrap();
+        assert_eq!(stream.next().await.unwrap().unwrap().num_rows(), 1);
+        filter
+            .downcast_ref::<DynamicFilterPhysicalExpr>()
+            .unwrap()
+            .update(logical2physical(&col("a").gt(lit(0)), &batch.schema()))
+            .unwrap();
+        assert_eq!(count_batches_and_rows(stream).await.1, 2);
+        assert_eq!(
+            counter_metric_value(&metrics, "output_rows_with_pending_dynamic_filter"),
+            1
+        );
     }
 
     /// Skips the rows at the given positions of a file.

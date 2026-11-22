@@ -698,11 +698,15 @@ fn hash(expr: &Arc<dyn PhysicalExpr>) -> u64 {
 /// Whether a conjunct of `predicate` is a dynamic filter that checks nothing
 /// yet and may come to.
 pub(crate) fn awaits_dynamic_filter(predicate: &Arc<dyn PhysicalExpr>) -> bool {
-    split_conjunction(predicate).into_iter().any(|conjunct| {
-        conjunct
-            .downcast_ref::<DynamicFilterPhysicalExpr>()
-            .is_some_and(|filter| DynamicState::of(filter) == DynamicState::Pending)
-    })
+    split_conjunction(predicate)
+        .into_iter()
+        .any(dynamic_conjunct_pending)
+}
+
+/// Whether this dynamic conjunct is still waiting for its first predicate.
+pub(crate) fn dynamic_conjunct_pending(expr: &Arc<dyn PhysicalExpr>) -> bool {
+    expr.downcast_ref::<DynamicFilterPhysicalExpr>()
+        .is_some_and(|filter| DynamicState::of(filter) == DynamicState::Pending)
 }
 
 /// What a dynamic filter checks when a file opens.
