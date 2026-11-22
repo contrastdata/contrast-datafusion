@@ -7213,6 +7213,42 @@ mod tests {
         )
     }
 
+    #[tokio::test]
+    async fn a_probe_that_rejects_every_candidate_yields_before_finishing() -> Result<()>
+    {
+        let values = vec![1; 256];
+        let input = build_table(("a", &values), ("b", &values), ("c", &values));
+        let key: PhysicalExprRef = Arc::new(Column::new("a", 0));
+        let join = join_with_filter(
+            Arc::clone(&input),
+            input,
+            vec![(Arc::clone(&key), key)],
+            prepare_join_filter(), // left.c > right.c
+            &JoinType::RightSemi,
+            NullEquality::NullEqualsNothing,
+        )?;
+        let mut stream = join.execute(0, prepare_task_ctx(8, true))?;
+        let metrics = join.metrics().unwrap();
+        let yielded = futures::future::poll_fn(|cx| match stream.poll_next_unpin(cx) {
+            Poll::Pending
+                if metrics
+                    .sum_by_name("input_rows")
+                    .is_some_and(|rows| rows.as_usize() > 0) =>
+            {
+                Poll::Ready(Ok(true))
+            }
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Some(Err(error))) => Poll::Ready(Err(error)),
+            Poll::Ready(_) => Poll::Ready(Ok(false)),
+        })
+        .await?;
+        assert!(
+            yielded,
+            "one probe batch must not monopolize the task until every candidate has been rejected"
+        );
+        Ok(())
+    }
+
     #[apply(hash_join_exec_configs)]
     #[tokio::test]
     async fn join_inner_with_filter(
