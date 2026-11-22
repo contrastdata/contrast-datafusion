@@ -2073,7 +2073,7 @@ mod tests {
         );
         let scalar = ScalarFunctionExpr::new(
             "f",
-            Arc::new(scalar),
+            Arc::new(scalar.with_aliases(["alias"]).with_aliases(["another"])),
             vec![column("a", 0)],
             Arc::new(Field::new("f", DataType::Int32, true)),
             Arc::new(ConfigOptions::default()),
@@ -2091,7 +2091,7 @@ mod tests {
         );
         let aggregate = aggregate_of(
             AggregateMode::Single,
-            Arc::new(aggregate),
+            Arc::new(aggregate.with_aliases(["alias"])),
             "s",
             false,
             None,
@@ -2105,7 +2105,9 @@ mod tests {
                 Arc::new(|| Ok(Box::new(NoEvaluator)));
             let (argument, returns) = (DataType::Int64, Arc::new(DataType::Int64));
             let function = create_udwf("f", argument, returns, volatility, evaluator);
-            let function = WindowFunctionDefinition::WindowUDF(Arc::new(function));
+            let function = WindowFunctionDefinition::WindowUDF(Arc::new(
+                function.with_aliases(["alias"]),
+            ));
             window(function, 0, false, true).fingerprint.unwrap_err()
         };
         let reason = window(Volatility::Immutable);

@@ -95,6 +95,16 @@ impl Hash for WindowUDF {
 }
 
 impl WindowUDF {
+    /// Whether this function, including through aliases, identifies its implementation
+    /// by a closure address that can be recycled between queries.
+    pub fn is_closure_backed(&self) -> bool {
+        let mut implementation = self.inner.as_ref();
+        while let Some(alias) = implementation.downcast_ref::<AliasedWindowUDFImpl>() {
+            implementation = alias.inner.as_ref();
+        }
+        implementation.is::<crate::expr_fn::SimpleWindowUDF>()
+    }
+
     /// Create a new `WindowUDF` from a `[WindowUDFImpl]` trait object
     ///
     /// Note this is the same as using the `From` impl (`WindowUDF::from`)
