@@ -86,8 +86,8 @@ impl AggregateUDFImpl for Grouping {
         &self.signature
     }
 
-    fn order_sensitivity(&self) -> datafusion_expr::utils::AggregateOrderSensitivity {
-        datafusion_expr::utils::AggregateOrderSensitivity::Insensitive
+    fn follows_from_rows(&self) -> bool {
+        true
     }
 
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {

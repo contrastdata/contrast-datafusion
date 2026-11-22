@@ -722,21 +722,9 @@ impl DataSource for FileScanConfig {
                     "no rule for what the scan carries with its files",
                 ));
             }
-            let ObjectMeta {
-                location: _,
-                last_modified,
-                size: _,
-                e_tag,
-                version,
-            } = &file.object_meta;
-            // A file made up from its path and its size, as
-            // `PartitionedFile::new` makes one, has the path and the size of
-            // a file written in its place. Whoever knows that none is can
-            // say so with a rule of its own.
-            if e_tag.is_none()
-                && version.is_none()
-                && *last_modified == chrono::DateTime::UNIX_EPOCH
-            {
+            // Modification times can be preserved on replacement or rounded by a store.
+            // Callers with immutable paths can opt in through fingerprint_with.
+            if file.object_meta.e_tag.is_none() && file.object_meta.version.is_none() {
                 return Err(NoFingerprint::new(
                     "nothing tells a file of the scan from one written in its place",
                 ));
@@ -1335,6 +1323,12 @@ impl FileScanConfig {
         }
         let mut files: BTreeMap<Fingerprint, Read> = BTreeMap::new();
         let mut shared = BTreeSet::new();
+        if limit.is_some() {
+            state.write_usize(file_groups.len());
+            for group in file_groups {
+                state.write_usize(group.len());
+            }
+        }
         for file in file_groups.iter().flat_map(FileGroup::iter) {
             let PartitionedFile {
                 object_meta:
@@ -1371,16 +1365,32 @@ impl FileScanConfig {
             if let Some(schema) = arrow_schema {
                 part.write_schema(schema);
             }
-            let parts = match extensions(file, &mut part)? {
+            let read = extensions(file, &mut part)?;
+            let identity = part.finish();
+            if limit.is_some() {
+                // Fetch applies per partition. Group boundaries and the order of
+                // ranges within a group determine which rows reach the limit.
+                state.write_fingerprint(&identity);
+                state.write_hash(&range.as_ref().map(|r| (r.start, r.end)));
+                match &read {
+                    FileRead::Range => state.write_usize(0),
+                    FileRead::Parts(parts) => {
+                        state.write_usize(1);
+                        state.write_hash(parts);
+                    }
+                    FileRead::Shared => state.write_usize(2),
+                }
+            }
+            let parts = match read {
                 FileRead::Range => None,
                 FileRead::Parts(parts) => Some(parts),
                 // What another entry of the file is written as reading.
                 FileRead::Shared => {
-                    shared.insert(part.finish());
+                    shared.insert(identity);
                     continue;
                 }
             };
-            let read = files.entry(part.finish()).or_insert(Read {
+            let read = files.entry(identity).or_insert(Read {
                 size: *size,
                 ranges: vec![],
                 parts: Some(vec![]),

@@ -247,8 +247,8 @@ impl AggregateUDFImpl for BitwiseOperation {
         &self.signature
     }
 
-    fn order_sensitivity(&self) -> datafusion_expr::utils::AggregateOrderSensitivity {
-        datafusion_expr::utils::AggregateOrderSensitivity::Insensitive
+    fn follows_from_rows(&self) -> bool {
+        true
     }
 
     fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {

@@ -1491,14 +1491,13 @@ mod tests {
             of(&(Arc::new(sums.unwrap()) as Plan))
         };
         assert!(sums(aggregate).any_valid);
-        // The least of them orders negative zero below zero, and NaNs by
-        // their bits, so it is one value whatever order the rows come in.
+        // Float MIN retains the execution kernel’s NaN and signed-zero behavior.
         let least = AggregateExprBuilder::new(min_udaf(), vec![column("b", 1)])
             .schema(floats.schema())
             .alias("s")
             .build()
             .unwrap();
-        assert!(!sums(least).any_valid);
+        assert!(sums(least).any_valid);
         // In two steps, the node that finishes the aggregation says so.
         let states = aggregate_of(
             AggregateMode::Partial,

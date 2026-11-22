@@ -457,6 +457,7 @@ impl JoinBuild {
             membership,
             elapsed,
         } = self;
+        let list_is_keys = matches!(&membership, PushdownStrategy::InList(list) if values.len() == 1 && Arc::ptr_eq(list, &values[0]));
         let columns = batch.columns().iter().map(compact).collect::<Vec<_>>();
         // A key that is a column of the build side is that column, compacted
         // once.
@@ -476,6 +477,9 @@ impl JoinBuild {
             PushdownStrategy::Map(shared) => {
                 drop(shared);
                 None
+            }
+            PushdownStrategy::InList(_) if list_is_keys => {
+                Some(PushdownStrategy::InList(Arc::clone(&values[0])))
             }
             PushdownStrategy::InList(list) => Some(PushdownStrategy::InList(list)),
             PushdownStrategy::Empty => Some(PushdownStrategy::Empty),
@@ -906,6 +910,8 @@ fn try_grow(
 pub(super) struct JoinLeftData {
     /// What the join built of the rows of the build side.
     build: Arc<JoinBuild>,
+    /// A cache hit needs its own releasable probe-filter handle.
+    cached_membership: Option<PushdownStrategy>,
     /// For a table that is held to be kept with those of the other
     /// partitions of a partitioned join: the partition.
     held_as: Option<PartitionBuild>,
@@ -983,6 +989,8 @@ impl JoinLeftData {
             BooleanBufferBuilder::new(0)
         };
         Ok(Self {
+            cached_membership: matches!(build.membership, PushdownStrategy::Map(_))
+                .then(|| PushdownStrategy::Map(BuildLookup::new(Arc::clone(&build.map)))),
             bounds: with_bounds.then(|| build.bounds.clone()).flatten(),
             build,
             spilled: None,
@@ -1049,7 +1057,9 @@ impl JoinLeftData {
 
     /// returns a reference to the InList values for filter pushdown
     pub(super) fn membership(&self) -> &PushdownStrategy {
-        &self.build.membership
+        self.cached_membership
+            .as_ref()
+            .unwrap_or(&self.build.membership)
     }
 
     /// Decrements the counter of running threads, and returns `true`
@@ -4059,6 +4069,7 @@ async fn collect_left_input(
     };
     let partition = reuse.and_then(BuildReuse::into_partition);
     let data = JoinLeftData {
+        cached_membership: None,
         bounds: should_compute_dynamic_filters
             .then(|| build.bounds.clone())
             .flatten(),

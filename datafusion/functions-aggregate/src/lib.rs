@@ -250,7 +250,7 @@ mod tests {
             ("sum", &["i"], true),
             ("sum", &["d"], true),
             ("sum", &["f"], false),
-            ("avg", &["d"], true),
+            ("avg", &["d"], false),
             // An average of integers is one of floating-point numbers.
             ("avg", &["i"], false),
             ("avg", &["f"], false),
