@@ -106,7 +106,7 @@ pub struct ArrayMap {
     // min val in buildSide
     offset: u64,
     // next[buildSideIdx] -> next matching valIdxInBuildSide + 1; 0 for end of chain.
-    // If next is empty, it means there are no duplicate keys (no conflicts).
+    // Empty when keys are unique or only one build row per key is needed.
     // It uses the same chain-based conflict resolution as [`JoinHashMapType`].
     next: Vec<u32>,
     num_of_distinct_key: usize,

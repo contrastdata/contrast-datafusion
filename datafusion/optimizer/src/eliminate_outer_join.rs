@@ -595,11 +595,14 @@ mod tests {
                 None,
             )?
             .build()?;
-        let LogicalPlan::Join(mut null_safe) = plan.clone() else {
+        let LogicalPlan::Join(mut semi) = plan.clone() else {
             unreachable!()
         };
-        null_safe.null_equality = NullEquality::NullEqualsNull;
-        assert!(push_semi_into_padded_input(&null_safe)?.is_none());
+        semi.null_equality = NullEquality::NullEqualsNull;
+        assert!(push_semi_into_padded_input(&semi)?.is_none());
+        semi.null_equality = NullEquality::NullEqualsNothing;
+        semi.on[0].0 = col("x.b");
+        assert!(push_semi_into_padded_input(&semi)?.is_none());
         assert_optimized_plan_equal!(plan, @r"
         Inner Join: x.a = y.a
           TableScan: x
