@@ -80,8 +80,8 @@ use arrow::array::{
     Array, ArrayRef, AsArray, BooleanBufferBuilder, GenericByteViewArray, UInt32Array,
     UInt64Array, new_empty_array,
 };
-use arrow::compute::kernels::cmp::not_distinct;
-use arrow::compute::{concat, take};
+use arrow::compute::concat;
+use arrow::compute::{kernels::cmp::not_distinct, take};
 use arrow::datatypes::{ByteViewType, SchemaRef};
 use arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use arrow::util::bit_util;
@@ -150,7 +150,6 @@ fn try_create_array_map(
     perfect_hash_join_min_key_density: f64,
     null_equality: NullEquality,
     build_partitions: usize,
-    partition: Option<&PartitionBuild>,
 ) -> Result<Option<(ArrayMap, RecordBatch, Vec<ArrayRef>)>> {
     if on_left.len() != 1 {
         return Ok(None);
@@ -221,7 +220,7 @@ fn try_create_array_map(
 
     let mem_size = ArrayMap::estimate_memory_size(min_val, max_val, num_row);
     // The array map only speeds the join up: without room for it, the join uses a hash map.
-    if grow_into(reservation, headroom, None, partition, mem_size).is_err() {
+    if grow_into(reservation, headroom, None, None, mem_size).is_err() {
         return Ok(None);
     }
 
@@ -371,14 +370,20 @@ pub(super) struct JoinBuild {
     /// keys were summarized.
     summary_intervals: Option<usize>,
     /// Membership testing strategy for filter pushdown
-    /// Contains either InList values for small build sides or hash table reference for large build sides.
-    /// The lookup of a hash table here is never let go: each execution
-    /// looks rows up through one of its own, which its join lets go once its
-    /// probe side is done (see [`JoinLeftData::new`]), while the build may be
-    /// kept for later queries.
+    /// Contains either InList values for small build sides or hash table reference for large build sides
     membership: PushdownStrategy,
     /// The time it took to collect the rows and to build the table.
     elapsed: Duration,
+}
+
+/// The most intervals of the summaries of the join keys `on_left` that a join
+/// under `config` pushes down with its dynamic filter, if it summarizes them.
+fn key_summary_intervals(
+    config: &ConfigOptions,
+    on_left: &[PhysicalExprRef],
+) -> Option<usize> {
+    (config.optimizer.hash_join_key_summary_pushdown && !on_left.iter().any(is_volatile))
+        .then_some(config.optimizer.hash_join_key_summary_max_intervals)
 }
 
 /// The arrays of `list`, the values of an IN list of `keys` join keys for a
@@ -391,41 +396,24 @@ fn list_arrays(list: &ArrayRef, keys: usize) -> Vec<ArrayRef> {
     }
 }
 
-/// The memory that `arrays`, of one length, hold beyond what `counter`
-/// counted already.
-fn count_arrays(counter: &mut RecordBatchMemoryCounter, arrays: &[ArrayRef]) -> usize {
-    let Some(rows) = arrays.first().map(|array| array.len()) else {
-        return 0;
-    };
-    let fields = arrays
-        .iter()
-        .map(|values| Field::new("key", values.data_type().clone(), true))
-        .collect::<Vec<_>>();
-    let rows = RecordBatchOptions::new().with_row_count(Some(rows));
-    match RecordBatch::try_new_with_options(
-        Arc::new(Schema::new(fields)),
-        arrays.to_vec(),
-        &rows,
-    ) {
-        Ok(arrays) => counter.count_batch(&arrays),
-        Err(_) => arrays
-            .iter()
-            .map(|values| values.get_array_memory_size())
-            .sum(),
-    }
-}
-
 impl JoinBuild {
     /// The memory that the build holds, counting once the buffers that its
     /// rows and its key values share.
     fn size(&self) -> usize {
         let mut counter = RecordBatchMemoryCounter::new();
-        let mut size = counter.count_batch(&self.batch) + self.map_size;
-        size += count_arrays(&mut counter, &self.values);
-        // The values of a list for a dynamic filter are those of the keys, or
-        // each key once.
+        let summaries = self.bounds.as_ref().and_then(PartitionBounds::summaries);
+        let summary_bytes: usize = summaries
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|s| s.size())
+            .sum();
+        let mut size = counter.count_batch(&self.batch) + self.map_size + summary_bytes;
+        for key in &self.values {
+            size += counter.count_array(key.as_ref());
+        }
         if let PushdownStrategy::InList(list) = &self.membership {
-            size += count_arrays(&mut counter, &list_arrays(list, self.values.len()));
+            size += counter.count_array(list.as_ref());
         }
         size
     }
@@ -505,8 +493,11 @@ impl JoinBuild {
         let batch = RecordBatch::try_new_with_options(batch.schema(), columns, &rows)?;
         // A filter that looks rows up in the table holds it too: it is let go
         // while the table shrinks, and made again of the table shrunk. A list
-        // of the keys is made again of the keys compacted, and a list of each
-        // key once, of its values compacted.
+        // stays a list, so that a join that takes the build pushes down the
+        // filter that one that builds it does: a list of the keys is made
+        // again of the keys compacted, and one of each key once, of its
+        // values compacted, as views of strings may hold the buffers of all
+        // the rows.
         let membership = match membership {
             PushdownStrategy::Map(shared) => {
                 drop(shared);
@@ -991,10 +982,8 @@ fn try_grow(
 pub(super) struct JoinLeftData {
     /// What the join built of the rows of the build side.
     build: Arc<JoinBuild>,
-    /// How the dynamic filter of this execution tests probe rows: that of
-    /// the build, with a lookup of its own in a hash table, which the join
-    /// lets go once its probe side is done.
-    membership: PushdownStrategy,
+    /// A cache hit needs its own releasable probe-filter handle.
+    cached_membership: Option<PushdownStrategy>,
     /// For a table that is held to be kept with those of the other
     /// partitions of a partitioned join: the partition.
     held_as: Option<PartitionBuild>,
@@ -1025,10 +1014,8 @@ pub(super) struct JoinLeftData {
     funded_by: Option<Arc<Room>>,
 }
 
-/// A table held to be kept with those of the other partitions of a partitioned join keeps its
-/// bytes with them. Otherwise, once its table is gone, a join's bytes stay for the joins of its
-/// spilled groups, if it spilled any, or else go back to the room it took them from, for the
-/// next of its parent's groups. A join that spilled or was funded by a room keeps no table.
+/// Once its table is gone, a join's bytes stay for the joins of its spilled groups, if it spilled
+/// any, or else go back to the room it took them from, for the next of its parent's groups.
 impl Drop for JoinLeftData {
     fn drop(&mut self) {
         if let Some(partition) = self.held_as.take() {
@@ -1045,92 +1032,53 @@ impl Drop for JoinLeftData {
     }
 }
 
-/// The most intervals of the summaries of the join keys `on_left` that a join
-/// under `config` pushes down with its dynamic filter, if it summarizes them.
-fn key_summary_intervals(
-    config: &ConfigOptions,
-    on_left: &[PhysicalExprRef],
-) -> Option<usize> {
-    (config.optimizer.hash_join_key_summary_pushdown && !on_left.iter().any(is_volatile))
-        .then_some(config.optimizer.hash_join_key_summary_max_intervals)
-}
-
 impl JoinLeftData {
-    /// The data of an execution that probes `build`, for
-    /// `probe_threads_count` probes, with `bounds` of the join keys for its
-    /// dynamic filter, and with a bitmap of the build rows that probes
-    /// matched if `with_visited_indices_bitmap`, which `reservation`, the
-    /// memory of the execution, holds already.
-    fn new(
-        build: Arc<JoinBuild>,
-        reservation: MemoryReservation,
-        metrics: &BuildProbeJoinMetrics,
-        with_visited_indices_bitmap: bool,
-        probe_threads_count: usize,
-        bounds: Option<PartitionBounds>,
-    ) -> Self {
-        let num_rows = build.batch.num_rows();
-        let visited_indices_bitmap = if with_visited_indices_bitmap {
-            metrics.build_mem_used.add(bit_util::ceil(num_rows, 8));
-            let mut bitmap_buffer = BooleanBufferBuilder::new(num_rows);
-            bitmap_buffer.append_n(num_rows, false);
-            bitmap_buffer
-        } else {
-            BooleanBufferBuilder::new(0)
-        };
-        let membership = match &build.membership {
-            PushdownStrategy::Map(_) => {
-                PushdownStrategy::Map(BuildLookup::new(Arc::clone(&build.map)))
-            }
-            membership => membership.clone(),
-        };
-        Self {
-            build,
-            membership,
-            held_as: None,
-            taken_as: None,
-            visited_indices_bitmap: Mutex::new(visited_indices_bitmap),
-            probe_threads_counter: AtomicUsize::new(probe_threads_count),
-            reservation,
-            bounds,
-            probe_side_non_empty: AtomicBool::new(false),
-            probe_side_has_null: AtomicBool::new(false),
-            spilled: None,
-            funded_by: None,
-        }
-    }
-
-    /// The data of an execution that probes `build`, taken from the
-    /// artifacts, for `probe_threads_count` probes: `reservation` holds
-    /// only the memory of its bitmap of matched rows, if
-    /// `with_visited_indices_bitmap`, as the artifacts hold that of the
-    /// table. If `with_bounds`, its dynamic filter has the bounds and the
-    /// summaries of the keys that one of a join on `on_left` under `config`
-    /// that built the table would have.
+    /// The data of an execution that probes `build`: with a bitmap of the
+    /// build rows that probes matched if `with_visited_indices_bitmap`, for
+    /// `probe_threads_count` probes, and with the bounds of the join keys if
+    /// `with_bounds`, with summaries of the keys in at most
+    /// `summary_intervals` intervals if any (see [`JoinBuild::bounds_for`]).
+    /// The `reservation` holds the memory of the execution, which builds the
+    /// table of `partition` if any.
     #[expect(clippy::too_many_arguments)]
-    fn taken(
+    fn try_new(
         build: Arc<JoinBuild>,
         reservation: MemoryReservation,
         metrics: &BuildProbeJoinMetrics,
         with_visited_indices_bitmap: bool,
         probe_threads_count: usize,
         with_bounds: bool,
-        on_left: &[PhysicalExprRef],
-        config: &ConfigOptions,
+        summary_intervals: Option<usize>,
+        partition: Option<&PartitionBuild>,
     ) -> Result<Self> {
-        if with_visited_indices_bitmap {
-            reservation.try_grow(bit_util::ceil(build.batch.num_rows(), 8))?;
-        }
-        let bounds =
-            build.bounds_for(with_bounds, key_summary_intervals(config, on_left))?;
-        Ok(Self::new(
+        // Reserve additional memory for visited indices bitmap and create shared builder
+        let visited_indices_bitmap = if with_visited_indices_bitmap {
+            let num_rows = build.batch.num_rows();
+            let bitmap_size = bit_util::ceil(num_rows, 8);
+            try_grow(&reservation, bitmap_size, partition)?;
+            metrics.build_mem_used.add(bitmap_size);
+
+            let mut bitmap_buffer = BooleanBufferBuilder::new(num_rows);
+            bitmap_buffer.append_n(num_rows, false);
+            bitmap_buffer
+        } else {
+            BooleanBufferBuilder::new(0)
+        };
+        Ok(Self {
+            cached_membership: matches!(build.membership, PushdownStrategy::Map(_))
+                .then(|| PushdownStrategy::Map(BuildLookup::new(Arc::clone(&build.map)))),
+            bounds: build.bounds_for(with_bounds, summary_intervals)?,
             build,
+            spilled: None,
+            funded_by: None,
+            held_as: None,
+            taken_as: None,
+            visited_indices_bitmap: Mutex::new(visited_indices_bitmap),
+            probe_threads_counter: AtomicUsize::new(probe_threads_count),
             reservation,
-            metrics,
-            with_visited_indices_bitmap,
-            probe_threads_count,
-            bounds,
-        ))
+            probe_side_non_empty: AtomicBool::new(false),
+            probe_side_has_null: AtomicBool::new(false),
+        })
     }
 
     /// The data, whose table is held as that of `partition` after the
@@ -1185,7 +1133,9 @@ impl JoinLeftData {
 
     /// returns a reference to the InList values for filter pushdown
     pub(super) fn membership(&self) -> &PushdownStrategy {
-        &self.membership
+        self.cached_membership
+            .as_ref()
+            .unwrap_or(&self.build.membership)
     }
 
     /// Decrements the counter of running threads, and returns `true`
@@ -2217,11 +2167,6 @@ impl HashJoinExec {
     /// join keys them: if the session reuses artifacts, and the left side
     /// returns the same rows whenever it runs.
     fn build_reuse(&self, context: &TaskContext, partition: usize) -> Option<BuildReuse> {
-        // A join of a group that a spilled join wrote reads its build side
-        // from spill files, which no other execution reads.
-        if self.build_room.is_some() {
-            return None;
-        }
         let write = |state: &mut Fingerprinter| self.write_build_key(state);
         let (artifacts, key) =
             artifact_key(context, &self.left, "hash join build", write)?;
@@ -2296,9 +2241,6 @@ impl HashJoinExec {
         &self,
         context: &TaskContext,
     ) -> Option<Arc<PartitionTables>> {
-        if self.build_room.is_some() {
-            return None;
-        }
         // The rows of a partition are those whose keys hash to it, or those
         // that the fingerprint of the left side tells.
         let (keys, partitions) = match self.left.output_partitioning() {
@@ -2477,6 +2419,8 @@ impl ExecutionPlan for HashJoinExec {
             left_fut: _,
             partition_tables: _,
             as_partition: _,
+            spill_level: _,
+            build_room: _,
             // How the rows of the build side are hashed, and whether it is
             // collected or partitioned: neither changes a row.
             random_state: _,
@@ -2488,13 +2432,6 @@ impl ExecutionPlan for HashJoinExec {
             cache: _,
             dynamic_filter,
             fetch,
-            // Whether and how the join spills changes where and in which order
-            // it returns its rows, and not which: a join with a fetch, whose
-            // rows the order may change, does not spill.
-            spill_level: _,
-            // The bytes a join of a spilled group takes first, of rows that
-            // its build side reads from spill files.
-            build_room: _,
         } = self;
         state.write_usize(on.len());
         for (left, right) in on {
@@ -2784,11 +2721,20 @@ impl ExecutionPlan for HashJoinExec {
         });
 
         let left_fut = match self.mode {
-            // The build side is shared by every probe partition, and lives only as long as their
-            // streams hold it.
             PartitionMode::CollectLeft => self.left_fut.try_once_for(
                 self.right.output_partitioning().partition_count(),
                 || {
+                    let parking = spill
+                        .as_ref()
+                        .filter(|_| self.build_room.is_none())
+                        .and_then(|_| build_parking());
+                    let reservation = build_consumer(
+                        "HashJoinInput".to_string(),
+                        spill.is_some(),
+                        &parking,
+                    )
+                    .register(context.memory_pool());
+
                     let with_visited_indices_bitmap =
                         need_produce_result_in_final(self.join_type);
                     let probe_threads_count =
@@ -2806,33 +2752,23 @@ impl ExecutionPlan for HashJoinExec {
                             let rows = std::slice::from_ref(&build.batch);
                             output_reused(&self.left, rows, &context)?;
                             reuse.taken(&build);
-                            let reservation = MemoryConsumer::new("HashJoinInput")
-                                .register(context.memory_pool());
-                            return Ok(Either::Left(ready(JoinLeftData::taken(
+                            return Ok(Either::Left(ready(JoinLeftData::try_new(
                                 build,
                                 reservation,
                                 &join_metrics,
                                 with_visited_indices_bitmap,
                                 probe_threads_count,
                                 enable_dynamic_filter_pushdown,
-                                &on_left,
-                                context.session_config().options(),
+                                key_summary_intervals(
+                                    context.session_config().options(),
+                                    &on_left,
+                                ),
+                                None,
                             ))));
                         }
                     }
 
                     let left_stream = self.left.execute(0, Arc::clone(&context))?;
-
-                    let parking = spill
-                        .as_ref()
-                        .filter(|_| self.build_room.is_none())
-                        .and_then(|_| build_parking());
-                    let reservation = build_consumer(
-                        "HashJoinInput".to_string(),
-                        spill.is_some(),
-                        &parking,
-                    )
-                    .register(context.memory_pool());
 
                     Ok(Either::Right(collect_left_input(
                         self.random_state.random_state().clone(),
@@ -2847,14 +2783,25 @@ impl ExecutionPlan for HashJoinExec {
                         self.null_equality,
                         array_map_created_count,
                         1,
+                        reuse,
                         spill.clone(),
                         self.build_room.clone(),
                         parking,
-                        reuse,
                     )))
                 },
             )?,
             PartitionMode::Partitioned => {
+                let parking = spill
+                    .as_ref()
+                    .filter(|_| self.build_room.is_none())
+                    .and_then(|_| build_parking());
+                let reservation = build_consumer(
+                    format!("HashJoinInput[{partition}]"),
+                    spill.is_some(),
+                    &parking,
+                )
+                .register(context.memory_pool());
+
                 let with_visited_indices_bitmap =
                     need_produce_result_in_final(self.join_type);
 
@@ -2872,18 +2819,18 @@ impl ExecutionPlan for HashJoinExec {
                 OnceFut::new(match (kept, reuse) {
                     (Some(kept), Some(reuse)) => {
                         reuse.taken(&kept);
-                        let reservation =
-                            MemoryConsumer::new(format!("HashJoinInput[{partition}]"))
-                                .register(context.memory_pool());
-                        let data = JoinLeftData::taken(
+                        let data = JoinLeftData::try_new(
                             kept,
                             reservation,
                             &join_metrics,
                             with_visited_indices_bitmap,
                             1,
                             enable_dynamic_filter_pushdown,
-                            &on_left,
-                            context.session_config().options(),
+                            key_summary_intervals(
+                                context.session_config().options(),
+                                &on_left,
+                            ),
+                            None,
                         );
                         let data = data.map(|data| data.taken_as(reuse.into_partition()));
                         Either::Left(ready(data))
@@ -2891,17 +2838,6 @@ impl ExecutionPlan for HashJoinExec {
                     (_, reuse) => {
                         let left_stream =
                             self.left.execute(partition, Arc::clone(&context))?;
-
-                        let parking = spill
-                            .as_ref()
-                            .filter(|_| self.build_room.is_none())
-                            .and_then(|_| build_parking());
-                        let reservation = build_consumer(
-                            format!("HashJoinInput[{partition}]"),
-                            spill.is_some(),
-                            &parking,
-                        )
-                        .register(context.memory_pool());
                         Either::Right(collect_left_input(
                             self.random_state.random_state().clone(),
                             left_stream,
@@ -2915,10 +2851,10 @@ impl ExecutionPlan for HashJoinExec {
                             self.null_equality,
                             array_map_created_count,
                             self.left.output_partitioning().partition_count(),
+                            reuse,
                             spill.clone(),
                             self.build_room.clone(),
                             parking,
-                            reuse,
                         ))
                     }
                 })
@@ -3612,8 +3548,7 @@ fn release(
 }
 
 /// Grows `reservation` by `bytes`, first out of `headroom`, bytes it already holds for them,
-/// then from the pool (letting go of the tables held of other partitions of `partition`'s join
-/// if need be: see [`try_grow`]) or `room`; leaves both as they were if it cannot.
+/// then from the pool or `room`; leaves both as they were if it cannot.
 fn grow_into(
     reservation: &mut MemoryReservation,
     headroom: &mut usize,
@@ -3652,8 +3587,7 @@ fn should_collect_min_max_for_perfect_hash(
 const SUMMARY_BESIDE_BUILD_ROWS: usize = 1 << 16;
 
 /// Adds `batch` to a build side, spilling by group once its reservation is refused, if the join
-/// may spill. The build side of `partition` lets go of the tables held of the other partitions
-/// of its join before it spills: see [`try_grow`].
+/// may spill.
 fn add_build_batch(
     mut state: BuildSideState,
     batch: RecordBatch,
@@ -3804,10 +3738,10 @@ async fn collect_left_input(
     null_equality: NullEquality,
     array_map_created_count: Count,
     build_partitions: usize,
+    reuse: Option<BuildReuse>,
     spill: Option<JoinSpill>,
     room: Option<Arc<Room>>,
     parking: Option<Arc<Parking<BuildSideState>>>,
-    reuse: Option<BuildReuse>,
 ) -> Result<JoinLeftData> {
     let started = Instant::now();
     let schema = left_stream.schema();
@@ -3829,7 +3763,6 @@ async fn collect_left_input(
         shared
     });
     let partition = reuse.as_ref().and_then(BuildReuse::partition);
-
     let mut initial = BuildSideState::try_new(
         metrics,
         reservation,
@@ -3894,9 +3827,7 @@ async fn collect_left_input(
     let mut headroom = 0;
     if let Some(spill) = state.spill.take() {
         let bytes = needed(state.reservation.size(), state.num_rows);
-        let grow =
-            || grow_or_fund(&state.reservation, state.room.as_deref(), bytes, true);
-        if grow() || (partition.is_some_and(PartitionBuild::abandon) && grow()) {
+        if grow_or_fund(&state.reservation, state.room.as_deref(), bytes, true) {
             headroom = bytes;
         } else {
             state.spilling = Some(SpillingBuild::split(
@@ -3921,19 +3852,6 @@ async fn collect_left_input(
         }
         None => None,
     };
-    // A join that spilled builds its table of the groups it kept in memory, not of all the rows
-    // of its build side: the table is neither kept nor compared with the one kept, and the
-    // tables held of the other partitions of its join are let go.
-    let reuse = match spilled {
-        Some(_) => {
-            if let Some(partition) = reuse.as_ref().and_then(BuildReuse::partition) {
-                partition.abandon();
-            }
-            None
-        }
-        None => reuse,
-    };
-    let partition = reuse.as_ref().and_then(BuildReuse::partition);
 
     // Extract fields from state
     let BuildSideState {
@@ -3947,7 +3865,7 @@ async fn collect_left_input(
     } = state;
 
     // Compute bounds
-    let bounds = match bounds_accumulators {
+    let mut bounds = match bounds_accumulators {
         Some(accumulators) if num_rows > 0 => {
             let bounds = accumulators
                 .into_iter()
@@ -3998,6 +3916,7 @@ async fn collect_left_input(
     let summary_intervals = key_summary_intervals(&config, &on_left).filter(|_| {
         (should_compute_dynamic_filters || reuse.is_some())
             && spilled.is_none()
+            && room.is_none()
             && num_rows > 0
     });
     let summary_inputs = match summary_intervals {
@@ -4043,34 +3962,37 @@ async fn collect_left_input(
                     config.execution.perfect_hash_join_min_key_density,
                     null_equality,
                     build_partitions,
-                    partition,
                 )? {
                     array_map_created_count.add(1);
-                    let map_size = array_map.size();
-                    metrics.build_mem_used.add(map_size);
+                    metrics.build_mem_used.add(array_map.size());
 
-                    (Map::ArrayMap(array_map), map_size, batch, left_value)
+                    (Map::ArrayMap(array_map), batch, left_value)
                 } else {
                     // Use `u32` indices for the JoinHashMap when num_rows ≤ u32::MAX, otherwise use the
                     // `u64` indice variant
                     // Arc is used instead of Box to allow sharing with SharedBuildAccumulator for hash map pushdown
-                    let hashtable_size = if num_rows > u32::MAX as usize {
-                        JoinHashMapU64::size_for(num_rows)
-                    } else {
-                        JoinHashMapU32::size_for(num_rows)
-                    };
-                    grow_into(
-                        &mut reservation,
-                        &mut headroom,
-                        room.as_deref(),
-                        partition,
-                        hashtable_size,
-                    )?;
-                    metrics.build_mem_used.add(hashtable_size);
                     let mut hashmap: Box<dyn JoinHashMapType> =
                         if num_rows > u32::MAX as usize {
+                            let hashtable_size = JoinHashMapU64::size_for(num_rows);
+                            grow_into(
+                                &mut reservation,
+                                &mut headroom,
+                                room.as_deref(),
+                                partition,
+                                hashtable_size,
+                            )?;
+                            metrics.build_mem_used.add(hashtable_size);
                             Box::new(JoinHashMapU64::with_capacity(num_rows))
                         } else {
+                            let hashtable_size = JoinHashMapU32::size_for(num_rows);
+                            grow_into(
+                                &mut reservation,
+                                &mut headroom,
+                                room.as_deref(),
+                                partition,
+                                hashtable_size,
+                            )?;
+                            metrics.build_mem_used.add(hashtable_size);
                             Box::new(JoinHashMapU32::with_capacity(num_rows))
                         };
 
@@ -4102,7 +4024,7 @@ async fn collect_left_input(
 
                     let left_values = evaluate_expressions_to_arrays(&on_left, &batch)?;
 
-                    (Map::HashMap(hashmap), hashtable_size, batch, left_values)
+                    (Map::HashMap(hashmap), batch, left_values)
                 },
             )
         })();
@@ -4115,7 +4037,7 @@ async fn collect_left_input(
         };
         (built, summaries)
     });
-    let (join_hash_map, map_size, batch, left_values) = built?;
+    let (join_hash_map, batch, left_values) = built?;
     let summaries = summaries?;
     // Only the copy is kept. A join that spilled keeps what its batches held for the joins of its
     // spilled groups, which need as much again for each group as the table needed for each it
@@ -4123,6 +4045,24 @@ async fn collect_left_input(
     drop(batches);
     release(&reservation, spilled.as_ref(), room.as_deref(), collected);
 
+    // Create the visited indices bitmap, reserved above, and its shared builder
+    let visited_indices_bitmap = if with_visited_indices_bitmap {
+        metrics.build_mem_used.add(bitmap_size);
+
+        let mut bitmap_buffer = BooleanBufferBuilder::new(batch.num_rows());
+        bitmap_buffer.append_n(num_rows, false);
+        bitmap_buffer
+    } else {
+        BooleanBufferBuilder::new(0)
+    };
+
+    let map_size = match &join_hash_map {
+        Map::ArrayMap(m) => m.size(),
+        Map::HashMap(_) if num_rows > u32::MAX as usize => {
+            JoinHashMapU64::size_for(num_rows)
+        }
+        Map::HashMap(_) => JoinHashMapU32::size_for(num_rows),
+    };
     let map = Arc::new(join_hash_map);
 
     let membership = if num_rows == 0 {
@@ -4164,11 +4104,29 @@ async fn collect_left_input(
         }
     };
 
+    if should_collect_min_max_for_phj
+        && !should_compute_dynamic_filters
+        && reuse.is_none()
+    {
+        bounds = None;
+    }
+
     // What the table did not take of what was reserved ahead goes back.
     reservation.backed(headroom);
     release(&reservation, spilled.as_ref(), room.as_deref(), headroom);
-    let bounds = bounds.map(|bounds| bounds.with_summaries(summaries));
+    if let Some(partition_bounds) = bounds.take() {
+        bounds = Some(partition_bounds.with_summaries(summaries));
+    }
 
+    // Only a complete build can satisfy a later query. Spilled groups run separately.
+    let reuse = if spilled.is_some() || room.is_some() {
+        if let Some(partition) = reuse.as_ref().and_then(BuildReuse::partition) {
+            partition.abandon();
+        }
+        None
+    } else {
+        reuse
+    };
     let mut build = JoinBuild {
         map,
         map_size,
@@ -4196,17 +4154,20 @@ async fn collect_left_input(
         None => false,
     };
     let partition = reuse.and_then(BuildReuse::into_partition);
-    let bounds = build.bounds_for(should_compute_dynamic_filters, summary_intervals)?;
-    let mut data = JoinLeftData::new(
+    let data = JoinLeftData {
+        cached_membership: None,
+        bounds: build.bounds_for(should_compute_dynamic_filters, summary_intervals)?,
         build,
+        held_as: None,
+        taken_as: None,
+        visited_indices_bitmap: Mutex::new(visited_indices_bitmap),
+        probe_threads_counter: AtomicUsize::new(probe_threads_count),
         reservation,
-        &metrics,
-        with_visited_indices_bitmap,
-        probe_threads_count,
-        bounds,
-    );
-    data.spilled = spilled;
-    data.funded_by = room;
+        probe_side_non_empty: AtomicBool::new(false),
+        probe_side_has_null: AtomicBool::new(false),
+        spilled,
+        funded_by: room,
+    };
     // A table that is held to be kept with those of the other partitions of
     // the join is held with the memory reserved for it.
     Ok(data.held_as(partition.filter(|_| held)))
@@ -4333,8 +4294,8 @@ mod tests {
             batch,
             values,
             bounds: None,
-            summary_intervals: None,
             membership,
+            summary_intervals: None,
             elapsed: Duration::ZERO,
         })
     }
@@ -4421,8 +4382,7 @@ mod tests {
             // The filter of the build, of its table or of its keys.
             match &compacted.membership {
                 PushdownStrategy::Map(map) => {
-                    let map = map.get().expect("the lookup of a build is not let go");
-                    assert!(in_map && Arc::ptr_eq(&map, &compacted.map))
+                    assert!(in_map && Arc::ptr_eq(&map.get().unwrap(), &compacted.map))
                 }
                 PushdownStrategy::InList(list) => {
                     assert!(!in_map && Arc::ptr_eq(list, &compacted.values[0]))
@@ -4561,7 +4521,6 @@ mod tests {
                 0.5,
                 NullEquality::NullEqualsNothing,
                 1,
-                None,
             )?;
             Ok(map.is_some())
         };
@@ -9901,8 +9860,8 @@ mod tests {
                 batch: batch.clone(),
                 values: vec![Arc::clone(batch.column(0))],
                 bounds: Some(PartitionBounds::new(vec![bounds])),
-                summary_intervals: None,
                 membership: PushdownStrategy::Empty,
+                summary_intervals: None,
                 elapsed: Duration::ZERO,
             }
         };

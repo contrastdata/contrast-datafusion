@@ -616,21 +616,24 @@ impl FileSource for ParquetSource {
             #[cfg(feature = "parquet_encryption")]
             encryption_factory,
             // The order of the rows.
-            reverse_row_groups: _,
-            sort_order_for_reorder: _,
+            reverse_row_groups,
+            sort_order_for_reorder,
+            statistics_bounds,
             // What the scan learns as it runs.
             adaptive_filter_counts: _,
             file_plans: _,
-            // Whether the scan skips a file by bounds of its statistics that
-            // hold every value of it, which only skips rows that its filter,
-            // which it applies, drops.
-            statistics_bounds: _,
         } = self;
         #[cfg(feature = "parquet_encryption")]
         if encryption_factory.is_some() {
             return Err(NoFingerprint::new(
                 "no rule for a scan with an encryption factory",
             ));
+        }
+        state.write_bool(*statistics_bounds);
+        state.write_bool(*reverse_row_groups);
+        state.write_bool(sort_order_for_reorder.is_some());
+        if let Some(ordering) = sort_order_for_reorder {
+            state.write_sort_exprs(ordering.iter())?;
         }
         table_schema.fingerprint(state);
         state.write_bool(predicate.is_some());
@@ -1617,6 +1620,8 @@ mod tests {
             // keeps and none is told from the others.
             by(source().with_pushdown_filters(false)),
             by(source().with_reorder_filters(true)),
+            by(source().with_statistics_bounds(true)),
+            by(source().with_reverse_row_groups(true)),
             by(source().with_enable_page_index(false)),
             by(source().with_bloom_filter_on_read(false)),
             of(&scan_by(source(), &|scan| {
@@ -1741,11 +1746,13 @@ mod tests {
         let made_up = || PartitionedFile::new("a", 100);
         let reason = of(&of_file(made_up())).fingerprint.unwrap_err();
         assert!(reason.reason().contains("written in its place"), "{reason}");
+        let mut timestamp_only = made_up();
+        timestamp_only.object_meta.last_modified = chrono::Utc::now();
+        assert!(of(&of_file(timestamp_only)).fingerprint.is_err());
         // What a store says of a file tells it from another.
-        let told: [&dyn Fn(&mut PartitionedFile); 3] = [
+        let told: [&dyn Fn(&mut PartitionedFile); 2] = [
             &|file| file.object_meta.e_tag = Some("1".to_string()),
             &|file| file.object_meta.version = Some("1".to_string()),
-            &|file| file.object_meta.last_modified = chrono::Utc::now(),
         ];
         for tell in told {
             let mut file = made_up();

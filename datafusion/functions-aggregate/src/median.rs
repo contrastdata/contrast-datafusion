@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::cmp::Ordering;
 use std::fmt::{Debug, Formatter};
 use std::mem::{size_of, size_of_val};
 use std::sync::Arc;
@@ -131,16 +132,6 @@ impl AggregateUDFImpl for Median {
 
     fn signature(&self) -> &Signature {
         &self.signature
-    }
-
-    fn order_sensitivity(&self) -> datafusion_expr::utils::AggregateOrderSensitivity {
-        datafusion_expr::utils::AggregateOrderSensitivity::Insensitive
-    }
-
-    fn follows_from_rows(&self) -> bool {
-        // The values are ordered by IEEE 754's totalOrder, and the median is the middle one
-        // or the mean of the middle two.
-        true
     }
 
     fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
@@ -625,17 +616,19 @@ impl<T: ArrowNumericType + Debug> Accumulator for DistinctMedianAccumulator<T> {
     }
 }
 
-/// Get maximum entry in the slice, in the order that `calculate_median` partitions by, so
-/// that of zero and negative zero, or of two NaNs, the one that orders last is taken
-/// whatever their places in the slice.
+/// Get maximum entry in the slice,
 fn slice_max<T>(array: &[T::Native]) -> T::Native
 where
     T: ArrowPrimitiveType,
+    T::Native: PartialOrd, // Ensure the type supports PartialOrd for comparison
 {
     // Make sure that, array is not empty.
     debug_assert!(!array.is_empty());
     // `.unwrap()` is safe here as the array is supposed to be non-empty
-    *array.iter().max_by(|x, y| x.compare(**y)).unwrap()
+    *array
+        .iter()
+        .max_by(|x, y| x.partial_cmp(y).unwrap_or(Ordering::Less))
+        .unwrap()
 }
 
 fn calculate_median<T: ArrowNumericType>(values: &mut [T::Native]) -> Option<T::Native> {
@@ -726,42 +719,5 @@ mod tests {
             .unwrap();
 
         assert_eq!(dense_acc.all_values, sparse_acc.all_values);
-    }
-
-    /// The median of floats is one value, to the bit, whatever the order of the rows: the
-    /// greatest of the lower half is taken in the order the halves are split by, not by where
-    /// the values land in it.
-    #[test]
-    fn median_of_floats_is_one_value_in_any_order() {
-        let negative_nan = -f64::NAN;
-        let cases: &[(&[f64], f64)] = &[
-            (&[negative_nan, 1.0, 2.0, 3.0], 1.5),
-            (&[0.0, -0.0, f64::NAN, negative_nan], 0.0),
-        ];
-        fn permutations(values: &[f64]) -> Vec<Vec<f64>> {
-            if values.len() <= 1 {
-                return vec![values.to_vec()];
-            }
-            let mut all = vec![];
-            for i in 0..values.len() {
-                let mut rest = values.to_vec();
-                let first = rest.remove(i);
-                for mut permutation in permutations(&rest) {
-                    permutation.insert(0, first);
-                    all.push(permutation);
-                }
-            }
-            all
-        }
-        for (values, median) in cases {
-            for order in permutations(values) {
-                let result = calculate_median::<Float64Type>(&mut order.clone());
-                assert_eq!(
-                    result.map(f64::to_bits),
-                    Some(median.to_bits()),
-                    "{order:?}"
-                );
-            }
-        }
     }
 }

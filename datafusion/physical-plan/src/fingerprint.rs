@@ -866,6 +866,15 @@ mod tests {
     }
 
     #[test]
+    fn separate_registrations_with_the_same_udf_hash_have_distinct_keys() {
+        let first = call("registered", Volatility::Immutable);
+        let second = call("registered", Volatility::Immutable);
+        let key = projected(Arc::clone(&first)).unwrap();
+        assert_eq!(key, projected(first).unwrap());
+        assert_ne!(key, projected(second).unwrap());
+    }
+
+    #[test]
     fn every_parameter_of_an_expression_changes_the_fingerprint() {
         let schema = typed().schema();
         let a = || column("a", 0);
@@ -1457,7 +1466,7 @@ mod tests {
         assert!(!any_valid(min_udaf()));
         assert!(!any_valid(max_udaf()));
         assert!(!any_valid(bit_and_udaf()));
-        assert!(!any_valid(median_udaf()));
+        assert!(any_valid(median_udaf()));
         assert!(!any_valid(approx_distinct_udaf()));
         // Any one of the rows, whatever their order, is not the same row
         // each time.
@@ -1498,14 +1507,13 @@ mod tests {
             of(&(Arc::new(sums.unwrap()) as Plan))
         };
         assert!(sums(aggregate).any_valid);
-        // The least of them orders negative zero below zero, and NaNs by
-        // their bits, so it is one value whatever order the rows come in.
+        // Float MIN retains the execution kernel’s NaN and signed-zero behavior.
         let least = AggregateExprBuilder::new(min_udaf(), vec![column("b", 1)])
             .schema(floats.schema())
             .alias("s")
             .build()
             .unwrap();
-        assert!(!sums(least).any_valid);
+        assert!(sums(least).any_valid);
         // In two steps, the node that finishes the aggregation says so.
         let states = aggregate_of(
             AggregateMode::Partial,
@@ -2080,7 +2088,7 @@ mod tests {
         );
         let scalar = ScalarFunctionExpr::new(
             "f",
-            Arc::new(scalar),
+            Arc::new(scalar.with_aliases(["alias"]).with_aliases(["another"])),
             vec![column("a", 0)],
             Arc::new(Field::new("f", DataType::Int32, true)),
             Arc::new(ConfigOptions::default()),
@@ -2098,7 +2106,7 @@ mod tests {
         );
         let aggregate = aggregate_of(
             AggregateMode::Single,
-            Arc::new(aggregate),
+            Arc::new(aggregate.with_aliases(["alias"])),
             "s",
             false,
             None,
@@ -2112,7 +2120,9 @@ mod tests {
                 Arc::new(|| Ok(Box::new(NoEvaluator)));
             let (argument, returns) = (DataType::Int64, Arc::new(DataType::Int64));
             let function = create_udwf("f", argument, returns, volatility, evaluator);
-            let function = WindowFunctionDefinition::WindowUDF(Arc::new(function));
+            let function = WindowFunctionDefinition::WindowUDF(Arc::new(
+                function.with_aliases(["alias"]),
+            ));
             window(function, 0, false, true).fingerprint.unwrap_err()
         };
         let reason = window(Volatility::Immutable);

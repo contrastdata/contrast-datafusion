@@ -34,7 +34,6 @@ pub mod utils {
     };
 }
 
-use std::any::Any;
 use std::fmt::Debug;
 use std::sync::Arc;
 
@@ -53,9 +52,7 @@ use datafusion_expr::expr::{
     AggregateFunction, AggregateFunctionParams, NullTreatment, physical_name,
 };
 use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
-use datafusion_expr::{
-    AggregateUDF, Expr, ReversedUDAF, SetMonotonicity, SimpleAggregateUDF, Volatility,
-};
+use datafusion_expr::{AggregateUDF, Expr, ReversedUDAF, SetMonotonicity, Volatility};
 use datafusion_expr_common::accumulator::Accumulator;
 use datafusion_expr_common::groups_accumulator::GroupsAccumulator;
 use datafusion_expr_common::type_coercion::aggregates::check_arg_count;
@@ -727,13 +724,14 @@ impl AggregateFunctionExpr {
         }
         // A function made of a closure is told from another by the address
         // of the closure, which another closure has once this one is freed.
-        if (fun.inner().as_ref() as &dyn Any).is::<SimpleAggregateUDF>() {
+        if fun.is_closure_backed() {
             return Err(NoFingerprint::new(format!(
                 "{name} is a closure, which nothing tells from another"
             )));
         }
         state.write_str(name);
         state.write_str(fun.name());
+        fun.fingerprint_registration(state);
         state.write_hash(fun);
         state.write_hash(return_field.as_ref());
         state.write_usize(args.len());

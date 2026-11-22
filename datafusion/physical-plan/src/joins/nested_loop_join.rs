@@ -585,7 +585,6 @@ impl ExecutionPlan for NestedLoopJoinExec {
         state.write_hash(join_type);
         state.write_hash(projection);
         state.write_hash(fetch);
-        // A join that stops once it has `fetch` rows returns any of them.
         Ok(match fetch {
             Some(_) => crate::fingerprint::NodeFingerprint::AnyValid,
             None => crate::fingerprint::NodeFingerprint::Deterministic,

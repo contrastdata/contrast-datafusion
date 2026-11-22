@@ -250,23 +250,22 @@ mod tests {
             ("sum", &["i"], true),
             ("sum", &["d"], true),
             ("sum", &["f"], false),
-            ("avg", &["d"], true),
+            ("avg", &["d"], false),
             // An average of integers is one of floating-point numbers.
             ("avg", &["i"], false),
             ("avg", &["f"], false),
             ("count", &["i"], true),
             ("count", &["f"], true),
             ("grouping", &["i"], true),
-            // The least, the greatest, and the values at ranks, of
-            // floating-point numbers in a total order.
+            // Preserve the existing float kernels, including NaN and signed-zero behavior.
             ("min", &["i"], true),
             ("min", &["s"], true),
-            ("min", &["f"], true),
+            ("min", &["f"], false),
             ("max", &["i"], true),
             ("max", &["d"], true),
-            ("max", &["f"], true),
-            ("median", &["i"], true),
-            ("median", &["f"], true),
+            ("max", &["f"], false),
+            ("median", &["i"], false),
+            ("median", &["f"], false),
             // A function that keeps the ORDER BY of its call, which tells
             // the direction in which the rank is read.
             ("percentile_cont", &["i", "."], true),

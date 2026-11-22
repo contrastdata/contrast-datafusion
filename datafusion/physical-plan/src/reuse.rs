@@ -1420,6 +1420,35 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_spilled_build_is_never_published_as_a_complete_table() -> Result<()> {
+        let keys = (0..20_000).collect::<Vec<i32>>();
+        let make_join = || {
+            join(
+                table("l", &keys),
+                table("r", &[0, 53, 10_000, 19_999]),
+                JoinType::Inner,
+            )
+            .builder()
+            .with_spill_level(Some(0))
+            .build()
+        };
+        let kept = Arc::new(Kept::default());
+        let expected = rows(&make_join()?, &context(None)).await?;
+        let spilled = make_join()?;
+        let constrained = limited(Some(&kept), 256 << 10);
+        assert_eq!(rows(&spilled, &constrained).await?, expected);
+        assert!(spilled.metrics().unwrap().spilled_bytes().unwrap_or(0) > 0);
+        assert_eq!(kept.len(), 0);
+
+        let warm = context(Some(&kept));
+        assert_eq!(rows(&make_join()?, &warm).await?, expected);
+        let hit = make_join()?;
+        assert_eq!(rows(&hit, &warm).await?, expected);
+        assert_eq!(metric(&hit, "build_reused"), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a_partitioned_join_keeps_the_tables_of_its_partitions_as_one() {
         for keys in Keys::ALL {
             let kept = Arc::new(Kept::default());

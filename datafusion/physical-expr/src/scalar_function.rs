@@ -30,7 +30,6 @@
 //! to a function that supports f64, it is coerced to f64.
 
 use datafusion_physical_expr_common::fingerprint::{Fingerprinter, NoFingerprint};
-use std::any::Any;
 use std::fmt::{self, Debug, Formatter};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -47,7 +46,7 @@ use datafusion_expr::sort_properties::ExprProperties;
 use datafusion_expr::type_coercion::functions::fields_with_udf;
 use datafusion_expr::{
     ColumnarValue, ExpressionPlacement, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
-    ScalarUDFImpl, SimpleScalarUDF, Volatility, expr_vec_fmt,
+    ScalarUDFImpl, Volatility, expr_vec_fmt,
 };
 
 /// Physical expression of a scalar function
@@ -245,13 +244,14 @@ impl PhysicalExpr for ScalarFunctionExpr {
         }
         // A function made of a closure is told from another by the address
         // of the closure, which another closure has once this one is freed.
-        if (fun.inner().as_ref() as &dyn Any).is::<SimpleScalarUDF>() {
+        if fun.is_closure_backed() {
             return Err(NoFingerprint::new(format!(
                 "{name} is a closure, which nothing tells from another"
             )));
         }
         state.write_str(name);
         state.write_str(fun.name());
+        fun.fingerprint_registration(state);
         state.write_hash(fun.as_ref());
         state.write_hash(return_field.as_ref());
         Ok(())

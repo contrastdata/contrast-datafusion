@@ -268,15 +268,14 @@ impl StandardWindowFunctionExpr for WindowUDFExpr {
         }
         // A function made of a closure is told from another by the address
         // of the closure, which another closure has once this one is freed.
-        if (fun.inner().as_ref() as &dyn std::any::Any)
-            .is::<datafusion_expr::expr_fn::SimpleWindowUDF>()
-        {
+        if fun.is_closure_backed() {
             return Err(crate::fingerprint::NoFingerprint::new(format!(
                 "{name} is a closure, which nothing tells from another"
             )));
         }
         state.write_str(name);
         state.write_str(fun.name());
+        fun.fingerprint_registration(state);
         state.write_hash(fun.as_ref());
         state.write_usize(args.len());
         for arg in args {
