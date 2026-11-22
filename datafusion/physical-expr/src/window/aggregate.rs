@@ -112,6 +112,14 @@ impl PlainAggregateWindowExpr {
         &self.aggregate
     }
 
+    /// The aggregate and optional filter when every row uses the entire partition.
+    pub fn whole_partition_aggregate(
+        &self,
+    ) -> Option<(&AggregateFunctionExpr, Option<&Arc<dyn PhysicalExpr>>)> {
+        self.is_constant_in_partition
+            .then_some((&self.aggregate, self.filter.as_ref()))
+    }
+
     pub fn add_equal_orderings(
         &self,
         eq_properties: &mut EquivalenceProperties,

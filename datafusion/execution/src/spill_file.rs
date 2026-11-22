@@ -26,6 +26,15 @@ pub trait SpillFile: Send + Sync {
     /// Returns file contents as an async stream of byte chunks.
     fn read_stream(&self) -> Result<Pin<Box<dyn Stream<Item = Result<Bytes>> + Send>>>;
 
+    /// Reads with a preferred maximum chunk size when the backend supports it.
+    /// A decoded IPC array can retain an entire input chunk even for a small row batch.
+    fn read_stream_with_capacity(
+        &self,
+        _capacity: usize,
+    ) -> Result<Pin<Box<dyn Stream<Item = Result<Bytes>> + Send>>> {
+        self.read_stream()
+    }
+
     /// Opens a writer for appending data to this file.
     fn open_writer(&self) -> Result<Box<dyn SpillWriter>>;
 

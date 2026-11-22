@@ -5,6 +5,7 @@
 //! Physical expressions for window functions
 
 mod bounded_window_agg_exec;
+mod partition_spill;
 #[cfg(feature = "proto")]
 mod proto;
 mod utils;

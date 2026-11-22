@@ -692,6 +692,15 @@ impl SpillFile for RefCountedTempFile {
         &self,
     ) -> Result<std::pin::Pin<Box<dyn futures::Stream<Item = Result<Bytes>> + Send>>>
     {
+        self.read_stream_with_capacity(128 * 1024)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn read_stream_with_capacity(
+        &self,
+        capacity: usize,
+    ) -> Result<std::pin::Pin<Box<dyn futures::Stream<Item = Result<Bytes>> + Send>>>
+    {
         let path = self.path().to_owned();
         let advised = path.clone();
 
@@ -711,24 +720,25 @@ impl SpillFile for RefCountedTempFile {
                         let advice = std::fs::File::open(&advised).ok();
                         let (mut read, mut dropped) = (0u64, 0u64);
                         Box::pin(
-                            // Use a 128KB read buffer. The default 8KB causes excessive async
-                            // poll overhead when reading multi-MB spill files back into memory.
-                            tokio_util::io::ReaderStream::with_capacity(file, 128 * 1024)
-                                .map(move |r| {
-                                    let bytes = r.map_err(DataFusionError::IoError)?;
-                                    read += bytes.len() as u64;
-                                    if read - dropped >= SPILL_WRITE_CHUNK as u64 * 8
-                                        && let Some(advice) = &advice
-                                    {
-                                        page_cache::drop_read(
-                                            advice,
-                                            dropped,
-                                            read - dropped,
-                                        );
-                                        dropped = read;
-                                    }
-                                    Ok(bytes)
-                                }),
+                            tokio_util::io::ReaderStream::with_capacity(
+                                file,
+                                capacity.clamp(1, 128 * 1024),
+                            )
+                            .map(move |r| {
+                                let bytes = r.map_err(DataFusionError::IoError)?;
+                                read += bytes.len() as u64;
+                                if read - dropped >= SPILL_WRITE_CHUNK as u64 * 8
+                                    && let Some(advice) = &advice
+                                {
+                                    page_cache::drop_read(
+                                        advice,
+                                        dropped,
+                                        read - dropped,
+                                    );
+                                    dropped = read;
+                                }
+                                Ok(bytes)
+                            }),
                         )
                     }
                     Err(e) => Box::pin(futures::stream::once(async move { Err(e) })),

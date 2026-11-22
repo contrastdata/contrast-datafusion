@@ -103,6 +103,10 @@ impl WindowUDFImpl for CumeDist {
 pub(crate) struct CumeDistEvaluator;
 
 impl PartitionEvaluator for CumeDistEvaluator {
+    fn partition_summary(&self) -> Option<datafusion_expr::PartitionSummary> {
+        Some(datafusion_expr::PartitionSummary::CumeDist)
+    }
+
     /// Computes the cumulative distribution for all rows in the partition
     fn evaluate_all_with_rank(
         &self,

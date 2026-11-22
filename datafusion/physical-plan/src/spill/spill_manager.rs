@@ -201,10 +201,15 @@ impl SpillManager {
         spill_file_path: Arc<dyn SpillFile>,
         max_record_batch_memory: Option<usize>,
     ) -> Result<SendableRecordBatchStream> {
-        Ok(Box::pin(cooperative(SpillReaderStream::new(
+        let bytes = match max_record_batch_memory {
+            Some(maximum) => spill_file_path.read_stream_with_capacity(maximum)?,
+            None => spill_file_path.read_stream()?,
+        };
+        Ok(Box::pin(cooperative(SpillReaderStream::with_stream(
             Arc::clone(&self.schema),
             spill_file_path,
             max_record_batch_memory,
+            bytes,
         )?)))
     }
 }

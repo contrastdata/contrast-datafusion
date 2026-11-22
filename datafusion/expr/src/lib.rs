@@ -127,7 +127,7 @@ pub use literal::{
     Literal, TimestampLiteral, lit, lit_timestamp_nano, lit_with_metadata,
 };
 pub use logical_plan::*;
-pub use partition_evaluator::PartitionEvaluator;
+pub use partition_evaluator::{PartitionEvaluator, PartitionSummary};
 #[cfg(feature = "sql")]
 pub use sqlparser;
 pub use table_source::{TableProviderFilterPushDown, TableSource, TableType};

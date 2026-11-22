@@ -119,6 +119,10 @@ struct NumRowsEvaluator {
 }
 
 impl PartitionEvaluator for NumRowsEvaluator {
+    fn partition_summary(&self) -> Option<datafusion_expr::PartitionSummary> {
+        Some(datafusion_expr::PartitionSummary::RowNumber)
+    }
+
     fn is_causal(&self) -> bool {
         // The row_number function doesn't need "future" values to emit results:
         true

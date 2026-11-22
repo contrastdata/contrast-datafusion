@@ -322,7 +322,16 @@ impl SpillReaderStream {
         spill_file: Arc<dyn SpillFile>,
         max_record_batch_memory: Option<usize>,
     ) -> Result<Self> {
-        let byte_stream = spill_file.read_stream()?;
+        let bytes = spill_file.read_stream()?;
+        Self::with_stream(schema, spill_file, max_record_batch_memory, bytes)
+    }
+
+    fn with_stream(
+        schema: SchemaRef,
+        spill_file: Arc<dyn SpillFile>,
+        max_record_batch_memory: Option<usize>,
+        byte_stream: Pin<Box<dyn Stream<Item = Result<bytes::Bytes>> + Send>>,
+    ) -> Result<Self> {
         // DataFusion controls what it writes so it can trust its own IPC output,
         // matching the behavior of the previous StreamReader-based implementation.
         let decoder = unsafe { StreamDecoder::new().with_skip_validation(true) };
