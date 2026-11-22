@@ -151,6 +151,32 @@ impl DisplayAs for ScalarSubqueryExec {
 }
 
 impl ExecutionPlan for ScalarSubqueryExec {
+    fn fingerprint(
+        &self,
+        state: &mut crate::fingerprint::Fingerprinter,
+    ) -> Result<crate::fingerprint::NodeFingerprint, crate::fingerprint::NoFingerprint>
+    {
+        // The rows of the first input, once the subqueries, which are the
+        // other inputs in their order, have each returned their value to the
+        // expressions that read it under this node.
+        let Self {
+            input: _,
+            subqueries,
+            subquery_future: _,
+            results,
+            cache: _,
+        } = self;
+        for ScalarSubqueryLink { plan: _, index } in subqueries {
+            let Some(id) = results.slot_id(*index) else {
+                return Err(crate::fingerprint::NoFingerprint::new(
+                    "a scalar subquery has no place for its result",
+                ));
+            };
+            state.produce_dynamic(id);
+        }
+        Ok(crate::fingerprint::NodeFingerprint::Deterministic)
+    }
+
     fn name(&self) -> &'static str {
         "ScalarSubqueryExec"
     }

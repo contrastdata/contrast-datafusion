@@ -558,6 +558,39 @@ impl DisplayAs for NestedLoopJoinExec {
 }
 
 impl ExecutionPlan for NestedLoopJoinExec {
+    fn fingerprint(
+        &self,
+        state: &mut crate::fingerprint::Fingerprinter,
+    ) -> Result<crate::fingerprint::NodeFingerprint, crate::fingerprint::NoFingerprint>
+    {
+        let Self {
+            left: _,
+            right: _,
+            filter,
+            join_type,
+            // Follow from the inputs, the join type and the projection.
+            join_schema: _,
+            column_indices: _,
+            build_side_data: _,
+            left_spill_data: _,
+            projection,
+            metrics: _,
+            cache: _,
+            fetch,
+        } = self;
+        state.write_bool(filter.is_some());
+        if let Some(filter) = filter {
+            filter.fingerprint(state)?;
+        }
+        state.write_hash(join_type);
+        state.write_hash(projection);
+        state.write_hash(fetch);
+        Ok(match fetch {
+            Some(_) => crate::fingerprint::NodeFingerprint::AnyValid,
+            None => crate::fingerprint::NodeFingerprint::Deterministic,
+        })
+    }
+
     fn name(&self) -> &'static str {
         "NestedLoopJoinExec"
     }

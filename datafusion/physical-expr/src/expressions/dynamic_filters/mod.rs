@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use datafusion_physical_expr_common::fingerprint::{Fingerprinter, NoFingerprint};
 use parking_lot::{Mutex, RwLock};
 use std::sync::Weak;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -554,6 +555,11 @@ impl DynamicFilterPhysicalExpr {
 }
 
 impl PhysicalExpr for DynamicFilterPhysicalExpr {
+    fn fingerprint(&self, state: &mut Fingerprinter) -> Result<(), NoFingerprint> {
+        state.write_dynamic(self.inner.read().expression_id);
+        Ok(())
+    }
+
     fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> {
         self.remapped_children
             .as_ref()
@@ -857,6 +863,9 @@ impl ExpressionIdAtomicCounter {
 }
 
 /// Process-wide source of deterministic `expression_id`s for [`DynamicFilterPhysicalExpr`].
+///
+/// The ids count up from zero, the range that [`Fingerprinter::write_dynamic`]
+/// keeps for them among what a plan fills as it runs.
 ///
 /// Currently, no other [`PhysicalExpr`]s use this source. If needed, it can be moved out of this
 /// file and be made public for other expressions to use.

@@ -163,6 +163,7 @@ use crate::filter_pushdown::{
     ChildFilterDescription, ChildPushdownResult, FilterDescription, FilterPushdownPhase,
     FilterPushdownPropagation,
 };
+use crate::fingerprint::{Fingerprinter, NoFingerprint, NodeFingerprint};
 use crate::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use crate::statistics::{ChildStats, StatisticsArgs};
 use crate::{ChildrenPropertiesMode, ReplaceChildrenOptions, validate_child_count};
@@ -1992,6 +1993,106 @@ fn format_human_display<'a>(
 }
 
 impl ExecutionPlan for AggregateExec {
+    fn fingerprint(
+        &self,
+        state: &mut Fingerprinter,
+    ) -> Result<NodeFingerprint, NoFingerprint> {
+        let Self {
+            mode,
+            group_by,
+            aggr_expr,
+            filter_expr,
+            limit_options,
+            input: _,
+            // Follow from the input and the expressions.
+            schema: _,
+            input_schema: _,
+            metrics: _,
+            // How the node groups rows that reach it in order: no row
+            // changes.
+            required_input_ordering: _,
+            input_order_mode: _,
+            cache: _,
+            dynamic_filter,
+            group_counts: _,
+        } = self;
+        let PhysicalGroupBy {
+            expr,
+            null_expr,
+            groups,
+            has_grouping_set,
+        } = group_by.as_ref();
+        state.write_usize(expr.len());
+        state.write_usize(null_expr.len());
+        for (expr, name) in expr.iter().chain(null_expr) {
+            state.write_expr(expr)?;
+            state.write_str(name);
+        }
+        state.write_hash(groups);
+        state.write_bool(*has_grouping_set);
+        state.write_usize(aggr_expr.len());
+        let mut exact = true;
+        for aggregate in aggr_expr.iter() {
+            exact &= aggregate.fingerprint(state)?;
+        }
+        for filter in filter_expr.iter() {
+            state.write_bool(filter.is_some());
+            if let Some(filter) = filter {
+                state.write_expr(filter)?;
+            }
+        }
+        // With a limit, the node returns the groups it comes to first.
+        state.write_bool(limit_options.is_some());
+        if let Some(LimitOptions { limit, descending }) = limit_options {
+            state.write_usize(*limit);
+            state.write_hash(descending);
+        }
+        if let Some(AggrDynFilter {
+            filter,
+            supported_accumulators_info: _,
+        }) = dynamic_filter.as_deref()
+        {
+            let Some(id) = filter.expression_id() else {
+                return Err(NoFingerprint::new(
+                    "the dynamic filter of the aggregation has no expression id",
+                ));
+            };
+            state.produce_dynamic(id);
+        }
+        let any_valid = !exact || limit_options.is_some();
+        // States that are one of several valid results finish as one, even
+        // under a node that has no limit of its own.
+        if any_valid
+            && matches!(mode, AggregateMode::Partial | AggregateMode::PartialReduce)
+        {
+            state.any_valid_states();
+        }
+        // The node aggregates rows, or the states of rows aggregated under
+        // it; whether its input is in one partition or several is the layout
+        // of its rows.
+        Ok(match mode {
+            AggregateMode::Partial => {
+                state.write_u8(0);
+                NodeFingerprint::Partial
+            }
+            AggregateMode::PartialReduce => {
+                state.write_u8(1);
+                NodeFingerprint::Partial
+            }
+            AggregateMode::Final | AggregateMode::FinalPartitioned => {
+                state.write_u8(2);
+                NodeFingerprint::Finishing { any_valid }
+            }
+            AggregateMode::Single | AggregateMode::SinglePartitioned => {
+                state.write_u8(3);
+                match any_valid {
+                    true => NodeFingerprint::AnyValid,
+                    false => NodeFingerprint::Deterministic,
+                }
+            }
+        })
+    }
+
     fn name(&self) -> &'static str {
         "AggregateExec"
     }

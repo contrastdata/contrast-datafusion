@@ -80,7 +80,7 @@ impl ColumnBounds {
 
 /// Represents the bounds for all join key columns from a single partition.
 /// This contains the min/max values computed from one partition's build-side data.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct PartitionBounds {
     /// Min/max bounds for each join key column in this partition.
     /// Index corresponds to the join key expression index.

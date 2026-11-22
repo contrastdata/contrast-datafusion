@@ -175,19 +175,23 @@ impl RecordBatchMemoryCounter {
     /// Count `batch`, returning the memory used by its buffers that have not
     /// been counted before.
     pub fn count_batch(&mut self, batch: &RecordBatch) -> usize {
-        let mut total_size = 0;
+        batch
+            .columns()
+            .iter()
+            .map(|array| self.count_array(array.as_ref()))
+            .sum()
+    }
 
-        for array in batch.columns() {
-            let array_data = array.to_data();
-            count_array_data_memory_size(
-                &array_data,
-                &mut self.counted_buffers,
-                &mut total_size,
-            );
-        }
-
-        self.memory_usage += total_size;
-        total_size
+    /// Count the buffers of an array, excluding buffers already counted.
+    pub fn count_array(&mut self, array: &dyn arrow::array::Array) -> usize {
+        let mut bytes = 0;
+        count_array_data_memory_size(
+            &array.to_data(),
+            &mut self.counted_buffers,
+            &mut bytes,
+        );
+        self.memory_usage += bytes;
+        bytes
     }
 
     /// Total memory of the unique buffers of all batches counted so far.

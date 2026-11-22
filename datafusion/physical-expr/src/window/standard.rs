@@ -92,6 +92,30 @@ impl WindowExpr for StandardWindowExpr {
         self
     }
 
+    fn fingerprint(
+        &self,
+        state: &mut datafusion_physical_expr_common::fingerprint::Fingerprinter,
+    ) -> std::result::Result<
+        (),
+        datafusion_physical_expr_common::fingerprint::NoFingerprint,
+    > {
+        let Self {
+            expr,
+            partition_by,
+            order_by,
+            window_frame,
+        } = self;
+        // Two kinds of window function never share a fingerprint.
+        state.write_hash(&expr.as_any().type_id());
+        expr.fingerprint(state)?;
+        state.write_usize(partition_by.len());
+        for expr in partition_by {
+            state.write_expr(expr)?;
+        }
+        state.write_sort_exprs(order_by)?;
+        crate::window::window_expr::fingerprint_frame(window_frame, state)
+    }
+
     fn name(&self) -> &str {
         self.expr.name()
     }
@@ -337,4 +361,63 @@ pub(crate) fn add_new_ordering_expr_with_partition_by(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use arrow::datatypes::{DataType, Field};
+    use datafusion_common::not_impl_err;
+    use datafusion_expr::{LimitEffect, PartitionEvaluator};
+    use datafusion_physical_expr_common::fingerprint::{
+        Fingerprint, Fingerprinter, NoFingerprint,
+    };
+
+    /// A window function of the kind `N`, whose rule writes nothing.
+    #[derive(Debug)]
+    struct Kind<const N: u8>;
+
+    impl<const N: u8> StandardWindowFunctionExpr for Kind<N> {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+
+        fn fingerprint(
+            &self,
+            _state: &mut Fingerprinter,
+        ) -> std::result::Result<(), NoFingerprint> {
+            Ok(())
+        }
+
+        fn field(&self) -> Result<FieldRef> {
+            Ok(Arc::new(Field::new("w", DataType::Int64, true)))
+        }
+
+        fn expressions(&self) -> Vec<Arc<dyn PhysicalExpr>> {
+            vec![]
+        }
+
+        fn create_evaluator(&self) -> Result<Box<dyn PartitionEvaluator>> {
+            not_impl_err!("no evaluator")
+        }
+
+        fn limit_effect(&self) -> LimitEffect {
+            LimitEffect::Unknown
+        }
+    }
+
+    fn written(function: Arc<dyn StandardWindowFunctionExpr>) -> Fingerprint {
+        let frame = Arc::new(WindowFrame::new(None));
+        let expr = StandardWindowExpr::new(function, &[], &[], frame);
+        let mut state = Fingerprinter::part();
+        WindowExpr::fingerprint(&expr, &mut state).unwrap();
+        state.finish()
+    }
+
+    #[test]
+    fn window_functions_of_two_kinds_never_share_a_fingerprint() {
+        assert_eq!(written(Arc::new(Kind::<0>)), written(Arc::new(Kind::<0>)));
+        assert_ne!(written(Arc::new(Kind::<0>)), written(Arc::new(Kind::<1>)));
+    }
 }

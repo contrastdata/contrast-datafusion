@@ -134,6 +134,53 @@ where
         self.len
     }
 
+    /// The bytes that the table takes.
+    pub(crate) fn size(&self) -> usize {
+        size_of_val(self.tags.as_slice())
+            + size_of_val(self.groups.as_slice())
+            + size_of_val(self.next.as_slice())
+    }
+
+    /// Shrinks the table to the groups that its hashes need, as many as a
+    /// table for one row of each would have: a table is made for all its
+    /// rows, and rows that share a hash share a slot. The rows stay where
+    /// they are, and so do their chains.
+    pub(crate) fn shrink_to_fit(&mut self) {
+        let groups = Self::groups_for(self.len);
+        if groups >= self.tags.len() {
+            return;
+        }
+        let mut shrunk = Self {
+            tags: vec![0; groups],
+            groups: vec![[Slot::default(); GROUP_SLOTS]; groups],
+            next: std::mem::take(&mut self.next),
+            len: self.len,
+        };
+        for slot in self.groups.iter().flatten() {
+            if slot.first != T::default() {
+                shrunk.place(*slot);
+            }
+        }
+        *self = shrunk;
+    }
+
+    /// Puts `slot`, of a hash that the table does not hold, in the first
+    /// free slot from the group of its hash.
+    fn place(&mut self, slot: Slot<T>) {
+        let tag = tag(slot.hash);
+        let mut group = self.first_group(slot.hash);
+        loop {
+            let empty = zero_bytes(self.tags[group]);
+            if empty != 0 {
+                let free = first_slot(empty);
+                self.tags[group] |= u64::from(tag) << (8 * free);
+                self.groups[group][free] = slot;
+                return;
+            }
+            group = self.next_group(group);
+        }
+    }
+
     /// The group a lookup of `hash` starts at: its top bits scaled to the
     /// groups.
     #[inline]
@@ -666,6 +713,45 @@ mod tests {
         let found = table.contain_hashes(&hashes);
         assert_eq!(found.true_count(), hashes.len());
         assert!(!table.contain_hashes(&[u64::MAX - 100]).value(0));
+    }
+
+    #[test]
+    fn test_a_shrunk_table_finds_what_it_found_in_the_groups_of_its_hashes() {
+        // 400,000 rows of 1,000 hashes, which spill from group to group in
+        // a table of their size, and 100 rows of 100 hashes.
+        for (rows, distinct) in [(400_000u64, 1_000u64), (100, 100)] {
+            let hashes: Vec<u64> = (0..rows)
+                .map(|row| (row % distinct).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 7)
+                .collect();
+            let built = table(&hashes);
+            let mut shrunk = table(&hashes);
+            shrunk.shrink_to_fit();
+            let groups = JoinHashTable::<u32>::groups_for(distinct as usize);
+            assert_eq!(shrunk.tags.len(), groups);
+            assert_eq!(shrunk.len(), built.len());
+            let size = groups * (size_of::<u64>() + size_of::<[Slot<u32>; 8]>())
+                + rows as usize * size_of::<u32>();
+            assert_eq!(shrunk.size(), size);
+            assert_eq!(built.size(), JoinHashTable::<u32>::size_for(rows as usize));
+            assert_eq!(rows > distinct, shrunk.size() < built.size());
+
+            let probe: Vec<u64> = (0..2 * distinct)
+                .map(|row| row.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 7)
+                .collect();
+            for limit in [1, 777, 8192] {
+                assert_eq!(
+                    matches(&shrunk, &probe, None, limit),
+                    matches(&built, &probe, None, limit)
+                );
+            }
+            assert_eq!(shrunk.contain_hashes(&probe), built.contain_hashes(&probe));
+            let (mut held, mut found) = (vec![], vec![]);
+            built.for_each_hash(&mut |hash| held.push(hash));
+            shrunk.for_each_hash(&mut |hash| found.push(hash));
+            held.sort_unstable();
+            found.sort_unstable();
+            assert_eq!(found, held);
+        }
     }
 
     #[test]
