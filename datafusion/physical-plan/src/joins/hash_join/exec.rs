@@ -3913,12 +3913,13 @@ async fn collect_left_input(
     // the range; never a sort of many. A large build summarizes on a thread of its own while this
     // one builds the hash table from the same rows. A table shared with other executions has
     // them, for those that push them down, as it has the bounds of its keys.
-    let summary_intervals = key_summary_intervals(&config, &on_left).filter(|_| {
-        (should_compute_dynamic_filters || reuse.is_some())
-            && spilled.is_none()
-            && room.is_none()
-            && num_rows > 0
-    });
+    let summarize_keys =
+        should_compute_dynamic_filters || (reuse.is_some() && room.is_none());
+    let summary_intervals = if summarize_keys && spilled.is_none() && num_rows > 0 {
+        key_summary_intervals(&config, &on_left)
+    } else {
+        None
+    };
     let summary_inputs = match summary_intervals {
         Some(_) => on_left
             .iter()
