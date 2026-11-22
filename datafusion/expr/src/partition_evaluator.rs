@@ -91,6 +91,11 @@ use crate::window_state::WindowAggState;
 ///
 /// [User defined Window Functions in DataFusion blog]: https://datafusion.apache.org/blog/2025/04/19/user-defined-window-functions
 pub trait PartitionEvaluator: Debug + Send + std::any::Any {
+    /// Describes how to evaluate this function on batches replayed from a spill file.
+    fn partition_summary(&self) -> Option<PartitionSummary> {
+        None
+    }
+
     /// When the window frame has a fixed beginning (e.g UNBOUNDED
     /// PRECEDING), some functions such as FIRST_VALUE, LAST_VALUE and
     /// NTH_VALUE do not need the (unbounded) input once they have
@@ -279,4 +284,21 @@ pub trait PartitionEvaluator: Debug + Send + std::any::Any {
     fn include_rank(&self) -> bool {
         false
     }
+}
+
+/// The partition-wide information a positional window needs during spill replay.
+#[derive(Clone, Copy, Debug)]
+pub enum PartitionSummary {
+    /// One-based position in the partition.
+    RowNumber,
+    /// Bucket number for the given positive number of buckets.
+    Ntile(std::num::NonZeroU64),
+    /// One-based position of the first peer.
+    Rank,
+    /// One-based peer group number.
+    DenseRank,
+    /// Fraction of rows preceding the first peer, normalized by partition length minus one.
+    PercentRank,
+    /// Fraction of rows through the last peer.
+    CumeDist,
 }

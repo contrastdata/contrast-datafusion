@@ -21,6 +21,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
+use super::partition_spill::{SpilledPartition, WindowSpill, spill_partition};
 #[cfg(feature = "proto")]
 use super::proto::{decode_physical_window_expr, encode_physical_window_expr};
 use super::utils::{create_schema, evaluate_complete_partitions};
@@ -315,11 +316,24 @@ impl ExecutionPlan for WindowAggExec {
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
         let batch_size = context.session_config().batch_size();
-        // The rows the window collects count in the memory pool; it cannot spill them.
+        let spill = context
+            .runtime_env()
+            .disk_manager
+            .tmp_files_enabled()
+            .then(|| {
+                WindowSpill::new(
+                    &context,
+                    &crate::metrics::SpillMetrics::new(&self.metrics, partition),
+                    self.input.schema(),
+                )
+            });
         let reservation = MemoryConsumer::new(format!("WindowAggStream[{partition}]"))
+            .with_can_spill(
+                spill.is_some() && self.window_expr.iter().all(WindowSpill::supports),
+            )
             .register(context.memory_pool());
         let input = self.input.execute(partition, context)?;
-        let stream = Box::pin(WindowAggStream::new(
+        let mut stream = WindowAggStream::new(
             Arc::clone(&self.schema),
             self.window_expr.clone(),
             input,
@@ -328,8 +342,9 @@ impl ExecutionPlan for WindowAggExec {
             self.ordered_partition_by_indices.clone(),
             batch_size,
             reservation,
-        )?);
-        Ok(stream)
+        )?;
+        stream.spill = spill;
+        Ok(Box::pin(stream))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -496,11 +511,16 @@ impl WindowAggExec {
 
 /// stream for window aggregation plan
 pub struct WindowAggStream {
+    spill: Option<WindowSpill>,
+    writing: Option<futures::future::BoxFuture<'static, Result<SpilledPartition>>>,
+    replay: Option<SendableRecordBatchStream>,
+    remainder: Option<RecordBatch>,
     schema: SchemaRef,
     input: SendableRecordBatchStream,
     /// The input rows of partitions not yet complete, and what each batch of them reserves.
     batches: Vec<RecordBatch>,
     held: Vec<usize>,
+    buffered_rows: usize,
     /// What `batches` hold, and their copy in one batch to compute the windows over.
     reservation: MemoryReservation,
     finished: bool,
@@ -536,8 +556,13 @@ impl WindowAggStream {
         Ok(Self {
             schema,
             input,
+            spill: None,
+            writing: None,
+            replay: None,
+            remainder: None,
             batches: vec![],
             held: vec![],
+            buffered_rows: 0,
             reservation,
             finished: false,
             window_expr,
@@ -560,7 +585,10 @@ impl WindowAggStream {
     /// rows before are of partitions the input is done with, as it is sorted on the partition
     /// keys. `None` while the whole buffer is of one partition.
     fn last_partition_start(&self, batch: &RecordBatch) -> Result<Option<usize>> {
-        let buffered: usize = self.batches.iter().map(RecordBatch::num_rows).sum();
+        if self.partition_by_sort_keys.is_empty() {
+            return Ok(None);
+        }
+        let buffered = self.buffered_rows;
         let keys = self.partition_keys(batch)?;
         let ranges = evaluate_partition_ranges(batch.num_rows(), &keys)?;
         let Some(last) = ranges.last() else {
@@ -569,9 +597,12 @@ impl WindowAggStream {
         if last.start > 0 {
             return Ok(Some(buffered + last.start));
         }
-        // The batch is of one partition: the one the buffer ends in, or a new one.
-        let Some(previous) = self.batches.iter().rev().find(|b| b.num_rows() > 0) else {
-            return Ok(None);
+        Ok(self.starts_new_partition(&keys)?.then_some(buffered))
+    }
+
+    fn starts_new_partition(&self, keys: &[SortColumn]) -> Result<bool> {
+        let Some(previous) = self.batches.last() else {
+            return Ok(false);
         };
         let previous_keys = self.partition_keys(previous)?;
         let same =
@@ -585,7 +616,7 @@ impl WindowAggStream {
                     )?;
                     Ok::<_, DataFusionError>(same && first == last)
                 })?;
-        Ok((!same).then_some(buffered))
+        Ok(!same)
     }
 
     /// The windows of the first `rows` buffered rows, whose partitions are complete; the rest
@@ -594,6 +625,7 @@ impl WindowAggStream {
     /// A batch split between a complete partition and the next keeps what it reserves with its
     /// rest, which shares its buffers.
     fn compute_complete(&mut self, rows: usize) -> Result<Option<RecordBatch>> {
+        self.buffered_rows -= rows;
         let mut taken = 0;
         let mut whole = 0;
         for batch in &self.batches {
@@ -679,14 +711,64 @@ impl WindowAggStream {
         // the input moves past it, so that what the stream holds is its largest partition, not
         // its whole input.
         loop {
-            return Poll::Ready(Some(match ready!(self.input.poll_next_unpin(cx)) {
+            if let Some(writing) = &mut self.writing {
+                let result = ready!(writing.as_mut().poll(cx));
+                self.writing = None;
+                self.finished = result.is_err();
+                let partition = result?;
+                self.input = partition.remaining_input;
+                self.replay = Some(partition.output);
+                self.remainder = partition.tail;
+            }
+            if let Some(replay) = &mut self.replay {
+                if let Some(batch) = ready!(replay.poll_next_unpin(cx)) {
+                    self.finished = batch.is_err();
+                    return Poll::Ready(Some(batch));
+                }
+                self.replay = None;
+            }
+            let next = match self.remainder.take() {
+                Some(batch) => Some(Ok(batch)),
+                None => ready!(self.input.poll_next_unpin(cx)),
+            };
+            return Poll::Ready(Some(match next {
+                Some(Ok(batch)) if batch.num_rows() == 0 => continue,
                 Some(Ok(batch)) => {
                     // The batch and its part of the copy computed over.
                     let bytes = 2 * get_record_batch_memory_size(&batch);
                     if let Err(e) = self.reservation.try_grow(bytes) {
-                        return Poll::Ready(Some(Err(e)));
+                        if self.starts_new_partition(&self.partition_keys(&batch)?)? {
+                            self.remainder = Some(batch);
+                            let rows = self.buffered_rows;
+                            return Poll::Ready(self.compute_complete(rows).transpose());
+                        }
+                        let Some(spill) = self.spill.clone() else {
+                            return Poll::Ready(Some(Err(e)));
+                        };
+                        let empty =
+                            Box::pin(EmptyRecordBatchStream::new(self.input.schema()));
+                        let input = std::mem::replace(&mut self.input, empty);
+                        let keys = self
+                            .ordered_partition_by_indices
+                            .iter()
+                            .map(|idx| self.partition_by_sort_keys[*idx].clone())
+                            .collect();
+                        self.buffered_rows = 0;
+                        self.writing = Some(Box::pin(spill_partition(
+                            spill,
+                            self.window_expr.clone(),
+                            keys,
+                            Arc::clone(&self.schema),
+                            std::mem::take(&mut self.batches),
+                            std::mem::take(&mut self.held),
+                            self.reservation.take(),
+                            batch,
+                            input,
+                        )));
+                        continue;
                     }
                     let complete = self.last_partition_start(&batch)?;
+                    self.buffered_rows += batch.num_rows();
                     self.batches.push(batch);
                     self.held.push(bytes);
                     match complete {
@@ -704,7 +786,7 @@ impl WindowAggStream {
                     let input_schema = self.input.schema();
                     self.input = Box::pin(EmptyRecordBatchStream::new(input_schema));
                     self.finished = true;
-                    let rows = self.batches.iter().map(RecordBatch::num_rows).sum();
+                    let rows = self.buffered_rows;
                     let Some(result) = self.compute_complete(rows)? else {
                         return Poll::Ready(None);
                     };
@@ -831,7 +913,7 @@ mod tests {
     }
 
     /// The rows a window holds are reserved: with partition keys, a pool of a few batches
-    /// is enough; without them the input is one partition, which the pool refuses.
+    /// is enough; without them the input is one partition and spills.
     #[tokio::test]
     async fn the_rows_held_are_reserved() -> Result<()> {
         use arrow::array::Int64Array;
@@ -894,10 +976,163 @@ mod tests {
 
         let whole = window(vec![])?;
         assert_eq!(whole.properties().emission_type, EmissionType::Final);
-        let error = crate::common::collect(whole.execute(0, context())?)
-            .await
-            .expect_err("the whole input does not fit");
-        assert!(error.to_string().contains("Resources exhausted"), "{error}");
+        let output = crate::common::collect(whole.execute(0, context())?).await?;
+        assert_eq!(
+            output.iter().map(RecordBatch::num_rows).sum::<usize>(),
+            200 * 512
+        );
+        for batch in &output {
+            let counts = datafusion_common::cast::as_int64_array(batch.column(2))?;
+            assert!(counts.values().iter().all(|&v| v == 200 * 512));
+        }
+        assert_eq!(runtime.disk_manager.used_disk_space(), 0);
+        let mut partial = whole.execute(0, context())?;
+        assert!(partial.next().await.transpose()?.is_some());
+        assert!(runtime.disk_manager.used_disk_space() > 0);
+        drop(partial);
+        assert_eq!(runtime.disk_manager.used_disk_space(), 0);
+        assert_eq!(runtime.memory_pool.reserved(), 0);
+
+        use datafusion_execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
+        let no_disk = RuntimeEnvBuilder::new()
+            .with_memory_limit(batch_memory * 16, 1.0)
+            .with_disk_manager_builder(
+                DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled),
+            )
+            .build_arc()?;
+        let error = crate::common::collect(
+            whole.execute(0, Arc::new(TaskContext::default().with_runtime(no_disk)))?,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, DataFusionError::ResourcesExhausted(_)));
+        Ok(())
+    }
+    #[tokio::test]
+    async fn two_pass_windows_match_whole_partitions() -> Result<()> {
+        use arrow::array::{BooleanArray, Int64Array};
+        use datafusion_execution::runtime_env::RuntimeEnvBuilder;
+        use datafusion_functions_window::{
+            cume_dist::cume_dist_udwf,
+            ntile::ntile_udwf,
+            rank::{dense_rank_udwf, percent_rank_udwf, rank_udwf},
+            row_number::row_number_udwf,
+        };
+        use datafusion_physical_expr_common::sort_expr::LexOrdering;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("part", DataType::Int64, false),
+            Field::new("peer", DataType::Int64, true),
+            Field::new("keep", DataType::Boolean, false),
+        ]));
+        // Both small partitions and partition boundaries inside a batch. The middle
+        // partitions contain a NULL peer group spanning batches and >1024 distinct peers.
+        let batches = (0..192)
+            .map(|b| {
+                let rows = b * 256..(b + 1) * 256;
+                let part = |i: i64| {
+                    if i < 3 {
+                        0
+                    } else if i < 24579 {
+                        1
+                    } else if i < 49151 {
+                        2
+                    } else {
+                        3
+                    }
+                };
+                let peer = |i: i64| {
+                    let pos = i - match part(i) {
+                        1 => 3,
+                        2 => 24579,
+                        3 => 49151,
+                        _ => 0,
+                    };
+                    (pos >= 768).then_some(pos / 3)
+                };
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(Int64Array::from_iter_values(rows.clone().map(part))),
+                        Arc::new(Int64Array::from_iter(rows.clone().map(peer))),
+                        Arc::new(BooleanArray::from_iter(rows.map(|i| Some(i % 3 == 0)))),
+                    ],
+                )
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let p = crate::expressions::col("part", &schema)?;
+        let v = crate::expressions::col("peer", &schema)?;
+        let order = PhysicalSortExpr::new_default(Arc::clone(&v));
+        let sorted = LexOrdering::new([
+            PhysicalSortExpr::new_default(Arc::clone(&p)),
+            order.clone(),
+        ])
+        .unwrap();
+        let frame = Arc::new(WindowFrame::new(None));
+        let mut exprs = vec![];
+        for fun in [
+            percent_rank_udwf(),
+            cume_dist_udwf(),
+            ntile_udwf(),
+            rank_udwf(),
+            dense_rank_udwf(),
+            row_number_udwf(),
+        ] {
+            let args = if fun.name() == "ntile" {
+                vec![crate::expressions::lit(11i64)]
+            } else {
+                vec![]
+            };
+            let name = fun.name().to_string();
+            exprs.push(create_window_expr(
+                &WindowFunctionDefinition::WindowUDF(fun),
+                name,
+                &args,
+                std::slice::from_ref(&p),
+                std::slice::from_ref(&order),
+                Arc::clone(&frame),
+                Arc::clone(&schema),
+                false,
+                false,
+                None,
+            )?);
+        }
+        exprs.push(create_window_expr(
+            &WindowFunctionDefinition::AggregateUDF(count_udaf()),
+            "filtered_count".into(),
+            &[v],
+            &[p],
+            &[],
+            frame,
+            Arc::clone(&schema),
+            false,
+            false,
+            Some(crate::expressions::col("keep", &schema)?),
+        )?);
+        let run = |batches, limit| {
+            let input = Arc::new(
+                TestMemoryExec::try_new(&[batches], Arc::clone(&schema), None)?
+                    .try_with_sort_information(vec![sorted.clone()])?,
+            );
+            let window = WindowAggExec::try_new(exprs.clone(), input, true)?;
+            let runtime = RuntimeEnvBuilder::new()
+                .with_memory_limit(limit, 1.0)
+                .build_arc()?;
+            let stream = window
+                .execute(0, Arc::new(TaskContext::default().with_runtime(runtime)))?;
+            Ok::<_, DataFusionError>((window, stream))
+        };
+        let oversized = concat_batches(&schema, &batches)?;
+        let (reference, stream) = run(batches.clone(), 32 << 20)?;
+        let expected =
+            concat_batches(&reference.schema(), &crate::common::collect(stream).await?)?;
+        for input in [batches, vec![oversized]] {
+            let (window, stream) = run(input, 128 << 10)?;
+            let actual =
+                concat_batches(&window.schema(), &crate::common::collect(stream).await?)?;
+            assert_eq!(actual, expected);
+            assert!(window.metrics().unwrap().spill_count().unwrap() > 0);
+        }
         Ok(())
     }
 }
