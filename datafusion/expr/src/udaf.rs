@@ -120,6 +120,16 @@ pub struct StatisticsArgs<'a> {
 }
 
 impl AggregateUDF {
+    /// Whether this function, including through aliases, identifies its implementation
+    /// by a closure address that can be recycled between queries.
+    pub fn is_closure_backed(&self) -> bool {
+        let mut implementation = self.inner.as_ref();
+        while let Some(alias) = implementation.downcast_ref::<AliasedAggregateUDFImpl>() {
+            implementation = alias.inner.as_ref();
+        }
+        implementation.is::<crate::expr_fn::SimpleAggregateUDF>()
+    }
+
     /// Create a new `AggregateUDF` from a `[AggregateUDFImpl]` trait object
     ///
     /// Note this is the same as using the `From` impl (`AggregateUDF::from`)
