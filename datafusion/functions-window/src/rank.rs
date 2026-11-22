@@ -269,6 +269,14 @@ struct RankEvaluator {
 }
 
 impl PartitionEvaluator for RankEvaluator {
+    fn partition_summary(&self) -> Option<datafusion_expr::PartitionSummary> {
+        Some(match self.rank_type {
+            RankType::Basic => datafusion_expr::PartitionSummary::Rank,
+            RankType::Dense => datafusion_expr::PartitionSummary::DenseRank,
+            RankType::Percent => datafusion_expr::PartitionSummary::PercentRank,
+        })
+    }
+
     fn is_causal(&self) -> bool {
         matches!(self.rank_type, RankType::Basic | RankType::Dense)
     }
