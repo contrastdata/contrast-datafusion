@@ -362,6 +362,41 @@ where
     // `from` and `to` are non-null scalars, so the output nulls are exactly the
     // haystack's nulls (matching the null union computed by the general path).
     let nulls = haystack.nulls().cloned();
+    if let ([needle], []) = (from.as_bytes(), to.as_bytes()) {
+        let mut scratch = [0u8; 256];
+        return build_replaced::<O>(haystack.len(), nulls, |builder, i| {
+            // SAFETY: build_replaced visits only non-null rows.
+            let text = unsafe { haystack.value_unchecked(i) };
+            let bytes = text.as_bytes();
+            let Some(first) = memchr::memchr(*needle, bytes) else {
+                return builder.try_append_value(text);
+            };
+            // Long rows with sparse matches benefit from searching and copying spans.
+            if bytes.len() > scratch.len() {
+                let tail = &text[first + 1..];
+                return builder.try_append_with(|writer| {
+                    writer.write_str(&text[..first]);
+                    write_replaced(
+                        writer,
+                        tail,
+                        "",
+                        1,
+                        memchr::memchr_iter(*needle, tail.as_bytes()),
+                    );
+                });
+            }
+            scratch[..first].copy_from_slice(&bytes[..first]);
+            let mut kept = first;
+            for &byte in &bytes[first + 1..] {
+                scratch[kept] = byte;
+                kept += usize::from(byte != *needle);
+            }
+            // SAFETY: a one-byte UTF-8 needle is ASCII. Removing its occurrences
+            // preserves the input's multibyte characters.
+            builder
+                .try_append_value(unsafe { str::from_utf8_unchecked(&scratch[..kept]) })
+        });
+    }
     // Built once and reused for every row.
     let finder = memmem::Finder::new(from.as_bytes());
     build_replaced::<O>(haystack.len(), nulls, |builder, i| {
@@ -450,7 +485,19 @@ mod tests {
         use datafusion_common::config::ConfigOptions;
         use std::sync::Arc;
 
+        let sparse = format!("{} {}", "é".repeat(128), "文".repeat(128));
+        let dense = "a ".repeat(160);
+        let at_boundary = format!("{}.", "é".repeat(127));
+        let one_more = format!("{at_boundary}.");
+        let past_boundary = format!("{one_more}.");
         let rows = vec![
+            Some(sparse.as_str()),
+            Some(dense.as_str()),
+            Some("..."),
+            Some(at_boundary.as_str()),
+            Some(one_more.as_str()),
+            Some(past_boundary.as_str()),
+            Some("\0é\0📦"),
             Some("hello world"),
             None,
             Some("aaaa"),
@@ -470,6 +517,9 @@ mod tests {
             ("a", "yy"),
             ("úñ", "A"),
             (".", ""),
+            (" ", ""),
+            ("é", ""),
+            ("\0", ""),
             ("i", "II"),
         ];
 
