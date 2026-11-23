@@ -30,6 +30,7 @@ use arrow::record_batch::RecordBatch;
 use datafusion_common::cast::as_boolean_array;
 use datafusion_common::{Result, ScalarValue};
 use datafusion_expr::ColumnarValue;
+use datafusion_physical_expr::expressions::DynamicFilterPhysicalExpr;
 use datafusion_physical_expr_common::physical_expr::{PhysicalExpr, snapshot_generation};
 
 /// Rows a filter checks before what it kept decides whether it pays.
@@ -58,6 +59,8 @@ pub(super) struct Counts {
     pub(super) generation: AtomicU64,
     pub(super) checked: AtomicU64,
     pub(super) kept: AtomicU64,
+    /// Rows from batches entirely rejected by this predicate.
+    pub(super) empty_batch_rows: AtomicU64,
     pub(super) runs: AtomicU64,
     pub(super) nanos: AtomicU64,
     /// The number of files opened after which a filter that did not pay is
@@ -74,6 +77,7 @@ impl Counts {
             generation: AtomicU64::new(0),
             checked: AtomicU64::new(0),
             kept: AtomicU64::new(0),
+            empty_batch_rows: AtomicU64::new(0),
             runs: AtomicU64::new(0),
             nanos: AtomicU64::new(0),
             resample_after: AtomicU64::new(u64::MAX),
@@ -199,6 +203,11 @@ impl PhysicalExpr for CountedExpr {
             // An open file can outlive the predicate that supplied this sample.
             // Its old decision must not suppress a newly narrowed filter.
             if self.counts.dynamic
+                && (!cfg!(feature = "experimental-verified-parquet-probe")
+                    || self
+                        .filter
+                        .downcast_ref::<DynamicFilterPhysicalExpr>()
+                        .is_some())
                 && snapshot_generation(&self.filter)
                     != self.counts.generation.load(Ordering::Relaxed)
             {
@@ -210,10 +219,13 @@ impl PhysicalExpr for CountedExpr {
             return Ok(ColumnarValue::Scalar(ScalarValue::Boolean(Some(true))));
         }
         let start = datafusion_common::instant::Instant::now();
-        let generation = self
-            .counts
-            .dynamic
-            .then(|| snapshot_generation(&self.filter));
+        let generation = (self.counts.dynamic
+            && (!cfg!(feature = "experimental-verified-parquet-probe")
+                || self
+                    .filter
+                    .downcast_ref::<DynamicFilterPhysicalExpr>()
+                    .is_some()))
+        .then(|| snapshot_generation(&self.filter));
         let result = self.filter.evaluate(batch)?;
         // A dynamic filter still `true` checks nothing, so it has not yet
         // shown whether it pays.
@@ -250,6 +262,14 @@ impl PhysicalExpr for CountedExpr {
         }
         self.counts.checked.fetch_add(rows, Ordering::Relaxed);
         self.counts.kept.fetch_add(kept, Ordering::Relaxed);
+        if cfg!(feature = "experimental-verified-parquet-probe")
+            && self.counts.dynamic
+            && kept == 0
+        {
+            self.counts
+                .empty_batch_rows
+                .fetch_add(rows, Ordering::Relaxed);
+        }
         self.counts.runs.fetch_add(runs, Ordering::Relaxed);
         Ok(result)
     }
