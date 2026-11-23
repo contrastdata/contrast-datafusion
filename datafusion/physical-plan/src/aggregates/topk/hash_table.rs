@@ -257,6 +257,7 @@ impl<VAL: ArrowPrimitiveType> PrimitiveHashTable<VAL>
 where
     Option<<VAL as ArrowPrimitiveType>::Native>: Comparable,
     Option<<VAL as ArrowPrimitiveType>::Native>: HashValue,
+    VAL::Native: HashValue,
 {
     pub fn new(limit: usize, kt: DataType) -> Self {
         let owned = Arc::new(
@@ -278,7 +279,7 @@ where
         let id: Option<VAL::Native> = if ids.is_null(row_idx) {
             None
         } else {
-            Some(ids.value(row_idx))
+            Some(ids.value(row_idx).canonicalize())
         };
         let hash: u64 = id.hash(&self.rnd);
         (id, hash)
@@ -289,6 +290,7 @@ impl<VAL: ArrowPrimitiveType> ArrowHashTable for PrimitiveHashTable<VAL>
 where
     Option<<VAL as ArrowPrimitiveType>::Native>: Comparable,
     Option<<VAL as ArrowPrimitiveType>::Native>: HashValue,
+    VAL::Native: HashValue,
 {
     fn set_batch(&mut self, ids: ArrayRef) {
         self.owned = ids;
@@ -325,15 +327,8 @@ where
         row_idx: usize,
         replace_idx: usize,
     ) -> (usize, InsertKind) {
-        let ids = self.owned.as_primitive::<VAL>();
-        let id: Option<VAL::Native> = if ids.is_null(row_idx) {
-            None
-        } else {
-            Some(ids.value(row_idx))
-        };
-        // Compute hash and create equality closure for hash table lookup.
-        let hash: u64 = id.hash(&self.rnd);
-        let eq = |mi: &Option<VAL::Native>| id == *mi;
+        let (id, hash) = self.id_and_hash(row_idx);
+        let eq = |mi: &Option<VAL::Native>| id.comp(mi).is_eq();
 
         // Use entry API to avoid double lookup
         self.map.find_or_insert(hash, id, replace_idx, eq)
@@ -341,13 +336,13 @@ where
 
     fn insert_null(&mut self, row_idx: usize) -> bool {
         let (id, hash) = self.id_and_hash(row_idx);
-        let eq = move |mi: &Option<VAL::Native>| id == *mi;
+        let eq = move |mi: &Option<VAL::Native>| id.comp(mi).is_eq();
         self.map.insert_null(hash, id, eq)
     }
 
     fn remove_if_null(&mut self, row_idx: usize) -> bool {
         let (id, hash) = self.id_and_hash(row_idx);
-        let eq = move |mi: &Option<VAL::Native>| id == *mi;
+        let eq = move |mi: &Option<VAL::Native>| id.comp(mi).is_eq();
         self.map.remove_if_null(hash, eq)
     }
 
@@ -357,7 +352,7 @@ where
 }
 
 use hashbrown::hash_table::Entry;
-impl<ID: KeyType + PartialEq> TopKHashTable<ID> {
+impl<ID: KeyType> TopKHashTable<ID> {
     pub fn new(limit: usize, capacity: usize) -> Self {
         Self {
             map: HashTable::with_capacity(capacity),
@@ -376,9 +371,8 @@ impl<ID: KeyType + PartialEq> TopKHashTable<ID> {
     fn remove_at(&mut self, map_idx: usize) {
         let item_to_remove = self.store[map_idx].as_ref().unwrap();
         let hash = item_to_remove.hash;
-        let id_to_remove = &item_to_remove.id;
 
-        let eq = |&idx: &usize| self.store[idx].as_ref().unwrap().id == *id_to_remove;
+        let eq = |&idx: &usize| idx == map_idx;
         let hasher = |idx: &usize| self.store[*idx].as_ref().unwrap().hash;
         match self.map.entry(hash, eq, hasher) {
             Entry::Occupied(entry) => {
@@ -614,6 +608,34 @@ mod tests {
     use arrow::array::TimestampMillisecondArray;
     use arrow_schema::TimeUnit;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn float_groups_match_ordinary_grouping_during_lookup_and_eviction() -> Result<()> {
+        let nan = f64::NAN;
+        let other = f64::from_bits(nan.to_bits() + 1);
+        let mut ht = new_hash_table(2, DataType::Float64)?;
+        ht.set_batch(Arc::new(arrow::array::Float64Array::from(vec![
+            nan, nan, other, -0.0, 0.0, 7.0,
+        ])));
+        assert!(ht.insert_null(0));
+        assert!(!ht.insert_null(1));
+        assert!(ht.remove_if_null(1));
+        assert!(ht.insert_null(1));
+        let (nan_idx, kind) = ht.find_or_insert(0, 0);
+        assert_eq!(kind, InsertKind::ReplacedNull);
+        assert_eq!(ht.find_or_insert(1, 0).1, InsertKind::Existing);
+        let (other_idx, kind) = ht.find_or_insert(2, 0);
+        assert_eq!(kind, InsertKind::New);
+        let (zero_idx, kind) = ht.find_or_insert(3, nan_idx);
+        assert_eq!(kind, InsertKind::New);
+        assert_eq!(ht.find_or_insert(4, 0).1, InsertKind::Existing);
+        let (seven_idx, _) = ht.find_or_insert(5, other_idx);
+        let values = ht.take_all(vec![zero_idx, seven_idx]);
+        let values = values.as_primitive::<arrow::datatypes::Float64Type>();
+        assert_eq!(values.value(0).to_bits(), 0.0_f64.to_bits());
+        assert_eq!(values.value(1), 7.0);
+        Ok(())
+    }
 
     #[test]
     fn should_emit_correct_type() -> Result<()> {
