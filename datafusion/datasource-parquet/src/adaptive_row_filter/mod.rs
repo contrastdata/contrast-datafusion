@@ -906,6 +906,24 @@ mod tests {
             bloom.clone(),
         ));
         let expr: Arc<dyn PhysicalExpr> = dynamic.clone();
+        // A single predicate can still hash a composite key. Even two copies of
+        // the same projected column constitute two physical key expressions.
+        let repeated_key = col("a", &schema).unwrap();
+        let composite: Arc<dyn PhysicalExpr> = Arc::new(
+            BloomLookupExpr::new(
+                vec![Arc::clone(&repeated_key), Arc::clone(&repeated_key)],
+                HASH_JOIN_SEED,
+                BuildLookup::new(Arc::new(JoinBloomFilter::with_keys(1))),
+            )
+            .with_verification(compare(&schema, Operator::Lt, 0)),
+        );
+        let completed = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![repeated_key],
+            composite,
+        ));
+        completed.mark_complete();
+        let completed: Arc<dyn PhysicalExpr> = completed;
+        assert!(verified_membership(&completed).is_none());
         // An incomplete producer may change its bounds.
         assert!(verified_membership(&expr).is_none());
         dynamic.mark_complete();

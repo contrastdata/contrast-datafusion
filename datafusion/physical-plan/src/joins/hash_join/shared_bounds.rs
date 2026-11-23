@@ -892,6 +892,7 @@ impl SharedBuildAccumulator {
                         Some(bloom) => {
                             let bloom =
                                 if cfg!(feature = "experimental-verified-parquet-probe")
+                                    && self.on_right.len() == 1
                                     && let Some(check) = lookup()?
                                 {
                                     bloom.with_verification(check)
@@ -1204,10 +1205,17 @@ impl SharedBuildAccumulator {
         // Hash partitioning routes a probe key to its build table. A key-grouped
         // or range-partitioned input does not have that routing.
         let membership: PhysicalExprRef = match self.partitioned_bloom(partitions) {
-            Some(bloom) if cfg!(feature = "experimental-verified-parquet-probe") => {
-                Arc::new(bloom.with_verification(self.partitioned_lookup(partitions)?))
+            Some(bloom) => {
+                let bloom = if cfg!(feature = "experimental-verified-parquet-probe")
+                    && self.on_right.len() == 1
+                    && let Some(check) = self.partitioned_lookup(partitions)
+                {
+                    bloom.with_verification(check)
+                } else {
+                    bloom
+                };
+                Arc::new(bloom)
             }
-            Some(bloom) => Arc::new(bloom),
             None => self.partitioned_lookup(partitions)?,
         };
         combine_membership_and_bounds(

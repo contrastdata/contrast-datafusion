@@ -171,9 +171,12 @@ impl BloomLookupExpr {
         }
     }
 
-    /// Attach the build's membership predicate. The usual Bloom check stays cheap.
+    /// Attach the build's verifier only for a single join key. Composite keys
+    /// keep the usual approximate Bloom check.
     pub fn with_verification(mut self, verification: PhysicalExprRef) -> Self {
-        self.verification = Some(verification);
+        if self.on_columns.len() == 1 {
+            self.verification = Some(verification);
+        }
         self
     }
 
