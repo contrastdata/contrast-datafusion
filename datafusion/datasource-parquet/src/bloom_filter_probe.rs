@@ -19,7 +19,7 @@
 //! predicate's values map to, so row groups and whole files can be pruned without
 //! reading the filters whole.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use crate::bloom_filter::{
@@ -46,6 +46,18 @@ const MAX_PROBED_VALUES: usize = 64;
 /// A column with a Bloom filter that a predicate's literals may be checked against:
 /// its name, leaf index, physical type and type length.
 type BloomFilterColumn = (String, usize, Type, i32);
+
+/// A Bloom filter can establish absence. For a negative membership predicate
+/// pruning would require establishing that every row has an excluded value.
+pub(crate) fn bloom_columns(predicate: &PruningPredicate) -> impl Iterator<Item = &str> {
+    let mut seen = HashSet::new();
+    predicate
+        .literal_guarantees()
+        .iter()
+        .filter(|g| g.guarantee == Guarantee::In)
+        .map(|g| g.column.name.as_str())
+        .filter(move |name| seen.insert(*name))
+}
 
 /// The reads that probe one column chunk's Bloom filter.
 struct Probe {
@@ -196,7 +208,15 @@ pub(crate) async fn load_probed<'a>(
                     *physical_type,
                     *type_length,
                 ),
-                None => unprobed.push((row_group, column)),
+                None if metadata
+                    .row_group(row_group)
+                    .column(*index)
+                    .bloom_filter_offset()
+                    .is_some() =>
+                {
+                    unprobed.push((row_group, column))
+                }
+                None => {}
             }
         }
     }
@@ -216,14 +236,17 @@ pub async fn bloom_filters_rule_out_file(
         return false;
     }
     let parquet_schema = metadata.file_metadata().schema_descr();
-    let columns: Vec<BloomFilterColumn> = predicate
-        .literal_columns()
-        .into_iter()
+    let columns: Vec<BloomFilterColumn> = bloom_columns(predicate)
         .filter_map(|name| {
-            let field = file_schema.field_with_name(&name).ok()?;
+            let field = file_schema.field_with_name(name).ok()?;
             let index = top_level_leaf(parquet_schema, field)?;
             let column = parquet_schema.column(index);
-            Some((name, index, column.physical_type(), column.type_length()))
+            Some((
+                name.to_owned(),
+                index,
+                column.physical_type(),
+                column.type_length(),
+            ))
         })
         .collect();
     if columns.is_empty() {
@@ -357,6 +380,19 @@ mod tests {
                 .map(|v| ScalarValue::Int64(Some(v)))
                 .collect(),
         }
+    }
+
+    #[test]
+    fn only_positive_membership_can_prune_with_a_bloom_filter() {
+        let schema = Schema::new(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("b", DataType::Int64, true),
+        ]);
+        let not_in = col("a").in_list(vec![lit(1i64), lit(2i64)], true);
+        let predicate = pruning_predicate(not_in.clone(), &schema);
+        assert_eq!(bloom_columns(&predicate).count(), 0);
+        let predicate = pruning_predicate(not_in.and(col("b").eq(lit(4i64))), &schema);
+        assert_eq!(bloom_columns(&predicate).collect::<Vec<_>>(), ["b"]);
     }
 
     #[tokio::test]
