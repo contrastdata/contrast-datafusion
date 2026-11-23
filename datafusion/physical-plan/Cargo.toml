@@ -38,6 +38,8 @@ all-features = true
 workspace = true
 
 [features]
+# Verify single-key join candidates before decoding Parquet payload columns.
+experimental-verified-parquet-probe = []
 force_hash_collisions = ["datafusion-common/force_hash_collisions"]
 test_utils = ["arrow/test_utils"]
 tokio_coop = []

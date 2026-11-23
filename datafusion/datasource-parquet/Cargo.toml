@@ -77,6 +77,8 @@ name = "datafusion_datasource_parquet"
 path = "src/mod.rs"
 
 [features]
+# Verify single-key join candidates before decoding Parquet payload columns.
+experimental-verified-parquet-probe = ["datafusion-physical-plan/experimental-verified-parquet-probe"]
 proto = [
     "dep:datafusion-proto-models",
     "datafusion-datasource/proto",

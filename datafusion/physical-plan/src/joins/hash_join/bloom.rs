@@ -156,6 +156,8 @@ pub struct BloomLookupExpr {
     /// Shared pruning-only view of the build side's key range, as
     /// [`HashTableLookupExpr::pruning_bitmap`](crate::joins::HashTableLookupExpr::pruning_bitmap).
     pruning_bitmap: Option<Arc<KeyRangeBitmap>>,
+    /// Optional verification against the existing join build for selective readers.
+    verification: Option<PhysicalExprRef>,
 }
 
 impl BloomLookupExpr {
@@ -170,12 +172,27 @@ impl BloomLookupExpr {
             random_state,
             bloom,
             pruning_bitmap,
+            verification: None,
         }
     }
 
     /// Which parts of this build side's key range hold keys, for container pruning.
     pub fn pruning_bitmap(&self) -> Option<&Arc<KeyRangeBitmap>> {
         self.pruning_bitmap.as_ref()
+    }
+
+    /// Attach the build's verifier only for a single join key. Composite keys
+    /// keep the usual approximate Bloom check.
+    pub fn with_verification(mut self, verification: PhysicalExprRef) -> Self {
+        if self.on_columns.len() == 1 {
+            self.verification = Some(verification);
+        }
+        self
+    }
+
+    /// The build's membership predicate, when the join published one for this Bloom.
+    pub fn verification(&self) -> Option<&PhysicalExprRef> {
+        self.verification.as_ref()
     }
 }
 
@@ -198,6 +215,7 @@ impl Hash for BloomLookupExpr {
         self.random_state.seed().hash(state);
         // The filter is compared by identity.
         Arc::as_ptr(&self.bloom).hash(state);
+        self.verification.hash(state);
     }
 }
 
@@ -206,6 +224,7 @@ impl PartialEq for BloomLookupExpr {
         self.on_columns == other.on_columns
             && self.random_state.seed() == other.random_state.seed()
             && Arc::ptr_eq(&self.bloom, &other.bloom)
+            && self.verification == other.verification
     }
 }
 
@@ -219,19 +238,25 @@ impl Display for BloomLookupExpr {
 
 impl PhysicalExpr for BloomLookupExpr {
     fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> {
-        self.on_columns.iter().collect()
+        self.on_columns
+            .iter()
+            .chain(self.verification.iter())
+            .collect()
     }
 
     fn with_new_children(
         self: Arc<Self>,
-        children: Vec<Arc<dyn PhysicalExpr>>,
+        mut children: Vec<Arc<dyn PhysicalExpr>>,
     ) -> Result<Arc<dyn PhysicalExpr>> {
-        Ok(Arc::new(BloomLookupExpr::new(
+        let verification = self.verification.as_ref().and_then(|_| children.pop());
+        let mut lookup = BloomLookupExpr::new(
             children,
             self.random_state.clone(),
             Arc::clone(&self.bloom),
             self.pruning_bitmap.clone(),
-        )))
+        );
+        lookup.verification = verification;
+        Ok(Arc::new(lookup))
     }
 
     fn data_type(&self, _input_schema: &Schema) -> Result<DataType> {

@@ -52,6 +52,7 @@ use datafusion_physical_expr_common::physical_expr::{
     PhysicalExpr, is_volatile, snapshot_generation,
 };
 use datafusion_physical_plan::coalesce::{LimitedBatchCoalescer, PushBatchStatus};
+use datafusion_physical_plan::joins::BloomLookupExpr;
 use datafusion_pruning::PruningPredicate;
 use futures::stream::BoxStream;
 use futures::{StreamExt, ready};
@@ -466,6 +467,10 @@ impl PlacedConjuncts {
         projected: &[usize],
         column_bytes: &impl Fn(&[usize]) -> f64,
     ) {
+        // Competing build predicates on different probe keys can each require
+        // another dependent column read. The single-predicate cost below cannot
+        // assign the same payload savings to several such passes.
+        let single_probe = dynamic.len() == 1;
         let dynamic: Vec<_> = dynamic
             .into_iter()
             .map(|(conjunct, filter)| (conjunct, DynamicState::of(filter)))
@@ -501,6 +506,44 @@ impl PlacedConjuncts {
         for (conjunct, state, counts) in sampled {
             let read = columns(conjunct);
             let bytes = column_bytes(&read);
+            // A complete build-map lookup can disprove the sparse false positives
+            // that would otherwise open every payload chunk. Try this only when
+            // those chunks can pay for a second decode of the projected key;
+            // subsequent files use the observed share of wholly rejected batches.
+            let saved_bytes = || {
+                let saved: Vec<_> = projected
+                    .iter()
+                    .copied()
+                    .filter(|i| !read.contains(i))
+                    .collect();
+                column_bytes(&saved)
+            };
+            if cfg!(feature = "experimental-verified-parquet-probe") {
+                let empty_share = if counts.sampling() {
+                    1.0
+                } else {
+                    counts.empty_batch_rows.load(Ordering::Relaxed) as f64
+                        / counts.checked.load(Ordering::Relaxed).max(1) as f64
+                };
+                if single_probe
+                    && state == DynamicState::Checking
+                    && bytes > 0.0
+                    && read.iter().all(|i| projected.contains(i))
+                    && saved_bytes() * empty_share > bytes
+                    && let Some(verified) = verified_membership(conjunct)
+                {
+                    // The reader now evaluates a fixed snapshot of this completed
+                    // predicate. Keep the producer generation for re-sampling.
+                    counts
+                        .generation
+                        .store(snapshot_generation(conjunct), Ordering::Relaxed);
+                    self.dynamic_row_filters.push((
+                        counts.nanos_per_rejected_row(bytes),
+                        counted(&verified, counts),
+                    ));
+                    continue;
+                }
+            }
             let while_decoding = state == DynamicState::Checking
                 && if counts.sampling() {
                     // Static filters evaluated while decoding would leave it
@@ -510,14 +553,9 @@ impl PlacedConjuncts {
                     // outputs its columns, so checking them first decodes
                     // nothing twice, and the other columns are large enough
                     // to be worth sparing.
-                    let saved: Vec<usize> = projected
-                        .iter()
-                        .copied()
-                        .filter(|index| !read.contains(index))
-                        .collect();
                     !self.static_row_filters.is_empty()
                         && read.iter().all(|index| projected.contains(index))
-                        && column_bytes(&saved) >= bytes * PROMISING_RATIO
+                        && saved_bytes() >= bytes * PROMISING_RATIO
                 } else {
                     counts.keeps_runs()
                 };
@@ -536,6 +574,43 @@ impl PlacedConjuncts {
             }
         }
     }
+}
+
+/// For a completed predicate, replace positive conjunctive Bloom tests with
+/// their build-map checks. Keep all bounds and avoid strengthening a test
+/// inside a negation, an outer-join null guard, or a conditional expression.
+fn verified_membership(
+    conjunct: &Arc<dyn PhysicalExpr>,
+) -> Option<Arc<dyn PhysicalExpr>> {
+    use datafusion_expr::Operator;
+    use datafusion_physical_expr::expressions::{BinaryExpr, KeySetExpr};
+    fn verified(expr: &Arc<dyn PhysicalExpr>) -> Option<Arc<dyn PhysicalExpr>> {
+        if let Some(bloom) = expr.downcast_ref::<BloomLookupExpr>() {
+            return bloom.verification().cloned();
+        }
+        if let Some(keys) = expr.downcast_ref::<KeySetExpr>() {
+            // Key summaries change pruning, not row evaluation.
+            return verified(keys.inner()?);
+        }
+        let binary = expr.downcast_ref::<BinaryExpr>()?;
+        if *binary.op() != Operator::And {
+            return None;
+        }
+        let left = verified(binary.left());
+        let right = verified(binary.right());
+        if left.is_none() && right.is_none() {
+            return None;
+        }
+        Some(Arc::new(BinaryExpr::new(
+            left.unwrap_or_else(|| Arc::clone(binary.left())),
+            Operator::And,
+            right.unwrap_or_else(|| Arc::clone(binary.right())),
+        )))
+    }
+    let filter = conjunct.downcast_ref::<DynamicFilterPhysicalExpr>()?;
+    filter
+        .is_complete()
+        .then(|| verified(&filter.current().ok()?))?
 }
 
 /// For each conjunct of a filter over files of one schema, the predicate whose
@@ -804,6 +879,105 @@ mod tests {
             .downcast_ref::<BooleanArray>()
             .unwrap()
             .true_count()
+    }
+
+    #[cfg(feature = "experimental-verified-parquet-probe")]
+    #[test]
+    fn verify_completed_positive_membership_only_when_payload_pays() {
+        use datafusion_physical_expr::expressions::NotExpr;
+        use datafusion_physical_plan::joins::{
+            BuildLookup, HASH_JOIN_SEED, JoinBloomFilter,
+        };
+        let schema = schema();
+        let key = col("a", &schema).unwrap();
+        let bloom: Arc<dyn PhysicalExpr> = Arc::new(
+            BloomLookupExpr::new(
+                vec![Arc::clone(&key)],
+                HASH_JOIN_SEED,
+                BuildLookup::new(Arc::new(JoinBloomFilter::with_keys(1))),
+                None,
+            )
+            .with_verification(compare(&schema, Operator::Lt, 0)),
+        );
+        let dynamic = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![key.clone()],
+            bloom.clone(),
+        ));
+        let expr: Arc<dyn PhysicalExpr> = dynamic.clone();
+        // A single predicate can still hash a composite key. Even two copies of
+        // the same projected column constitute two physical key expressions.
+        let repeated_key = col("a", &schema).unwrap();
+        let composite: Arc<dyn PhysicalExpr> = Arc::new(
+            BloomLookupExpr::new(
+                vec![Arc::clone(&repeated_key), Arc::clone(&repeated_key)],
+                HASH_JOIN_SEED,
+                BuildLookup::new(Arc::new(JoinBloomFilter::with_keys(1))),
+                None,
+            )
+            .with_verification(compare(&schema, Operator::Lt, 0)),
+        );
+        let completed = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![repeated_key],
+            composite,
+        ));
+        completed.mark_complete();
+        let completed: Arc<dyn PhysicalExpr> = completed;
+        assert!(verified_membership(&completed).is_none());
+        // An incomplete producer may change its bounds.
+        assert!(verified_membership(&expr).is_none());
+        dynamic.mark_complete();
+        assert!(verified_membership(&expr).is_some());
+        let negated = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![key],
+            Arc::new(NotExpr::new(bloom)),
+        ));
+        negated.mark_complete();
+        let negated: Arc<dyn PhysicalExpr> = negated;
+        assert!(verified_membership(&negated).is_none());
+
+        // Two independent probes cannot both claim the same payload savings.
+        let other: Arc<dyn PhysicalExpr> = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![col("b", &schema).unwrap()],
+            compare(&schema, Operator::Gt, 0),
+        ));
+        let competing = conjunction(vec![expr.clone(), other]);
+        assert!(
+            AdaptiveRowFilters::default()
+                .place_conjuncts(&competing, &[0, 1], sizes)
+                .dynamic_row_filters
+                .is_empty()
+        );
+
+        // No payload to spare. Ordinary adaptive placement stays active.
+        let filters = AdaptiveRowFilters::default();
+        assert!(
+            filters
+                .place_conjuncts(&expr, &[0], sizes)
+                .dynamic_row_filters
+                .is_empty()
+        );
+        let mut wide = filters.place_conjuncts(&expr, &[0, 1], sizes);
+        let check = wide.dynamic_row_filters.pop().unwrap().1;
+        let batch = batch(&schema, SAMPLE_ROWS as i32);
+        assert_eq!(true_count(kept(&check, &batch), batch.num_rows()), 0);
+        set_cost_per_row(&filters, 1);
+        assert_eq!(
+            filters
+                .place_conjuncts(&expr, &[0, 1], sizes)
+                .dynamic_row_filters
+                .len(),
+            1
+        );
+        // Dense, scattered matches provide no whole-batch rejection signal.
+        let counts = filters.counts.lock().values().next().unwrap().clone();
+        counts.empty_batch_rows.store(0, Ordering::Relaxed);
+        counts.runs.store(SAMPLE_ROWS, Ordering::Relaxed);
+        assert!(
+            filters
+                .place_conjuncts(&expr, &[0, 1], sizes)
+                .dynamic_row_filters
+                .is_empty()
+        );
     }
 
     #[test]

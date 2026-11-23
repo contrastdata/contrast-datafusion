@@ -657,7 +657,7 @@ impl SharedBuildAccumulator {
         &self,
         maps: &[&Map],
         pruning_bitmap: Option<Arc<KeyRangeBitmap>>,
-    ) -> Option<Arc<dyn PhysicalExpr>> {
+    ) -> Option<BloomLookupExpr> {
         if self.bloom_max_size == 0 {
             return None;
         }
@@ -680,12 +680,12 @@ impl SharedBuildAccumulator {
         }
         let bloom = BuildLookup::new(Arc::new(filter));
         *self.bloom.lock() = Some(Arc::clone(&bloom));
-        Some(Arc::new(BloomLookupExpr::new(
+        Some(BloomLookupExpr::new(
             self.on_right.clone(),
             HASH_JOIN_SEED,
             bloom,
             pruning_bitmap,
-        )))
+        ))
     }
 
     /// A bloom over every partition's keys, when the probe side is hash
@@ -695,7 +695,7 @@ impl SharedBuildAccumulator {
         &self,
         partitions: &[PartitionStatus],
         pruning_bitmap: impl FnOnce() -> Option<Arc<KeyRangeBitmap>>,
-    ) -> Option<Arc<dyn PhysicalExpr>> {
+    ) -> Option<BloomLookupExpr> {
         if self.probe_range_partitioning.is_some() {
             return None;
         }
@@ -952,14 +952,28 @@ impl SharedBuildAccumulator {
                     }
                     _ => None,
                 };
-                let membership_expr = match bloom {
-                    Some(bloom) => Some(bloom),
-                    None => create_membership_predicate(
+                let lookup = || {
+                    create_membership_predicate(
                         &self.on_right,
-                        pushdown,
+                        pushdown.clone(),
                         &HASH_JOIN_SEED,
                         self.probe_schema.as_ref(),
-                    )?,
+                    )
+                };
+                let membership_expr: Option<PhysicalExprRef> = match bloom {
+                    Some(bloom) => {
+                        let bloom =
+                            if cfg!(feature = "experimental-verified-parquet-probe")
+                                && self.on_right.len() == 1
+                                && let Some(check) = lookup()?
+                            {
+                                bloom.with_verification(check)
+                            } else {
+                                bloom
+                            };
+                        Some(Arc::new(bloom))
+                    }
+                    None => lookup()?,
                 };
                 let membership_expr = match (membership_expr, bounds.summaries()) {
                     (Some(membership), Some(summaries)) => Some(with_key_summaries(
@@ -1106,7 +1120,17 @@ impl SharedBuildAccumulator {
         }) {
             // Hash partitioning, every partition with a hash table: one check per
             // row in a bloom over all of their keys, within the range of all
-            // build-side keys.
+            // build-side keys. Hash partitioning routes a probe key to its build
+            // table, so a single key can be verified against that table.
+            let bloom = if cfg!(feature = "experimental-verified-parquet-probe")
+                && self.on_right.len() == 1
+                && let Some(check) = &partitioned_lookup
+            {
+                bloom.with_verification(Arc::clone(check))
+            } else {
+                bloom
+            };
+            let bloom: PhysicalExprRef = Arc::new(bloom);
             let bounds = merged_bounds.as_ref().and_then(|bounds| {
                 create_bounds_predicate(&self.on_right, bounds, &self.probe_ranges)
             });
@@ -1320,7 +1344,7 @@ impl SharedBuildAccumulator {
             members.and_then(|members| self.merged_pruning_bitmap(members, merged_bounds))
         });
         let membership = match bloom {
-            Some(bloom) => Some(bloom),
+            Some(bloom) => Some(Arc::new(bloom) as PhysicalExprRef),
             None => {
                 let mut lists = Vec::with_capacity(partitions.len());
                 for partition in partitions {
@@ -2158,6 +2182,72 @@ mod tests {
             // Every build key passes, and few others do.
             assert!(kept.true_count() < 300 + 100, "{}", kept.true_count());
         }
+        Ok(())
+    }
+
+    #[cfg(feature = "experimental-verified-parquet-probe")]
+    #[test]
+    fn only_hash_routed_blooms_verify_keys_in_their_build_partition() -> Result<()> {
+        use crate::joins::join_hash_map::{JoinHashMapType, JoinHashMapU32};
+        use datafusion_common::hash_utils::create_hashes;
+
+        let mut acc = make_partitioned_expr_accumulator_for_test(2);
+        acc.bloom_max_size = usize::MAX;
+        let rows = 4096;
+        let probe: ArrayRef = Arc::new(Int32Array::from_iter_values(0..rows as i32));
+        let columns = [Arc::clone(&probe)];
+        let mut routes = vec![0; rows];
+        create_hashes(
+            &columns,
+            acc.repartition_random_state.random_state(),
+            &mut routes,
+        )?;
+        let mut hashes = vec![0; rows];
+        create_hashes(&columns, HASH_JOIN_SEED.random_state(), &mut hashes)?;
+        let partitions: Vec<_> = (0..2)
+            .map(|partition| {
+                let mut map = JoinHashMapU32::with_capacity(rows);
+                let keys: Vec<_> = hashes
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| i % 8 == 0 && routes[*i] % 2 == partition)
+                    .collect();
+                map.update_from_iter(Box::new(keys.into_iter()), 0);
+                reported(
+                    PushdownStrategy::Map(
+                        BuildLookup::new(Arc::new(Map::HashMap(Box::new(map)))),
+                        None,
+                    ),
+                    no_bounds(),
+                )
+            })
+            .collect();
+        let unrouted = acc
+            .unrouted_filter(&partitions, None, None)?
+            .expect("union Bloom");
+        assert!(
+            unrouted
+                .downcast_ref::<BloomLookupExpr>()
+                .expect("Bloom")
+                .verification()
+                .is_none()
+        );
+        acc.build_filter(FinalizeInput::Partitioned(partitions))?;
+        let routed = current_expr(&acc);
+        let verifier = routed
+            .downcast_ref::<BloomLookupExpr>()
+            .expect("Bloom")
+            .verification()
+            .expect("hash-routed verifier");
+        let batch = RecordBatch::try_new(test_probe_schema(), vec![probe])?;
+        let actual = verifier.evaluate(&batch)?.into_array(rows)?;
+        let expected: BooleanArray = (0..rows)
+            .map(|row| Some(row % 8 == 0 || cfg!(feature = "force_hash_collisions")))
+            .collect();
+        assert_eq!(
+            actual.as_any().downcast_ref::<BooleanArray>(),
+            Some(&expected)
+        );
         Ok(())
     }
 
