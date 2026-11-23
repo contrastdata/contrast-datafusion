@@ -36,7 +36,7 @@ use crate::adaptive_row_filter::{
     AdaptiveRowFilters, ConjunctProofs, FileFilters, Recording, awaits_dynamic_filter,
     coalesce_batches, dynamic_conjunct_pending, unproven_conjuncts,
 };
-use crate::bloom_filter_probe::load_probed;
+use crate::bloom_filter_probe::{bloom_columns, load_probed};
 use crate::byte_strings::ByteStrings;
 use crate::decoder_projection::{BatchFilters, DecoderProjection};
 use crate::page_filter::PagePruningAccessPlanFilter;
@@ -1619,24 +1619,23 @@ impl RowGroupsPrunedParquetOpen {
             let reader_metadata = self.prepared.loaded.reader_metadata.clone();
             let row_groups: Vec<usize> = self.row_groups.row_group_indexes().collect();
             let prepared = &mut self.prepared.loaded.prepared;
-            let parquet_columns: Vec<(String, usize, Type, i32)> = predicate
-                .literal_columns()
-                .into_iter()
-                .filter_map(|column_name| {
-                    let parquet_schema = reader_metadata.parquet_schema();
-                    let (column_idx, _) = parquet_column(
-                        parquet_schema,
-                        &prepared.physical_file_schema,
-                        &column_name,
-                    )?;
-                    Some((
-                        column_name,
-                        column_idx,
-                        parquet_schema.column(column_idx).physical_type(),
-                        parquet_schema.column(column_idx).type_length(),
-                    ))
-                })
-                .collect();
+            let parquet_columns: Vec<(String, usize, Type, i32)> =
+                bloom_columns(predicate)
+                    .filter_map(|column_name| {
+                        let parquet_schema = reader_metadata.parquet_schema();
+                        let (column_idx, _) = parquet_column(
+                            parquet_schema,
+                            &prepared.physical_file_schema,
+                            column_name,
+                        )?;
+                        Some((
+                            column_name.to_owned(),
+                            column_idx,
+                            parquet_schema.column(column_idx).physical_type(),
+                            parquet_schema.column(column_idx).type_length(),
+                        ))
+                    })
+                    .collect();
 
             // Probe large filters for the blocks the predicate's values map to;
             // read the others whole.
