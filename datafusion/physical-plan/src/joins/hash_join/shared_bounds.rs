@@ -880,14 +880,28 @@ impl SharedBuildAccumulator {
                         }
                         _ => None,
                     };
-                    let membership_expr = match bloom {
-                        Some(bloom) => Some(bloom),
-                        None => create_membership_predicate(
+                    let lookup = || {
+                        create_membership_predicate(
                             &self.on_right,
                             partition_data.pushdown.clone(),
                             &HASH_JOIN_SEED,
                             self.probe_schema.as_ref(),
-                        )?,
+                        )
+                    };
+                    let membership_expr: Option<PhysicalExprRef> = match bloom {
+                        Some(bloom) => {
+                            let bloom =
+                                if cfg!(feature = "experimental-verified-parquet-probe")
+                                    && self.on_right.len() == 1
+                                    && let Some(check) = lookup()?
+                                {
+                                    bloom.with_verification(check)
+                                } else {
+                                    bloom
+                                };
+                            Some(Arc::new(bloom))
+                        }
+                        None => lookup()?,
                     };
                     let membership_expr =
                         match (membership_expr, partition_data.bounds.summaries()) {
@@ -1138,7 +1152,7 @@ impl SharedBuildAccumulator {
             return Ok(None);
         }
         let membership = match self.partitioned_bloom(partitions) {
-            Some(bloom) => Some(bloom),
+            Some(bloom) => Some(Arc::new(bloom) as PhysicalExprRef),
             None => self.union_in_list(partitions)?,
         };
         Ok(combine_membership_and_bounds(
@@ -1188,9 +1202,22 @@ impl SharedBuildAccumulator {
         &self,
         partitions: &[PartitionStatus],
     ) -> Option<Arc<dyn PhysicalExpr>> {
-        let membership = self
-            .partitioned_bloom(partitions)
-            .or_else(|| self.partitioned_lookup(partitions))?;
+        // Hash partitioning routes a probe key to its build table. A key-grouped
+        // or range-partitioned input does not have that routing.
+        let membership: PhysicalExprRef = match self.partitioned_bloom(partitions) {
+            Some(bloom) => {
+                let bloom = if cfg!(feature = "experimental-verified-parquet-probe")
+                    && self.on_right.len() == 1
+                    && let Some(check) = self.partitioned_lookup(partitions)
+                {
+                    bloom.with_verification(check)
+                } else {
+                    bloom
+                };
+                Arc::new(bloom)
+            }
+            None => self.partitioned_lookup(partitions)?,
+        };
         combine_membership_and_bounds(
             Some(membership),
             create_bounds_predicate(
@@ -1204,7 +1231,7 @@ impl SharedBuildAccumulator {
     /// A [`BloomLookupExpr`] over the keys of `maps`, if every one is a hash table
     /// and the filter fits both [`Self::bloom_max_size`] and the memory pool.
     /// `maps` holds the map of at least one partition with rows.
-    fn bloom_lookup(&self, maps: &[&Map]) -> Option<Arc<dyn PhysicalExpr>> {
+    fn bloom_lookup(&self, maps: &[&Map]) -> Option<BloomLookupExpr> {
         if self.bloom_max_size == 0 {
             return None;
         }
@@ -1227,11 +1254,11 @@ impl SharedBuildAccumulator {
         }
         let bloom = BuildLookup::new(Arc::new(filter));
         *self.bloom.lock() = Some(Arc::clone(&bloom));
-        Some(Arc::new(BloomLookupExpr::new(
+        Some(BloomLookupExpr::new(
             self.on_right.clone(),
             HASH_JOIN_SEED,
             bloom,
-        )))
+        ))
     }
 
     /// A bloom filter over every partition's keys, when every partition with rows
@@ -1239,7 +1266,7 @@ impl SharedBuildAccumulator {
     fn partitioned_bloom(
         &self,
         partitions: &[PartitionStatus],
-    ) -> Option<Arc<dyn PhysicalExpr>> {
+    ) -> Option<BloomLookupExpr> {
         let mut maps = Vec::with_capacity(partitions.len());
         for partition in partitions {
             match partition {
@@ -1803,6 +1830,69 @@ mod tests {
             // Every build key passes, and few others do.
             assert!(kept.true_count() < 300 + 100, "{}", kept.true_count());
         }
+        Ok(())
+    }
+
+    #[cfg(feature = "experimental-verified-parquet-probe")]
+    #[test]
+    fn only_hash_routed_blooms_verify_keys_in_their_build_partition() -> Result<()> {
+        use crate::joins::join_hash_map::{JoinHashMapType, JoinHashMapU32};
+        use datafusion_common::hash_utils::create_hashes;
+
+        let mut acc = make_partitioned_expr_accumulator_for_test(2);
+        acc.bloom_max_size = usize::MAX;
+        let rows = 4096;
+        let probe: ArrayRef = Arc::new(Int32Array::from_iter_values(0..rows as i32));
+        let columns = [Arc::clone(&probe)];
+        let mut routes = vec![0; rows];
+        create_hashes(
+            &columns,
+            acc.repartition_random_state.random_state(),
+            &mut routes,
+        )?;
+        let mut hashes = vec![0; rows];
+        create_hashes(&columns, HASH_JOIN_SEED.random_state(), &mut hashes)?;
+        let partitions: Vec<_> = (0..2)
+            .map(|partition| {
+                let mut map = JoinHashMapU32::with_capacity(rows);
+                let keys: Vec<_> = hashes
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| i % 8 == 0 && routes[*i] % 2 == partition)
+                    .collect();
+                map.update_from_iter(Box::new(keys.into_iter()), 0);
+                reported(
+                    PushdownStrategy::Map(BuildLookup::new(Arc::new(Map::HashMap(
+                        Box::new(map),
+                    )))),
+                    no_bounds(),
+                )
+            })
+            .collect();
+        let unrouted = acc.unrouted_filter(&partitions)?.expect("union Bloom");
+        assert!(
+            unrouted
+                .downcast_ref::<BloomLookupExpr>()
+                .expect("Bloom")
+                .verification()
+                .is_none()
+        );
+        acc.build_filter(FinalizeInput::Partitioned(partitions))?;
+        let routed = current_expr(&acc);
+        let verifier = routed
+            .downcast_ref::<BloomLookupExpr>()
+            .expect("Bloom")
+            .verification()
+            .expect("hash-routed verifier");
+        let batch = RecordBatch::try_new(test_probe_schema(), vec![probe])?;
+        let actual = verifier.evaluate(&batch)?.into_array(rows)?;
+        let expected: BooleanArray = (0..rows)
+            .map(|row| Some(row % 8 == 0 || cfg!(feature = "force_hash_collisions")))
+            .collect();
+        assert_eq!(
+            actual.as_any().downcast_ref::<BooleanArray>(),
+            Some(&expected)
+        );
         Ok(())
     }
 
