@@ -874,26 +874,33 @@ impl SharedBuildAccumulator {
         match finalize_input {
             FinalizeInput::CollectLeft(partition) => match partition {
                 PartitionStatus::Reported(partition_data) => {
-                    let membership_expr = create_membership_predicate(
-                        &self.on_right,
-                        partition_data.pushdown.clone(),
-                        &HASH_JOIN_SEED,
-                        self.probe_schema.as_ref(),
-                    )?;
                     let bloom = match &partition_data.pushdown {
-                        PushdownStrategy::Map(map)
-                            if cfg!(feature = "experimental-verified-parquet-probe") =>
-                        {
+                        PushdownStrategy::Map(map) => {
                             map.get().and_then(|map| self.bloom_lookup(&[map.as_ref()]))
                         }
                         _ => None,
                     };
-                    let membership_expr = match (bloom, membership_expr) {
-                        (Some(bloom), Some(check)) => {
-                            Some(Arc::new(bloom.with_verification(check))
-                                as PhysicalExprRef)
+                    let lookup = || {
+                        create_membership_predicate(
+                            &self.on_right,
+                            partition_data.pushdown.clone(),
+                            &HASH_JOIN_SEED,
+                            self.probe_schema.as_ref(),
+                        )
+                    };
+                    let membership_expr: Option<PhysicalExprRef> = match bloom {
+                        Some(bloom) => {
+                            let bloom =
+                                if cfg!(feature = "experimental-verified-parquet-probe")
+                                    && let Some(check) = lookup()?
+                                {
+                                    bloom.with_verification(check)
+                                } else {
+                                    bloom
+                                };
+                            Some(Arc::new(bloom))
                         }
-                        (_, check) => check,
+                        None => lookup()?,
                     };
                     let membership_expr =
                         match (membership_expr, partition_data.bounds.summaries()) {
