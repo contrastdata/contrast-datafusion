@@ -1723,21 +1723,13 @@ impl BloomFiltersLoadedParquetOpen {
             && self.prepared.prepared.loaded.prepared.enable_bloom_filter
             && !self.prepared.row_groups.is_empty()
         {
-            let before = self.prepared.row_groups.remaining_row_group_count();
-            self.prepared.row_groups.prune_by_bloom_filters(
+            let ruled_out = self.prepared.row_groups.apply_bloom_filters(
                 predicate,
                 &self.prepared.prepared.loaded.prepared.file_metrics,
                 &self.row_group_bloom_filters,
             );
-            if let Some(sample) = &pruning.bloom_sample
-                && self
-                    .row_group_bloom_filters
-                    .iter()
-                    .any(|stats| !stats.is_empty())
-            {
-                sample.observe(
-                    self.prepared.row_groups.remaining_row_group_count() < before,
-                );
+            if ruled_out && let Some(sample) = &pruning.bloom_sample {
+                sample.observe(true);
             }
         }
 
