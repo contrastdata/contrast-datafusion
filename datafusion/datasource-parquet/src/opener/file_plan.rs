@@ -20,7 +20,7 @@
 //! partitions that open parts of one file share.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
 use arrow::datatypes::{SchemaRef, TimeUnit};
@@ -318,11 +318,108 @@ fn embedded_arrow_schema(metadata: &ParquetMetaData) -> Option<&str> {
         .as_deref()
 }
 
+/// Tracks whether Bloom reads for a set of lookup values eliminate row groups.
+/// Kept with the predicate snapshot so changing the values gets a fresh sample.
+#[derive(Debug, Default)]
+pub(super) struct BloomSample {
+    keys: HashMap<String, Vec<i64>>,
+    productive: AtomicBool,
+}
+
+impl BloomSample {
+    fn new(predicate: &PruningPredicate) -> Option<Self> {
+        use datafusion_physical_expr::utils::Guarantee;
+        let mut keys = HashMap::new();
+        for guarantee in predicate.literal_guarantees() {
+            if guarantee.guarantee != Guarantee::In {
+                continue;
+            }
+            if !(2..=64).contains(&guarantee.literals.len()) {
+                return None;
+            }
+            let integers = guarantee
+                .literals
+                .iter()
+                .map(|value| match value {
+                    ScalarValue::Int32(Some(i)) => Some(i64::from(*i)),
+                    ScalarValue::Int64(Some(i)) => Some(*i),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()?;
+            // Multiple guarantees for one column need separate density estimates.
+            if keys
+                .insert(guarantee.column.name.clone(), integers)
+                .is_some()
+            {
+                return None;
+            }
+        }
+        (!keys.is_empty()).then_some(Self {
+            keys,
+            productive: AtomicBool::new(false),
+        })
+    }
+
+    /// Sample dense integer lookups at the same row groups on every execution.
+    /// Once a probe eliminates work, check the rest of the predicate snapshot.
+    pub(super) fn take(
+        &self,
+        idx: usize,
+        group: &parquet::file::metadata::RowGroupMetaData,
+        columns: &[(String, usize, parquet::basic::Type, i32)],
+    ) -> bool {
+        use parquet::file::statistics::Statistics;
+        if idx.is_multiple_of(8) || self.productive.load(Ordering::Relaxed) {
+            return true;
+        }
+        for (name, leaf, _, _) in columns {
+            let chunk = group.column(*leaf);
+            if chunk.bloom_filter_offset().is_none() {
+                continue;
+            }
+            let Some(keys) = self.keys.get(name) else {
+                return true;
+            };
+            let Some(stats) = chunk.statistics() else {
+                return true;
+            };
+            let bounds = match stats {
+                Statistics::Int32(s) => s
+                    .min_opt()
+                    .zip(s.max_opt())
+                    .map(|(&lo, &hi)| (i64::from(lo), i64::from(hi))),
+                Statistics::Int64(s) => {
+                    s.min_opt().zip(s.max_opt()).map(|(&lo, &hi)| (lo, hi))
+                }
+                _ => None,
+            };
+            let Some((lo, hi)) = bounds else {
+                return true;
+            };
+            let overlap = keys.iter().filter(|&&k| lo <= k && k <= hi).count() as i128;
+            let span = i128::from(hi) - i128::from(lo) + 1;
+            let rows = i128::from(group.num_rows())
+                - i128::from(stats.null_count_opt().unwrap_or(0));
+            if overlap < 2 || span <= 0 || rows * overlap < 16 * span {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(super) fn observe(&self, ruled_out: bool) {
+        if ruled_out {
+            self.productive.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 /// What prunes the row groups and pages of files of one schema by a filter.
 #[derive(Debug)]
 pub(super) struct FilePruning {
     /// The generation of the filter's dynamic filters that it prunes by.
     pub(super) generation: u64,
+    pub(super) bloom_sample: Option<BloomSample>,
     pub(super) row_groups: Option<Arc<PruningPredicate>>,
     pub(super) pages: Option<Arc<PagePruningAccessPlanFilter>>,
     pub(super) fully_matched: FullyMatchedPredicate,
@@ -350,8 +447,13 @@ impl FilePruning {
                         build_page_pruning_predicate(predicate, physical_file_schema);
                     (pages.filter_number() > 0).then_some(pages)
                 });
+        let generation = predicate.map_or(0, snapshot_generation);
         Self {
-            generation: predicate.map_or(0, snapshot_generation),
+            generation,
+            bloom_sample: row_groups
+                .as_deref()
+                .filter(|_| generation != 0)
+                .and_then(BloomSample::new),
             row_groups,
             pages,
             fully_matched: FullyMatchedPredicate::default(),
@@ -645,6 +747,51 @@ mod tests {
         let with_page_index = Arc::clone(reader_metadata().metadata());
         file.byte_strings(&with_page_index, build).unwrap();
         assert_eq!(builds.get(), 2);
+    }
+
+    #[test]
+    fn dense_dynamic_bloom_probes_sample_until_a_filter_excludes_rows() {
+        let predicate =
+            logical2physical(&col("a").in_list(vec![lit(1), lit(2)], false), &schema());
+        let static_plan = plan(Some(Arc::clone(&predicate)));
+        assert!(static_plan.pruning(&Count::new()).bloom_sample.is_none());
+        let dynamic = Arc::new(DynamicFilterPhysicalExpr::new(
+            predicate.children().into_iter().map(Arc::clone).collect(),
+            Arc::clone(&predicate),
+        ));
+        dynamic.update(predicate).unwrap();
+        let dynamic_plan = plan(Some(dynamic));
+        let pruning = dynamic_plan.pruning(&Count::new());
+        let sample = pruning.bloom_sample.as_ref().unwrap();
+
+        let group_for = |values: Vec<i32>| {
+            let batch =
+                RecordBatch::try_new(schema(), vec![Arc::new(Int32Array::from(values))])
+                    .unwrap();
+            let mut file = vec![];
+            let props = parquet::file::properties::WriterProperties::builder()
+                .set_bloom_filter_enabled(true)
+                .build();
+            let mut writer =
+                ArrowWriter::try_new(&mut file, schema(), Some(props)).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+            ArrowReaderMetadata::load(&Bytes::from(file), ArrowReaderOptions::new())
+                .unwrap()
+                .metadata()
+                .row_group(0)
+                .clone()
+        };
+        let columns = [("a".into(), 0, parquet::basic::Type::INT32, 0)];
+        let dense = group_for((0..256).map(|i| i % 4).collect());
+        let sparse = group_for(vec![1, 1_000_000]);
+        assert!(sample.take(0, &dense, &columns));
+        assert!(!sample.take(1, &dense, &columns));
+        assert!(sample.take(1, &sparse, &columns));
+        sample.observe(false);
+        assert!(!sample.take(1, &dense, &columns));
+        sample.observe(true);
+        assert!(sample.take(1, &dense, &columns));
     }
 
     #[test]
