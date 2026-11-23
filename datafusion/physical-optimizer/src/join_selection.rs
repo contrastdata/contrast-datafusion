@@ -35,6 +35,7 @@ use datafusion_expr_common::sort_properties::SortProperties;
 use datafusion_physical_expr::LexOrdering;
 use datafusion_physical_expr::expressions::Column;
 use datafusion_physical_plan::execution_plan::EmissionType;
+use datafusion_physical_plan::filter::FilterExec;
 use datafusion_physical_plan::joins::utils::ColumnIndex;
 use datafusion_physical_plan::joins::{
     CrossJoinExec, HashJoinExec, NestedLoopJoinExec, PartitionMode,
@@ -43,6 +44,7 @@ use datafusion_physical_plan::joins::{
 use datafusion_physical_plan::operator_statistics::{
     StatisticsCache, StatisticsRegistry,
 };
+use datafusion_physical_plan::projection::ProjectionExec;
 use datafusion_physical_plan::statistics::{StatisticsArgs, StatisticsContext};
 use datafusion_physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use std::cell::RefCell;
@@ -154,7 +156,7 @@ fn build_size(bytes: &Precision<usize>, rows: &Precision<usize>) -> Option<usize
     let bytes = *bytes.get_value()?;
     let entries = rows
         .get_value()
-        .map_or(0, |rows| rows * HASH_TABLE_ROW_BYTES);
+        .map_or(0, |rows| rows.saturating_mul(HASH_TABLE_ROW_BYTES));
     Some(bytes.saturating_add(entries))
 }
 
@@ -249,6 +251,94 @@ impl PhysicalOptimizerRule for JoinSelection {
     }
 }
 
+/// The probe can still be a single scan input when join selection runs.
+fn available_probe_streams(
+    plan: &Arc<dyn ExecutionPlan>,
+    config: &ConfigOptions,
+) -> usize {
+    let current = plan
+        .output_partitioning()
+        .partition_count()
+        .min(config.execution.target_partitions);
+    if current > 1 || !config.optimizer.repartition_file_scans {
+        return current;
+    }
+    if let Some(projection) = plan.downcast_ref::<ProjectionExec>() {
+        return available_probe_streams(projection.input(), config);
+    }
+    if let Some(filter) = plan.downcast_ref::<FilterExec>() {
+        return available_probe_streams(filter.input(), config);
+    }
+    if !plan.children().is_empty() {
+        return current;
+    }
+    plan.repartitioned(config.execution.target_partitions, config)
+        .ok()
+        .flatten()
+        .map_or(current, |split| {
+            split.output_partitioning().partition_count()
+        })
+}
+
+/// On a single low-cardinality equality key, hashing both inputs can send most
+/// of the work to just a few partitions. A shared build lets the probe keep
+/// using its scan partitions. Limit the exception to narrow fixed-width builds
+/// with many repeated keys and room for their table, including hash entries.
+fn parallel_probe_is_cheaper(
+    build: &Arc<dyn ExecutionPlan>,
+    probe: &Arc<dyn ExecutionPlan>,
+    key: &Column,
+    config: &ConfigOptions,
+    statistics: &PlanStatistics,
+) -> Option<bool> {
+    let stats = statistics.of(build).ok()?;
+    let rows = *stats.num_rows.get_value()?;
+    let column = stats.column_statistics.get(key.index())?;
+    let integer_domain = (|| {
+        let lo = column.min_value.get_value()?;
+        let hi = column.max_value.get_value()?;
+        if !lo.data_type().is_integer() {
+            return None;
+        }
+        usize::try_from(hi.distance_u64(lo)?.checked_add(1)?).ok()
+    })();
+    let keys = column
+        .distinct_count
+        .get_value()
+        .copied()
+        .into_iter()
+        .chain(integer_domain)
+        .min()?
+        .max(1);
+    if rows / keys < 1024 || keys > config.execution.target_partitions / 2 {
+        return Some(false);
+    }
+    // A hash-partitioned probe may already concentrate the repeated keys.
+    if matches!(
+        probe.output_partitioning(),
+        datafusion_physical_expr::Partitioning::Hash(_, _)
+    ) {
+        return Some(false);
+    }
+    let streams = available_probe_streams(probe, config);
+    if keys > streams / 2 {
+        return Some(false);
+    }
+    let schema = build.schema();
+    let width: usize = schema
+        .fields()
+        .iter()
+        .map(|f| f.data_type().primitive_width())
+        .sum::<Option<usize>>()?;
+    let bytes = rows.checked_mul(width.checked_add(HASH_TABLE_ROW_BYTES)?)?;
+    let limit = config
+        .optimizer
+        .hash_join_single_partition_threshold
+        .saturating_mul(streams.min(32));
+    let probe_stats = statistics.of(probe).ok()?;
+    Some(bytes <= limit.min(32 << 20) && *probe_stats.num_rows.get_value()? >= rows)
+}
+
 /// Tries to create a [`HashJoinExec`] in [`PartitionMode::CollectLeft`] when possible.
 ///
 /// This function will first consider the given join type and check whether the
@@ -284,6 +374,27 @@ pub(crate) fn try_collect_left(
             optimizer_config.hash_join_single_partition_threshold_rows,
             statistics,
         );
+
+    // Preserve ordinary small-build decisions and explicit hash join limits.
+    let (left_can_collect, right_can_collect) = if !left_can_collect
+        && !right_can_collect
+        && *hash_join.join_type() == JoinType::Inner
+        && hash_join.filter().is_none()
+        && optimizer_config.hash_join_single_partition_threshold == 1 << 20
+        && optimizer_config.hash_join_single_partition_threshold_rows == 128 << 10
+        && let [(l, r)] = hash_join.on()
+    {
+        let admits = |build, probe, key: &datafusion_physical_expr::PhysicalExprRef| {
+            key.downcast_ref::<Column>()
+                .and_then(|column| {
+                    parallel_probe_is_cheaper(build, probe, column, config, statistics)
+                })
+                .unwrap_or(false)
+        };
+        (admits(left, right, l), admits(right, left, r))
+    } else {
+        (left_can_collect, right_can_collect)
+    };
 
     match (left_can_collect, right_can_collect) {
         (true, true) => {
