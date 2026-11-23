@@ -480,8 +480,21 @@ impl PlacedConjuncts {
             dynamic
                 .into_iter()
                 .filter_map(|(conjunct, state, key, generation)| {
-                    let counts = sampled(&mut counts, key, true, generation, files)?;
-                    Some((conjunct, state, counts))
+                    let Some(sample) = sampled(&mut counts, key, true, generation, files)
+                    else {
+                        // Keep a generation check on open files while the producer can
+                        // still replace the predicate. A completed predicate needs none.
+                        let filter =
+                            conjunct.downcast_ref::<DynamicFilterPhysicalExpr>()?;
+                        if !filter.is_complete()
+                            || snapshot_generation(conjunct) != generation
+                        {
+                            self.after_decoding
+                                .push(counted(conjunct, Arc::clone(counts.get(&key)?)));
+                        }
+                        return None;
+                    };
+                    Some((conjunct, state, sample))
                 })
                 .collect()
         };
@@ -1011,6 +1024,7 @@ mod tests {
             kept(&counted, &batch),
             ColumnarValue::Scalar(ScalarValue::Boolean(Some(true)))
         ));
+        dynamic.mark_complete();
         let file = filters.place_conjuncts(&filter, &[0], sizes);
         assert!(file.dynamic_row_filters.is_empty() && file.after_decoding.is_empty());
     }
@@ -1033,9 +1047,17 @@ mod tests {
             .remove(0);
         kept(&counted, &batch);
         let file = filters.place_conjuncts(&filter, &[0], sizes);
-        assert!(file.dynamic_row_filters.is_empty() && file.after_decoding.is_empty());
+        assert!(file.dynamic_row_filters.is_empty());
+        let dormant = &file.after_decoding[0];
+        assert!(matches!(
+            kept(dormant, &batch),
+            ColumnarValue::Scalar(ScalarValue::Boolean(Some(true)))
+        ));
         // Its producer narrows it: the next file measures what it has become.
         dynamic.update(compare(&schema, Operator::Lt, 10)).unwrap();
+        // Both files opened before the update use it on their next batch.
+        assert_eq!(true_count(kept(dormant, &batch), batch.num_rows()), 10);
+        assert_eq!(true_count(kept(&counted, &batch), batch.num_rows()), 10);
         let counted = filters
             .place_conjuncts(&filter, &[0], sizes)
             .after_decoding
