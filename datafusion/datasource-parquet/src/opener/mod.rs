@@ -1617,7 +1617,6 @@ impl RowGroupsPrunedParquetOpen {
             && !self.row_groups.is_empty()
         {
             let reader_metadata = self.prepared.loaded.reader_metadata.clone();
-            let row_groups: Vec<usize> = self.row_groups.row_group_indexes().collect();
             let prepared = &mut self.prepared.loaded.prepared;
             let parquet_columns: Vec<(String, usize, Type, i32)> =
                 bloom_columns(predicate)
@@ -1637,6 +1636,19 @@ impl RowGroupsPrunedParquetOpen {
                     })
                     .collect();
 
+            let row_groups = self
+                .row_groups
+                .row_group_indexes()
+                .filter(|&idx| {
+                    pruning.bloom_sample.as_ref().is_none_or(|sample| {
+                        sample.take(
+                            idx,
+                            reader_metadata.metadata().row_group(idx),
+                            &parquet_columns,
+                        )
+                    })
+                })
+                .collect::<Vec<_>>();
             // Probe large filters for the blocks the predicate's values map to;
             // read the others whole.
             let unprobed = load_probed(
@@ -1711,11 +1723,14 @@ impl BloomFiltersLoadedParquetOpen {
             && self.prepared.prepared.loaded.prepared.enable_bloom_filter
             && !self.prepared.row_groups.is_empty()
         {
-            self.prepared.row_groups.prune_by_bloom_filters(
+            let ruled_out = self.prepared.row_groups.apply_bloom_filters(
                 predicate,
                 &self.prepared.prepared.loaded.prepared.file_metrics,
                 &self.row_group_bloom_filters,
             );
+            if ruled_out && let Some(sample) = &pruning.bloom_sample {
+                sample.observe(true);
+            }
         }
 
         self.prepared
@@ -2727,6 +2742,7 @@ mod test {
                     file_in_parts: None,
                 },
                 pruning: Arc::new(FilePruning {
+                    bloom_sample: None,
                     generation: 0,
                     row_groups: None,
                     pages: page_pruning_predicate,

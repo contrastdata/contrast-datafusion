@@ -385,6 +385,17 @@ impl RowGroupAccessPlanFilter {
         metrics: &ParquetFileMetrics,
         row_group_bloom_filters: &[BloomFilterStatistics],
     ) {
+        self.apply_bloom_filters(predicate, metrics, row_group_bloom_filters);
+    }
+
+    /// Apply the loaded filters and report whether they ruled out any row group.
+    pub(crate) fn apply_bloom_filters(
+        &mut self,
+        predicate: &PruningPredicate,
+        metrics: &ParquetFileMetrics,
+        row_group_bloom_filters: &[BloomFilterStatistics],
+    ) -> bool {
+        let mut pruned = false;
         // scoped timer updates on drop
         let _timer_guard = metrics.bloom_filter_eval_time.timer();
 
@@ -413,11 +424,13 @@ impl RowGroupAccessPlanFilter {
 
             if prune_group {
                 metrics.row_groups_pruned_bloom_filter.add_pruned(1);
+                pruned = true;
                 self.access_plan.skip(idx)
             } else {
                 metrics.row_groups_pruned_bloom_filter.add_matched(1);
             }
         }
+        pruned
     }
 }
 
