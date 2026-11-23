@@ -196,12 +196,24 @@ impl PhysicalExpr for CountedExpr {
         // it: the operator that made a dynamic one applies it, and a static
         // one is checked after decoding from now on.
         if !self.counts.pays() && (self.counts.dynamic || self.stopped.is_some()) {
+            // An open file can outlive the predicate that supplied this sample.
+            // Its old decision must not suppress a newly narrowed filter.
+            if self.counts.dynamic
+                && snapshot_generation(&self.filter)
+                    != self.counts.generation.load(Ordering::Relaxed)
+            {
+                return self.filter.evaluate(batch);
+            }
             if let Some(stopped) = &self.stopped {
                 stopped.store(true, Ordering::Release);
             }
             return Ok(ColumnarValue::Scalar(ScalarValue::Boolean(Some(true))));
         }
         let start = datafusion_common::instant::Instant::now();
+        let generation = self
+            .counts
+            .dynamic
+            .then(|| snapshot_generation(&self.filter));
         let result = self.filter.evaluate(batch)?;
         // A dynamic filter still `true` checks nothing, so it has not yet
         // shown whether it pays.
@@ -233,10 +245,8 @@ impl PhysicalExpr for CountedExpr {
             ColumnarValue::Scalar(ScalarValue::Boolean(Some(true))) => (rows, 1),
             ColumnarValue::Scalar(_) => (0, 1),
         };
-        if self.counts.dynamic {
-            self.counts
-                .generation
-                .store(snapshot_generation(&self.filter), Ordering::Relaxed);
+        if let Some(generation) = generation {
+            self.counts.generation.store(generation, Ordering::Relaxed);
         }
         self.counts.checked.fetch_add(rows, Ordering::Relaxed);
         self.counts.kept.fetch_add(kept, Ordering::Relaxed);
