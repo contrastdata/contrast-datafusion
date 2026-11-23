@@ -508,12 +508,15 @@ impl PlacedConjuncts {
             // that would otherwise open every payload chunk. Try this only when
             // those chunks can pay for a second decode of the projected key;
             // subsequent files use the observed share of wholly rejected batches.
-            if cfg!(feature = "experimental-verified-parquet-probe") {
+            let saved_bytes = || {
                 let saved: Vec<_> = projected
                     .iter()
                     .copied()
                     .filter(|i| !read.contains(i))
                     .collect();
+                column_bytes(&saved)
+            };
+            if cfg!(feature = "experimental-verified-parquet-probe") {
                 let empty_share = if counts.sampling() {
                     1.0
                 } else {
@@ -524,7 +527,7 @@ impl PlacedConjuncts {
                     && state == DynamicState::Checking
                     && bytes > 0.0
                     && read.iter().all(|i| projected.contains(i))
-                    && column_bytes(&saved) * empty_share > bytes
+                    && saved_bytes() * empty_share > bytes
                     && let Some(verified) = verified_membership(conjunct)
                 {
                     // The reader now evaluates a fixed snapshot of this completed
@@ -550,7 +553,7 @@ impl PlacedConjuncts {
                     // to be worth sparing.
                     !self.static_row_filters.is_empty()
                         && read.iter().all(|index| projected.contains(index))
-                        && column_bytes(&saved) >= bytes * PROMISING_RATIO
+                        && saved_bytes() >= bytes * PROMISING_RATIO
                 } else {
                     counts.keeps_runs()
                 };
