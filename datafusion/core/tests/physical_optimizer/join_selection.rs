@@ -259,6 +259,69 @@ async fn test_compressed_byte_size_does_not_collect_many_rows() {
     assert_eq!(*join.partition_mode(), PartitionMode::Partitioned);
 }
 
+#[rstest]
+#[case(8, 32, 300_000, false, PartitionMode::CollectLeft)]
+#[case(128, 32, 300_000, false, PartitionMode::Partitioned)]
+#[case(8, 4, 300_000, false, PartitionMode::Partitioned)]
+#[case(8, 32, 2_000_000, false, PartitionMode::Partitioned)]
+#[case(8, 32, 300_000, true, PartitionMode::Partitioned)]
+fn shared_build_for_repeated_keys(
+    #[case] keys: u64,
+    #[case] streams: usize,
+    #[case] rows: usize,
+    #[case] disable_collect: bool,
+    #[case] expected: PartitionMode,
+) -> Result<()> {
+    let schema = Schema::new(vec![Field::new("k", DataType::UInt64, false)]);
+    let build = StatisticsExec::new(
+        Statistics {
+            num_rows: Precision::Inexact(rows),
+            total_byte_size: Precision::Inexact(rows * 8),
+            column_statistics: create_column_stats(Some(1), Some(keys), None),
+        },
+        schema.clone(),
+    );
+    let mut probe = StatisticsExec::new(
+        Statistics {
+            num_rows: Precision::Inexact(5_000_000),
+            total_byte_size: Precision::Inexact(40_000_000),
+            ..empty_statistics()
+        },
+        schema,
+    );
+    probe.cache = Arc::new(
+        Arc::unwrap_or_clone(probe.cache)
+            .with_partitioning(Partitioning::UnknownPartitioning(streams)),
+    );
+    let key = col("k", &build.schema())?;
+    let join = HashJoinExec::try_new(
+        Arc::new(build),
+        Arc::new(probe),
+        vec![(Arc::clone(&key), key)],
+        None,
+        &JoinType::Inner,
+        None,
+        PartitionMode::Auto,
+        NullEquality::NullEqualsNothing,
+        false,
+    )?;
+    let mut config = ConfigOptions::new();
+    config.execution.target_partitions = 64;
+    if disable_collect {
+        config.optimizer.hash_join_single_partition_threshold = 0;
+        config.optimizer.hash_join_single_partition_threshold_rows = 0;
+    }
+    let optimized = JoinSelection::new().optimize(Arc::new(join), &config)?;
+    assert_eq!(
+        optimized
+            .downcast_ref::<HashJoinExec>()
+            .unwrap()
+            .partition_mode(),
+        &expected
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_join_with_swap() {
     let (big, small) = create_big_and_small();
