@@ -158,6 +158,7 @@ pub(crate) struct MultiLevelMergeBuilder {
     /// Whether the next pass counts the memory of its two streams rather than being refused it:
     /// set once re-spilling a run could not make its largest batch smaller.
     count_two_streams: bool,
+    spill_read_budget: usize,
 }
 
 impl Debug for MultiLevelMergeBuilder {
@@ -179,6 +180,7 @@ impl MultiLevelMergeBuilder {
         reservation: MemoryReservation,
         fetch: Option<usize>,
         enable_round_robin_tie_breaker: bool,
+        spill_read_budget: usize,
     ) -> Self {
         Self {
             spill_manager,
@@ -197,6 +199,7 @@ impl MultiLevelMergeBuilder {
             enable_round_robin_tie_breaker,
             fetch,
             count_two_streams: false,
+            spill_read_budget,
         }
     }
 
@@ -501,78 +504,69 @@ impl MultiLevelMergeBuilder {
             ) * buffer_len;
             total_needed += per_spill;
 
-            // For memory pools that are not shared this is good, for other
-            // this is not and there should be some upper limit to memory
-            // reservation so we won't starve the system.
-            match try_grow_reservation_to_at_least(reservation, total_needed) {
-                Ok(_) => {
-                    number_of_spills_to_read_for_current_phase += 1;
-                    reserved = total_needed;
-                }
-                // If we can't grow the reservation, we need to stop
-                Err(err) => {
-                    // We must have at least 2 streams to merge, so if we don't have enough memory
-                    // fail
-                    if minimum_number_of_required_streams
-                        > number_of_spills_to_read_for_current_phase
-                    {
-                        // Free the memory we reserved for this merge as we either try again or fail
-                        reservation.free();
-                        if buffer_len > 1 {
-                            // Try again with smaller buffer size, it will be slower but at least we can merge
-                            return self.get_sorted_spill_files_to_merge(
-                                buffer_len - 1,
-                                minimum_number_of_required_streams,
-                                reservation,
-                            );
-                        }
-
-                        // buffer_len == 1 and we still can't seat the minimum of 2 streams.
-                        if self.count_two_streams {
-                            // A run's batches could not be split smaller: what merging it
-                            // needs at the least is counted, not refused, so that the pool
-                            // sees it and the rows are merged however wide they are.
-                            self.count_two_streams = false;
-                            let streams = minimum_number_of_required_streams
-                                .min(self.sorted_spill_files.len());
-                            let needed = self.sorted_spill_files[..streams]
-                                .iter()
-                                .map(|(spill, _)| {
-                                    get_reserved_bytes_for_record_batch_size(
-                                        spill.max_record_batch_memory,
-                                        spill.max_record_batch_memory,
-                                    )
-                                })
-                                .sum();
-                            reservation.grow(needed);
-                            let spills =
-                                self.sorted_spill_files.drain(..streams).collect();
-                            return Ok(SpillFilesToMerge::Ready(spills, 1));
-                        }
-                        if number_of_spills_to_read_for_current_phase == 0 {
-                            // One record batch is larger than the whole merge budget: split
-                            // the run it is in, as for two streams that do not fit.
-                            let _ = err;
-                            return Ok(SpillFilesToMerge::SplitThenRetry(0));
-                        }
-
-                        // We seated one stream (index 0) but not the second (index 1, the
-                        // batch that just failed to reserve). Those are by definition the
-                        // only two streams we are trying to merge, so re-spill the larger
-                        // of them with a smaller batch size and retry, the smaller max
-                        // batch lowers the per-stream reservation enough to seat both.
-                        let split_index = usize::from(
-                            self.sorted_spill_files[1].0.max_record_batch_memory
-                                > self.sorted_spill_files[0].0.max_record_batch_memory,
-                        );
-                        return Ok(SpillFilesToMerge::SplitThenRetry(split_index));
-                    }
-
-                    // We reached the maximum amount of memory we can use
-                    // for this merge
-                    break;
-                }
+            if total_needed <= self.spill_read_budget
+                && try_grow_reservation_to_at_least(reservation, total_needed).is_ok()
+            {
+                number_of_spills_to_read_for_current_phase += 1;
+                reserved = total_needed;
+                continue;
             }
+            // We must have at least 2 streams to merge, so if we don't have enough memory
+            // fail
+            if minimum_number_of_required_streams
+                > number_of_spills_to_read_for_current_phase
+            {
+                // Free the memory we reserved for this merge as we either try again or fail
+                reservation.free();
+                if buffer_len > 1 {
+                    // Try again with smaller buffer size, it will be slower but at least we can merge
+                    return self.get_sorted_spill_files_to_merge(
+                        buffer_len - 1,
+                        minimum_number_of_required_streams,
+                        reservation,
+                    );
+                }
+
+                // buffer_len == 1 and we still can't seat the minimum of 2 streams.
+                if self.count_two_streams {
+                    // A run's batches could not be split smaller: what merging it
+                    // needs at the least is counted, not refused, so that the pool
+                    // sees it and the rows are merged however wide they are.
+                    self.count_two_streams = false;
+                    let streams = minimum_number_of_required_streams
+                        .min(self.sorted_spill_files.len());
+                    let needed = self.sorted_spill_files[..streams]
+                        .iter()
+                        .map(|(spill, _)| {
+                            get_reserved_bytes_for_record_batch_size(
+                                spill.max_record_batch_memory,
+                                spill.max_record_batch_memory,
+                            )
+                        })
+                        .sum();
+                    reservation.grow(needed);
+                    let spills = self.sorted_spill_files.drain(..streams).collect();
+                    return Ok(SpillFilesToMerge::Ready(spills, 1));
+                }
+                if number_of_spills_to_read_for_current_phase == 0 {
+                    // One record batch is larger than the whole merge budget: split
+                    // the run it is in, as for two streams that do not fit.
+                    return Ok(SpillFilesToMerge::SplitThenRetry(0));
+                }
+
+                // We seated one stream (index 0) but not the second (index 1, the
+                // batch that just failed to reserve). Those are by definition the
+                // only two streams we are trying to merge, so re-spill the larger
+                // of them with a smaller batch size and retry, the smaller max
+                // batch lowers the per-stream reservation enough to seat both.
+                let split_index = usize::from(
+                    self.sorted_spill_files[1].0.max_record_batch_memory
+                        > self.sorted_spill_files[0].0.max_record_batch_memory,
+                );
+                return Ok(SpillFilesToMerge::SplitThenRetry(split_index));
+            }
+
+            break;
         }
 
         // Give back pre-reserved bytes that reading the selected files does not
@@ -878,7 +872,69 @@ mod tests {
             reservation,
             None,
             false,
+            usize::MAX,
         )
+    }
+
+    #[tokio::test]
+    async fn parallel_sort_bounds_its_readers_while_the_pool_has_room() -> Result<()> {
+        let env = Arc::new(RuntimeEnv::default());
+        let schema = test_schema();
+        let manager = build_spill_manager(&env, &schema);
+        let files = |rows: i64| {
+            (0..8)
+                .map(|offset| {
+                    make_sorted_spill_file(
+                        &manager,
+                        &schema,
+                        (0..rows).map(|x| x * 8 + offset).collect(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let runs = files(1024);
+        let budget = 8 * runs[0].max_record_batch_memory;
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(budget * 32));
+        let build = |runs| {
+            let mut builder = build_merge_builder(
+                manager.clone(),
+                Arc::clone(&schema),
+                runs,
+                &pool,
+                1024,
+            );
+            builder.spill_read_budget = budget;
+            builder
+        };
+        let mut phase = build(runs);
+        let mut reservation = MemoryConsumer::new("read phase").register(&pool);
+        let SpillFilesToMerge::Ready(selected, ahead) =
+            phase.get_sorted_spill_files_to_merge(2, 2, &mut reservation)?
+        else {
+            panic!("two runs fit the read budget");
+        };
+        assert_eq!(ahead, 2);
+        assert_eq!(selected.len(), 2);
+        assert_eq!(reservation.size(), budget);
+        reservation.free();
+        let mut narrow = build(files(64));
+        let SpillFilesToMerge::Ready(selected, ahead) =
+            narrow.get_sorted_spill_files_to_merge(2, 2, &mut reservation)?
+        else {
+            panic!("all small runs fit the same read budget");
+        };
+        assert_eq!(ahead, 2);
+        assert_eq!(selected.len(), 8);
+        assert!(reservation.size() < budget);
+        drop(reservation);
+        let batches: Vec<RecordBatch> = build(files(1024))
+            .create_spillable_merge_stream()
+            .try_collect()
+            .await?;
+        let merged = concat_batches(&schema, &batches)?;
+        let result = merged.column(0).as_primitive::<Int64Type>();
+        assert!(result.values().iter().copied().eq(0..8192));
+        Ok(())
     }
 
     /// Two sorted runs whose largest batches are too big to both
@@ -1144,6 +1200,7 @@ mod tests {
             reservation,
             None,
             false,
+            usize::MAX,
         );
         let mut merge_reservation = MemoryConsumer::new("spill_merge_fan_in_phase")
             .register(&runtime.memory_pool);
