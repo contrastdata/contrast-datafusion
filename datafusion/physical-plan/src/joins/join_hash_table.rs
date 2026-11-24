@@ -101,6 +101,262 @@ pub(crate) struct JoinHashTable<T> {
     len: usize,
 }
 
+/// `len` groups of empty slots. An empty slot is all zero bytes, so the
+/// groups come zeroed from the allocator, which takes the pages of a large
+/// table zeroed from the system as they are first written, rather than written
+/// once here and then again as rows fill them.
+fn empty_groups<T: ArrowNativeType>(len: usize) -> Vec<[Slot<T>; GROUP_SLOTS]> {
+    let layout = std::alloc::Layout::array::<[Slot<T>; GROUP_SLOTS]>(len)
+        .expect("a hash table's slots fit in memory");
+    if layout.size() == 0 {
+        return Vec::new();
+    }
+    // SAFETY: the layout is not empty. All-zero bytes are a valid empty slot:
+    // a zero hash, `first` zero (a `T` is an integer index) and `chained` false.
+    // The vector takes the allocation with the layout it was made with.
+    unsafe {
+        let groups = std::alloc::alloc_zeroed(layout).cast::<[Slot<T>; GROUP_SLOTS]>();
+        if groups.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        Vec::from_raw_parts(groups, len, len)
+    }
+}
+
+/// Where [`place`] put a row.
+#[derive(Debug, PartialEq, Eq)]
+enum Placed {
+    /// In a free slot, as the first row of its hash.
+    New,
+    /// In the slot of its hash, before the rows that hash had.
+    Chained,
+}
+
+/// Puts a row, `first` (its index plus one) of `hash`, in the slot of its hash
+/// or else the first free slot from `group`, and calls `link` with the row it
+/// is chained to if its hash had rows. Past the last of `groups`, a lookup
+/// goes on from the first if `wrap`; otherwise the row is not placed and this
+/// returns `None`.
+#[inline(always)]
+fn place<T: ArrowNativeType>(
+    tags: &mut [u64],
+    groups: &mut [[Slot<T>; GROUP_SLOTS]],
+    mut group: usize,
+    wrap: bool,
+    hash: u64,
+    first: T,
+    link: impl FnOnce(T),
+) -> Option<Placed> {
+    let tag = tag(hash);
+    loop {
+        let group_tags = tags[group];
+        let mut matching = matching_tags(group_tags, tag);
+        while matching != 0 {
+            let slot = &mut groups[group][first_slot(matching)];
+            if slot.hash == hash {
+                link(slot.first);
+                slot.first = first;
+                slot.chained = true;
+                return Some(Placed::Chained);
+            }
+            matching &= matching - 1;
+        }
+        let empty = zero_bytes(group_tags);
+        if empty != 0 {
+            let slot = first_slot(empty);
+            tags[group] = group_tags | (u64::from(tag) << (8 * slot));
+            groups[group][slot] = Slot {
+                hash,
+                first,
+                chained: false,
+            };
+            return Some(Placed::New);
+        }
+        group += 1;
+        if group == tags.len() {
+            if !wrap {
+                return None;
+            }
+            group = 0;
+        }
+    }
+}
+
+/// The `next` links of a table that the threads of a parallel build write
+/// apart: each row's link is written by the one thread that places the row.
+struct Links<T> {
+    next: *mut T,
+    len: usize,
+}
+
+// SAFETY: threads write the links of different rows, see [`Links::set`].
+unsafe impl<T: Send> Sync for Links<T> {}
+
+impl<T> Links<T> {
+    /// Sets the link of `row`.
+    ///
+    /// # Safety
+    /// No other thread reads or writes the link of `row` meanwhile.
+    #[inline(always)]
+    unsafe fn set(&self, row: usize, first: T) {
+        assert!(row < self.len);
+        // SAFETY: in bounds, and the caller has the row to itself.
+        unsafe { self.next.add(row).write(first) }
+    }
+}
+
+/// The first group of region `region` of `regions` equal ranges of `groups`
+/// groups, such that the group `group` lies in region `group * regions / groups`.
+fn region_start(region: usize, regions: usize, groups: usize) -> usize {
+    (region * groups).div_ceil(regions)
+}
+
+/// One region of a table that a thread of a parallel build fills.
+struct Region<'a> {
+    tags: &'a mut [u64],
+    groups: &'a mut [[Slot<u32>; GROUP_SLOTS]],
+    /// The table's index of the region's first group.
+    start: usize,
+}
+
+impl Region<'_> {
+    /// Places the rows `rows` of `hashes`, whose lookups start in this
+    /// region, in order. Returns how many hashes were new, and the rows that
+    /// would have been placed past the region's last group, in their order.
+    fn extend(
+        &mut self,
+        table_groups: usize,
+        hashes: &[u64],
+        rows: impl Iterator<Item = u32>,
+        links: &Links<u32>,
+    ) -> (usize, Vec<u32>) {
+        let first_group =
+            |hash: u64| ((u128::from(hash) * table_groups as u128) >> 64) as usize;
+        let mut new = 0;
+        let mut overflow = vec![];
+        let mut add = |region: &mut Self, row: u32| {
+            let hash = hashes[row as usize];
+            let placed = place(
+                region.tags,
+                region.groups,
+                first_group(hash) - region.start,
+                false,
+                hash,
+                row + 1,
+                // SAFETY: only the thread that places a row sets its link.
+                |first| unsafe { links.set(row as usize, first) },
+            );
+            match placed {
+                Some(Placed::New) => new += 1,
+                Some(Placed::Chained) => {}
+                None => overflow.push(row),
+            }
+        };
+        // Rows wait here, in the order they came, while their groups load.
+        let mut ahead = [0; PREFETCH_ROWS];
+        let mut seen = 0;
+        for row in rows {
+            let group = first_group(hashes[row as usize]) - self.start;
+            prefetch(&self.tags[group]);
+            prefetch(&self.groups[group][0]);
+            prefetch(&self.groups[group][GROUP_SLOTS - 1]);
+            let waiting = &mut ahead[seen % PREFETCH_ROWS];
+            if seen >= PREFETCH_ROWS {
+                let row = *waiting;
+                add(self, row);
+            }
+            *waiting = row;
+            seen += 1;
+        }
+        for waiting in seen.saturating_sub(PREFETCH_ROWS)..seen {
+            add(self, ahead[waiting % PREFETCH_ROWS]);
+        }
+        (new, overflow)
+    }
+}
+
+impl JoinHashTable<u32> {
+    /// The region of `regions` equal ranges of this table's groups that a
+    /// lookup of `hash` starts in.
+    pub(crate) fn region_of(&self, hash: u64, regions: usize) -> usize {
+        self.first_group(hash) * self.regions(regions) / self.tags.len()
+    }
+
+    /// The regions a table is split into for `regions` threads: at most one
+    /// for each group.
+    fn regions(&self, regions: usize) -> usize {
+        regions.clamp(1, self.tags.len())
+    }
+
+    /// Adds rows on `regions` threads at once, each the rows whose lookups
+    /// start in a region of its own: `parts[p][r]` are the rows of part `p`
+    /// whose lookups start in region `r` (see [`Self::region_of`]), and each
+    /// region adds its rows part by part, in order. A hash's rows all start in
+    /// one region, so they are chained in that order, as [`Self::extend`]
+    /// chains the rows it is given one by one. A row that a region cannot place
+    /// without passing its last group is placed afterwards, as `extend` would,
+    /// as are the rows chained to it, which cannot be placed in the region
+    /// either. This is how Velox's `HashTable::parallelJoinBuild` fills its
+    /// table. Rows must not have been pruned.
+    pub(crate) fn extend_in_regions(
+        &mut self,
+        hashes: &[u64],
+        parts: &[Vec<Vec<u32>>],
+        regions: usize,
+    ) {
+        let table_groups = self.tags.len();
+        let regions = self.regions(regions);
+        let links = Links {
+            next: self.next.as_mut_ptr(),
+            len: self.next.len(),
+        };
+        let mut tags = self.tags.as_mut_slice();
+        let mut groups = self.groups.as_mut_slice();
+        let mut split = Vec::with_capacity(regions);
+        for region in 0..regions {
+            let start = region_start(region, regions, table_groups);
+            let len = region_start(region + 1, regions, table_groups) - start;
+            let (region_tags, rest_tags) = std::mem::take(&mut tags).split_at_mut(len);
+            let (region_groups, rest_groups) =
+                std::mem::take(&mut groups).split_at_mut(len);
+            tags = rest_tags;
+            groups = rest_groups;
+            split.push(Region {
+                tags: region_tags,
+                groups: region_groups,
+                start,
+            });
+        }
+        let placed = std::thread::scope(|scope| {
+            let links = &links;
+            let threads: Vec<_> = split
+                .into_iter()
+                .enumerate()
+                .map(|(index, mut region)| {
+                    scope.spawn(move || {
+                        let rows = parts.iter().flat_map(|part| {
+                            part.get(index).into_iter().flatten().copied()
+                        });
+                        region.extend(table_groups, hashes, rows, links)
+                    })
+                })
+                .collect();
+            threads
+                .into_iter()
+                .map(|thread| thread.join().expect("a hash table region panicked"))
+                .collect::<Vec<_>>()
+        });
+        let mut overflow = vec![];
+        for (new, rows) in placed {
+            self.len += new;
+            overflow.extend(rows);
+        }
+        for row in overflow {
+            self.insert(row as usize, hashes[row as usize], 0);
+        }
+    }
+}
+
 impl JoinHashTable<u32> {
     pub(super) fn each_slot(&self, mut f: impl FnMut(u64, u32)) {
         for slot in self.groups.iter().flatten() {
@@ -121,7 +377,7 @@ where
         let groups = Self::groups_for(capacity);
         Self {
             tags: vec![0; groups],
-            groups: vec![[Slot::default(); GROUP_SLOTS]; groups],
+            groups: empty_groups(groups),
             next: vec![T::default(); capacity],
             len: 0,
         }
@@ -162,7 +418,7 @@ where
         }
         let mut shrunk = Self {
             tags: vec![0; groups],
-            groups: vec![[Slot::default(); GROUP_SLOTS]; groups],
+            groups: empty_groups(groups),
             next: std::mem::take(&mut self.next),
             len: self.len,
         };
@@ -286,35 +542,19 @@ where
     /// Adds `row` as the first row of `hash`. `next` starts at row
     /// `deleted_offset`.
     fn insert(&mut self, row: usize, hash: u64, deleted_offset: usize) {
-        let first = T::usize_as(row + 1);
-        let tag = tag(hash);
-        let mut group = self.first_group(hash);
-        loop {
-            let tags = self.tags[group];
-            let mut matching = matching_tags(tags, tag);
-            while matching != 0 {
-                let slot = &mut self.groups[group][first_slot(matching)];
-                if slot.hash == hash {
-                    self.next[row - deleted_offset] = slot.first;
-                    slot.first = first;
-                    slot.chained = true;
-                    return;
-                }
-                matching &= matching - 1;
-            }
-            let empty = zero_bytes(tags);
-            if empty != 0 {
-                let slot = first_slot(empty);
-                self.tags[group] = tags | (u64::from(tag) << (8 * slot));
-                self.groups[group][slot] = Slot {
-                    hash,
-                    first,
-                    chained: false,
-                };
-                self.len += 1;
-                return;
-            }
-            group = self.next_group(group);
+        let group = self.first_group(hash);
+        let next = &mut self.next;
+        let placed = place(
+            &mut self.tags,
+            &mut self.groups,
+            group,
+            true,
+            hash,
+            T::usize_as(row + 1),
+            |first| next[row - deleted_offset] = first,
+        );
+        if placed == Some(Placed::New) {
+            self.len += 1;
         }
     }
 
@@ -579,6 +819,68 @@ mod tests {
         let mut table = JoinHashTable::with_capacity(hashes.len());
         table.extend(hashes.iter().enumerate().rev(), 0);
         table
+    }
+
+    /// A table of `hashes`, added last row first by `regions` threads, as a
+    /// parallel build adds them from `parts` runs of rows.
+    fn table_in_regions(
+        hashes: &[u64],
+        regions: usize,
+        parts: usize,
+    ) -> JoinHashTable<u32> {
+        let mut table = JoinHashTable::with_capacity(hashes.len());
+        let per_part = hashes.len().div_ceil(parts);
+        let order: Vec<u32> = (0..hashes.len() as u32).rev().collect();
+        let parts: Vec<Vec<Vec<u32>>> = order
+            .chunks(per_part)
+            .map(|rows| {
+                let mut part = vec![vec![]; regions];
+                for &row in rows {
+                    part[table.region_of(hashes[row as usize], regions)].push(row);
+                }
+                part
+            })
+            .collect();
+        table.extend_in_regions(hashes, &parts, regions);
+        table
+    }
+
+    /// Rows whose lookups start just before a region's end fill the rest of
+    /// it and go on in the next region: they are placed once the regions are
+    /// full, and every row is found and chained as a table built row by row
+    /// finds and chains them.
+    #[test]
+    fn rows_past_the_end_of_a_region_are_placed_after_the_regions() {
+        let rows = 4_000;
+        let groups = JoinHashTable::<u32>::groups_for(rows) as u64;
+        // Hashes whose lookups start in the group before the second of four
+        // regions: they fill it and the groups after it.
+        let boundary = groups.div_ceil(4);
+        let start = (u128::from(boundary - 1) << 64) / u128::from(groups);
+        let crowded = (0..rows as u64 / 4).map(|i| start as u64 + 1 + i * 3);
+        // Spread hashes elsewhere, each twice so that its rows chain.
+        let spread =
+            (0..rows as u64 * 3 / 8).map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let mut hashes: Vec<u64> = crowded.collect();
+        for hash in spread {
+            hashes.push(hash);
+            hashes.push(hash);
+        }
+        hashes.truncate(rows);
+        let serial = table(&hashes);
+        for (regions, parts) in [(4, 1), (4, 3), (16, 5)] {
+            let parallel = table_in_regions(&hashes, regions, parts);
+            assert_eq!(parallel.len(), serial.len());
+            let mut probe = hashes.clone();
+            probe.extend([1, 2, u64::MAX]);
+            for limit in [1, 7, 10_000] {
+                assert_eq!(
+                    matches(&parallel, &probe, None, limit),
+                    matches(&serial, &probe, None, limit),
+                    "{regions} regions, {parts} parts, limit {limit}"
+                );
+            }
+        }
     }
 
     /// Every pair of a probe row of `probe` and a build row, read `limit` at a
