@@ -7,7 +7,7 @@ use crate::optimizer::ApplyOrder;
 use crate::{OptimizerConfig, OptimizerRule};
 use datafusion_common::tree_node::Transformed;
 use datafusion_common::{DFSchema, assert_or_internal_err};
-use datafusion_common::{NullEquality, Result};
+use datafusion_common::{NullEquality, Result, ScalarValue};
 use datafusion_expr::utils::split_conjunction_owned;
 use datafusion_expr::utils::{can_hash, find_valid_equijoin_key_pair};
 use datafusion_expr::{BinaryExpr, Expr, ExprSchemable, Join, LogicalPlan, Operator};
@@ -227,12 +227,13 @@ fn split_op_and_other_join_predicates(
     let mut accum_join_keys: Vec<(Expr, Expr)> = vec![];
     let mut accum_filters: Vec<Expr> = vec![];
     for expr in exprs {
-        match expr {
-            Expr::BinaryExpr(BinaryExpr {
-                ref left,
-                ref op,
-                ref right,
-            }) if *op == operator => {
+        let predicate = if operator == Operator::IsNotDistinctFrom {
+            strip_truth_tests(&expr)
+        } else {
+            &expr
+        };
+        match predicate {
+            Expr::BinaryExpr(BinaryExpr { left, op, right }) if *op == operator => {
                 let join_key_pair =
                     find_valid_equijoin_key_pair(left, right, left_schema, right_schema)?;
 
@@ -255,6 +256,26 @@ fn split_op_and_other_join_predicates(
 
     let result_filter = accum_filters.into_iter().reduce(Expr::and);
     Ok((accum_join_keys, result_filter))
+}
+
+/// Removes `IS TRUE` and `IS NOT DISTINCT FROM true` wrappers, which are no-ops around an
+/// `IS NOT DISTINCT FROM` comparison because it never evaluates to NULL.
+fn strip_truth_tests(expr: &Expr) -> &Expr {
+    match expr {
+        Expr::IsTrue(inner) => strip_truth_tests(inner),
+        Expr::BinaryExpr(BinaryExpr {
+            left,
+            op: Operator::IsNotDistinctFrom,
+            right,
+        }) if matches!(
+            right.as_ref(),
+            Expr::Literal(ScalarValue::Boolean(Some(true)), _)
+        ) =>
+        {
+            strip_truth_tests(left)
+        }
+        _ => expr,
+    }
 }
 
 #[cfg(test)]
@@ -280,6 +301,48 @@ mod tests {
                 @ $expected,
             )
         }};
+    }
+
+    #[test]
+    fn extracts_wrapped_nullable_join_key_without_changing_residuals() -> Result<()> {
+        let schema = arrow::datatypes::Schema::new(vec![
+            arrow::datatypes::Field::new("a", DataType::UInt32, true),
+            arrow::datatypes::Field::new("b", DataType::UInt32, true),
+        ]);
+        let left = scan_empty(Some("t1"), &schema, None)?.build()?;
+        let right = scan_empty(Some("t2"), &schema, None)?.build()?;
+        let key = Expr::BinaryExpr(BinaryExpr::new(
+            Box::new(col("t1.a")),
+            Operator::IsNotDistinctFrom,
+            Box::new(col("t2.a")),
+        ));
+        let residual = col("t1.b").gt(col("t2.b"));
+        for wrapped in [
+            Expr::IsTrue(Box::new(key.clone())),
+            Expr::IsTrue(Box::new(Expr::IsTrue(Box::new(key.clone())))),
+            Expr::BinaryExpr(BinaryExpr::new(
+                Box::new(key),
+                Operator::IsNotDistinctFrom,
+                Box::new(lit(true)),
+            )),
+        ] {
+            let (keys, filter) = split_is_not_distinct_from_and_other_join_predicate(
+                wrapped.and(residual.clone()),
+                left.schema(),
+                right.schema(),
+            )?;
+            assert_eq!(keys, vec![(col("t1.a"), col("t2.a"))]);
+            assert_eq!(filter, Some(residual.clone()));
+        }
+        let nullable_equality = Expr::IsTrue(Box::new(col("t1.a").eq(col("t2.a"))));
+        let (keys, filter) = split_eq_and_noneq_join_predicate(
+            nullable_equality.clone(),
+            left.schema(),
+            right.schema(),
+        )?;
+        assert!(keys.is_empty());
+        assert_eq!(filter, Some(nullable_equality));
+        Ok(())
     }
 
     #[test]
