@@ -754,3 +754,132 @@ async fn topk_pushdown_does_not_reread_delivered_row_group() {
         "p4096 emitted more than once — rg_plan/decoder desync; got:\n{formatted}",
     );
 }
+
+/// Exercise both forms of a filtered Parquet scan: the predicate can be
+/// evaluated by the reader or by a FilterExec that projects only the timestamp.
+#[tokio::test]
+async fn filtered_scalar_timestamp_extrema() -> datafusion_common::Result<()> {
+    use arrow::array::{Int32Array, TimestampMicrosecondArray};
+    use arrow_schema::TimeUnit;
+    use datafusion::physical_plan::{collect, displayable};
+    use datafusion::prelude::SessionContext;
+    use parquet::arrow::ArrowWriter;
+    use parquet::file::properties::WriterProperties;
+    use std::fs::File;
+
+    let dir = tempfile::tempdir()?;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("tenant", DataType::Int32, false),
+        Field::new("ts", DataType::Timestamp(TimeUnit::Microsecond, None), true),
+    ]));
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(64))
+        .build();
+    // One group can improve its initial MIN and the other its initial MAX.
+    for (file_no, region) in [2, 0, 1, 3].into_iter().enumerate() {
+        let file = File::create(dir.path().join(format!("{file_no}.parquet")))?;
+        let mut writer =
+            ArrowWriter::try_new(file, Arc::clone(&schema), Some(props.clone()))?;
+        let rows = region * 512..(region + 1) * 512;
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from_iter_values(
+                    rows.clone().map(|n| (n % 4) as i32 * 2),
+                )),
+                Arc::new(TimestampMicrosecondArray::from_iter(
+                    rows.map(|n| (n % 4 != 0).then_some(n)),
+                )),
+            ],
+        )?;
+        writer.write(&batch)?;
+        writer.close()?;
+    }
+
+    for pushdown in [false, true] {
+        let mut config = SessionConfig::new()
+            .with_target_partitions(2)
+            .with_batch_size(64);
+        // Give each stream a known first file, independently of compressed byte size.
+        config
+            .options_mut()
+            .execution
+            .enable_file_stream_work_stealing = false;
+        config.options_mut().execution.parquet.pushdown_filters = pushdown;
+        let ctx = SessionContext::new_with_config(config);
+        ctx.register_parquet(
+            "t",
+            dir.path().to_str().unwrap(),
+            ParquetReadOptions::default(),
+        )
+        .await?;
+        for (func, tenant, expected) in [
+            ("min", 2, Some(1)),
+            ("max", 2, Some(2045)),
+            ("min", 0, None),
+            ("max", 0, None),
+            ("min", 3, None),
+            ("max", 3, None),
+            ("min", 77, None),
+            ("max", 77, None),
+        ] {
+            let sql = format!("SELECT {func}(ts) FROM t WHERE tenant = {tenant}");
+            let plan = ctx.sql(&sql).await?.create_physical_plan().await?;
+            if tenant != 77 {
+                let display = displayable(plan.as_ref()).indent(false).to_string();
+                assert!(display.contains("AggregateExec"), "{display}");
+                assert!(display.contains("sort_order_for_reorder=[ts@"), "{display}");
+                assert!(!display.contains("SortExec:"), "{display}");
+            }
+            let batches = collect(plan, ctx.task_ctx()).await?;
+            let result: Vec<_> = batches
+                .iter()
+                .flat_map(|b| {
+                    b.column(0)
+                        .as_any()
+                        .downcast_ref::<TimestampMicrosecondArray>()
+                        .unwrap()
+                        .iter()
+                })
+                .collect();
+            assert_eq!(result, [expected], "{sql}, parquet pushdown {pushdown}");
+        }
+
+        for sql in [
+            "SELECT tenant, MAX(ts) FROM t WHERE tenant < 3 GROUP BY tenant",
+            "SELECT MIN(ts), MAX(ts) FROM t WHERE tenant = 2",
+            "SELECT MAX(ts) FROM (SELECT ts FROM t WHERE tenant = 2 LIMIT 13) sub",
+            "SELECT MAX(tenant) FROM t WHERE tenant < 3",
+        ] {
+            let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+            let display = displayable(plan.as_ref()).indent(false).to_string();
+            assert!(
+                !display.contains("sort_order_for_reorder="),
+                "{sql}\n{display}"
+            );
+            collect(plan, ctx.task_ctx()).await?;
+        }
+
+        for option in [
+            "enable_sort_pushdown",
+            "enable_aggregate_dynamic_filter_pushdown",
+        ] {
+            ctx.sql(&format!("SET datafusion.optimizer.{option} = false"))
+                .await?
+                .collect()
+                .await?;
+            let sql = "SELECT MAX(ts) FROM t WHERE tenant = 2";
+            let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+            let display = displayable(plan.as_ref()).indent(false).to_string();
+            assert!(
+                !display.contains("sort_order_for_reorder="),
+                "{option}\n{display}"
+            );
+            ctx.sql(&format!("SET datafusion.optimizer.{option} = true"))
+                .await?
+                .collect()
+                .await?;
+        }
+    }
+    Ok(())
+}

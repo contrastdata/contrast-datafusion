@@ -295,6 +295,15 @@ pub trait FileSource: Any + Send + Sync {
         Ok(SortOrderPushdownResult::Unsupported)
     }
 
+    /// Return a source that uses a scalar aggregate's preferred visit order.
+    /// The plain column in the order refers to the unprojected file schema.
+    fn with_preferred_extremum(
+        &self,
+        _order: PhysicalSortExpr,
+    ) -> Option<Arc<dyn FileSource>> {
+        None
+    }
+
     /// Reorder files in the shared work queue to optimize query performance.
     ///
     /// For example, TopK queries benefit from reading files with the best

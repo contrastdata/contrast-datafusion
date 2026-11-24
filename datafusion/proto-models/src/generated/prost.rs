@@ -1949,6 +1949,9 @@ pub struct ParquetScanExecNode {
     pub parquet_options: ::core::option::Option<
         super::datafusion_common::TableParquetOptions,
     >,
+    /// Advisory timestamp order for a scalar MIN/MAX. Older plans have no hint.
+    #[prost(message, optional, tag = "5")]
+    pub preferred_extremum: ::core::option::Option<PhysicalSortExprNode>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CsvScanExecNode {
