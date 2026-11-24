@@ -130,12 +130,26 @@ impl JoinBloomFilter {
     /// exit would mispredict.
     pub fn contains(&self, hash: u64) -> bool {
         let block = &self.blocks[self.block(hash)].0;
-        let mask = Self::mask(hash);
-        let mut missing = 0;
-        for (word, bit) in block.iter().zip(mask) {
-            missing |= bit & !word;
+        #[cfg(target_arch = "aarch64")]
+        {
+            // NEON can shift each word by its lane's offset. All eight selected
+            // low bits must be one, including when the bit was at offset 31.
+            let mut present = 1;
+            for (word, salt) in block.iter().zip(SALT) {
+                let bit = salt.wrapping_mul(hash as u32) >> 27;
+                present &= word >> bit;
+            }
+            present != 0
         }
-        missing == 0
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let mask = Self::mask(hash);
+            let mut missing = 0;
+            for (word, bit) in block.iter().zip(mask) {
+                missing |= bit & !word;
+            }
+            missing == 0
+        }
     }
 
     pub fn size(&self) -> usize {
