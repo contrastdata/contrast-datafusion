@@ -1432,6 +1432,26 @@ fn build_is_null_column_expr(
     required_columns: &mut RequiredColumns,
     with_not: bool,
 ) -> Option<Arc<dyn PhysicalExpr>> {
+    if let Some(cast) = expr.downcast_ref::<phys_expr::CastExpr>() {
+        let column = cast.expr().downcast_ref::<phys_expr::Column>()?;
+        let field = schema.fields().get(column.index())?;
+        if field.name() != column.name() {
+            return None;
+        }
+        let from = field.data_type();
+        // A required scalar file column has no nulls. An identity or lossless
+        // widening cast preserves this even if its target field is nullable.
+        // Use the schema proof: some Parquet readers report absent null counts
+        // as zero, which cannot prove IS NULL false for an optional file column.
+        let scalar = from.is_primitive()
+            || from.is_string()
+            || from.is_binary()
+            || *from == DataType::Boolean;
+        if scalar && !field.is_nullable() && cast.is_bigger_cast(from) {
+            return Some(phys_expr::lit(with_not));
+        }
+        return None;
+    }
     if let Some(col) = expr.downcast_ref::<phys_expr::Column>() {
         let field = schema.field_with_name(col.name()).ok()?;
 
@@ -4914,6 +4934,124 @@ mod tests {
             &statistics,
             expected_ret,
         );
+    }
+
+    /// `v` cast to a nullable field of its own type, which is what the schema
+    /// adapter builds for a nullable table column over a REQUIRED file column.
+    fn nullable_cast_of_required_column() -> (SchemaRef, Arc<dyn PhysicalExpr>) {
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+        let column: Arc<dyn PhysicalExpr> = Arc::new(phys_expr::Column::new("v", 0));
+        let cast: Arc<dyn PhysicalExpr> =
+            Arc::new(phys_expr::CastExpr::new_with_target_field(
+                column,
+                Arc::new(Field::new("v", DataType::Int64, true)),
+                None,
+            ));
+        (schema, cast)
+    }
+
+    #[test]
+    fn prune_is_null_through_nullability_only_cast() -> Result<()> {
+        let (schema, cast) = nullable_cast_of_required_column();
+        // The source schema proves non-nullability, including when a file
+        // supplies no null counts. There is no need to read those statistics.
+        let statistics = TestStatistics::new().with(
+            "v",
+            ContainerStats::new().with_row_counts(vec![Some(10), Some(10)]),
+        );
+        let is_null: Arc<dyn PhysicalExpr> =
+            Arc::new(phys_expr::IsNullExpr::new(Arc::clone(&cast)));
+        let predicate = PruningPredicateBuilder::new()
+            .with_file_schema(Arc::clone(&schema))
+            .try_build(is_null)?;
+        assert_eq!(predicate.prune(&statistics)?, vec![false, false]);
+
+        let is_not_null: Arc<dyn PhysicalExpr> =
+            Arc::new(phys_expr::IsNotNullExpr::new(cast));
+        let predicate = PruningPredicateBuilder::new()
+            .with_file_schema(schema)
+            .try_build(is_not_null)?;
+        assert_eq!(predicate.prune(&statistics)?, vec![true, true]);
+        Ok(())
+    }
+
+    /// The shape of a TopK dynamic filter, `v IS NULL OR v < threshold`, over a
+    /// nullable table column whose file column is REQUIRED.
+    #[test]
+    fn prune_topk_filter_through_nullability_only_cast() -> Result<()> {
+        let (schema, cast) = nullable_cast_of_required_column();
+        let is_null: Arc<dyn PhysicalExpr> =
+            Arc::new(phys_expr::IsNullExpr::new(Arc::clone(&cast)));
+        let below_threshold: Arc<dyn PhysicalExpr> =
+            Arc::new(phys_expr::BinaryExpr::new(
+                cast,
+                Operator::Lt,
+                Arc::new(phys_expr::Literal::new(ScalarValue::Int64(Some(100)))),
+            ));
+        let topk: Arc<dyn PhysicalExpr> = Arc::new(phys_expr::BinaryExpr::new(
+            is_null,
+            Operator::Or,
+            below_threshold,
+        ));
+
+        let predicate = PruningPredicateBuilder::new()
+            .with_file_schema(schema)
+            .try_build(topk)?;
+
+        // Containers hold [500, 600], [10, 20] and [50, 150], none with nulls.
+        // Only the first lies entirely above the threshold.
+        let statistics = TestStatistics::new().with(
+            "v",
+            ContainerStats::new_i64(
+                vec![Some(500), Some(10), Some(50)],
+                vec![Some(600), Some(20), Some(150)],
+            )
+            .with_null_counts(vec![Some(0), Some(0), Some(0)])
+            .with_row_counts(vec![Some(10), Some(10), Some(10)]),
+        );
+        assert_eq!(predicate.prune(&statistics)?, vec![false, true, true]);
+        Ok(())
+    }
+
+    #[test]
+    fn optional_widened_column_keeps_groups_with_unknown_null_counts() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int32, true)]));
+        let column: Arc<dyn PhysicalExpr> = Arc::new(phys_expr::Column::new("v", 0));
+        let cast: Arc<dyn PhysicalExpr> =
+            Arc::new(phys_expr::CastExpr::new(column, DataType::Int64, None));
+        let is_null: Arc<dyn PhysicalExpr> = Arc::new(phys_expr::IsNullExpr::new(cast));
+        let predicate = PruningPredicateBuilder::new()
+            .with_file_schema(schema)
+            .try_build(is_null)?;
+        // A Parquet reader can supply zero for an omitted null_count even
+        // when the group contains nulls. The cast must stay conservative.
+        let statistics = TestStatistics::new().with(
+            "v",
+            ContainerStats::new().with_null_counts(vec![Some(0), None]),
+        );
+        assert_eq!(predicate.prune(&statistics)?, vec![true, true]);
+        Ok(())
+    }
+
+    #[test]
+    fn prune_is_null_through_null_introducing_cast_is_not_pruned() -> Result<()> {
+        // A string that does not parse becomes NULL, so a container with no
+        // null strings can still yield nulls after the cast.
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Utf8, false)]));
+        let column: Arc<dyn PhysicalExpr> = Arc::new(phys_expr::Column::new("v", 0));
+        let cast: Arc<dyn PhysicalExpr> =
+            Arc::new(phys_expr::CastExpr::new(column, DataType::Int64, None));
+        let is_null: Arc<dyn PhysicalExpr> = Arc::new(phys_expr::IsNullExpr::new(cast));
+
+        let predicate = PruningPredicateBuilder::new()
+            .with_file_schema(schema)
+            .try_build(is_null)?;
+        let statistics = TestStatistics::new().with(
+            "v",
+            ContainerStats::new().with_null_counts(vec![Some(0), Some(0)]),
+        );
+        assert_eq!(predicate.prune(&statistics)?, vec![true, true]);
+        Ok(())
     }
 
     #[test]
