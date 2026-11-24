@@ -47,6 +47,8 @@ const IN_CACHE_BYTES: usize = 1 << 20;
 const BITS_PER_KEY_IN_CACHE: usize = 16;
 /// Bits per key of a larger filter: about 1% false positives.
 const BITS_PER_KEY: usize = 10;
+/// Below five bits per key the eight-bit probes become too likely to pass absent keys.
+const MIN_BITS_PER_KEY: usize = 5;
 /// How many rows ahead a check of a filter larger than the cache prefetches,
 /// enough to cover a memory access.
 const PREFETCH_ROWS: usize = 32;
@@ -72,12 +74,25 @@ impl JoinBloomFilter {
         Self::blocks_for(keys) * size_of::<Block>()
     }
 
+    /// Fit a block-aligned filter below the cap while retaining enough bits
+    /// to reject most keys absent from the build side.
+    pub(super) fn capped_size_for(keys: usize, cap: usize) -> Option<usize> {
+        let max_blocks = cap / size_of::<Block>();
+        let min_bits = keys.max(1) as u128 * MIN_BITS_PER_KEY as u128;
+        if (max_blocks as u128) * 256 < min_bits {
+            return None;
+        }
+        Some(Self::blocks_for(keys).min(max_blocks) * size_of::<Block>())
+    }
+
     /// The blocks of a filter for `keys` distinct keys: 16 bits per key while
     /// the filter stays in cache, otherwise 10.
     fn blocks_for(keys: usize) -> usize {
-        let blocks = |bits_per_key: usize| (keys.max(1) * bits_per_key).div_ceil(256);
+        let blocks = |bits_per_key: usize| {
+            (keys.max(1) as u128 * bits_per_key as u128).div_ceil(256) as usize
+        };
         let in_cache = blocks(BITS_PER_KEY_IN_CACHE);
-        if in_cache * size_of::<Block>() <= IN_CACHE_BYTES {
+        if in_cache <= IN_CACHE_BYTES / size_of::<Block>() {
             in_cache
         } else {
             blocks(BITS_PER_KEY)
@@ -86,8 +101,13 @@ impl JoinBloomFilter {
 
     /// A filter sized for `keys` distinct keys.
     pub fn with_keys(keys: usize) -> Self {
+        Self::with_size(Self::size_for(keys))
+    }
+
+    pub(super) fn with_size(bytes: usize) -> Self {
+        debug_assert!(bytes > 0 && bytes.is_multiple_of(size_of::<Block>()));
         Self {
-            blocks: vec![Block::default(); Self::blocks_for(keys)],
+            blocks: vec![Block::default(); bytes / size_of::<Block>()],
         }
     }
 
@@ -369,6 +389,26 @@ mod tests {
             (0..hashes.len()).all(|row| each.value(row) == bloom.contains(hashes[row]))
         );
         assert!((0..keys).all(|row| each.value(row)));
+    }
+
+    #[test]
+    fn capped_bloom_respects_block_and_density_limits() {
+        assert_eq!(JoinBloomFilter::capped_size_for(512, 319), None);
+        assert_eq!(JoinBloomFilter::capped_size_for(512, 321), Some(320));
+        assert_eq!(JoinBloomFilter::capped_size_for(0, 0), None);
+        assert_eq!(JoinBloomFilter::capped_size_for(usize::MAX, 1024), None);
+        let bytes = JoinBloomFilter::capped_size_for(10_000, 6272).unwrap();
+        assert_eq!(bytes, 6272);
+        let mut filter = JoinBloomFilter::with_size(bytes);
+        let hashes = join_hashes(&[Arc::new(Int64Array::from_iter_values(0..110_000))]);
+        hashes[..10_000]
+            .iter()
+            .for_each(|&hash| filter.insert(hash));
+        let matches = filter.contains_each(&hashes);
+        assert!((0..10_000).all(|i| matches.value(i)));
+        if !cfg!(feature = "force_hash_collisions") {
+            assert!(matches.count_set_bits() - 10_000 < 30_000);
+        }
     }
 
     #[test]

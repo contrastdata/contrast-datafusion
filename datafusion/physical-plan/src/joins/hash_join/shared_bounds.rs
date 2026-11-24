@@ -668,11 +668,11 @@ impl SharedBuildAccumulator {
                 Map::ArrayMap(_) => return None,
             }
         }
-        let size = JoinBloomFilter::size_for(keys);
-        if size > self.bloom_max_size || self.bloom_reservation.try_grow(size).is_err() {
+        let size = JoinBloomFilter::capped_size_for(keys, self.bloom_max_size)?;
+        if self.bloom_reservation.try_grow(size).is_err() {
             return None;
         }
-        let mut filter = JoinBloomFilter::with_keys(keys);
+        let mut filter = JoinBloomFilter::with_size(size);
         for map in maps {
             if let Map::HashMap(map) = map {
                 map.for_each_hash(&mut |hash| filter.insert(hash));
@@ -2121,6 +2121,20 @@ mod tests {
             Some(&expected)
         );
         Ok(())
+    }
+
+    #[test]
+    fn a_capped_bloom_reserves_only_its_blocks() {
+        use crate::joins::join_hash_map::{JoinHashMapType, JoinHashMapU32};
+
+        let mut map = JoinHashMapU32::with_capacity(512);
+        let keys: Vec<u64> = (0..512).collect();
+        map.update_from_iter(Box::new(keys.iter().enumerate()), 0);
+        let map = Map::HashMap(Box::new(map));
+        let mut acc = make_partitioned_expr_accumulator_for_test(1);
+        acc.bloom_max_size = 321;
+        assert!(acc.bloom_lookup(&[&map], None).is_some());
+        assert_eq!(acc.bloom_reservation.size(), 320);
     }
 
     #[test]
