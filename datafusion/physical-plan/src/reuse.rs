@@ -47,6 +47,15 @@ use crate::fingerprint::{Fingerprint, Fingerprinter, NodeFingerprint};
 /// identifies an object by its store URL and version. Equal URLs in separate
 /// runtime registries can resolve to different stores.
 pub trait PlanArtifacts: Debug + Send + Sync {
+    /// History shared by sessions of this cache which admit recurring hash builds.
+    /// The default keeps the existing eager admission policy.
+    fn join_build_history(
+        &self,
+        _options: &ConfigOptions,
+    ) -> Option<Arc<crate::joins::JoinBuildHistory>> {
+        None
+    }
+
     /// The fingerprint of `plan` for a query of a session with `config`:
     /// plans share one only if they return the same rows. `None` if the
     /// session does not reuse artifacts, or if what `plan` returns can change
@@ -71,6 +80,17 @@ pub trait PlanArtifacts: Debug + Send + Sync {
     fn peek(&self, key: &Fingerprint) -> Option<Arc<dyn Any + Send + Sync>> {
         self.get(key)
     }
+
+    /// Look up an artifact whose consumer must reserve memory before it can
+    /// use it. The caller reports the outcome via [`Self::finish_lookup`].
+    /// Caches without deferred accounting use their ordinary lookup.
+    fn begin_lookup(&self, key: &Fingerprint) -> Option<Arc<dyn Any + Send + Sync>> {
+        self.get(key)
+    }
+
+    /// Record whether a conditional lookup supplied the execution. On success
+    /// the caller still holds the artifact so that it cannot be evicted.
+    fn finish_lookup(&self, _key: &Fingerprint, _used: bool) {}
 
     /// Keeps `artifact` of `bytes` bytes, which took `cost` to compute, as
     /// that of `key`, or declines to. The artifact must be all that the plan

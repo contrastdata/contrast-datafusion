@@ -20,7 +20,9 @@
 pub use bloom::{BloomLookupExpr, JoinBloomFilter};
 pub use build_lookup::BuildLookup;
 pub(crate) use exec::artifact_kind;
-pub use exec::{HASH_JOIN_SEED, HashJoinExec, HashJoinExecBuilder, PartitionBuild};
+pub use exec::{
+    HASH_JOIN_SEED, HashJoinExec, HashJoinExecBuilder, JoinBuildHistory, PartitionBuild,
+};
 pub use partitioned_hash_eval::{HashExpr, HashTableLookupExpr, SeededRandomState};
 
 mod bloom;
