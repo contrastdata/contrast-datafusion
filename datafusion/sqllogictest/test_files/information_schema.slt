@@ -267,6 +267,7 @@ datafusion.execution.parquet.skip_arrow_metadata false
 datafusion.execution.parquet.skip_metadata true
 datafusion.execution.parquet.statistics_enabled page
 datafusion.execution.parquet.statistics_truncate_length 64
+datafusion.execution.parquet.verified_join_probe true
 datafusion.execution.parquet.write_batch_size 1024
 datafusion.execution.parquet.write_row_group_number_distinct_values false
 datafusion.execution.parquet.writer_version 1.0
@@ -442,6 +443,7 @@ datafusion.execution.parquet.skip_arrow_metadata false (writing) Skip encoding t
 datafusion.execution.parquet.skip_metadata true (reading) If true, the parquet reader skip the optional embedded metadata that may be in the file Schema. This setting can help avoid schema conflicts when querying multiple parquet files with schemas containing compatible types but different metadata. Arrow extension types (the `ARROW:extension:name` and `ARROW:extension:metadata` field metadata) are kept, because they are part of the type of a column
 datafusion.execution.parquet.statistics_enabled page (writing) Sets if statistics are enabled for any column Valid values are: "none", "chunk", and "page" These values are not case sensitive. If NULL, uses default parquet writer setting
 datafusion.execution.parquet.statistics_truncate_length 64 (writing) Sets statistics truncate length. If NULL, uses default parquet writer setting
+datafusion.execution.parquet.verified_join_probe true (reading) If true, a scan that applies its filters itself (`adaptive_row_filters`) may evaluate a completed join filter's exact build-side membership check while decoding, behind its Bloom test, so that the reader skips the pages of the other columns whose rows the join drops; it does so only where the check is measured to reject whole batches. Has effect only in builds where joins attach that check to their Bloom filters.
 datafusion.execution.parquet.write_batch_size 1024 (writing) Sets write_batch_size in rows
 datafusion.execution.parquet.write_row_group_number_distinct_values false (writing) Write the number of distinct values (NDV) for each column in row group statistics when creating parquet files. Enabling this improves NDV-based query optimizations at the cost of hashing every non-null value during write.
 datafusion.execution.parquet.writer_version 1.0 (writing) Sets parquet writer version valid values are "1.0" and "2.0"

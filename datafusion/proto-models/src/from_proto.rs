@@ -365,6 +365,7 @@ impl TryFrom<&ParquetOptionsProto> for ParquetOptions {
             adaptive_row_filters: proto.adaptive_row_filters,
             condition_cache: proto.condition_cache.unwrap_or(true),
             condition_cache_top_k: proto.condition_cache_top_k.unwrap_or(true),
+            verified_join_probe: proto.verified_join_probe.unwrap_or(true),
             data_pagesize_limit: to_usize(
                 proto.data_pagesize_limit,
                 "data_pagesize_limit",
@@ -663,6 +664,24 @@ mod tests {
                     condition_cache_top_k.unwrap_or(true)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn parquet_verified_join_probe_preserves_presence() {
+        for verified_join_probe in [None, Some(false), Some(true)] {
+            let proto = ParquetOptionsProto {
+                verified_join_probe,
+                writer_version: "1.0".to_string(),
+                ..Default::default()
+            };
+            let decoded =
+                ParquetOptionsProto::decode(proto.encode_to_vec().as_slice()).unwrap();
+            let options = ParquetOptions::try_from(&decoded).unwrap();
+            assert_eq!(
+                options.verified_join_probe,
+                verified_join_probe.unwrap_or(true)
+            );
         }
     }
 }
