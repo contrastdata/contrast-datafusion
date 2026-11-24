@@ -334,6 +334,220 @@ SELECT count(*), sum(sessions), max(sessions) FROM
 ----
 591 1176 7
 
+# Under ROLLUP, CUBE and GROUPING SETS, as written and as two aggregates: the same rows, and the
+# grand total of the empty set over no rows.
+statement ok
+set datafusion.optimizer.enable_single_distinct_to_group_by = false;
+
+query TBIIIIII
+SELECT page, flag, grouping(page) + grouping(flag) AS level, count(DISTINCT n), count(*),
+  sum(duration), min(n), max(n)
+FROM events GROUP BY ROLLUP (page, flag) ORDER BY level, page NULLS LAST, flag NULLS LAST;
+----
+page-0 false 0 40 225 338156 1 49
+page-0 true 0 40 112 166740 1 49
+page-0 NULL 0 10 84 125790 0 45
+page-1 false 0 40 226 336317 1 49
+page-1 true 0 40 112 170646 1 49
+page-1 NULL 0 10 84 125860 0 45
+page-2 false 0 40 227 339632 1 49
+page-2 true 0 40 111 166059 1 49
+page-2 NULL 0 10 84 126280 0 45
+page-3 false 0 40 224 337995 1 49
+page-3 true 0 40 113 169158 1 49
+page-3 NULL 0 10 85 126955 0 45
+page-4 false 0 40 226 337254 1 49
+page-4 true 0 40 112 168672 1 49
+page-4 NULL 0 10 84 127330 0 45
+page-5 false 0 40 222 334009 1 49
+page-5 true 0 40 114 170943 1 49
+page-5 NULL 0 10 85 127440 0 45
+page-6 false 0 40 223 335035 1 49
+page-6 true 0 40 113 168384 1 49
+page-6 NULL 0 10 85 128120 0 45
+NULL false 0 25 27 41602 1 33
+NULL true 0 13 13 19398 34 49
+NULL NULL 0 9 9 13725 5 45
+page-0 NULL 1 50 421 630686 0 49
+page-1 NULL 1 50 422 632823 0 49
+page-2 NULL 1 50 422 631971 0 49
+page-3 NULL 1 50 422 634108 0 49
+page-4 NULL 1 50 422 633256 0 49
+page-5 NULL 1 50 421 632392 0 49
+page-6 NULL 1 50 421 631539 0 49
+NULL NULL 1 47 49 74725 1 49
+NULL NULL 2 50 3000 4501500 0 49
+
+query IIII
+SELECT grouping_level, count(*), sum(sessions), sum(views) FROM
+  (SELECT grouping(page) * 2 + grouping(flag) AS grouping_level, count(DISTINCT session_id) AS sessions,
+     count(*) AS views FROM events GROUP BY CUBE (page, flag))
+GROUP BY grouping_level ORDER BY grouping_level;
+----
+0 24 2033 3000
+1 8 2033 3000
+2 3 300 3000
+3 1 300 3000
+
+query TBII rowsort
+SELECT page, flag, count(DISTINCT short_view), count(*) FROM events
+GROUP BY GROUPING SETS ((page), (flag), ());
+----
+NULL NULL 300 3000
+NULL NULL 45 49
+NULL NULL 60 600
+NULL false 160 1600
+NULL true 80 800
+page-0 NULL 281 421
+page-1 NULL 282 422
+page-2 NULL 281 422
+page-3 NULL 280 422
+page-4 NULL 282 422
+page-5 NULL 283 421
+page-6 NULL 281 421
+
+# The distinct values of the grand total are all NULL, and the grand total is one row.
+query TII rowsort
+SELECT page, count(DISTINCT CASE WHEN n > 1000 THEN n END), count(*) FROM events
+GROUP BY ROLLUP (page);
+----
+NULL 0 3000
+NULL 0 49
+page-0 0 421
+page-1 0 422
+page-2 0 422
+page-3 0 422
+page-4 0 422
+page-5 0 421
+page-6 0 421
+
+# Over no rows, the empty set has a grand total, and only it.
+query TBIIII
+SELECT page, flag, grouping(page), count(DISTINCT n), count(*), sum(duration)
+FROM no_events GROUP BY ROLLUP (page, flag);
+----
+NULL NULL 1 0 0 NULL
+
+query TIII
+SELECT page, grouping(page), count(DISTINCT n), count(*) FROM no_events GROUP BY CUBE (page);
+----
+NULL 1 0 0
+
+query TBI
+SELECT page, flag, count(DISTINCT n) FROM no_events GROUP BY GROUPING SETS ((page), (flag));
+----
+
+query II
+SELECT count(DISTINCT n), count(*) FROM no_events GROUP BY GROUPING SETS (());
+----
+0 0
+
+statement ok
+set datafusion.optimizer.enable_single_distinct_to_group_by = true;
+
+query TBIIIIII
+SELECT page, flag, grouping(page) + grouping(flag) AS level, count(DISTINCT n), count(*),
+  sum(duration), min(n), max(n)
+FROM events GROUP BY ROLLUP (page, flag) ORDER BY level, page NULLS LAST, flag NULLS LAST;
+----
+page-0 false 0 40 225 338156 1 49
+page-0 true 0 40 112 166740 1 49
+page-0 NULL 0 10 84 125790 0 45
+page-1 false 0 40 226 336317 1 49
+page-1 true 0 40 112 170646 1 49
+page-1 NULL 0 10 84 125860 0 45
+page-2 false 0 40 227 339632 1 49
+page-2 true 0 40 111 166059 1 49
+page-2 NULL 0 10 84 126280 0 45
+page-3 false 0 40 224 337995 1 49
+page-3 true 0 40 113 169158 1 49
+page-3 NULL 0 10 85 126955 0 45
+page-4 false 0 40 226 337254 1 49
+page-4 true 0 40 112 168672 1 49
+page-4 NULL 0 10 84 127330 0 45
+page-5 false 0 40 222 334009 1 49
+page-5 true 0 40 114 170943 1 49
+page-5 NULL 0 10 85 127440 0 45
+page-6 false 0 40 223 335035 1 49
+page-6 true 0 40 113 168384 1 49
+page-6 NULL 0 10 85 128120 0 45
+NULL false 0 25 27 41602 1 33
+NULL true 0 13 13 19398 34 49
+NULL NULL 0 9 9 13725 5 45
+page-0 NULL 1 50 421 630686 0 49
+page-1 NULL 1 50 422 632823 0 49
+page-2 NULL 1 50 422 631971 0 49
+page-3 NULL 1 50 422 634108 0 49
+page-4 NULL 1 50 422 633256 0 49
+page-5 NULL 1 50 421 632392 0 49
+page-6 NULL 1 50 421 631539 0 49
+NULL NULL 1 47 49 74725 1 49
+NULL NULL 2 50 3000 4501500 0 49
+
+query IIII
+SELECT grouping_level, count(*), sum(sessions), sum(views) FROM
+  (SELECT grouping(page) * 2 + grouping(flag) AS grouping_level, count(DISTINCT session_id) AS sessions,
+     count(*) AS views FROM events GROUP BY CUBE (page, flag))
+GROUP BY grouping_level ORDER BY grouping_level;
+----
+0 24 2033 3000
+1 8 2033 3000
+2 3 300 3000
+3 1 300 3000
+
+query TBII rowsort
+SELECT page, flag, count(DISTINCT short_view), count(*) FROM events
+GROUP BY GROUPING SETS ((page), (flag), ());
+----
+NULL NULL 300 3000
+NULL NULL 45 49
+NULL NULL 60 600
+NULL false 160 1600
+NULL true 80 800
+page-0 NULL 281 421
+page-1 NULL 282 422
+page-2 NULL 281 422
+page-3 NULL 280 422
+page-4 NULL 282 422
+page-5 NULL 283 421
+page-6 NULL 281 421
+
+# The distinct values of the grand total are all NULL, and the grand total is one row.
+query TII rowsort
+SELECT page, count(DISTINCT CASE WHEN n > 1000 THEN n END), count(*) FROM events
+GROUP BY ROLLUP (page);
+----
+NULL 0 3000
+NULL 0 49
+page-0 0 421
+page-1 0 422
+page-2 0 422
+page-3 0 422
+page-4 0 422
+page-5 0 421
+page-6 0 421
+
+# Over no rows, the empty set has a grand total, and only it.
+query TBIIII
+SELECT page, flag, grouping(page), count(DISTINCT n), count(*), sum(duration)
+FROM no_events GROUP BY ROLLUP (page, flag);
+----
+NULL NULL 1 0 0 NULL
+
+query TIII
+SELECT page, grouping(page), count(DISTINCT n), count(*) FROM no_events GROUP BY CUBE (page);
+----
+NULL 1 0 0
+
+query TBI
+SELECT page, flag, count(DISTINCT n) FROM no_events GROUP BY GROUPING SETS ((page), (flag));
+----
+
+query II
+SELECT count(DISTINCT n), count(*) FROM no_events GROUP BY GROUPING SETS (());
+----
+0 0
+
 statement ok
 set datafusion.optimizer.enable_single_distinct_to_group_by = true;
 

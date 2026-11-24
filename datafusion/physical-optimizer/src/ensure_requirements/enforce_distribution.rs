@@ -1260,7 +1260,9 @@ pub fn ensure_distribution(
             // Allow subset satisfaction when:
             // 1. Current partition count >= threshold
             // 2. Not a partitioned join since must use exact hash matching for joins
-            // 3. Not a grouping set aggregate (requires exact hash including __grouping_id)
+            //
+            // A grouping set aggregate's input is hash partitioned only on the
+            // expressions every set holds, which the rows of a group share.
             //
             // Partitioned joins still require exact satisfaction. If that
             // exact check already passes, preserve_file_partitions can skip
@@ -1301,9 +1303,8 @@ pub fn ensure_distribution(
                 // beyond the preserved file-group count.
                 || (preserve_file_partition_threshold_met
                     && current_partitions < target_partitions))
-                && !is_partitioned_join
-                || key_grouped)
-                && !requires_grouping_id;
+                && !is_partitioned_join)
+                || key_grouped;
 
             let increases_partition_count = current_partitions < target_partitions;
 
