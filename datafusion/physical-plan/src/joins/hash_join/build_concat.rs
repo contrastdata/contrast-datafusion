@@ -17,14 +17,10 @@
 
 //! The one batch a hash join's build side is indexed in.
 //!
-//! A string or binary view column refers to data buffers instead of holding its
-//! values, and `take` and `concat` keep every buffer of their input. A batch that
-//! a join gathered from another join's build side so refers to all of that build
-//! side's buffers, however few of its values it holds; a build side made of such
-//! batches would refer to the same buffers once per batch, and each batch that a
-//! probe gathers from it would copy and measure that whole list of buffers. So
-//! a build side whose view columns hold far less than their buffers copies the
-//! values they hold into buffers of their own, once, as the batch is made.
+//! A gathered string or binary view can retain a large build-side buffer for
+//! only a few selected values. When a view column holds far less data than
+//! its backing buffers, the join copies its selected values into compact
+//! buffers once, before indexing the build side.
 
 use std::sync::Arc;
 
@@ -156,13 +152,13 @@ mod tests {
     }
 
     #[test]
-    fn batches_gathered_from_one_build_side_refer_to_its_buffers_once() {
+    fn sparse_gathers_retain_only_a_fraction_of_the_build_payload() {
         let schema = schema();
         // A build side of 64 batches, concatenated as a join indexes it.
         let parts: Vec<_> = (0..64).map(|i| names(&schema, i * 1000, 1000)).collect();
         let build = concat_batches(&schema, &parts).unwrap();
-        let build_buffers = build.column(1).as_string_view().data_buffers().len();
-        assert_eq!(build_buffers, 64);
+        let build_buffers = build.column(1).as_string_view().data_buffers();
+        assert_eq!(build_buffers.len(), parts.len());
         // 64 batches a probe gathered from it, of 10 rows each.
         let gathered: Vec<_> = (0..64u32)
             .map(|i| {
@@ -176,16 +172,14 @@ mod tests {
                 RecordBatch::try_new(Arc::clone(&schema), columns).unwrap()
             })
             .collect();
-        // Plain concatenation refers to the build side's buffers once per batch.
-        let plain = concat_batches(&schema, &gathered).unwrap();
-        assert_eq!(
-            plain.column(1).as_string_view().data_buffers().len(),
-            64 * build_buffers
-        );
         let batch = concat_build_batches(&schema, &gathered).unwrap();
         let name = batch.column(1).as_string_view();
-        assert!(name.data_buffers().len() < build_buffers);
-        assert_eq!(batch, plain);
+        let retained: usize = name.data_buffers().iter().map(|b| b.capacity()).sum();
+        let original: usize = build_buffers.iter().map(|b| b.capacity()).sum();
+        assert!(name.data_buffers().len() < build_buffers.len());
+        // Each gather selected only ten of its source buffer's thousand values.
+        assert!(retained < original / 10);
+        assert_eq!(batch, concat_batches(&schema, &gathered).unwrap());
     }
 
     #[test]
