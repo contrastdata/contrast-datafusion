@@ -334,10 +334,8 @@ impl PagePruningAccessPlanFilter {
             // The selection for this particular row group
             let mut overall_selection = None;
 
-            let total_pages_in_group = parquet_metadata
-                .page_index()
-                .and_then(|page_index| page_index.offset_index(row_group_index, 0))
-                .map_or(0, |offset_index| offset_index.page_locations().len());
+            let total_pages_in_group =
+                group_page_count(row_group_index, parquet_metadata);
             // whether each page of the group may match every predicate so far
             let mut matched_pages_in_group = BooleanBuffer::new_set(total_pages_in_group);
 
@@ -619,9 +617,17 @@ fn fully_matched_page_count(
     row_group_index: usize,
     parquet_metadata: &ParquetMetaData,
 ) -> usize {
-    parquet_metadata
-        .page_index()
-        .and_then(|page_index| page_index.offset_index(row_group_index, 0))
+    group_page_count(row_group_index, parquet_metadata)
+}
+
+/// The number of pages of the first column of row group `row_group_index` whose offset index
+/// is loaded; a page index loaded for some columns leaves the others without one.
+fn group_page_count(row_group_index: usize, parquet_metadata: &ParquetMetaData) -> usize {
+    let Some(page_index) = parquet_metadata.page_index() else {
+        return 0;
+    };
+    (0..parquet_metadata.row_group(row_group_index).num_columns())
+        .find_map(|column| page_index.offset_index(row_group_index, column))
         .map_or(0, |offset_index| offset_index.page_locations().len())
 }
 
