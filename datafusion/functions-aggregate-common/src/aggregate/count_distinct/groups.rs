@@ -1104,6 +1104,42 @@ where
         self.counts[group] += i64::from(added);
     }
 
+    // Partial sets emit keys in bucket order. Replaying that order into a growing
+    // table with the same hash seed can build long runs of occupied buckets.
+    fn interleave_state(&self, group: usize, values: &[T::Native]) -> bool {
+        let n = values.len();
+        if n < 65_536 {
+            return false;
+        }
+        let Some(set) = self.group_sets.get(group) else {
+            return false;
+        };
+        // Smaller states spread among the high buckets of an established table.
+        if set.capacity() / 2 >= n {
+            return false;
+        }
+        // Large hashbrown tables hold at most seven keys per eight buckets.
+        let Some(buckets) = n.saturating_add(n.div_ceil(7)).checked_next_power_of_two()
+        else {
+            return false;
+        };
+        if n <= buckets / 2 {
+            return false;
+        }
+        let mut previous = 0;
+        let mut present = 0;
+        for i in 0..8 {
+            let key = &values[i * (n / 8) + n / 16];
+            let bucket = set.hasher().hash_one(key) as usize & (buckets - 1);
+            if bucket < previous {
+                return false;
+            }
+            previous = bucket;
+            present += usize::from(!set.is_empty() && set.contains(key));
+        }
+        present < 7
+    }
+
     fn take_group_sets(
         &mut self,
         emit_to: EmitTo,
@@ -1276,8 +1312,19 @@ where
         for (row_idx, &group_idx) in group_indices.iter().enumerate() {
             let start = offsets[row_idx] as usize;
             let end = offsets[row_idx + 1] as usize;
-            for &value in &inner_values[start..end] {
-                self.insert(group_idx, value);
+            let values = &inner_values[start..end];
+            if self.interleave_state(group_idx, values) {
+                for lane in 0..32 {
+                    for chunk in values.chunks(256).skip(lane).step_by(32) {
+                        for &value in chunk {
+                            self.insert(group_idx, value);
+                        }
+                    }
+                }
+            } else {
+                for &value in values {
+                    self.insert(group_idx, value);
+                }
             }
         }
 
@@ -2822,6 +2869,38 @@ mod tests {
         assert_eq!(counts(&acc.evaluate(EmitTo::First(1))?), vec![32]);
         acc.merge_batch(&state, &[0], 2)?;
         assert_eq!(counts(&acc.evaluate(EmitTo::All)?), vec![33, 1]);
+        Ok(())
+    }
+
+    #[test]
+    fn merge_dense_bucket_ordered_integer_states() -> Result<()> {
+        let mut merged = IntegerDistinctCountGroupsAccumulator::<Int64Type>::new();
+        for start in [0, 40_000] {
+            let mut partial = IntegerDistinctCountGroupsAccumulator::<Int64Type>::new();
+            let input = Int64Array::from_iter_values(start..start + 80_000);
+            partial.update_batch(&[Arc::new(input)], &vec![1; 80_000], None, 3)?;
+            let tail = Int64Array::from(vec![None, Some(-1), Some(start)]);
+            let filter = BooleanArray::from(vec![Some(true), None, Some(true)]);
+            partial.update_batch(&[Arc::new(tail)], &[0, 1, 1], Some(&filter), 3)?;
+            let state = partial.state(EmitTo::All)?;
+            let middle = state[0].slice(1, 1);
+            let list = middle.as_list::<i32>();
+            let keys = list.value(0);
+            let keys = keys.as_primitive::<Int64Type>().values();
+            merged.prepare_groups(3, keys.len());
+            if start == 0 {
+                assert!(merged.interleave_state(1, keys));
+            }
+            merged.merge_batch(&[middle], &[1], 3)?;
+            assert!(!merged.interleave_state(1, keys));
+            merged.merge_batch(&state, &[0, 1, 2], 3)?;
+        }
+        let prefix = merged.state(EmitTo::First(2))?;
+        assert_eq!(counts(&merged.evaluate(EmitTo::All)?), vec![0]);
+        let mut replay = IntegerDistinctCountGroupsAccumulator::<Int64Type>::new();
+        replay.merge_batch(&prefix, &[0, 1], 2)?;
+        replay.merge_batch(&prefix, &[0, 1], 2)?;
+        assert_eq!(counts(&replay.evaluate(EmitTo::All)?), vec![0, 120_000]);
         Ok(())
     }
 
