@@ -392,29 +392,42 @@ fn time_part(array: &dyn Array, part: DatePart) -> Result<ArrayRef> {
     let Some(offset) = fixed_offset_seconds(timezone.as_deref()) else {
         return Ok(date_part(array, part)?);
     };
-    let (period, count) = match part {
-        DatePart::Hour => (3600, 24),
-        DatePart::Minute => (60, 60),
-        _ => return Ok(date_part(array, part)?),
-    };
-    let per_second = match unit {
-        Second => 1,
-        Millisecond => 1_000,
-        Microsecond => 1_000_000,
-        Nanosecond => 1_000_000_000,
-    };
-    let part_of = move |value: i64| -> i32 {
-        ((value.div_euclid(per_second) + offset)
-            .div_euclid(period)
-            .rem_euclid(count)) as i32
-    };
+    if !matches!(part, DatePart::Hour | DatePart::Minute) {
+        return Ok(date_part(array, part)?);
+    }
+    // Constant divisors, which compile to multiplications rather than divisions.
+    macro_rules! parts {
+        ($array:expr, $per_second:literal) => {
+            match part {
+                DatePart::Hour => $array.unary(|value: i64| {
+                    time_of_day::<$per_second, 3600, 24>(value, offset)
+                }),
+                _ => $array.unary(|value: i64| {
+                    time_of_day::<$per_second, 60, 60>(value, offset)
+                }),
+            }
+        };
+    }
     let parts: Int32Array = match unit {
-        Second => as_timestamp_second_array(array)?.unary(part_of),
-        Millisecond => as_timestamp_millisecond_array(array)?.unary(part_of),
-        Microsecond => as_timestamp_microsecond_array(array)?.unary(part_of),
-        Nanosecond => as_timestamp_nanosecond_array(array)?.unary(part_of),
+        Second => parts!(as_timestamp_second_array(array)?, 1),
+        Millisecond => parts!(as_timestamp_millisecond_array(array)?, 1_000),
+        Microsecond => parts!(as_timestamp_microsecond_array(array)?, 1_000_000),
+        Nanosecond => parts!(as_timestamp_nanosecond_array(array)?, 1_000_000_000),
     };
     Ok(Arc::new(parts))
+}
+
+/// The number of whole `PERIOD`s of seconds into its `COUNT`-period cycle of a
+/// timestamp of `value` units of `1 / PER_SECOND` seconds, `offset` seconds
+/// from UTC: its hour of the day or minute of the hour.
+#[inline]
+fn time_of_day<const PER_SECOND: i64, const PERIOD: i64, const COUNT: i64>(
+    value: i64,
+    offset: i64,
+) -> i32 {
+    ((value.div_euclid(PER_SECOND) + offset)
+        .div_euclid(PERIOD)
+        .rem_euclid(COUNT)) as i32
 }
 
 /// The offset from UTC, in seconds, of a timestamp's time zone that has a
