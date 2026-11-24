@@ -826,9 +826,12 @@ impl FileSource for ParquetSource {
             metrics: self.metrics().clone(),
             parquet_file_reader_factory,
             pushdown_filters: self.pushdown_filters(),
-            adaptive_row_filters: self
-                .adaptive_row_filters()
-                .then(|| Arc::clone(&self.adaptive_filter_counts)),
+            adaptive_row_filters: self.adaptive_row_filters().then(|| {
+                self.adaptive_filter_counts.set_verified_join_probe(
+                    self.table_parquet_options.global.verified_join_probe,
+                );
+                Arc::clone(&self.adaptive_filter_counts)
+            }),
             reorder_filters: self.reorder_filters(),
             force_filter_selections: self.force_filter_selections(),
             enable_page_index: self.enable_page_index(),
@@ -1096,6 +1099,8 @@ impl FileSource for ParquetSource {
             config.execution.parquet.condition_cache;
         source.table_parquet_options.global.condition_cache_top_k &=
             config.execution.parquet.condition_cache_top_k;
+        source.table_parquet_options.global.verified_join_probe &=
+            config.execution.parquet.verified_join_probe;
         source = source.with_pushdown_filters(pushdown_filters);
         let source = Arc::new(source);
         // If pushdown_filters is false we tell our parents that they still have to handle the filters,

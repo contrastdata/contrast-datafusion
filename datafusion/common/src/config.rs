@@ -1267,6 +1267,15 @@ config_namespace! {
         /// `use_query_condition_cache_for_top_k`.
         pub condition_cache_top_k: bool, default = true
 
+        /// (reading) If true, a scan that applies its filters itself
+        /// (`adaptive_row_filters`) may evaluate a completed join filter's exact
+        /// build-side membership check while decoding, behind its Bloom test, so
+        /// that the reader skips the pages of the other columns whose rows the
+        /// join drops; it does so only where the check is measured to reject
+        /// whole batches. Has effect only in builds where joins attach that check
+        /// to their Bloom filters.
+        pub verified_join_probe: bool, default = true
+
         /// (reading) If true, parquet reader will read columns of `Utf8/Utf8Large` with `Utf8View`,
         /// and `Binary/BinaryLarge` with `BinaryView`.
         pub schema_force_view_types: bool, default = true
