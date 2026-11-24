@@ -323,6 +323,8 @@ pub struct ParquetSource {
     /// Sort order driving `PreparedAccessPlan::reorder_by_statistics`
     /// in the opener.
     sort_order_for_reorder: Option<LexOrdering>,
+    /// Limit file prioritization to two probes for a scalar aggregate.
+    prefer_extremum: bool,
     /// Filter measurements shared by the scan's files.
     adaptive_filter_counts: Arc<AdaptiveRowFilters>,
     /// The plans that the files of a schema open by in the scan the source
@@ -335,6 +337,12 @@ pub struct ParquetSource {
 }
 
 impl ParquetSource {
+    fn set_preferred_extremum(&mut self, order: PhysicalSortExpr) {
+        self.reverse_row_groups = order.options.descending;
+        self.sort_order_for_reorder = LexOrdering::new([order]);
+        self.prefer_extremum = true;
+    }
+
     /// Create a new ParquetSource to read the data specified in the file scan
     /// configuration with the provided schema.
     ///
@@ -359,6 +367,7 @@ impl ParquetSource {
             encryption_factory: None,
             reverse_row_groups: false,
             sort_order_for_reorder: None,
+            prefer_extremum: false,
             adaptive_filter_counts: Arc::default(),
             file_plans: Arc::default(),
             statistics_bounds: false,
@@ -595,6 +604,7 @@ impl FileSource for ParquetSource {
             // The order of the rows.
             reverse_row_groups,
             sort_order_for_reorder,
+            prefer_extremum,
             statistics_bounds,
             // What the scan learns as it runs.
             adaptive_filter_counts: _,
@@ -610,6 +620,9 @@ impl FileSource for ParquetSource {
             return Err(NoFingerprint::new(
                 "no rule for a scan with a file schema provider",
             ));
+        }
+        if *prefer_extremum {
+            state.write_str("preferred_extremum");
         }
         state.write_bool(*statistics_bounds);
         state.write_bool(*reverse_row_groups);
@@ -838,10 +851,24 @@ impl FileSource for ParquetSource {
         }))
     }
 
+    fn with_preferred_extremum(
+        &self,
+        order: PhysicalSortExpr,
+    ) -> Option<Arc<dyn FileSource>> {
+        let mut source = self.clone();
+        source.set_preferred_extremum(order);
+        Some(Arc::new(source))
+    }
+
     fn reorder_files(
         &self,
         files: Vec<datafusion_datasource::PartitionedFile>,
     ) -> Vec<datafusion_datasource::PartitionedFile> {
+        if self.prefer_extremum
+            && let Some(order) = self.sort_order_for_reorder.as_ref()
+        {
+            return crate::sort::prioritize_extremum_files(files, order.first());
+        }
         crate::sort::reorder_files_by_min_statistics(
             files,
             self.sort_order_for_reorder.as_ref(),
@@ -1279,6 +1306,7 @@ impl FileSource for ParquetSource {
             .is_some_and(|s| s.first().options.descending);
         let mut new_source = self.clone();
         new_source.sort_order_for_reorder = sort_order;
+        new_source.prefer_extremum = false;
         new_source.reverse_row_groups = if column_in_file_schema {
             is_descending
         } else {
@@ -1337,6 +1365,7 @@ impl FileSource for ParquetSource {
                 encryption_factory: _,
             reverse_row_groups,
             sort_order_for_reorder,
+            prefer_extremum,
             // Not carried by the Parquet table options, so not serialized.
             adaptive_filter_counts: _,
             // Runtime state of the scans the source runs.
@@ -1368,6 +1397,12 @@ impl FileSource for ParquetSource {
             .map(|hint| usize_to_wire(hint, "ParquetSource", "metadata_size_hint"))
             .transpose()?;
 
+        let preferred_extremum = self
+            .sort_order_for_reorder
+            .as_ref()
+            .filter(|_| *prefer_extremum)
+            .map(|order| order.first().try_to_proto(&ctx.expr_ctx()))
+            .transpose()?;
         let node = protobuf::ParquetScanExecNode {
             base_conf: Some(base.try_to_proto(ctx)?),
             predicate,
@@ -1375,6 +1410,7 @@ impl FileSource for ParquetSource {
             sort_order_for_reorder,
             reverse_row_groups: *reverse_row_groups,
             metadata_size_hint,
+            preferred_extremum,
         };
         Ok(Some(protobuf::PhysicalPlanNode {
             physical_plan_type: Some(PhysicalPlanType::ParquetScan(node)),
@@ -1416,6 +1452,7 @@ impl ParquetSource {
             sort_order_for_reorder,
             reverse_row_groups,
             metadata_size_hint,
+            preferred_extremum,
         } = scan;
 
         let base_conf = base_conf.as_ref().ok_or_else(|| {
@@ -1468,6 +1505,15 @@ impl ParquetSource {
             .map(|hint| usize_from_wire(hint, "ParquetSource", "metadata_size_hint"))
             .transpose()?;
 
+        let preferred_extremum = preferred_extremum
+            .as_ref()
+            .map(|order| {
+                PhysicalSortExpr::try_from_proto(
+                    order,
+                    &ctx.expr_ctx(predicate_schema.as_ref()),
+                )
+            })
+            .transpose()?;
         let mut options = TableParquetOptions::default();
         if let Some(table_options) = parquet_options.as_ref() {
             options = table_options.try_into()?;
@@ -1499,6 +1545,9 @@ impl ParquetSource {
         source.reverse_row_groups = *reverse_row_groups;
         source.metadata_size_hint = metadata_size_hint;
 
+        if let Some(order) = preferred_extremum {
+            source.set_preferred_extremum(order);
+        }
         if let Some(predicate) = predicate {
             source = source.with_predicate(predicate);
         }
@@ -2544,6 +2593,36 @@ mod tests {
                 .iter()
                 .map(|f| f.object_meta.location.as_ref())
                 .collect()
+        }
+    }
+
+    #[test]
+    fn scalar_extremum_probes_two_files_and_preserves_the_remaining_order() {
+        use datafusion_common::ScalarValue;
+        use datafusion_common::stats::Precision;
+        use reorder_files_helpers::{file_with_min, names};
+
+        let files = [
+            ("a", 2, 6),
+            ("b", 9, 90),
+            ("c", 8, 40),
+            ("d", 1, 100),
+            ("e", 5, 50),
+        ]
+        .map(|(name, min, max)| {
+            let mut file = file_with_min(name, Some(min));
+            Arc::make_mut(file.statistics.as_mut().unwrap()).column_statistics[0]
+                .max_value = Precision::Exact(ScalarValue::Int32(Some(max)));
+            file
+        });
+        let asc = PhysicalSortExpr::new_default(Arc::new(Column::new("val", 0)));
+        for (order, expected) in [
+            (asc.clone(), ["d", "a", "b", "c", "e"]),
+            (asc.reverse(), ["d", "b", "a", "c", "e"]),
+        ] {
+            let reordered =
+                crate::sort::prioritize_extremum_files(files.to_vec(), &order);
+            assert_eq!(names(&reordered), expected);
         }
     }
 

@@ -8,7 +8,40 @@ use arrow::datatypes::Schema;
 use datafusion_common::ScalarValue;
 use datafusion_datasource::PartitionedFile;
 use datafusion_physical_expr::expressions::Column;
-use datafusion_physical_expr_common::sort_expr::LexOrdering;
+use datafusion_physical_expr_common::sort_expr::{LexOrdering, PhysicalSortExpr};
+
+/// Probe two promising entries, then resume the scheduler's order. An equality
+/// predicate may match no rows in the newest files; leaving the rest in cost
+/// order lets other streams discover a useful threshold in that case.
+pub(crate) fn prioritize_extremum_files(
+    mut files: Vec<PartitionedFile>,
+    order: &PhysicalSortExpr,
+) -> Vec<PartitionedFile> {
+    let Some(column) = order.expr.downcast_ref::<Column>() else {
+        return files;
+    };
+    let descending = order.options.descending;
+    for start in 0..2.min(files.len()) {
+        let mut best: Option<(usize, &ScalarValue)> = None;
+        for (i, file) in files.iter().enumerate().skip(start) {
+            let Some(value) = file.bound_for_ordering(column.index(), descending) else {
+                continue;
+            };
+            if best.is_none_or(|(_, prior)| {
+                if descending {
+                    value > prior
+                } else {
+                    value < prior
+                }
+            }) {
+                best = Some((i, value));
+            }
+        }
+        let Some((index, _)) = best else { break };
+        files[start..=index].rotate_right(1);
+    }
+    files
+}
 
 /// Reorder a file list so the most "promising" files are read first,
 /// matching `PreparedAccessPlan::reorder_by_statistics` at the

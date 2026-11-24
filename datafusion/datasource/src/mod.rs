@@ -175,6 +175,39 @@ pub struct PartitionedFile {
 }
 
 impl PartitionedFile {
+    /// Cost used to schedule shared scan work. A producer can supply its own
+    /// estimate; otherwise use the bytes assigned to this scan entry.
+    pub(crate) fn scan_cost(&self) -> u64 {
+        self.extensions.get::<ScanCost>().map_or_else(
+            || {
+                self.range.as_ref().map_or(self.object_meta.size, |range| {
+                    range.end.saturating_sub(range.start) as u64
+                })
+            },
+            |cost| cost.0,
+        )
+    }
+
+    /// Advisory bound for choosing which file to visit first for MIN/MAX.
+    /// A range may inherit its parent file's bounds as inexact statistics.
+    /// These values influence scheduling only and must never eliminate rows.
+    pub fn bound_for_ordering(
+        &self,
+        column: usize,
+        maximum: bool,
+    ) -> Option<&ScalarValue> {
+        let stats = self.statistics.as_ref()?.column_statistics.get(column)?;
+        let bound = if maximum {
+            &stats.max_value
+        } else {
+            &stats.min_value
+        };
+        if matches!(bound, Precision::Inexact(_)) && self.range.is_none() {
+            return None;
+        }
+        bound.get_value().filter(|value| !value.is_null())
+    }
+
     /// Create a simple file without metadata or partition
     pub fn new(path: impl Into<String>, size: u64) -> Self {
         Self {

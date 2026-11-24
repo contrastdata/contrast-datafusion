@@ -1297,10 +1297,7 @@ impl DataSource for FileScanConfig {
         &self,
         config: &ConfigOptions,
     ) -> Option<Arc<dyn Any + Send + Sync>> {
-        if self.preserves_file_order()
-            || self.output_partitioning.is_some()
-            || !config.execution.enable_file_stream_work_stealing
-        {
+        if !self.shares_files(config) {
             return None;
         }
 
@@ -1366,6 +1363,12 @@ pub enum FileRead {
 }
 
 impl FileScanConfig {
+    fn shares_files(&self, config: &ConfigOptions) -> bool {
+        !self.preserves_file_order()
+            && self.output_partitioning.is_none()
+            && config.execution.enable_file_stream_work_stealing
+    }
+
     /// Writes the scan to `state`, as [`DataSource::fingerprint`] does, with
     /// what `extensions` writes for a file standing for the extensions of the
     /// file: only the user of the scan can tell what they hold.
@@ -3737,6 +3740,60 @@ mod tests {
         assert_eq!(pushed_files[1].object_meta.location.as_ref(), "file1");
 
         Ok(())
+    }
+
+    #[test]
+    fn extremum_uses_the_first_scheduled_files_bounds() {
+        let schema =
+            Arc::new(Schema::new(vec![Field::new("a", DataType::Float64, true)]));
+        let source = Arc::new(InexactSortPushdownSource::new(TableSchema::from(&schema)));
+        let early = make_file_with_stats("early", 0., 9.);
+        let late =
+            make_file_with_stats("late", 20., 29.).with_extension(crate::ScanCost(2048));
+        let mut config =
+            FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), source)
+                .with_file_group(FileGroup::new(vec![early.clone(), late]))
+                .build();
+        let mut options = ConfigOptions::default();
+        assert!(config.has_better_file_for_extremum(0, false, false, &options));
+        assert!(!config.has_better_file_for_extremum(0, true, false, &options));
+
+        options.execution.enable_file_stream_work_stealing = false;
+        assert!(!config.has_better_file_for_extremum(0, false, false, &options));
+        assert!(config.has_better_file_for_extremum(0, true, false, &options));
+        let late = make_file_with_stats("inherited", 20., 29.);
+        let inherited =
+            Arc::new(late.statistics.as_deref().unwrap().clone().to_inexact());
+        let late = late.with_range(0, 512).with_statistics(inherited);
+        config.file_groups = vec![FileGroup::new(vec![early.clone(), late])];
+        assert!(config.has_better_file_for_extremum(0, true, false, &options));
+        assert!(!config.has_better_file_for_extremum(0, true, true, &options));
+        config.file_groups = vec![FileGroup::new(vec![
+            early,
+            make_file_with_stats("overlap", 4., 32.),
+            PartitionedFile::new("unknown", 123),
+        ])];
+        for descending in [false, true] {
+            assert!(!config.has_better_file_for_extremum(0, descending, false, &options));
+        }
+    }
+
+    #[test]
+    fn extremum_accepts_inherited_bounds_only_for_ranges() {
+        let file = make_file_with_stats("split", 0., 9.);
+        let bounds = Arc::new(file.statistics.as_deref().unwrap().clone().to_inexact());
+        let file = file.with_statistics(bounds);
+        assert!(file.bound_for_ordering(0, true).is_none());
+        let range = file.with_range(0, 512);
+        assert_eq!(
+            range.bound_for_ordering(0, true),
+            Some(&ScalarValue::Float64(Some(9.)))
+        );
+        assert_eq!(
+            range.bound_for_ordering(0, false),
+            Some(&ScalarValue::Float64(Some(0.)))
+        );
+        assert!(range.bound_for_ordering(1, true).is_none());
     }
 
     fn make_file_with_stats(name: &str, min: f64, max: f64) -> PartitionedFile {

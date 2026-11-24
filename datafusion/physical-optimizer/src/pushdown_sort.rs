@@ -8,6 +8,10 @@
 //! tree to data sources that can natively handle them (e.g., by scanning files in
 //! reverse order).
 //!
+//! A filtered scalar timestamp MIN or MAX can also request a visit order when
+//! the aggregate supplies a dynamic threshold and cached file bounds favor a
+//! different first file. The aggregate still computes the result.
+//!
 //! ## How it works
 //!
 //! 1. Detects `SortExec` nodes in the plan
@@ -42,17 +46,26 @@
 //! Related issue: <https://github.com/apache/datafusion/issues/17348>
 
 use crate::PhysicalOptimizerRule;
+use arrow::datatypes::DataType;
 use datafusion_common::Result;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
 };
+use datafusion_datasource::file_scan_config::FileScanConfig;
+use datafusion_datasource::source::DataSourceExec;
+use datafusion_physical_expr::expressions::Column;
+use datafusion_physical_expr_common::physical_expr::is_volatile;
 use datafusion_physical_plan::SortOrderPushdownResult;
+use datafusion_physical_plan::aggregates::AggregateExec;
 use datafusion_physical_plan::buffer::BufferExec;
+use datafusion_physical_plan::filter::FilterExec;
 use datafusion_physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
 use datafusion_physical_plan::sorts::sort::SortExec;
 use datafusion_physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
-use datafusion_physical_plan::{ExecutionPlan, ExecutionPlanProperties};
+use datafusion_physical_plan::{
+    ExecutionPlan, ExecutionPlanProperties, replace_children_if_necessary,
+};
 use std::sync::Arc;
 
 /// A PhysicalOptimizerRule that attempts to push down sort requirements to data sources.
@@ -138,6 +151,16 @@ impl PhysicalOptimizerRule for PushdownSort {
                 }
             }
 
+            if config.optimizer.enable_aggregate_dynamic_filter_pushdown
+                && let Some(agg) = plan.downcast_ref::<AggregateExec>()
+                && let Some(input) = reorder_extremum_input(agg, config)?
+            {
+                return Ok(Transformed::yes(replace_children_if_necessary(
+                    plan,
+                    vec![input],
+                )?));
+            }
+
             // Pattern 2: Standalone SortExec (no SPM parent)
             let Some(sort_exec) = plan.downcast_ref::<SortExec>() else {
                 return Ok(Transformed::no(plan));
@@ -215,4 +238,74 @@ impl PhysicalOptimizerRule for PushdownSort {
     fn schema_check(&self) -> bool {
         true
     }
+}
+
+/// Prefer promising files and row groups for the threshold produced by one
+/// scalar MIN or MAX. A residual filter may have projected away its predicate
+/// columns, so resolve the aggregate's column in the scan's input schema.
+fn reorder_extremum_input(
+    agg: &AggregateExec,
+    options: &ConfigOptions,
+) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    let input = agg.input();
+    let filter = input.downcast_ref::<FilterExec>();
+    let scan = filter.map_or(input, FilterExec::input);
+    let Some(inner) = preferred_extremum_scan(agg, filter, scan, options) else {
+        return Ok(None);
+    };
+    if filter.is_some() {
+        Ok(Some(replace_children_if_necessary(
+            Arc::clone(input),
+            vec![inner],
+        )?))
+    } else {
+        Ok(Some(inner))
+    }
+}
+
+/// Resolve the aggregate argument through a residual filter's output projection.
+fn preferred_extremum_scan(
+    agg: &AggregateExec,
+    filter: Option<&FilterExec>,
+    scan: &Arc<dyn ExecutionPlan>,
+    options: &ConfigOptions,
+) -> Option<Arc<dyn ExecutionPlan>> {
+    let [expr] = agg.aggr_expr() else { return None };
+    if !agg.group_expr().is_true_no_grouping()
+        || agg.filter_expr().iter().any(Option::is_some)
+        || agg.dynamic_expressions_produced().is_empty()
+    {
+        return None;
+    }
+    let descending = expr.fun().is_descending()?;
+    let args = expr.expressions();
+    let [arg] = args.as_slice() else { return None };
+    let col = arg.downcast_ref::<Column>()?;
+    let source = scan.downcast_ref::<DataSourceExec>()?;
+    let config = source.data_source().downcast_ref::<FileScanConfig>()?;
+    let file_source = config.file_source();
+    let predicate = file_source.filter();
+
+    // A fetch can make the row set depend on scan order. Keep volatile
+    // predicates in their original evaluation order as well.
+    if file_source.file_type() != "parquet"
+        || config.limit.is_some()
+        || filter.is_some_and(|f| f.fetch().is_some() || is_volatile(f.predicate()))
+        || (filter.is_none() && predicate.is_none())
+        || predicate.as_ref().is_some_and(is_volatile)
+    {
+        return None;
+    }
+    let index = match filter.and_then(|f| f.projection().as_deref()) {
+        Some(projection) => *projection.get(col.index())?,
+        None => col.index(),
+    };
+    let schema = scan.schema();
+    let field = schema.fields().get(index)?;
+    if !matches!(field.data_type(), DataType::Timestamp(_, _)) {
+        return None;
+    }
+    let scan =
+        config.with_preferred_extremum(index, descending, filter.is_some(), options)?;
+    Some(Arc::new(source.clone().with_data_source(Arc::new(scan))))
 }

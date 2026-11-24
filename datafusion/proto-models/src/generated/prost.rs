@@ -2127,6 +2127,9 @@ pub struct ParquetScanExecNode {
     /// Source-specific footer prefetch size. Absent means no hint.
     #[prost(uint64, optional, tag = "7")]
     pub metadata_size_hint: ::core::option::Option<u64>,
+    /// Fork: advisory timestamp order for a scalar MIN/MAX. Older plans have no hint.
+    #[prost(message, optional, tag = "1001")]
+    pub preferred_extremum: ::core::option::Option<PhysicalSortExprNode>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CsvScanExecNode {

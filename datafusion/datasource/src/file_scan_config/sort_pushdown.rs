@@ -17,9 +17,11 @@ use crate::file_groups::FileGroup;
 use crate::source::DataSource;
 use crate::statistics::MinMaxStatistics;
 
+use crate::PartitionedFile;
 use arrow::datatypes::SchemaRef;
-use datafusion_common::Result;
+use datafusion_common::config::ConfigOptions;
 use datafusion_common::stats::{Precision, is_known_empty};
+use datafusion_common::{Result, ScalarValue};
 use datafusion_physical_expr::equivalence::project_orderings;
 use datafusion_physical_expr::expressions::Column;
 use datafusion_physical_expr::projection::ProjectionExprs;
@@ -36,6 +38,119 @@ pub(crate) struct SortedFileGroups {
 }
 
 impl FileScanConfig {
+    /// Prefer files and row groups likely to tighten a scalar MIN/MAX threshold.
+    /// This is a visit preference and can invalidate a declared scan ordering.
+    pub fn with_preferred_extremum(
+        &self,
+        index: usize,
+        descending: bool,
+        has_residual_filter: bool,
+        options: &ConfigOptions,
+    ) -> Option<Self> {
+        let index = match self.file_source.projection() {
+            Some(p) => p
+                .as_ref()
+                .get(index)?
+                .expr
+                .downcast_ref::<Column>()?
+                .index(),
+            None => index,
+        };
+        let field = self
+            .file_source
+            .table_schema()
+            .file_schema()
+            .fields()
+            .get(index)?;
+        if !self.has_better_file_for_extremum(
+            index,
+            descending,
+            has_residual_filter,
+            options,
+        ) {
+            return None;
+        }
+        let order = PhysicalSortExpr::new(
+            Arc::new(Column::new(field.name(), index)),
+            arrow::compute::SortOptions {
+                descending,
+                nulls_first: false,
+            },
+        );
+        let source = self.file_source.with_preferred_extremum(order)?;
+        let mut scan = self.clone();
+        if !self.shares_files(options) {
+            for group in &mut scan.file_groups {
+                group.reorder_files(source.as_ref());
+            }
+        }
+        scan.file_source = source;
+        scan.output_ordering.clear();
+        Some(scan)
+    }
+
+    /// Whether cached statistics place another file's entire range beyond the
+    /// first file's best possible value. Shared streams start with the costliest
+    /// entry. Independent streams start at the front of their own group.
+    /// `column` is an index in the unprojected table schema.
+    pub(super) fn has_better_file_for_extremum(
+        &self,
+        column: usize,
+        descending: bool,
+        has_residual_filter: bool,
+        options: &ConfigOptions,
+    ) -> bool {
+        // A split can inherit its whole file's bounds. When a separate filter
+        // evaluates the predicate, probing such a split can defer useful work
+        // elsewhere even if the whole file looks promising.
+        if has_residual_filter
+            && self
+                .file_groups
+                .iter()
+                .flat_map(FileGroup::iter)
+                .any(|file| {
+                    file.range.is_some()
+                        && file
+                            .statistics
+                            .as_ref()
+                            .and_then(|s| s.column_statistics.get(column))
+                            .is_some_and(|s| {
+                                matches!(s.min_value, Precision::Inexact(_))
+                                    || matches!(s.max_value, Precision::Inexact(_))
+                            })
+                })
+        {
+            return false;
+        }
+
+        let beats = |file: &PartitionedFile, first: &ScalarValue| {
+            file.bound_for_ordering(column, !descending)
+                .is_some_and(|value| {
+                    if descending {
+                        value > first
+                    } else {
+                        value < first
+                    }
+                })
+        };
+        if self.shares_files(options) {
+            let files = || self.file_groups.iter().flat_map(FileGroup::iter);
+            // min_by_key picks the first of equal costs, like the stable sort
+            // in SharedWorkSource, without allocating or sorting a work queue.
+            let first = files().min_by_key(|f| std::cmp::Reverse(f.scan_cost()));
+            return first
+                .and_then(|f| f.bound_for_ordering(column, descending))
+                .is_some_and(|first| files().any(|file| beats(file, first)));
+        }
+        self.file_groups.iter().any(|group| {
+            let mut files = group.iter();
+            files
+                .next()
+                .and_then(|f| f.bound_for_ordering(column, descending))
+                .is_some_and(|first| files.any(|file| beats(file, first)))
+        })
+    }
+
     ///
     /// This is the core of sort pushdown for file-based sources. It performs
     /// three optimizations depending on the pushdown result:

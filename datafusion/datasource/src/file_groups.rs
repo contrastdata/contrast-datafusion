@@ -402,6 +402,11 @@ impl FileGroup {
         &self.files
     }
 
+    /// Apply a source's visit order while retaining the statistics for the group.
+    pub(crate) fn reorder_files(&mut self, source: &dyn crate::file::FileSource) {
+        self.files = source.reorder_files(mem::take(&mut self.files));
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = &PartitionedFile> {
         self.files.iter()
     }
