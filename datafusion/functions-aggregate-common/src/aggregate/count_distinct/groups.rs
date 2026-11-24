@@ -894,6 +894,143 @@ where
     }
 }
 
+/// A short date range fits one word per group. When a wider range appears,
+/// move the observed dates to the ordinary pair table and keep using it.
+#[derive(Default)]
+struct DateGroups {
+    base: Option<i32>,
+    masks: Vec<u64>,
+    wide: Option<PrimitiveDistinctCountGroupsAccumulator<Date32Type>>,
+}
+
+impl DateGroups {
+    fn block(&mut self, input: &[i32], rows: &[usize], groups: &[u32]) -> Result<()> {
+        if let Some(wide) = &mut self.wide {
+            wide.insert_block(input, rows, groups);
+            return Ok(());
+        }
+        let base = *self
+            .base
+            .get_or_insert_with(|| input[rows[0]].saturating_sub(31));
+        for (i, (&row, &group)) in rows.iter().zip(groups).enumerate() {
+            let bit = input[row].wrapping_sub(base) as u32;
+            if bit < 64 {
+                self.masks[group as usize] |= 1u64 << bit;
+            } else {
+                let mut wide = PrimitiveDistinctCountGroupsAccumulator::<Date32Type>::new(
+                    &DataType::Date32,
+                );
+                wide.pairs.resize(self.masks.len())?;
+                for (g, mask) in take(&mut self.masks).into_iter().enumerate() {
+                    for day in Self::dates(base, mask) {
+                        let key = day.to_key();
+                        wide.pairs.insert(g as u32, key, key.pair_hash(g as u32));
+                    }
+                }
+                wide.insert_block(input, &rows[i..], &groups[i..]);
+                self.wide = Some(wide);
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn dates(base: i32, mut mask: u64) -> impl Iterator<Item = i32> {
+        std::iter::from_fn(move || {
+            if mask == 0 {
+                return None;
+            }
+            let day = base.wrapping_add(mask.trailing_zeros() as i32);
+            mask &= mask - 1;
+            Some(day)
+        })
+    }
+
+    fn resize(&mut self, groups: usize) -> Result<()> {
+        if let Some(wide) = &mut self.wide {
+            wide.pairs.resize(groups)
+        } else if groups > NO_GROUP as usize {
+            Err(exec_datafusion_err!("too many groups for COUNT(DISTINCT)"))
+        } else {
+            self.masks.resize(groups, 0);
+            Ok(())
+        }
+    }
+}
+
+impl GroupsAccumulator for DateGroups {
+    fn update_batch(
+        &mut self,
+        values: &[ArrayRef],
+        group_indices: &[usize],
+        opt_filter: Option<&BooleanArray>,
+        total_num_groups: usize,
+    ) -> Result<()> {
+        self.resize(total_num_groups)?;
+        let dates = values[0].as_primitive::<Date32Type>();
+        let counted = counted_rows(dates.nulls(), opt_filter);
+        for_each_block(group_indices, counted.as_ref(), |rows, groups| {
+            self.block(dates.values(), rows, groups)
+        })
+    }
+
+    fn merge_batch(
+        &mut self,
+        values: &[ArrayRef],
+        group_indices: &[usize],
+        total_num_groups: usize,
+    ) -> Result<()> {
+        self.resize(total_num_groups)?;
+        let lists = state_lists(values)?;
+        let dates = lists.values().as_primitive::<Date32Type>();
+        for_each_state_block(lists, group_indices, |rows, groups| {
+            self.block(dates.values(), rows, groups)
+        })
+    }
+
+    fn evaluate(&mut self, emit: EmitTo) -> Result<ArrayRef> {
+        if let Some(wide) = &mut self.wide {
+            return wide.evaluate(emit);
+        }
+        let masks = emit.take_needed(&mut self.masks);
+        Ok(Arc::new(Int64Array::from_iter_values(
+            masks.into_iter().map(|m| i64::from(m.count_ones())),
+        )))
+    }
+
+    fn state(&mut self, emit: EmitTo) -> Result<Vec<ArrayRef>> {
+        if let Some(wide) = &mut self.wide {
+            return wide.state(emit);
+        }
+        let masks = emit.take_needed(&mut self.masks);
+        let counts: Vec<_> = masks.iter().map(|m| i64::from(m.count_ones())).collect();
+        let offsets = list_offsets(&counts)?;
+        let mut days = Vec::with_capacity(*offsets.last().unwrap_or(&0) as usize);
+        let base = self.base.unwrap_or_default();
+        for mask in masks {
+            days.extend(Self::dates(base, mask));
+        }
+        Ok(vec![list_of(
+            OffsetBuffer::new(offsets.into()),
+            Arc::new(PrimitiveArray::<Date32Type>::from(days)),
+        )?])
+    }
+
+    fn convert_to_state(
+        &self,
+        values: &[ArrayRef],
+        opt_filter: Option<&BooleanArray>,
+    ) -> Result<Vec<ArrayRef>> {
+        Ok(vec![single_value_lists(&values[0], opt_filter)?])
+    }
+
+    fn size(&self) -> usize {
+        size_of::<Self>()
+            + self.masks.capacity() * size_of::<u64>()
+            + self.wide.as_ref().map_or(0, |w| w.pairs.size())
+    }
+}
+
 /// Grouped `COUNT(DISTINCT)` of integers: a hash set of `(group, value)`
 /// pairs.
 ///
@@ -2423,7 +2560,7 @@ fn primitive_accumulator(data_type: &DataType) -> Option<Box<dyn GroupsAccumulat
         DataType::Decimal64(_, _) => primitive!(Decimal64Type),
         DataType::Decimal128(_, _) => primitive!(Decimal128Type),
         DataType::Decimal256(_, _) => primitive!(Decimal256Type),
-        DataType::Date32 => primitive!(Date32Type),
+        DataType::Date32 => Some(Box::new(DateGroups::default())),
         DataType::Date64 => primitive!(Date64Type),
         DataType::Time32(TimeUnit::Second) => primitive!(Time32SecondType),
         DataType::Time32(TimeUnit::Millisecond) => primitive!(Time32MillisecondType),
@@ -2507,6 +2644,57 @@ mod tests {
 
     fn counts(array: &ArrayRef) -> Vec<i64> {
         array.as_primitive::<Int64Type>().values().to_vec()
+    }
+
+    #[test]
+    fn date_groups_merge_sliced_states_before_and_after_a_wide_date() -> Result<()> {
+        let mut dates = DateGroups::default();
+        let first = PrimitiveArray::<Date32Type>::from(vec![
+            Some(1),
+            Some(1),
+            Some(2),
+            None,
+            Some(7),
+        ]);
+        let keep = BooleanArray::from(vec![true, true, true, true, false]);
+        dates.update_batch(&[Arc::new(first)], &[0, 0, 1, 1, 2], Some(&keep), 3)?;
+        assert!(dates.wide.is_none());
+        let state = dates.state(EmitTo::First(1))?;
+        let mut merged = DateGroups::default();
+        merged.merge_batch(&state, &[0], 1)?;
+        let more = PrimitiveArray::<Date32Type>::from(vec![2, i32::MIN, i32::MAX, 3]);
+        dates.update_batch(&[Arc::new(more)], &[0, 0, 0, 1], None, 2)?;
+        assert!(dates.wide.is_some());
+        let state = dates.state(EmitTo::All)?;
+        merged.merge_batch(&state, &[1, 2], 3)?;
+        merged.merge_batch(&state, &[1, 2], 3)?;
+        assert_eq!(counts(&merged.evaluate(EmitTo::All)?), vec![1, 3, 1]);
+        Ok(())
+    }
+
+    #[test]
+    fn date_group_state_is_interchangeable_with_the_pair_table() -> Result<()> {
+        for days in [vec![-1, 0, 1, 0], vec![i32::MIN, -1, 0, i32::MAX]] {
+            let input: ArrayRef = Arc::new(PrimitiveArray::<Date32Type>::from(days));
+            let groups = [0, 0, 1, 0];
+            let mut old = PrimitiveDistinctCountGroupsAccumulator::<Date32Type>::new(
+                &DataType::Date32,
+            );
+            let mut new = DateGroups::default();
+            old.update_batch(std::slice::from_ref(&input), &groups, None, 3)?;
+            new.update_batch(std::slice::from_ref(&input), &groups, None, 3)?;
+            let old_state = old.state(EmitTo::All)?;
+            let new_state = new.state(EmitTo::All)?;
+            for state in [&old_state, &new_state] {
+                old.merge_batch(state, &[0, 1, 2], 3)?;
+                new.merge_batch(state, &[0, 1, 2], 3)?;
+            }
+            assert_eq!(
+                counts(&old.evaluate(EmitTo::All)?),
+                counts(&new.evaluate(EmitTo::All)?)
+            );
+        }
+        Ok(())
     }
 
     /// Short and long strings, `distinct` of them, each `repeats` times.
