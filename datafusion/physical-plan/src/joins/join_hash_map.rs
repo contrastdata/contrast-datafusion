@@ -6,6 +6,8 @@
 //! is used to store the mapping between hash values based on the build side
 //! ["on" values] to a list of indices with this key's value.
 
+mod packed;
+
 use std::fmt::{self, Debug};
 use std::ops::Sub;
 
@@ -161,6 +163,11 @@ pub trait JoinHashMapType: Send + Sync {
     /// Returns the number of entries in the join hash map.
     fn len(&self) -> usize;
 
+    /// An immutable index over unique hashes and its retained size, when available.
+    fn packed(&self, _rows: usize) -> Option<(Box<dyn JoinHashMapType>, usize)> {
+        None
+    }
+
     /// Shrinks the map to what the hashes that it holds need, for a map that
     /// is kept beyond the join that built it, and returns the bytes that it
     /// then takes; `None` for a map that does not shrink.
@@ -248,6 +255,12 @@ impl JoinHashMapType for JoinHashMapU32 {
 
     fn len(&self) -> usize {
         self.table.len()
+    }
+
+    fn packed(&self, rows: usize) -> Option<(Box<dyn JoinHashMapType>, usize)> {
+        let packed = packed::Packed::build(&self.table, rows)?;
+        let bytes = packed.bytes();
+        Some((Box::new(packed), bytes))
     }
 
     fn shrink_to_fit(&mut self) -> Option<usize> {

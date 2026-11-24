@@ -21,8 +21,8 @@ pub use hash_join::HashTableLookupExpr;
 pub(crate) use hash_join::artifact_kind;
 pub use hash_join::{
     BloomLookupExpr, BuildLookup, HASH_JOIN_SEED, HashExpr, HashJoinExec,
-    HashJoinExecBuilder, JoinBloomFilter, PartitionBuild, PreparedHashJoinBuild,
-    SeededRandomState,
+    HashJoinExecBuilder, JoinBloomFilter, JoinBuildHistory, PartitionBuild,
+    PreparedHashJoinBuild, SeededRandomState,
 };
 pub use nested_loop_join::{NestedLoopJoinExec, NestedLoopJoinExecBuilder};
 use parking_lot::Mutex;
