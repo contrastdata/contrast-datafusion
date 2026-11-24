@@ -74,7 +74,7 @@ use datafusion_common::{
 use datafusion_common_runtime::SpawnedTask;
 use datafusion_execution::TaskContext;
 use datafusion_execution::memory_pool::{
-    MemoryConsumer, MemoryReclaimer, MemoryReservation,
+    MemoryConsumer, MemoryLimit, MemoryReclaimer, MemoryReservation,
 };
 use datafusion_execution::runtime_env::RuntimeEnv;
 use datafusion_physical_expr::LexOrdering;
@@ -477,7 +477,7 @@ impl ExternalSorter {
     ///
     /// 2. A combined streaming merge incorporating both in-memory
     ///    batches and data from spill files on disk.
-    async fn sort(&mut self) -> Result<SendableRecordBatchStream> {
+    async fn sort(&mut self, partitions: usize) -> Result<SendableRecordBatchStream> {
         self.collect_reclaimed().await?;
         if self.spilled_before() {
             // Sort `in_mem_batches` and spill it first. If there are many
@@ -494,7 +494,16 @@ impl ExternalSorter {
             // compete for pool memory. `take()` moves the bytes atomically
             // without releasing them back to the pool, so other partitions
             // cannot race to consume the freed memory.
+            // Run readers stay allocated until this merge finishes. Give parallel sorts
+            // equal shares and leave room for the operators consuming their output.
+            let spill_read_budget = match self.runtime.memory_pool.memory_limit() {
+                MemoryLimit::Finite(bytes) if partitions > 1 => {
+                    (bytes / partitions / 2).max(self.merge_reservation.size())
+                }
+                _ => usize::MAX,
+            };
             StreamingMergeBuilder::new()
+                .with_spill_read_budget(spill_read_budget)
                 .with_sorted_spill_files(std::mem::take(&mut self.finished_spill_files))
                 .with_spill_manager(self.spill_manager.clone())
                 .with_schema(Arc::clone(&self.schema))
@@ -1638,6 +1647,7 @@ impl ExecutionPlan for SortExec {
                 )))
             }
             (false, None) => {
+                let partitions = self.cache.output_partitioning().partition_count();
                 let sorter = ExternalSorter::new(
                     partition,
                     input.schema(),
@@ -1661,7 +1671,7 @@ impl ExecutionPlan for SortExec {
                         }
                         drop(input);
                         let mut sorter = sorter.lock().await;
-                        sorter.sort().await
+                        sorter.sort(partitions).await
                     })
                     .try_flatten(),
                 )))
@@ -2337,7 +2347,7 @@ mod tests {
             working.insert_batch(batch(99)?).await?;
             assert_eq!(reclaimer.reclaim(1), 0);
         }
-        let stream = sorter.lock().await.sort().await?;
+        let stream = sorter.lock().await.sort(1).await?;
         let sorted = crate::common::collect(stream).await?;
         let values: Vec<i32> = sorted
             .iter()
@@ -3835,7 +3845,7 @@ mod tests {
         // stream. Without the fix (free() + new_empty()), the bytes
         // are released back to the pool and the merge stream starts
         // with 0 bytes.
-        let merge_stream = sorter.sort().await?;
+        let merge_stream = sorter.sort(1).await?;
 
         // THE KEY ASSERTION: after sort(), merge_reservation must be 0.
         // This proves take() transferred the bytes to the merge stream,
