@@ -724,6 +724,7 @@ impl From<&ParquetFormatFactory> for protobuf::TableParquetOptions {
             adaptive_row_filters: global_options.global.adaptive_row_filters,
             condition_cache: Some(global_options.global.condition_cache),
             condition_cache_top_k: Some(global_options.global.condition_cache_top_k),
+            verified_join_probe: Some(global_options.global.verified_join_probe),
             data_pagesize_limit: global_options.global.data_pagesize_limit as u64,
             write_batch_size: global_options.global.write_batch_size as u64,
             writer_version: global_options.global.writer_version.to_string(),
