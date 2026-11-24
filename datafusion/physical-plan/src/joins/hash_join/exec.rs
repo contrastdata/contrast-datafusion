@@ -1068,11 +1068,8 @@ impl PartitionBuild {
     /// `kept`, a table each. Returns whether the table is held.
     fn hold(&self, build: &Arc<JoinBuild>, kept: &Count) -> bool {
         let PartitionExecution {
-            tables,
-            partition,
-            built,
+            tables, partition, ..
         } = self.execution.as_ref();
-        built.store(true, Ordering::Relaxed);
         // The most bytes that the session keeps, and that the artifacts have
         // room for now: tables of more could not be kept.
         let most = tables.max_bytes.min(tables.artifacts.room());
@@ -4375,6 +4372,11 @@ async fn collect_left_input(
         None => (Arc::new(build), false),
     };
     let partition = reuse.and_then(BuildReuse::into_partition);
+    if let Some(partition) = &partition {
+        // A complete build may already be held from another execution of this
+        // partition. Dropping this execution must not abandon the pending group.
+        partition.execution.built.store(true, Ordering::Relaxed);
+    }
     let data = JoinLeftData {
         cached_membership: None,
         bounds: build.bounds_for(should_compute_dynamic_filters, summary_intervals)?,
