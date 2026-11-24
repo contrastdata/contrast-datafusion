@@ -560,6 +560,16 @@ impl<'a> PagesPruningStatistics<'a> {
             return None;
         };
         let page_offsets = offset_index_metadata.page_locations();
+        // A column chunk has a page: an offset index without one is that of a column chunk
+        // whose offset index was not loaded, as a page index loaded for other columns leaves
+        // it, whose page statistics and row counts are unknown.
+        if page_offsets.is_empty() {
+            trace!(
+                "Offset index of column {:?} in row group {row_group_index} not loaded, skipping",
+                converter.arrow_field()
+            );
+            return None;
+        }
 
         Some(Self {
             row_group_index,

@@ -5797,6 +5797,125 @@ mod test {
         );
     }
 
+    /// Readers of `store` whose metadata has the column indexes of every column but the
+    /// offset index of column 1 alone, as a page index loaded for other columns would.
+    #[derive(Debug)]
+    struct PartialPageIndexFactory {
+        store: Arc<dyn ObjectStore>,
+    }
+
+    struct PartialPageIndexReader {
+        inner: Box<dyn AsyncFileReader + Send>,
+        file: Bytes,
+    }
+
+    impl ParquetFileReaderFactory for PartialPageIndexFactory {
+        fn create_reader(
+            &self,
+            partition_index: usize,
+            partitioned_file: PartitionedFile,
+            metadata_size_hint: Option<usize>,
+            metrics: &ExecutionPlanMetricsSet,
+        ) -> Result<Box<dyn AsyncFileReader + Send>> {
+            let file = futures::executor::block_on(async {
+                self.store
+                    .get(&partitioned_file.object_meta.location)
+                    .await?
+                    .bytes()
+                    .await
+            })?;
+            let inner = DefaultParquetFileReaderFactory::new(Arc::clone(&self.store))
+                .create_reader(
+                    partition_index,
+                    partitioned_file,
+                    metadata_size_hint,
+                    metrics,
+                )?;
+            Ok(Box::new(PartialPageIndexReader { inner, file }))
+        }
+    }
+
+    impl AsyncFileReader for PartialPageIndexReader {
+        fn get_bytes(
+            &mut self,
+            range: Range<u64>,
+        ) -> BoxFuture<'_, parquet::errors::Result<Bytes>> {
+            self.inner.get_bytes(range)
+        }
+
+        fn get_metadata<'a>(
+            &'a mut self,
+            _options: Option<&'a ArrowReaderOptions>,
+        ) -> BoxFuture<'a, parquet::errors::Result<Arc<ParquetMetaData>>> {
+            let metadata = ParquetMetaDataReader::new()
+                .with_page_index_policy(PageIndexPolicy::Required)
+                .with_offset_index_mask(ColumnChunkMask::columns([1]))
+                .parse_and_finish(&self.file)
+                .map(Arc::new);
+            async move { metadata }.boxed()
+        }
+    }
+
+    /// Page pruning by a column whose column index came without its offset index, as from
+    /// a page index loaded for other columns, leaves the column's pages unpruned: by null
+    /// counts, row counts and bounds, the scan returns the rows it should.
+    #[tokio::test]
+    async fn test_page_pruning_without_the_filtered_column_offset_index() {
+        use parquet::file::properties::WriterProperties;
+
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let a: Vec<Option<i32>> = (0..2_000).map(|i| (i % 7 != 0).then_some(i)).collect();
+        let b: Vec<Option<i32>> = (0..2_000).map(Some).collect();
+        let batch = record_batch!(("a", Int32, a), ("b", Int32, b)).unwrap();
+        let props = WriterProperties::builder()
+            .set_dictionary_enabled(false)
+            .set_max_row_group_row_count(Some(500))
+            .set_data_page_row_count_limit(50)
+            .set_write_batch_size(50)
+            .build();
+        let schema = batch.schema();
+        let data_len = write_parquet_batches(
+            Arc::clone(&store),
+            "test.parquet",
+            vec![batch],
+            Some(props),
+        )
+        .await;
+        for (predicate, expected) in [
+            (
+                col("a").is_null().and(col("b").lt(lit(30))),
+                vec![0, 7, 14, 21, 28],
+            ),
+            (
+                col("a").is_not_null().and(col("b").lt(lit(16))),
+                vec![1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 15],
+            ),
+            (
+                col("a").gt_eq(lit(1_200)).and(col("a").lt(lit(1_204))),
+                vec![1_200, 1_201, 1_202, 1_203],
+            ),
+        ] {
+            let morselizer = ParquetMorselizerBuilder::new()
+                .with_store(Arc::clone(&store))
+                .with_schema(Arc::clone(&schema))
+                .with_projection_indices(&[1])
+                .with_predicate(logical2physical(&predicate, &schema))
+                .with_pushdown_filters(true)
+                .with_enable_page_index(true)
+                .with_row_group_stats_pruning(true)
+                .with_parquet_file_reader_factory(Arc::new(PartialPageIndexFactory {
+                    store: Arc::clone(&store),
+                }))
+                .build();
+            let file = PartitionedFile::new(
+                "test.parquet".to_string(),
+                u64::try_from(data_len).unwrap(),
+            );
+            let stream = open_file(&morselizer, file).await.unwrap();
+            assert_eq!(collect_int32_values(stream).await, expected, "{predicate}");
+        }
+    }
+
     async fn fully_matched_split_test_file(
         store: Arc<dyn ObjectStore>,
     ) -> (SchemaRef, PartitionedFile) {
