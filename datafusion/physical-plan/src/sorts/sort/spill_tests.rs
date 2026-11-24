@@ -261,7 +261,7 @@ async fn check_spill_preserves_merge_workspace_after_limit_decreases() -> Result
     }
     assert!(pool.state.lock().unwrap().denied > 0);
     assert!(sorter.spilled_before());
-    let stream = sorter.sort().await?;
+    let stream = sorter.sort(1).await?;
     drop(sorter); // The output stream must retain any transferred workspace.
     let batches: Vec<RecordBatch> = stream.try_collect().await?;
     assert!(batches.len() > 1);
@@ -335,7 +335,7 @@ async fn test_spill_workspace_cleanup_after_output_is_dropped() -> Result<()> {
         sorter.insert_batch(batch.clone()).await?;
     }
     assert!(runtime.disk_manager.spilling_progress().active_files_count > 0);
-    let mut stream = sorter.sort().await?;
+    let mut stream = sorter.sort(1).await?;
     drop(sorter);
     assert!(stream.try_next().await?.is_some());
     drop(stream);
@@ -400,7 +400,7 @@ async fn test_concat_sort_releases_unused_merge_workspace() -> Result<()> {
     }
     assert_eq!(pool.reserved(), pool_capacity);
     assert!(!sorter.spilled_before());
-    let stream = sorter.sort().await?;
+    let stream = sorter.sort(1).await?;
     assert_eq!(pool.reserved(), concat_bytes);
     drop(sorter);
     let output: Vec<RecordBatch> = stream.try_collect().await?;
@@ -437,7 +437,7 @@ async fn test_disabled_spilling_does_not_reserve_merge_workspace() -> Result<()>
         sorter.insert_batch(batch).await?;
     }
     assert_eq!(sorter.merge_reservation_size(), 0);
-    let stream = sorter.sort().await?;
+    let stream = sorter.sort(1).await?;
     drop(sorter);
     let output: Vec<RecordBatch> = stream.try_collect().await?;
     assert_eq!(concat_batches(&schema, &output)?, expected);
@@ -512,7 +512,7 @@ async fn check_chunked_string_view_workspace(during_spill: bool) -> Result<()> {
         assert!(sorter.spilled_before());
     }
 
-    let stream = sorter.sort().await?;
+    let stream = sorter.sort(1).await?;
     drop(sorter);
     let output: Vec<RecordBatch> = stream.try_collect().await?;
     let actual = concat_batches(&schema, &output)?;
@@ -764,7 +764,7 @@ async fn test_single_batch_spill_preserves_workspace_after_limit_decreases() -> 
     // Finalizing the sort must spill its one remaining input using the same
     // workspace, then merge both files within the reduced memory limit.
     let spill_count = sorter.metrics.spill_metrics.spill_file_count.clone();
-    let stream = sorter.sort().await?;
+    let stream = sorter.sort(1).await?;
     drop(sorter);
     let output: Vec<RecordBatch> = stream.try_collect().await?;
     assert_eq!(spill_count.value(), 2);
@@ -848,7 +848,7 @@ async fn test_chunked_dictionary_sort_can_use_workspace_with_defaults() -> Resul
     assert_eq!(pool.reserved(), capacity);
     assert!(!sorter.spilled_before());
 
-    let stream = sorter.sort().await?;
+    let stream = sorter.sort(1).await?;
     drop(sorter);
     let output: Vec<RecordBatch> = stream.try_collect().await?;
     let actual = concat_batches(&schema, &output)?;
@@ -914,7 +914,7 @@ async fn test_overlapping_final_outputs_release_unused_workspace() -> Result<()>
         first_sorter.insert_batch(batch.clone()).await?;
     }
     assert!(!first_sorter.spilled_before());
-    let mut first_stream = first_sorter.sort().await?;
+    let mut first_stream = first_sorter.sort(1).await?;
     drop(first_sorter);
     let first_batch = first_stream
         .try_next()
@@ -934,7 +934,7 @@ async fn test_overlapping_final_outputs_release_unused_workspace() -> Result<()>
         second_sorter.insert_batch(batch.clone()).await?;
     }
     assert!(!second_sorter.spilled_before());
-    let second_stream = second_sorter.sort().await?;
+    let second_stream = second_sorter.sort(1).await?;
     drop(second_sorter);
     let second_output: Vec<RecordBatch> = second_stream.try_collect().await?;
 
@@ -1042,7 +1042,7 @@ async fn check_final_spilled_merge_releases_unused_workspace(
         MemoryConsumer::new("final merge contender").register(&runtime.memory_pool);
     transient.try_grow(capacity - available_during_merge)?;
     let spill_file_count = first_sorter.metrics.spill_metrics.spill_file_count.clone();
-    let mut first_stream = first_sorter.sort().await?;
+    let mut first_stream = first_sorter.sort(1).await?;
     let spills_before = spill_file_count.value();
     drop(first_sorter);
     if intermediate {
@@ -1082,7 +1082,7 @@ async fn check_final_spilled_merge_releases_unused_workspace(
     assert!(2 * workspace + next_bytes > capacity);
     let mut second_sorter = make_sorter(1)?;
     second_sorter.insert_batch(next_batch.clone()).await?;
-    let second_stream = second_sorter.sort().await?;
+    let second_stream = second_sorter.sort(1).await?;
     drop(second_sorter);
     let second_output: Vec<RecordBatch> = second_stream.try_collect().await?;
     assert_eq!(

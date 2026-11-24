@@ -155,6 +155,7 @@ pub(crate) struct MultiLevelMergeBuilder {
     /// Whether the next pass counts the memory of its two streams rather than being refused it:
     /// set once re-spilling a run could not make its largest batch smaller.
     count_two_streams: bool,
+    spill_read_budget: usize,
 }
 
 impl Debug for MultiLevelMergeBuilder {
@@ -176,6 +177,7 @@ impl MultiLevelMergeBuilder {
         reservation: MemoryReservation,
         fetch: Option<usize>,
         enable_round_robin_tie_breaker: bool,
+        spill_read_budget: usize,
     ) -> Self {
         Self {
             spill_manager,
@@ -198,6 +200,7 @@ impl MultiLevelMergeBuilder {
             enable_round_robin_tie_breaker,
             fetch,
             count_two_streams: false,
+            spill_read_budget,
         }
     }
 
@@ -609,7 +612,11 @@ impl MultiLevelMergeBuilder {
                 && number_of_spills_to_read_for_current_phase
                     < minimum_number_of_required_streams;
             let check_headroom = self.reserve_replay_headroom && !skip_headroom;
-            let admission = if check_headroom {
+            // Run readers stay allocated until the merge finishes: a parallel
+            // sort reads no more of them than its share of the pool.
+            let admission = if total_needed > self.spill_read_budget {
+                resources_err!("Spill merge readers exceed the sort's memory share")
+            } else if check_headroom {
                 // Ask the pool for merge buffers plus equal replay space, then
                 // return the spare bytes before exposing the merge stream.
                 match total_needed.checked_mul(2) {
@@ -1056,6 +1063,7 @@ mod tests {
             reservation,
             None,
             false,
+            usize::MAX,
         )
     }
 
@@ -1200,6 +1208,67 @@ mod tests {
         assert_eq!(pool.reserved(), 0);
         assert_eq!(env.disk_manager.spilling_progress().active_files_count, 0);
         assert_eq!(env.disk_manager.used_disk_space(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn parallel_sort_bounds_its_readers_while_the_pool_has_room() -> Result<()> {
+        let env = Arc::new(RuntimeEnv::default());
+        let schema = test_schema();
+        let manager = build_spill_manager(&env, &schema);
+        let files = |rows: i64| {
+            (0..8)
+                .map(|offset| {
+                    make_sorted_spill_file(
+                        &manager,
+                        &schema,
+                        (0..rows).map(|x| x * 8 + offset).collect(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let runs = files(1024);
+        let budget = 8 * runs[0].max_record_batch_memory;
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(budget * 32));
+        let build = |runs| {
+            let mut builder = build_merge_builder(
+                manager.clone(),
+                Arc::clone(&schema),
+                runs,
+                &pool,
+                1024,
+            );
+            builder.spill_read_budget = budget;
+            builder
+        };
+        let mut phase = build(runs);
+        let mut reservation = MemoryConsumer::new("read phase").register(&pool);
+        let SpillFilesToMerge::Ready(selected, ahead) =
+            phase.get_sorted_spill_files_to_merge(2, 2, &mut reservation, false)?
+        else {
+            panic!("two runs fit the read budget");
+        };
+        assert_eq!(ahead, 2);
+        assert_eq!(selected.len(), 2);
+        assert_eq!(reservation.size(), budget);
+        reservation.free();
+        let mut narrow = build(files(64));
+        let SpillFilesToMerge::Ready(selected, ahead) =
+            narrow.get_sorted_spill_files_to_merge(2, 2, &mut reservation, false)?
+        else {
+            panic!("all small runs fit the same read budget");
+        };
+        assert_eq!(ahead, 2);
+        assert_eq!(selected.len(), 8);
+        assert!(reservation.size() < budget);
+        drop(reservation);
+        let batches: Vec<RecordBatch> = build(files(1024))
+            .create_spillable_merge_stream()
+            .try_collect()
+            .await?;
+        let merged = concat_batches(&schema, &batches)?;
+        let result = merged.column(0).as_primitive::<Int64Type>();
+        assert!(result.values().iter().copied().eq(0..8192));
         Ok(())
     }
 
@@ -1913,6 +1982,7 @@ mod tests {
             reservation,
             None,
             false,
+            usize::MAX,
         );
         let mut merge_reservation = MemoryConsumer::new("spill_merge_fan_in_phase")
             .register(&runtime.memory_pool);
