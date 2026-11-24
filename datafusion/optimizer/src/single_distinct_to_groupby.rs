@@ -29,9 +29,11 @@ use datafusion_common::{
     tree_node::Transformed,
 };
 use datafusion_expr::builder::project;
-use datafusion_expr::expr::{AggregateFunctionParams, ScalarFunction};
+use datafusion_expr::expr::{AggregateFunctionParams, GroupingSet, ScalarFunction};
+use datafusion_expr::utils::grouping_set_to_exprlist;
 use datafusion_expr::{
-    AggregateUDF, Expr, ExprSchemable, ScalarUDF, col,
+    AggregateUDF, Expr, ExprSchemable, ScalarUDF, bitwise_and, bitwise_or,
+    bitwise_shift_left, bitwise_shift_right, cast, col,
     expr::AggregateFunction,
     lit,
     logical_plan::{Aggregate, LogicalPlan},
@@ -259,6 +261,136 @@ fn contains_grouping_set(expr: &[Expr]) -> bool {
     matches!(expr.first(), Some(Expr::GroupingSet(_)))
 }
 
+/// The most expressions of a `CUBE` the rewrite expands into its sets.
+const MAX_CUBE_EXPRS: usize = 8;
+
+/// The expressions of the grouping set that is the only group expression of
+/// `group_expr`, and its sets, if the rewrite takes it: its expressions are
+/// columns, which the outer aggregate reads from the inner one by name, and
+/// no two of its sets group by the same expressions, which would number
+/// their rows by ordinals in the grouping ID.
+fn expanded_grouping_sets(group_expr: &[Expr]) -> Option<(Vec<Expr>, Vec<Vec<Expr>>)> {
+    let [Expr::GroupingSet(set)] = group_expr else {
+        return None;
+    };
+    let exprs = set.distinct_expr().into_iter().cloned().collect::<Vec<_>>();
+    if !exprs.iter().all(|expr| matches!(expr, Expr::Column(_))) {
+        return None;
+    }
+    let sets = match set {
+        GroupingSet::Rollup(exprs) => {
+            (0..=exprs.len()).map(|i| exprs[..i].to_vec()).collect()
+        }
+        GroupingSet::Cube(exprs) if exprs.len() <= MAX_CUBE_EXPRS => (0..1usize
+            << exprs.len())
+            .map(|mask| {
+                exprs
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| mask & (1 << i) != 0)
+                    .map(|(_, expr)| expr.clone())
+                    .collect()
+            })
+            .collect(),
+        GroupingSet::Cube(_) => return None,
+        GroupingSet::GroupingSets(sets) => sets.clone(),
+    };
+    let mut seen = HashSet::new();
+    let unique = sets.iter().all(|set| {
+        seen.insert(
+            exprs
+                .iter()
+                .map(|expr| set.contains(expr))
+                .collect::<Vec<_>>(),
+        )
+    });
+    unique.then_some((exprs, sets))
+}
+
+/// The rewrite of an aggregate over the grouping sets `sets` of the columns
+/// `exprs`: the inner aggregate groups by each set and the distinct argument,
+/// `distinct`, which finds the distinct values of each set's groups, and the
+/// outer one groups by the columns and the inner grouping ID, which tells the
+/// sets apart. The projection above makes the grouping ID of the original
+/// aggregate from the inner one's bits, as its columns are in another order.
+#[expect(clippy::too_many_arguments)]
+fn rewrite_grouping_sets(
+    input: Arc<LogicalPlan>,
+    schema: &datafusion_common::DFSchemaRef,
+    exprs: Vec<Expr>,
+    sets: Vec<Vec<Expr>>,
+    distinct: &[Expr],
+    inner_aggr_exprs: Vec<Expr>,
+    outer_aggr_exprs: Vec<Expr>,
+    summed_counts: &HashSet<usize>,
+    sum_of_counts: Option<&SumOfCounts>,
+) -> Result<LogicalPlan> {
+    let inner_sets = sets
+        .into_iter()
+        .map(|set| set.into_iter().chain(distinct.iter().cloned()).collect())
+        .collect();
+    let inner_agg = Aggregate::try_new(
+        input,
+        vec![Expr::GroupingSet(GroupingSet::GroupingSets(inner_sets))],
+        inner_aggr_exprs,
+    )?;
+    let inner_exprs = grouping_set_to_exprlist(&inner_agg.group_expr)?;
+    let inner_count = inner_exprs.len();
+    let count = exprs.len();
+    let inner_id = cast(col(Aggregate::INTERNAL_GROUPING_ID), DataType::UInt64);
+    let grouping_id = exprs
+        .iter()
+        .enumerate()
+        .map(|(i, expr)| {
+            let position = inner_exprs
+                .iter()
+                .position(|inner| *inner == expr)
+                .ok_or_else(|| {
+                    DataFusionError::Internal(format!(
+                        "{expr} is missing from the inner grouping sets"
+                    ))
+                })?;
+            let bit = bitwise_and(
+                bitwise_shift_right(
+                    inner_id.clone(),
+                    lit((inner_count - 1 - position) as u64),
+                ),
+                lit(1u64),
+            );
+            Ok(bitwise_shift_left(bit, lit((count - 1 - i) as u64)))
+        })
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .reduce(bitwise_or)
+        .unwrap_or_else(|| lit(0u64));
+    let mut outer_group_exprs = exprs.clone();
+    outer_group_exprs.push(col(Aggregate::INTERNAL_GROUPING_ID));
+    let outer_aggr = LogicalPlan::Aggregate(Aggregate::try_new(
+        Arc::new(LogicalPlan::Aggregate(inner_agg)),
+        outer_group_exprs,
+        outer_aggr_exprs.clone(),
+    )?);
+    let (_, id_field) = schema.qualified_field(count);
+    let mut alias_expr = exprs;
+    alias_expr.push(
+        cast(grouping_id, id_field.data_type().clone())
+            .alias(Aggregate::INTERNAL_GROUPING_ID),
+    );
+    for (position, expr) in outer_aggr_exprs.into_iter().enumerate() {
+        let idx = position + count + 1;
+        let expr = match sum_of_counts {
+            Some(sum_of_counts) if summed_counts.contains(&position) => {
+                let sum = Column::from(outer_aggr.schema().qualified_field(idx));
+                sum_of_counts.count(Expr::Column(sum))
+            }
+            _ => expr,
+        };
+        let (qualifier, field) = schema.qualified_field(idx);
+        alias_expr.push(expr.alias_qualified(qualifier.cloned(), field.name()));
+    }
+    project(outer_aggr, alias_expr)
+}
+
 impl OptimizerRule for SingleDistinctToGroupBy {
     fn name(&self) -> &str {
         "single_distinct_aggregation_to_group_by"
@@ -295,10 +427,17 @@ impl OptimizerRule for SingleDistinctToGroupBy {
             &aggregate.aggr_expr,
             sum_of_counts.is_some(),
             self.merged_states,
-        )? || contains_grouping_set(&aggregate.group_expr)
-        {
+        )? {
             return Ok(Transformed::no(plan));
         }
+        let grouping_sets = if contains_grouping_set(&aggregate.group_expr) {
+            let Some(sets) = expanded_grouping_sets(&aggregate.group_expr) else {
+                return Ok(Transformed::no(plan));
+            };
+            Some(sets)
+        } else {
+            None
+        };
         match plan {
             LogicalPlan::Aggregate(Aggregate {
                 input,
@@ -314,6 +453,7 @@ impl OptimizerRule for SingleDistinctToGroupBy {
                     Vec<(Expr, _)>,
                 ) = group_expr
                     .into_iter()
+                    .filter(|_| grouping_sets.is_none())
                     .enumerate()
                     .map(|(i, group_expr)| {
                         if let Expr::Column(_) = group_expr {
@@ -449,6 +589,21 @@ impl OptimizerRule for SingleDistinctToGroupBy {
                         _ => Ok(aggr_expr),
                     })
                     .collect::<Result<Vec<_>>>()?;
+
+                if let Some((exprs, sets)) = grouping_sets {
+                    return rewrite_grouping_sets(
+                        input,
+                        &schema,
+                        exprs,
+                        sets,
+                        &inner_group_exprs,
+                        inner_aggr_exprs,
+                        outer_aggr_exprs,
+                        &summed_counts,
+                        sum_of_counts.as_ref(),
+                    )
+                    .map(Transformed::yes);
+                }
 
                 // construct the inner AggrPlan
                 let inner_agg = LogicalPlan::Aggregate(Aggregate::try_new(
@@ -596,7 +751,6 @@ mod tests {
         )
     }
 
-    // Currently this optimization is disabled for CUBE/ROLLUP/GROUPING SET
     #[test]
     fn single_distinct_and_grouping_set() -> Result<()> {
         let table_scan = test_table_scan()?;
@@ -610,17 +764,17 @@ mod tests {
             .aggregate(vec![grouping_set], vec![count_distinct(col("c"))])?
             .build()?;
 
-        // Should not be optimized
         assert_optimized_plan_equal!(
             plan,
             @r"
-        Aggregate: groupBy=[[GROUPING SETS ((test.a), (test.b))]], aggr=[[count(DISTINCT test.c)]] [a:UInt32;N, b:UInt32;N, __grouping_id:UInt8, count(DISTINCT test.c):Int64]
-          TableScan: test [a:UInt32, b:UInt32, c:UInt32]
+        Projection: test.a, test.b, CAST(CAST(__grouping_id AS UInt64) >> UInt64(2) & UInt64(1) << UInt64(1) | CAST(__grouping_id AS UInt64) >> UInt64(0) & UInt64(1) << UInt64(0) AS UInt8) AS __grouping_id, count(alias1) AS count(DISTINCT test.c) [a:UInt32;N, b:UInt32;N, __grouping_id:UInt8, count(DISTINCT test.c):Int64]
+          Aggregate: groupBy=[[test.a, test.b, __grouping_id]], aggr=[[count(alias1)]] [a:UInt32;N, b:UInt32;N, __grouping_id:UInt8, count(alias1):Int64]
+            Aggregate: groupBy=[[GROUPING SETS ((test.a, test.c AS alias1), (test.b, test.c AS alias1))]], aggr=[[]] [a:UInt32;N, alias1:UInt32;N, b:UInt32;N, __grouping_id:UInt8]
+              TableScan: test [a:UInt32, b:UInt32, c:UInt32]
         "
         )
     }
 
-    // Currently this optimization is disabled for CUBE/ROLLUP/GROUPING SET
     #[test]
     fn single_distinct_and_cube() -> Result<()> {
         let table_scan = test_table_scan()?;
@@ -631,17 +785,17 @@ mod tests {
             .aggregate(vec![grouping_set], vec![count_distinct(col("c"))])?
             .build()?;
 
-        // Should not be optimized
         assert_optimized_plan_equal!(
             plan,
             @r"
-        Aggregate: groupBy=[[CUBE (test.a, test.b)]], aggr=[[count(DISTINCT test.c)]] [a:UInt32;N, b:UInt32;N, __grouping_id:UInt8, count(DISTINCT test.c):Int64]
-          TableScan: test [a:UInt32, b:UInt32, c:UInt32]
+        Projection: test.a, test.b, CAST(CAST(__grouping_id AS UInt64) >> UInt64(1) & UInt64(1) << UInt64(1) | CAST(__grouping_id AS UInt64) >> UInt64(0) & UInt64(1) << UInt64(0) AS UInt8) AS __grouping_id, count(alias1) AS count(DISTINCT test.c) [a:UInt32;N, b:UInt32;N, __grouping_id:UInt8, count(DISTINCT test.c):Int64]
+          Aggregate: groupBy=[[test.a, test.b, __grouping_id]], aggr=[[count(alias1)]] [a:UInt32;N, b:UInt32;N, __grouping_id:UInt8, count(alias1):Int64]
+            Aggregate: groupBy=[[GROUPING SETS ((test.c AS alias1), (test.a, test.c AS alias1), (test.b, test.c AS alias1), (test.a, test.b, test.c AS alias1))]], aggr=[[]] [alias1:UInt32;N, a:UInt32;N, b:UInt32;N, __grouping_id:UInt8]
+              TableScan: test [a:UInt32, b:UInt32, c:UInt32]
         "
         )
     }
 
-    // Currently this optimization is disabled for CUBE/ROLLUP/GROUPING SET
     #[test]
     fn single_distinct_and_rollup() -> Result<()> {
         let table_scan = test_table_scan()?;
@@ -653,12 +807,13 @@ mod tests {
             .aggregate(vec![grouping_set], vec![count_distinct(col("c"))])?
             .build()?;
 
-        // Should not be optimized
         assert_optimized_plan_equal!(
             plan,
             @r"
-        Aggregate: groupBy=[[ROLLUP (test.a, test.b)]], aggr=[[count(DISTINCT test.c)]] [a:UInt32;N, b:UInt32;N, __grouping_id:UInt8, count(DISTINCT test.c):Int64]
-          TableScan: test [a:UInt32, b:UInt32, c:UInt32]
+        Projection: test.a, test.b, CAST(CAST(__grouping_id AS UInt64) >> UInt64(1) & UInt64(1) << UInt64(1) | CAST(__grouping_id AS UInt64) >> UInt64(0) & UInt64(1) << UInt64(0) AS UInt8) AS __grouping_id, count(alias1) AS count(DISTINCT test.c) [a:UInt32;N, b:UInt32;N, __grouping_id:UInt8, count(DISTINCT test.c):Int64]
+          Aggregate: groupBy=[[test.a, test.b, __grouping_id]], aggr=[[count(alias1)]] [a:UInt32;N, b:UInt32;N, __grouping_id:UInt8, count(alias1):Int64]
+            Aggregate: groupBy=[[GROUPING SETS ((test.c AS alias1), (test.a, test.c AS alias1), (test.a, test.b, test.c AS alias1))]], aggr=[[]] [alias1:UInt32;N, a:UInt32;N, b:UInt32;N, __grouping_id:UInt8]
+              TableScan: test [a:UInt32, b:UInt32, c:UInt32]
         "
         )
     }
