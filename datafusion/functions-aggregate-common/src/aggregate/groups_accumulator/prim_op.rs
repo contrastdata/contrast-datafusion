@@ -5,7 +5,7 @@
 use std::mem::size_of;
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, AsArray, BooleanArray, PrimitiveArray};
+use arrow::array::{Array, ArrayRef, AsArray, BooleanArray, PrimitiveArray};
 use arrow::buffer::NullBuffer;
 use arrow::compute;
 use arrow::datatypes::ArrowPrimitiveType;
@@ -108,6 +108,37 @@ where
             }
         }
     }
+
+    /// Updates the groups of a batch without nulls a run of rows of one group at
+    /// a time, so that the rows of a run, as sorted or clustered input has,
+    /// combine in a register rather than each with the value the one before
+    /// stored.
+    fn update_batch_in_runs(
+        &mut self,
+        values: &PrimitiveArray<T>,
+        group_indices: &[usize],
+        total_num_groups: usize,
+    ) {
+        self.null_state.accumulate(
+            group_indices,
+            values,
+            None,
+            total_num_groups,
+            |_, _| {},
+        );
+        let Some(&first) = group_indices.first() else {
+            return;
+        };
+        let (mut group, mut value) = (first, self.values[first]);
+        for (&next, &new_value) in group_indices.iter().zip(values.values()) {
+            if next != group {
+                self.values[group] = value;
+                (group, value) = (next, self.values[next]);
+            }
+            (self.prim_fn)(&mut value, new_value);
+        }
+        self.values[group] = value;
+    }
 }
 
 impl<T, F> GroupsAccumulator for PrimitiveGroupsAccumulator<T, F>
@@ -130,6 +161,10 @@ where
 
         if can_use_lanes(values, opt_filter, total_num_groups, &T::DATA_TYPE) {
             self.update_batch_in_lanes(values, group_indices, total_num_groups);
+            return Ok(());
+        }
+        if opt_filter.is_none() && values.null_count() == 0 {
+            self.update_batch_in_runs(values, group_indices, total_num_groups);
             return Ok(());
         }
 
@@ -325,7 +360,7 @@ mod tests {
 
     #[test]
     fn test_update_batch_in_lanes() {
-        // Few groups use lanes; many do not.
+        // Few groups use lanes; many combine the rows of a run of one group.
         for groups in [3, MAX_LANED_GROUPS, MAX_LANED_GROUPS + 40] {
             let sum = |a: &mut i64, b: i64| *a = a.wrapping_add(b);
             let (actual, expected) = run(

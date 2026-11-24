@@ -214,6 +214,65 @@ where
             ));
         }
     }
+
+    /// Interns a batch without nulls whose values come in `runs` runs of equal
+    /// values, as a column the data is sorted or clustered by does: one lookup
+    /// per run, and no hash for the rows that repeat the one before them.
+    fn intern_runs(
+        &mut self,
+        values: &[T::Native],
+        runs: usize,
+        groups: &mut Vec<usize>,
+    ) {
+        let state = &self.random_state;
+        if matches!(self.table, Table::Small(_))
+            && GroupTable::<T::Native>::bytes_to_hold(self.values.len() + runs)
+                > SMALL_TABLE_BYTES
+        {
+            self.table = Table::Large(large_table(
+                &self.values,
+                self.null_group,
+                state,
+                self.expected_groups,
+            ));
+        }
+        if let Table::Small(table) = &mut self.table {
+            table.reserve(runs, state);
+        }
+        groups.resize(values.len(), 0);
+        let mut start = 0;
+        while start < values.len() {
+            let value = values[start];
+            let end = start
+                + values[start..]
+                    .iter()
+                    .position(|other| !other.is_eq(value))
+                    .unwrap_or(values.len() - start);
+            let hash = value.hash(state);
+            let next_group = self.values.len();
+            let group = match &mut self.table {
+                Table::Small(table) => table.find_or_insert(value, hash, next_group),
+                Table::Large(table) => {
+                    match table.find(hash, |(found, _)| found.is_eq(value)) {
+                        Some(&(_, group)) => group as usize,
+                        None => {
+                            table.insert(
+                                hash,
+                                (value, next_group as u32),
+                                |(value, _)| value.hash(state),
+                            );
+                            next_group
+                        }
+                    }
+                }
+            };
+            if group == next_group {
+                self.values.push(value);
+            }
+            groups[start..end].fill(group);
+            start = end;
+        }
+    }
 }
 
 impl<T: ArrowPrimitiveType> GroupValues for GroupValuesDense<T>
@@ -228,15 +287,22 @@ where
             return Ok(());
         }
 
+        let groups_after = self.values.len().saturating_add(array.len());
+        if groups_after > u32::MAX as usize {
+            return internal_err!("more than {} groups of one integer column", u32::MAX);
+        }
+        if array.null_count() == 0
+            && let Some(runs) = long_runs(array.values())
+        {
+            self.intern_runs(array.values(), runs, groups);
+            return Ok(());
+        }
+
         let state = &self.random_state;
         self.hashes.clear();
         self.hashes
             .extend(array.values().iter().map(|value| value.hash(state)));
         groups.resize(array.len(), 0);
-        let groups_after = self.values.len().saturating_add(array.len());
-        if groups_after > u32::MAX as usize {
-            return internal_err!("more than {} groups of one integer column", u32::MAX);
-        }
         if matches!(self.table, Table::Small(_))
             && GroupTable::<T::Native>::bytes_to_hold(groups_after) > SMALL_TABLE_BYTES
         {
@@ -558,6 +624,32 @@ fn dense_group<N: DenseValue>(
         values.push(value);
     }
     *slot as usize
+}
+
+/// The mean length of a run of equal values from which a batch is interned run
+/// by run.
+const MIN_MEAN_RUN: usize = 8;
+
+/// The number of runs of equal values in `values`, if they are long enough on
+/// average to intern run by run. Eight rows spread over the batch are probed
+/// first, as the packed keys do, so that a batch without runs is not scanned.
+fn long_runs<N: ArrowNativeTypeOp>(values: &[N]) -> Option<usize> {
+    let stride = values.len() / 8;
+    if stride < 8
+        || (0..8)
+            .filter(|i| values[i * stride].is_eq(values[i * stride + 1]))
+            .count()
+            < 6
+    {
+        return None;
+    }
+    let changes = values
+        .iter()
+        .zip(&values[1..])
+        .filter(|(previous, value)| !previous.is_eq(**value))
+        .count();
+    let runs = changes + 1;
+    (runs * MIN_MEAN_RUN <= values.len()).then_some(runs)
 }
 
 /// The group of the null value, which becomes the next group if there is none.
@@ -1000,6 +1092,46 @@ mod tests {
             assert!(gv.dense.is_none());
             assert_eq!(matches!(gv.table, Table::Large(_)), distinct > 100_000);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn long_runs_are_interned_run_by_run() -> Result<()> {
+        // Runs of 1 to 40 rows of values spread too wide for the dense index,
+        // values recurring after other runs, enough of them for the large
+        // table, and batches whose runs are too short to intern by run.
+        let mut rows = vec![];
+        let mut first_seen = std::collections::HashMap::new();
+        let mut distinct = vec![];
+        let mut expected = vec![];
+        for i in 0..300_000_usize {
+            let value = (i * 7919 % 150_001) as i64 * 1_000;
+            let group = *first_seen.entry(value).or_insert_with(|| {
+                distinct.push(Some(value as i128));
+                distinct.len() - 1
+            });
+            let run = if (i / 4_000) % 3 == 2 { 1 } else { 1 + i % 40 };
+            rows.extend(std::iter::repeat_n(value, run));
+            expected.extend(std::iter::repeat_n(group, run));
+        }
+        let mut gv = GroupValuesDense::<Int64Type>::new(DataType::Int64);
+        let mut groups = vec![];
+        let mut actual = vec![];
+        for chunk in rows.chunks(8192) {
+            let array: ArrayRef = Arc::new(Int64Array::from(chunk.to_vec()));
+            gv.intern(&[array], &mut groups)?;
+            actual.extend_from_slice(&groups);
+        }
+        assert_eq!(actual, expected);
+        assert_eq!(gv.len(), distinct.len());
+        assert!(matches!(gv.table, Table::Large(_)));
+        let emitted = gv.emit(EmitTo::All)?;
+        let emitted: Vec<Option<i128>> = emitted[0]
+            .as_primitive::<Int64Type>()
+            .iter()
+            .map(|v| v.map(i128::from))
+            .collect();
+        assert_eq!(emitted, distinct);
         Ok(())
     }
 

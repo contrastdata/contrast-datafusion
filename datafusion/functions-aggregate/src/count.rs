@@ -677,6 +677,25 @@ impl CountGroupsAccumulator {
             *count += lanes.iter().sum::<i64>();
         }
     }
+
+    /// Counts the rows of a batch over many groups a run of rows of one group at
+    /// a time, so that the rows of a run, as sorted or clustered input has, add
+    /// to a register rather than each to the count the one before stored.
+    fn count_runs(&mut self, group_indices: &[usize]) {
+        let Some((&first, rest)) = group_indices.split_first() else {
+            return;
+        };
+        let (mut group, mut run) = (first, 1);
+        for &next in rest {
+            if next == group {
+                run += 1;
+            } else {
+                self.counts[group] += run;
+                (group, run) = (next, 1);
+            }
+        }
+        self.counts[group] += run;
+    }
 }
 
 impl GroupsAccumulator for CountGroupsAccumulator {
@@ -698,11 +717,12 @@ impl GroupsAccumulator for CountGroupsAccumulator {
         // filtered value
         self.counts.resize(total_num_groups, 0);
         // Lanes count every row, so only where no row is null, logically too.
-        if opt_filter.is_none()
-            && total_num_groups <= MAX_LANED_GROUPS
-            && values.logical_null_count() == 0
-        {
-            self.count_in_lanes(group_indices, total_num_groups);
+        if opt_filter.is_none() && values.logical_null_count() == 0 {
+            if total_num_groups <= MAX_LANED_GROUPS {
+                self.count_in_lanes(group_indices, total_num_groups);
+            } else {
+                self.count_runs(group_indices);
+            }
             return Ok(());
         }
         accumulate_indices(
@@ -1065,6 +1085,12 @@ mod tests {
         let many: Vec<usize> = (0..1003).map(|row| row % 300).collect();
         let values: ArrayRef = Arc::new(Int32Array::from_iter_values(0..1003));
         let (batch, by_row) = counts_in_one_batch_and_by_row(values, &many, 300);
+        assert_eq!(batch.to_data(), by_row.to_data());
+        // Too many groups for lanes, in runs of rows of one group, as sorted
+        // input has, a group recurring after other runs.
+        let runs: Vec<usize> = (0..1003).map(|row| (row / 9) % 300 * 7 % 300).collect();
+        let values: ArrayRef = Arc::new(Int32Array::from_iter_values(0..1003));
+        let (batch, by_row) = counts_in_one_batch_and_by_row(values, &runs, 300);
         assert_eq!(batch.to_data(), by_row.to_data());
     }
 
