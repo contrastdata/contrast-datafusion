@@ -35,7 +35,7 @@ use std::sync::Arc;
 use arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 
-use datafusion::prelude::SessionConfig;
+use datafusion::prelude::{ParquetReadOptions, SessionConfig};
 
 use crate::parquet::Unit::RowGroup;
 use crate::parquet::{ContextWithParquet, Scenario};
@@ -101,6 +101,44 @@ async fn dynamic_rg_pruning_metric_fires_for_topk_descending_limit() {
         "dynamic RG pruner must skip at least one row group; \
          pruned={pruned}\n{}",
         output.description(),
+    );
+}
+
+/// A nullable table field over a required Parquet leaf produces a cast in
+/// the TopK filter. The first group contains the winners.
+#[tokio::test]
+async fn topk_prunes_required_file_column_with_nullable_table_schema() {
+    let required = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+    let batches = build_five_disjoint_batches(&required);
+    let mut ctx = ContextWithParquet::with_config(
+        Scenario::Int,
+        RowGroup(100),
+        SessionConfig::new().with_batch_size(100),
+        Some(required),
+        Some(batches),
+    )
+    .await;
+    let nullable = Schema::new(vec![Field::new("v", DataType::Int64, true)]);
+    ctx.ctx
+        .register_parquet(
+            "nullable_t",
+            &ctx.file.path().to_string_lossy(),
+            ParquetReadOptions::default().schema(&nullable),
+        )
+        .await
+        .unwrap();
+
+    let output = ctx
+        .query("SELECT v FROM nullable_t ORDER BY v ASC NULLS FIRST LIMIT 3")
+        .await;
+    assert_eq!(
+        output.pretty_results(),
+        "+---+\n| v |\n+---+\n| 0 |\n| 1 |\n| 2 |\n+---+"
+    );
+    assert!(
+        output.row_groups_pruned_dynamic_filter().unwrap() > 0,
+        "{}",
+        output.description()
     );
 }
 
