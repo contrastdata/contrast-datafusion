@@ -94,16 +94,15 @@ pub trait PlanArtifacts: Debug + Send + Sync {
 #[derive(Debug, Clone)]
 pub struct PlanReuse(pub Arc<dyn PlanArtifacts>);
 
-/// The artifacts of `context`'s session with the key of what `kind` of
+/// The artifacts of the session with the key of what `kind` of
 /// artifact `plan` computes with what `write` adds to the key, if the
 /// session reuses artifacts and `plan` has a fingerprint.
 pub(crate) fn artifact_key(
-    context: &TaskContext,
+    config: &SessionConfig,
     plan: &Arc<dyn ExecutionPlan>,
     kind: &str,
     write: impl FnOnce(&mut Fingerprinter) -> Option<()>,
 ) -> Option<(Arc<dyn PlanArtifacts>, Fingerprint)> {
-    let config = context.session_config();
     let reuse = config.get_extension::<PlanReuse>()?;
     let plan = reuse.0.fingerprint(plan, config)?;
     let mut state = Fingerprinter::part();
@@ -1303,7 +1302,11 @@ pub(crate) mod tests {
         assert!(plain.metrics().unwrap().sum_by_name("build_kept").is_none());
         let kept = Arc::new(Kept::default());
         let first = collected();
+        assert!(first.build_artifact_key(&session(None)).is_none());
+        let key = first.build_artifact_key(&session(Some(&kept))).unwrap();
+        assert_eq!(kept.len(), 0);
         rows(&first, &context(Some(&kept))).await.unwrap();
+        assert!(kept.artifacts.lock().contains_key(&key));
         assert_eq!(metric(&first, "build_kept"), 1);
         let kinds = kept
             .artifacts
@@ -1333,7 +1336,9 @@ pub(crate) mod tests {
         let partitioned = || partitioned(left(), right(), JoinType::Inner, 3);
         let tables = Arc::new(Kept::default());
         let fourth = partitioned();
+        let key = fourth.build_artifact_key(&session(Some(&tables))).unwrap();
         rows(&fourth, &context(Some(&tables))).await.unwrap();
+        assert!(tables.artifacts.lock().contains_key(&key));
         assert_eq!(metric(&fourth, "build_kept"), 3);
         let kinds = tables
             .artifacts

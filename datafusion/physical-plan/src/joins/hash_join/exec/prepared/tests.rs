@@ -646,12 +646,9 @@ async fn prepared_build_matches_collect_left() -> Result<()> {
             let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
             let prepared = prepare(&base, sources.clone(), Arc::clone(&pool)).await?;
             for batch_size in [1, 7] {
-                let context = Arc::new(
-                    TaskContext::default().with_session_config(
-                        datafusion_execution::config::SessionConfig::new()
-                            .with_batch_size(batch_size),
-                    ),
-                );
+                let context = Arc::new(TaskContext::default().with_session_config(
+                    SessionConfig::new().with_batch_size(batch_size),
+                ));
                 let ordinary = base.builder().reset_state().build()?;
                 let attached = base
                     .builder()

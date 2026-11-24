@@ -90,6 +90,7 @@ use datafusion_common::{
     internal_datafusion_err, internal_err, plan_err, project_schema,
 };
 use datafusion_execution::TaskContext;
+use datafusion_execution::config::SessionConfig;
 use datafusion_execution::memory_pool::{
     MemoryConsumer, MemoryReclaimer, MemoryReservation,
 };
@@ -2388,14 +2389,58 @@ impl HashJoinExec {
         Some(())
     }
 
+    /// The key of the reusable hash table this join would look up when executed.
+    /// A distributed scheduler can use this to prefer a node holding that table.
+    /// Computing the key neither reads nor populates the cache.
+    pub fn build_artifact_key(&self, config: &SessionConfig) -> Option<Fingerprint> {
+        let (_, key) = match self.mode {
+            PartitionMode::CollectLeft => self.collected_build_key(config),
+            PartitionMode::Partitioned => self.partitioned_build_key(config),
+            PartitionMode::Auto => None,
+        }?;
+        Some(key)
+    }
+
+    fn collected_build_key(
+        &self,
+        config: &SessionConfig,
+    ) -> Option<(Arc<dyn PlanArtifacts>, Fingerprint)> {
+        artifact_key(config, &self.left, "hash join build", |state| {
+            self.write_build_key(state)
+        })
+    }
+
+    fn partitioned_build_key(
+        &self,
+        config: &SessionConfig,
+    ) -> Option<(Arc<dyn PlanArtifacts>, Fingerprint)> {
+        // The rows of a partition are those whose keys hash to it, or those
+        // that the fingerprint of the left side tells.
+        let (keys, partitions) = match self.left.output_partitioning() {
+            Partitioning::Hash(keys, partitions) => (keys.as_slice(), *partitions),
+            other if self.left.partitions_by_fingerprint() => {
+                (&[][..], other.partition_count())
+            }
+            _ => return None,
+        };
+        let write = |state: &mut Fingerprinter| {
+            self.write_build_key(state)?;
+            state.write_usize(partitions);
+            state.write_usize(keys.len());
+            for key in keys {
+                state.write_expr(key).ok()?;
+            }
+            Some(())
+        };
+        artifact_key(config, &self.left, "hash join builds", write)
+    }
+
     /// The artifacts of the session that keep what this join builds of its
     /// left side, by a key that covers the rows of the left side and how the
     /// join keys them: if the session reuses artifacts, and the left side
     /// returns the same rows whenever it runs.
     fn build_reuse(&self, context: &TaskContext, partition: usize) -> Option<BuildReuse> {
-        let write = |state: &mut Fingerprinter| self.write_build_key(state);
-        let (artifacts, key) =
-            artifact_key(context, &self.left, "hash join build", write)?;
+        let (artifacts, key) = self.collected_build_key(context.session_config())?;
         let options = context.session_config().options();
         let metrics = MetricBuilder::new(&self.metrics);
         Some(BuildReuse {
@@ -2467,26 +2512,8 @@ impl HashJoinExec {
         &self,
         context: &TaskContext,
     ) -> Option<Arc<PartitionTables>> {
-        // The rows of a partition are those whose keys hash to it, or those
-        // that the fingerprint of the left side tells.
-        let (keys, partitions) = match self.left.output_partitioning() {
-            Partitioning::Hash(keys, partitions) => (keys.as_slice(), *partitions),
-            other if self.left.partitions_by_fingerprint() => {
-                (&[][..], other.partition_count())
-            }
-            _ => return None,
-        };
-        let write = |state: &mut Fingerprinter| {
-            self.write_build_key(state)?;
-            state.write_usize(partitions);
-            state.write_usize(keys.len());
-            for key in keys {
-                state.write_expr(key).ok()?;
-            }
-            Some(())
-        };
-        let (artifacts, key) =
-            artifact_key(context, &self.left, "hash join builds", write)?;
+        let (artifacts, key) = self.partitioned_build_key(context.session_config())?;
+        let partitions = self.left.output_partitioning().partition_count();
         let options = context.session_config().options();
         let verify = artifacts.verify(options);
         // Tables that are only compared with those built again are not used.
