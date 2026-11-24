@@ -31,6 +31,7 @@ mod build_lookup;
 mod exec;
 mod inlist_builder;
 mod null_aware;
+mod parallel_build;
 mod partitioned_hash_eval;
 mod partitioned_lookup;
 mod shared_bounds;

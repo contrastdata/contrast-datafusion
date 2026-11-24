@@ -36,9 +36,12 @@ use crate::filter_pushdown::{
 };
 use crate::joins::Map;
 use crate::joins::array_map::ArrayMap;
-use crate::joins::hash_join::build_concat::concat_build_batches;
+use crate::joins::hash_join::build_concat::{
+    concat_build_batches, concat_build_batches_in_parallel,
+};
 use crate::joins::hash_join::build_lookup::BuildLookup;
 use crate::joins::hash_join::inlist_builder::build_struct_inlist_values;
+use crate::joins::hash_join::parallel_build;
 use crate::joins::hash_join::shared_bounds::{
     ColumnBounds, KeySummaries, PartitionBounds, PushdownStrategy, SharedBuildAccumulator,
 };
@@ -3922,6 +3925,23 @@ fn build_parking() -> Option<Arc<Parking<BuildSideState>>> {
     )
 }
 
+/// The threads that build the hash table of a build side of `rows` rows for
+/// `probe_threads` probe streams, if more than one, with what they hold besides
+/// the table reserved; `None` for a build on one thread.
+fn parallel_build_threads(
+    rows: usize,
+    probe_threads: usize,
+    reservation: &MemoryReservation,
+) -> Option<usize> {
+    let threads = parallel_build::build_threads(rows, probe_threads);
+    (threads > 1
+        && rows <= u32::MAX as usize
+        && reservation
+            .try_grow(parallel_build::transient_size(rows))
+            .is_ok())
+    .then_some(threads)
+}
+
 /// Collects all batches from the left (build) side stream and creates a hash map for joining.
 ///
 /// This function is responsible for:
@@ -4198,59 +4218,87 @@ async fn collect_left_input(
                     // Use `u32` indices for the JoinHashMap when num_rows ≤ u32::MAX, otherwise use the
                     // `u64` indice variant
                     // Arc is used instead of Box to allow sharing with SharedBuildAccumulator for hash map pushdown
-                    let mut hashmap: Box<dyn JoinHashMapType> =
-                        if num_rows > u32::MAX as usize {
-                            let hashtable_size = JoinHashMapU64::size_for(num_rows);
-                            grow_into(
-                                &mut reservation,
-                                &mut headroom,
-                                room.as_deref(),
-                                partition,
-                                hashtable_size,
-                            )?;
-                            metrics.build_mem_used.add(hashtable_size);
-                            Box::new(JoinHashMapU64::with_capacity(num_rows))
-                        } else {
-                            let hashtable_size = JoinHashMapU32::size_for(num_rows);
-                            grow_into(
-                                &mut reservation,
-                                &mut headroom,
-                                room.as_deref(),
-                                partition,
-                                hashtable_size,
-                            )?;
-                            metrics.build_mem_used.add(hashtable_size);
-                            Box::new(JoinHashMapU32::with_capacity(num_rows))
+                    let hashtable_size = if num_rows > u32::MAX as usize {
+                        JoinHashMapU64::size_for(num_rows)
+                    } else {
+                        JoinHashMapU32::size_for(num_rows)
+                    };
+                    grow_into(
+                        &mut reservation,
+                        &mut headroom,
+                        room.as_deref(),
+                        partition,
+                        hashtable_size,
+                    )?;
+                    metrics.build_mem_used.add(hashtable_size);
+                    let (hashmap, batch): (Box<dyn JoinHashMapType>, RecordBatch) =
+                        match parallel_build_threads(
+                            num_rows,
+                            probe_threads_count,
+                            &reservation,
+                        ) {
+                            Some(threads) => {
+                                // The batches in the order the map numbers their rows, which
+                                // the copy that it indexes concatenates on threads of its own
+                                // meanwhile.
+                                let ordered: Vec<&RecordBatch> =
+                                    batches.iter().rev().collect();
+                                let (map, batch) = std::thread::scope(|scope| {
+                                    let concat = scope.spawn(|| {
+                                        concat_build_batches_in_parallel(
+                                            &schema, &ordered, threads,
+                                        )
+                                    });
+                                    let map = parallel_build::build_map(
+                                        &on_left,
+                                        &batches,
+                                        &random_state,
+                                        null_equality,
+                                        threads,
+                                    );
+                                    let batch = concat
+                                        .join()
+                                        .expect("concatenating the build side panicked");
+                                    (map, batch)
+                                });
+                                reservation
+                                    .shrink(parallel_build::transient_size(num_rows));
+                                (Box::new(map?), batch?)
+                            }
+                            None => {
+                                let mut hashmap: Box<dyn JoinHashMapType> =
+                                    if num_rows > u32::MAX as usize {
+                                        Box::new(JoinHashMapU64::with_capacity(num_rows))
+                                    } else {
+                                        Box::new(JoinHashMapU32::with_capacity(num_rows))
+                                    };
+                                let mut hashes_buffer = Vec::new();
+                                let mut offset = 0;
+                                // Updating hashmap starting from the last batch
+                                for batch in batches.iter().rev() {
+                                    hashes_buffer.clear();
+                                    hashes_buffer.resize(batch.num_rows(), 0);
+                                    update_hash(
+                                        &on_left,
+                                        batch,
+                                        &mut *hashmap,
+                                        offset,
+                                        &random_state,
+                                        &mut hashes_buffer,
+                                        0,
+                                        true,
+                                        null_equality,
+                                    )?;
+                                    offset += batch.num_rows();
+                                }
+                                // Merge all batches into a single batch, so we can directly
+                                // index into the arrays
+                                let batch =
+                                    concat_build_batches(&schema, batches.iter().rev())?;
+                                (hashmap, batch)
+                            }
                         };
-
-                    let mut hashes_buffer = Vec::new();
-                    let mut offset = 0;
-
-                    let batches_iter = batches.iter().rev();
-
-                    // Updating hashmap starting from the last batch
-                    for batch in batches_iter.clone() {
-                        hashes_buffer.clear();
-                        hashes_buffer.resize(batch.num_rows(), 0);
-                        update_hash(
-                            &on_left,
-                            batch,
-                            &mut *hashmap,
-                            offset,
-                            &random_state,
-                            &mut hashes_buffer,
-                            0,
-                            true,
-                            null_equality,
-                        )?;
-                        offset += batch.num_rows();
-                    }
-
-                    // Merge all batches into a single batch, so we can directly index into the arrays
-                    let batch = concat_build_batches(&schema, batches_iter.clone())?;
-
                     let left_values = evaluate_expressions_to_arrays(&on_left, &batch)?;
-
                     (Map::HashMap(hashmap), batch, left_values)
                 },
             )
