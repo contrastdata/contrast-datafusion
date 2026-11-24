@@ -353,7 +353,13 @@ fn view_bytes<T: ByteViewType + ?Sized>(array: &GenericByteViewArray<T>) -> usiz
 /// What a join builds of the rows of its left (build) side: it depends on the
 /// rows and on how the join keys them, and on nothing of the probe side or of
 /// the execution that built it, so that executions can share it.
+#[derive(Clone)]
 pub(super) struct JoinBuild {
+    payload_schema: Option<SchemaRef>,
+    /// Keep the cached representation pinned while a query uses shared buffers.
+    cache_parent: Option<Arc<JoinBuild>>,
+    /// Charge the decoded columns for the lifetime of this query-owned build.
+    decode_memory: Option<Arc<MemoryReservation>>,
     /// The hash table with indices into `batch`
     /// Arc is used to allow sharing with SharedBuildAccumulator for hash map pushdown
     map: Arc<Map>,
@@ -397,6 +403,14 @@ fn list_arrays(list: &ArrayRef, keys: usize) -> Vec<ArrayRef> {
     }
 }
 
+mod payload;
+mod policy;
+pub use policy::JoinBuildHistory;
+
+fn pack_unique(rows: usize, hashes: usize, index: bool) -> bool {
+    (256..=(1 << 30)).contains(&rows) && hashes == rows && index
+}
+
 impl JoinBuild {
     /// The memory that the build holds, counting once the buffers that its
     /// rows and its key values share.
@@ -422,7 +436,7 @@ impl JoinBuild {
     /// The bytes that [`Self::compacted`] allocates at most: the copies of
     /// columns, and a table for the hashes, which exist beside what they
     /// replace until it is let go.
-    fn copies(&self) -> usize {
+    fn copies(&self, index: bool) -> usize {
         let columns = self.batch.columns();
         let keys = self
             .values
@@ -455,10 +469,25 @@ impl JoinBuild {
             false => (JoinHashMapU32::size_for(hashes), size_of::<u32>()),
         };
         let groups = table - hashes * chain;
-        match groups + rows * chain < self.map_size {
-            true => copied + groups,
-            false => copied,
-        }
+        let shrink_bytes = if groups + rows * chain < self.map_size {
+            groups
+        } else {
+            0
+        };
+        // Packing can reject a skewed hash distribution and then shrink the
+        // original index. The two allocations happen sequentially.
+        let pack_bytes = if pack_unique(rows, hashes, index) {
+            // u32 bucket cursors, byte offsets with an absolute u32 every 32
+            // buckets, and one 64-bit word per row.
+            let buckets = rows.next_power_of_two();
+            (buckets + 1)
+                .saturating_mul(5)
+                .saturating_add((buckets / 32 + 1).saturating_mul(4))
+                .saturating_add(rows.saturating_mul(8))
+        } else {
+            0
+        };
+        copied.saturating_add(pack_bytes.max(shrink_bytes))
     }
 
     /// The build in no more memory than it needs, for a build that is kept
@@ -468,8 +497,11 @@ impl JoinBuild {
     /// and the hash table is shrunk to the hashes it holds. The rows stay in
     /// their order, so the table indexes them as before and probes find
     /// what they found in `self`.
-    fn compacted(self) -> Result<Self> {
+    fn compacted(self, index: bool) -> Result<Self> {
         let JoinBuild {
+            payload_schema: _,
+            cache_parent: _,
+            decode_memory: _,
             mut map,
             mut map_size,
             batch,
@@ -523,14 +555,22 @@ impl JoinBuild {
             }
             PushdownStrategy::Empty => Some(PushdownStrategy::Empty),
         };
-        if let Some(Map::HashMap(hash_map)) = Arc::get_mut(&mut map)
-            && let Some(size) = hash_map.shrink_to_fit()
-        {
-            map_size = size;
+        if let Some(Map::HashMap(hash_map)) = Arc::get_mut(&mut map) {
+            if pack_unique(batch.num_rows(), hash_map.len(), index)
+                && let Some((packed, size)) = hash_map.packed(batch.num_rows())
+            {
+                *hash_map = packed;
+                map_size = size;
+            } else if let Some(size) = hash_map.shrink_to_fit() {
+                map_size = size;
+            }
         }
         let membership = membership
             .unwrap_or_else(|| PushdownStrategy::Map(BuildLookup::new(Arc::clone(&map))));
         Ok(JoinBuild {
+            payload_schema: None,
+            cache_parent: None,
+            decode_memory: None,
             map,
             map_size,
             batch,
@@ -622,6 +662,7 @@ impl JoinBuild {
 /// that it builds of its build side: it keeps the table, or compares it with
 /// the one that they hold.
 struct BuildReuse {
+    history: Option<policy::BuildHistory>,
     keeps: Keeps,
     /// The table that the artifacts hold, for the one that is built again to
     /// be compared with.
@@ -655,7 +696,10 @@ enum Keeps {
 impl BuildReuse {
     /// The table that the artifacts hold for a join that collects its build
     /// side, if any.
-    fn collected(&self) -> Option<Arc<JoinBuild>> {
+    fn collected(
+        &self,
+        reservation: &MemoryReservation,
+    ) -> Result<Option<Arc<JoinBuild>>> {
         let Keeps::Collected {
             artifacts,
             key,
@@ -663,25 +707,45 @@ impl BuildReuse {
             ..
         } = &self.keeps
         else {
-            return None;
+            return Ok(None);
         };
-        // A table that is only compared with the one built again is not
-        // used.
-        let kept = match verify {
-            true => artifacts.peek(key),
-            false => artifacts.get(key),
+        let entry = if *verify {
+            artifacts.peek(key)
+        } else if self.admitted() {
+            artifacts.begin_lookup(key)
+        } else {
+            return Ok(None);
         };
-        kept?.downcast::<JoinBuild>().ok()
+        let restored = match entry.and_then(|entry| entry.downcast::<JoinBuild>().ok()) {
+            Some(build) => build.try_restore(reservation),
+            None => Ok(None),
+        };
+        if !verify {
+            artifacts.finish_lookup(key, matches!(restored, Ok(Some(_))));
+        }
+        restored
     }
 
     fn verifies(&self) -> bool {
         matches!(self.keeps, Keeps::Collected { verify: true, .. })
     }
 
-    /// Whether the table that the join builds is offered to the artifacts,
-    /// and not compared with one that they hold.
+    fn history(&self) -> Option<(&policy::BuildHistory, usize)> {
+        match &self.keeps {
+            Keeps::Collected { .. } => Some((self.history.as_ref()?, 0)),
+            Keeps::Partition(p) => {
+                Some((p.execution.tables.history.as_ref()?, p.execution.partition))
+            }
+        }
+    }
+
+    fn admitted(&self) -> bool {
+        self.history().is_none_or(|(h, _)| h.admitted())
+    }
+
     fn keeps(&self) -> bool {
-        self.expected.is_none()
+        self.admitted()
+            && self.expected.is_none()
             && match &self.keeps {
                 Keeps::Collected { .. } => true,
                 Keeps::Partition(partition) => partition.holds(),
@@ -702,6 +766,82 @@ impl BuildReuse {
         }
     }
 
+    fn needs_bounds(&self) -> bool {
+        self.admitted() || self.expected.is_some()
+    }
+
+    /// Finish an in-memory build. Only the retained representation may have
+    /// narrower payload columns. The current execution probes full-width rows.
+    fn finish(
+        &self,
+        mut build: JoinBuild,
+        reservation: &MemoryReservation,
+        on_left: &[PhysicalExprRef],
+    ) -> Result<(Arc<JoinBuild>, bool)> {
+        if let Some(expected) = &self.expected {
+            expected.compare(&build, on_left)?;
+            return Ok((Arc::new(build), false));
+        }
+        let history = self.history();
+        if !self.keeps() {
+            if let Some((history, partition)) = history {
+                // A first sighting needs only a size class; the query already
+                // tracks build memory. Measure unique buffers on a repeat.
+                let bytes = if history.first_sighting() {
+                    reservation.size()
+                } else {
+                    build.size()
+                };
+                history.observe(partition, bytes);
+            }
+            return Ok((Arc::new(build), false));
+        }
+        let bytes = build.size();
+        let layout = if let Some((history, partition)) = history {
+            let limit = match &self.keeps {
+                Keeps::Collected {
+                    artifacts,
+                    max_bytes,
+                    ..
+                } => artifacts.room().min(*max_bytes),
+                Keeps::Partition(p) => {
+                    let t = &p.execution.tables;
+                    t.artifacts.room().min(t.max_bytes)
+                }
+            };
+            history.observe(partition, bytes);
+            history.choose(&build, bytes, limit)
+        } else {
+            policy::Layout::default()
+        };
+        let copies = build.copies(layout.index);
+        if reservation.try_grow(copies).is_ok() {
+            build = build.compacted(layout.index)?;
+            let freed = copies.saturating_add(bytes.saturating_sub(build.size()));
+            reservation.shrink(freed.min(reservation.size()));
+        }
+        if layout.values {
+            let scratch = build.packing_bytes();
+            if scratch > 0 && reservation.try_grow(scratch).is_ok() {
+                if let Some((packed, allocated)) = build.pack_payload()? {
+                    let packed = Arc::new(packed);
+                    let held = self.keep(&packed);
+                    if Arc::strong_count(&packed) > 1 {
+                        build.cache_parent = Some(packed);
+                    }
+                    // Pending partitions pay for the additional columns until the group
+                    // is committed to the cache. A declined insert pays for no copies.
+                    reservation.shrink(if held { scratch - allocated } else { scratch });
+                    return Ok((Arc::new(build), held));
+                }
+                reservation.shrink(scratch);
+            }
+        }
+        let build = Arc::new(build);
+        let held = self.keep(&build);
+        Ok((build, held))
+    }
+
     /// Counts `build` as taken from the artifacts.
     fn taken(&self, build: &JoinBuild) {
         self.reused.add(1);
@@ -710,17 +850,10 @@ impl BuildReuse {
         }
     }
 
-    /// Keeps `build`, which the join built on the keys `on_left` from all
-    /// the rows of its left side, or compares it with the one that the
-    /// artifacts hold. Returns whether the table is held until those of the
-    /// other partitions of the join are built.
-    fn built(&self, build: &Arc<JoinBuild>, on_left: &[PhysicalExprRef]) -> Result<bool> {
-        if let Some(expected) = &self.expected {
-            expected.compare(build, on_left)?;
-            return Ok(false);
-        }
+    /// Returns whether the new partition table is pending admission as a group.
+    fn keep(&self, build: &Arc<JoinBuild>) -> bool {
         match &self.keeps {
-            Keeps::Partition(partition) => Ok(partition.hold(build, &self.kept)),
+            Keeps::Partition(partition) => partition.hold(build, &self.kept),
             Keeps::Collected {
                 artifacts,
                 key,
@@ -734,7 +867,7 @@ impl BuildReuse {
                         self.kept.add(1);
                     }
                 }
-                Ok(false)
+                false
             }
         }
     }
@@ -755,15 +888,44 @@ pub(crate) fn artifact_kind(artifact: &(dyn Any + Send + Sync)) -> Option<&'stat
 /// The tables of the partitions of the build side of a partitioned join, as
 /// the artifacts keep them: as one, with the time it took to build them all.
 struct KeptTables {
+    /// A decoded group pins its source as long as any partition uses shared buffers.
+    _source: Option<Arc<KeptTables>>,
     /// By partition.
     tables: Vec<Arc<JoinBuild>>,
     elapsed: Duration,
+}
+
+impl KeptTables {
+    /// Restore the entire group before the scheduler skips any build input.
+    /// A partial decode drops every temporary reservation on a miss.
+    fn try_restore(
+        self: Arc<Self>,
+        pool: &Arc<dyn datafusion_execution::memory_pool::MemoryPool>,
+    ) -> Result<Option<Arc<Self>>> {
+        if self.tables.iter().all(|b| b.payload_schema.is_none()) {
+            return Ok(Some(self));
+        }
+        let reservation = MemoryConsumer::new("HashJoinRetainedDecode").register(pool);
+        let mut tables = Vec::with_capacity(self.tables.len());
+        for table in &self.tables {
+            let Some(build) = table.try_restore(&reservation)? else {
+                return Ok(None);
+            };
+            tables.push(build);
+        }
+        Ok(Some(Arc::new(Self {
+            tables,
+            elapsed: self.elapsed,
+            _source: Some(self),
+        })))
+    }
 }
 
 /// The tables of the partitions of the build side of a partitioned join,
 /// which are one artifact: a later join takes those of all its partitions
 /// and reads no row of its build side, or builds them all.
 struct PartitionTables {
+    history: Option<policy::BuildHistory>,
     artifacts: Arc<dyn PlanArtifacts>,
     key: Fingerprint,
     /// The tables that an earlier query kept.
@@ -883,6 +1045,7 @@ impl PartitionBuild {
     fn reuse(self, metrics: &ExecutionPlanMetricsSet, partition: usize) -> BuildReuse {
         let kept = self.execution.tables.kept.as_ref();
         BuildReuse {
+            history: None,
             expected: kept.map(|kept| Arc::clone(&kept.tables[self.execution.partition])),
             reused: MetricBuilder::new(metrics).counter("build_reused", partition),
             kept: MetricBuilder::new(metrics).counter("build_kept", partition),
@@ -937,6 +1100,7 @@ impl PartitionBuild {
         if complete && let_go.bytes <= most {
             let of_partitions = let_go.tables.into_iter().flatten().flatten();
             let kept_tables = Arc::new(KeptTables {
+                _source: None,
                 tables: of_partitions.collect(),
                 elapsed,
             });
@@ -2217,9 +2381,18 @@ impl HashJoinExec {
         let (artifacts, key) = self.collected_build_key(context.session_config())?;
         let options = context.session_config().options();
         let metrics = MetricBuilder::new(&self.metrics);
+        let history = artifacts
+            .join_build_history(options)
+            .map(|cache| policy::BuildHistory::start(cache, key, 1));
+        let max_bytes = if history.as_ref().is_none_or(policy::BuildHistory::admitted) {
+            artifacts.max_bytes(options)
+        } else {
+            0
+        };
         Some(BuildReuse {
+            history,
             keeps: Keeps::Collected {
-                max_bytes: artifacts.max_bytes(options),
+                max_bytes,
                 verify: artifacts.verify(options),
                 saved: metrics.subset_time("build_time_saved", partition),
                 artifacts,
@@ -2290,23 +2463,46 @@ impl HashJoinExec {
         let partitions = self.left.output_partitioning().partition_count();
         let options = context.session_config().options();
         let verify = artifacts.verify(options);
-        // Tables that are only compared with those built again are not used.
-        let kept = match verify {
-            true => artifacts.peek(&key),
-            false => artifacts.get(&key),
+        let history = artifacts
+            .join_build_history(options)
+            .map(|cache| policy::BuildHistory::start(cache, key, partitions));
+        let admit = history.as_ref().is_none_or(policy::BuildHistory::admitted);
+        let kept = if verify {
+            artifacts.peek(&key)
+        } else if admit {
+            artifacts.begin_lookup(&key)
+        } else {
+            None
         };
         let kept = kept
             .and_then(|kept| kept.downcast::<KeptTables>().ok())
             .filter(|kept| kept.tables.len() == partitions);
+        let kept = kept.and_then(|tables| {
+            tables
+                .try_restore(context.memory_pool())
+                .unwrap_or_else(|error| {
+                    log::warn!("could not restore retained hash tables: {error}");
+                    None
+                })
+        });
+        if admit && !verify {
+            artifacts.finish_lookup(&key, kept.is_some());
+        }
+        let pending = admit.then(|| vec![None; partitions]);
         Some(Arc::new(PartitionTables {
+            history,
             verify,
-            max_bytes: artifacts.max_bytes(options),
+            max_bytes: if admit {
+                artifacts.max_bytes(options)
+            } else {
+                0
+            },
             artifacts,
             key,
             kept,
             told: AtomicBool::new(false),
             held: Mutex::new(HeldTables {
-                tables: Some(vec![None; partitions]),
+                tables: pending,
                 bytes: 0,
                 reserved: vec![],
                 started: None,
@@ -2777,7 +2973,7 @@ impl ExecutionPlan for HashJoinExec {
                     // left side, which then does not run.
                     let mut reuse = self.build_reuse(&context, partition);
                     if let Some(reuse) = &mut reuse
-                        && let Some(build) = reuse.collected()
+                        && let Some(build) = reuse.collected(&reservation)?
                     {
                         if reuse.verifies() {
                             reuse.expected = Some(build);
@@ -3801,7 +3997,7 @@ async fn collect_left_input(
         reservation,
         on_left.clone(),
         &schema,
-        compute_bounds || reuse.is_some(),
+        compute_bounds || reuse.as_ref().is_some_and(BuildReuse::needs_bounds),
     )?;
     initial.spill = spill;
     initial.room = room;
@@ -3946,8 +4142,8 @@ async fn collect_left_input(
     // the range; never a sort of many. A large build summarizes on a thread of its own while this
     // one builds the hash table from the same rows. A table shared with other executions has
     // them, for those that push them down, as it has the bounds of its keys.
-    let summarize_keys =
-        should_compute_dynamic_filters || (reuse.is_some() && room.is_none());
+    let summarize_keys = should_compute_dynamic_filters
+        || (reuse.as_ref().is_some_and(BuildReuse::needs_bounds) && room.is_none());
     let summary_intervals = if summarize_keys && spilled.is_none() && num_rows > 0 {
         key_summary_intervals(&config, &on_left)
     } else {
@@ -4140,7 +4336,7 @@ async fn collect_left_input(
 
     if should_collect_min_max_for_phj
         && !should_compute_dynamic_filters
-        && reuse.is_none()
+        && !reuse.as_ref().is_some_and(BuildReuse::needs_bounds)
     {
         bounds = None;
     }
@@ -4161,7 +4357,10 @@ async fn collect_left_input(
     } else {
         reuse
     };
-    let mut build = JoinBuild {
+    let build = JoinBuild {
+        payload_schema: None,
+        cache_parent: None,
+        decode_memory: None,
         map,
         map_size,
         batch,
@@ -4171,21 +4370,9 @@ async fn collect_left_input(
         membership,
         elapsed: started.elapsed(),
     };
-    // A table that is kept outlives the query, in no more memory than it
-    // needs; the query probes it as it is kept. The copies are reserved
-    // while the table is compacted: without the memory, it is kept as it is.
-    if reuse.as_ref().is_some_and(BuildReuse::keeps) {
-        let (size, copies) = (build.size(), build.copies());
-        if reservation.try_grow(copies).is_ok() {
-            build = build.compacted()?;
-            let freed = copies + size.saturating_sub(build.size());
-            reservation.shrink(freed.min(reservation.size()));
-        }
-    }
-    let build = Arc::new(build);
-    let held = match &reuse {
-        Some(reuse) => reuse.built(&build, &on_left)?,
-        None => false,
+    let (build, held) = match &reuse {
+        Some(reuse) => reuse.finish(build, &reservation, &on_left)?,
+        None => (Arc::new(build), false),
     };
     let partition = reuse.and_then(BuildReuse::into_partition);
     let data = JoinLeftData {
@@ -4323,6 +4510,9 @@ mod tests {
             false => PushdownStrategy::InList(Arc::clone(&values[0])),
         };
         Ok(JoinBuild {
+            payload_schema: None,
+            cache_parent: None,
+            decode_memory: None,
             map,
             map_size: JoinHashMapU32::size_for(rows),
             batch,
@@ -4332,6 +4522,90 @@ mod tests {
             summary_intervals: None,
             elapsed: Duration::ZERO,
         })
+    }
+
+    #[test]
+    fn packing_needs_recurrence_a_reachable_budget_and_avoided_work() -> Result<()> {
+        let mut build = cut_build(512, 512, true)?.compacted(false)?;
+        let bytes = build.size();
+        let cache = Arc::new(JoinBuildHistory::default());
+        let key = Fingerprint::from_bytes([3; 16]);
+        let next = || policy::BuildHistory::start(Arc::clone(&cache), key, 1);
+        for _ in 0..2 {
+            let history = next();
+            assert!(!history.admitted());
+            history.observe(0, bytes);
+        }
+        let history = next();
+        assert!(history.admitted());
+        let choice = history.choose(&build, bytes, bytes - 1);
+        assert!(!choice.index && !choice.values); // zero build cost
+        build.elapsed = Duration::from_secs(1);
+        for limit in [0, 1, bytes] {
+            let choice = history.choose(&build, bytes, limit);
+            assert!(!choice.index && !choice.values, "limit={limit}");
+        }
+        let choice = history.choose(&build, bytes, bytes - 1);
+        assert!(choice.values && !choice.index);
+        Ok(())
+    }
+
+    #[test]
+    fn packed_build_restores_schema_keys_and_accounts_for_live_memory() -> Result<()> {
+        use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+        let mut build = cut_build(512, 512, true)?;
+        let col: ArrayRef = Arc::new(Int64Array::from_iter_values(
+            (0..512).map(|v| i64::from(v) - 256),
+        ));
+        let schema = Arc::new(Schema::new_with_metadata(
+            vec![Field::new("number", DataType::Int64, false)],
+            [("version".to_owned(), "one".to_owned())]
+                .into_iter()
+                .collect(),
+        ));
+        build.batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::clone(&col)])?;
+        build.values = vec![col];
+        let (packed, allocated) = build.pack_payload()?.unwrap();
+        assert_eq!(allocated, 1024);
+        assert_eq!(packed.batch.column(0).data_type(), &DataType::Int16);
+        let packed = Arc::new(packed);
+        for limit in [4095, 4096] {
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
+            let reservation = MemoryConsumer::new("decode").register(&pool);
+            let restored = packed.try_restore(&reservation)?;
+            if limit < 4096 {
+                assert!(restored.is_none());
+            } else {
+                let restored = restored.unwrap();
+                assert_eq!(restored.batch, build.batch);
+                assert_eq!(restored.batch.schema(), schema);
+                assert!(Arc::ptr_eq(restored.batch.column(0), &restored.values[0]));
+                assert_eq!(pool.reserved(), 4096);
+                assert_eq!(Arc::strong_count(&packed), 2);
+            }
+            assert_eq!(pool.reserved(), 0);
+            assert_eq!(Arc::strong_count(&packed), 1);
+        }
+        let group = Arc::new(KeptTables {
+            _source: None,
+            tables: vec![Arc::clone(&packed), Arc::clone(&packed)],
+            elapsed: Duration::ZERO,
+        });
+        for limit in [8191, 8192] {
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
+            let restored = Arc::clone(&group).try_restore(&pool)?;
+            if limit < 8192 {
+                assert!(restored.is_none());
+            } else {
+                let restored = restored.unwrap();
+                assert_eq!(restored.tables[1].batch, build.batch);
+                assert_eq!(pool.reserved(), 8192);
+                assert_eq!(Arc::strong_count(&group), 2);
+            }
+            assert_eq!(Arc::strong_count(&group), 1);
+            assert_eq!(pool.reserved(), 0);
+        }
+        Ok(())
     }
 
     /// The hashes of the keys `a` of `build` of the rows `rows`, as a probe
@@ -4396,9 +4670,9 @@ mod tests {
             // distinct hashes.
             let copies = rows * (16 + 22 + 8) + JoinHashMapU32::size_for(hashes)
                 - hashes * size_of::<u32>();
-            assert_eq!(built.copies(), copies);
-            let compacted = cut_build(rows, distinct, in_map)?.compacted()?;
-            assert_eq!(compacted.copies(), 0);
+            assert_eq!(built.copies(false), copies);
+            let compacted = cut_build(rows, distinct, in_map)?.compacted(false)?;
+            assert_eq!(compacted.copies(false), 0);
             assert_eq!(compacted.batch, built.batch);
             assert_eq!(compacted.values, built.values);
             // A session that verifies finds them to be one table.
@@ -4462,15 +4736,18 @@ mod tests {
         let hashes = built.map.num_of_distinct_key();
         let rows_copies = rows * (16 + 22 + 8) + JoinHashMapU32::size_for(hashes)
             - hashes * size_of::<u32>();
-        assert_eq!(built.copies(), rows_copies + compacted_size(list).unwrap());
+        assert_eq!(
+            built.copies(false),
+            rows_copies + compacted_size(list).unwrap()
+        );
 
-        let compacted = build()?.compacted()?;
+        let compacted = build()?.compacted(false)?;
         let PushdownStrategy::InList(compacted_list) = &compacted.membership else {
             panic!("a compacted build of a list keeps a list");
         };
         assert_eq!(keys(compacted_list), keys(list));
-        assert_eq!(compacted.copies(), 0);
-        let mut no_list = build()?.compacted()?;
+        assert_eq!(compacted.copies(false), 0);
+        let mut no_list = build()?.compacted(false)?;
         no_list.membership = PushdownStrategy::Empty;
         let listed = compacted.size() - no_list.size();
         assert!(listed > 0 && listed < SPARE_BYTES, "{listed}");
@@ -4485,7 +4762,7 @@ mod tests {
         // Keys of one row each, and of a hundred rows each.
         for (rows, distinct) in [(1_000_000, 1_000_000), (2_000_000, 20_000)] {
             let built = cut_build(rows, distinct, true)?;
-            let compacted = cut_build(rows, distinct, true)?.compacted()?;
+            let compacted = cut_build(rows, distinct, true)?.compacted(false)?;
             // Half the probe rows match.
             let probes = (0..64)
                 .map(|batch| {
@@ -9928,6 +10205,9 @@ mod tests {
         let build = |max: i32| {
             let bounds = ColumnBounds::new(ScalarValue::from(1), ScalarValue::from(max));
             JoinBuild {
+                payload_schema: None,
+                cache_parent: None,
+                decode_memory: None,
                 map: Arc::new(Map::HashMap(Box::new(JoinHashMapU32::with_capacity(0)))),
                 map_size: 0,
                 batch: batch.clone(),

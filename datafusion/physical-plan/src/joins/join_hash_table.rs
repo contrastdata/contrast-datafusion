@@ -101,6 +101,16 @@ pub(crate) struct JoinHashTable<T> {
     len: usize,
 }
 
+impl JoinHashTable<u32> {
+    pub(super) fn each_slot(&self, mut f: impl FnMut(u64, u32)) {
+        for slot in self.groups.iter().flatten() {
+            if slot.first != 0 {
+                f(slot.hash, slot.first - 1);
+            }
+        }
+    }
+}
+
 impl<T> JoinHashTable<T>
 where
     T: ArrowNativeType + TryFrom<usize> + Into<u64> + Sub<Output = T>,
