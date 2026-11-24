@@ -24,6 +24,13 @@
 //! rows: the columns hold integers, dates, times or decimals, whose values are
 //! equal exactly when their bytes are, or short strings, which take their
 //! length and bytes as ClickHouse packs short fixed strings.
+//!
+//! A column of integers, dates, times, timestamps, durations or decimals may
+//! take fewer bits than its values do, given a [`Frame`] that holds them: its
+//! values' offsets from the frame's base, as frame-of-reference encodings
+//! store them and as DuckDB's compressed materialization narrows keys to the
+//! range their statistics give. A date and two ids of 64 bits, say, then pack
+//! into one word.
 
 use arrow::array::{
     Array, ArrayData, ArrayRef, AsArray, BinaryViewArray, StringViewArray, make_array,
@@ -120,6 +127,168 @@ pub fn is_short_string(data_type: &DataType) -> bool {
     matches!(data_type, DataType::Utf8View | DataType::BinaryView)
 }
 
+/// The values a framed column's keys hold: those from `base` on that take at
+/// most `bits` bits as offsets from it. A key holds a value's offset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Frame {
+    /// The value at offset zero, as the column's values read: signed for
+    /// signed types.
+    pub base: i128,
+    /// The bits of an offset, fewer than a value's.
+    pub bits: u32,
+}
+
+impl Frame {
+    /// The frame that holds no values yet, which the first values widen. Its
+    /// base is past every value, so that it holds none, not even zero.
+    pub const EMPTY: Frame = Frame {
+        base: i128::MAX,
+        bits: 0,
+    };
+
+    /// Whether the frame holds every value of `low..=high`.
+    pub fn holds(&self, low: i128, high: i128) -> bool {
+        *self != Self::EMPTY && low >= self.base && high - self.base < 1_i128 << self.bits
+    }
+
+    /// A frame of a column of `data_type` that holds `low..=high` and this
+    /// frame's values, with room for as many values again as it holds on
+    /// each side, of at least `spare_bits` bits more than the values need,
+    /// and of more bits than this frame; `None` if that takes as many bits
+    /// as the column's values, which the keys then hold whole.
+    pub fn widened(&self, data_type: &DataType, low: i128, high: i128) -> Option<Frame> {
+        const SPARE_BITS: u32 = 4;
+        let (low, high) = if *self == Self::EMPTY {
+            (low, high)
+        } else {
+            (
+                low.min(self.base),
+                high.max(self.base + (1_i128 << self.bits) - 1),
+            )
+        };
+        let (min, max) = value_range(data_type)?;
+        let span = high - low + 1;
+        let needed = 128 - (span - 1).leading_zeros();
+        let bits = (needed + SPARE_BITS).max(self.bits + 1);
+        if bits >= 8 * data_type.primitive_width()? as u32 {
+            return None;
+        }
+        // Centered on the values, within those of the type.
+        let spare = (1_i128 << bits) - span;
+        let base = (low - spare / 2).max(min).min(max + 1 - (1_i128 << bits));
+        Some(Frame { base, bits })
+    }
+}
+
+/// The values a column of `data_type` may hold, as frames read them, if a
+/// frame may hold them.
+fn value_range(data_type: &DataType) -> Option<(i128, i128)> {
+    let width = data_type.primitive_width()?;
+    if !frameable(data_type) {
+        return None;
+    }
+    let bits = 8 * width as u32;
+    Some(if signed(data_type) {
+        (-(1_i128 << (bits - 1)), (1_i128 << (bits - 1)) - 1)
+    } else {
+        (0, (1_i128 << bits) - 1)
+    })
+}
+
+/// Whether a column of `data_type` may take a [`Frame`]: its values are
+/// integers of at most 8 bytes that order as numbers.
+pub fn frameable(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32
+            | DataType::UInt64
+            | DataType::Date32
+            | DataType::Date64
+            | DataType::Time32(_)
+            | DataType::Time64(_)
+            | DataType::Timestamp(_, _)
+            | DataType::Duration(_)
+            | DataType::Decimal32(_, _)
+            | DataType::Decimal64(_, _)
+    )
+}
+
+/// Whether the values of a column of `data_type` are signed.
+fn signed(data_type: &DataType) -> bool {
+    !matches!(
+        data_type,
+        DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64
+    )
+}
+
+/// The least and greatest valid value of each of `columns` that `frames`
+/// gives a frame, read as frames read them; `None` for other columns and for
+/// one with no valid value.
+pub fn frame_ranges(
+    columns: &[ArrayRef],
+    frames: &[Option<Frame>],
+) -> Vec<Option<(i128, i128)>> {
+    columns
+        .iter()
+        .zip(frames)
+        .map(|(column, frame)| {
+            frame.as_ref()?;
+            let data_type = column.data_type();
+            let width = data_type.primitive_width()?;
+            let data = column.to_data();
+            let start = data.offset() * width;
+            let bytes =
+                &data.buffers()[0].as_slice()[start..start + column.len() * width];
+            let nulls = column.nulls().filter(|nulls| nulls.null_count() > 0);
+            let signed = signed(data_type);
+            macro_rules! scan {
+                ($t:ty) => {{
+                    let values = bytes
+                        .chunks_exact(width)
+                        .map(|value| <$t>::from_le_bytes(value.try_into().unwrap()));
+                    let (mut low, mut high) = (<$t>::MAX, <$t>::MIN);
+                    let mut any = false;
+                    match nulls {
+                        None => {
+                            for value in values {
+                                low = low.min(value);
+                                high = high.max(value);
+                                any = true;
+                            }
+                        }
+                        Some(nulls) => {
+                            for (row, value) in values.enumerate() {
+                                if nulls.is_valid(row) {
+                                    low = low.min(value);
+                                    high = high.max(value);
+                                    any = true;
+                                }
+                            }
+                        }
+                    }
+                    any.then(|| (i128::from(low), i128::from(high)))
+                }};
+            }
+            match (width, signed) {
+                (1, true) => scan!(i8),
+                (2, true) => scan!(i16),
+                (4, true) => scan!(i32),
+                (8, true) => scan!(i64),
+                (1, false) => scan!(u8),
+                (2, false) => scan!(u16),
+                (4, false) => scan!(u32),
+                _ => scan!(u64),
+            }
+        })
+        .collect()
+}
+
 /// Where a column's values sit in a packed key.
 #[derive(Debug, Clone)]
 struct PackedColumn {
@@ -129,6 +298,8 @@ struct PackedColumn {
     shift: u32,
     /// The bit set for a null row, if the column is nullable.
     null_bit: Option<u32>,
+    /// The frame the column's values take as offsets, if they take one.
+    frame: Option<Frame>,
 }
 
 /// How the values of some columns pack into one key.
@@ -143,7 +314,7 @@ impl KeyPacking {
     /// duration, interval or decimal of at most 8 bytes, and their keys fit in
     /// 128 bits.
     pub fn try_new<'a>(fields: impl IntoIterator<Item = &'a Field>) -> Option<Self> {
-        Self::try_new_with(fields, None)
+        Self::try_new_with(fields, None, &[])
     }
 
     /// As [`Self::try_new`], with string and binary views too, each taking
@@ -154,12 +325,24 @@ impl KeyPacking {
         fields: impl IntoIterator<Item = &'a Field>,
         string_widths: &[usize],
     ) -> Option<Self> {
-        Self::try_new_with(fields, Some(string_widths))
+        Self::try_new_with(fields, Some(string_widths), &[])
+    }
+
+    /// As [`Self::try_new_with_strings`], with each column that `frames`
+    /// gives a frame taking its bits rather than its values'. A caller packs
+    /// only columns whose values their frames hold: [`frame_ranges`].
+    pub fn try_new_with_frames<'a>(
+        fields: impl IntoIterator<Item = &'a Field>,
+        string_widths: &[usize],
+        frames: &[Option<Frame>],
+    ) -> Option<Self> {
+        Self::try_new_with(fields, Some(string_widths), frames)
     }
 
     fn try_new_with<'a>(
         fields: impl IntoIterator<Item = &'a Field>,
         string_widths: Option<&[usize]>,
+        frames: &[Option<Frame>],
     ) -> Option<Self> {
         let mut columns = vec![];
         let mut bits = 0;
@@ -174,8 +357,12 @@ impl KeyPacking {
             if data_type.is_floating() || width > 8 {
                 return None;
             }
+            let frame =
+                frames.get(index).copied().flatten().filter(|frame| {
+                    frameable(data_type) && frame.bits < 8 * width as u32
+                });
             let shift = bits;
-            bits += width as u32 * 8;
+            bits += frame.map_or(width as u32 * 8, |frame| frame.bits);
             let null_bit = field.is_nullable().then(|| {
                 bits += 1;
                 bits - 1
@@ -185,6 +372,7 @@ impl KeyPacking {
                 width,
                 shift,
                 null_bit,
+                frame,
             });
         }
         (bits <= u128::BITS).then_some(Self { columns, bits })
@@ -220,6 +408,7 @@ impl KeyPacking {
     }
 
     /// Sets `keys` to the keys of the rows of `columns`, of the packed fields.
+    /// The frame of a framed column must hold its valid values.
     pub fn pack<K: PackedKey>(
         &self,
         columns: &[ArrayRef],
@@ -238,8 +427,19 @@ impl KeyPacking {
             let data = column.to_data();
             let start = data.offset() * packed.width;
             let bytes = &data.buffers()[0].as_slice()[start..start + rows * packed.width];
+            let signed = signed(&packed.data_type);
             match column.nulls().filter(|nulls| nulls.null_count() > 0) {
-                None => pack_values(keys, bytes, packed.width, packed.shift),
+                None => match packed.frame {
+                    None => pack_values(keys, bytes, packed.width, packed.shift),
+                    Some(frame) => pack_offsets(
+                        keys,
+                        bytes,
+                        packed.width,
+                        signed,
+                        frame.base as u64,
+                        packed.shift,
+                    ),
+                },
                 Some(nulls) => {
                     let Some(null_bit) = packed.null_bit else {
                         return internal_err!(
@@ -247,10 +447,17 @@ impl KeyPacking {
                             packed.data_type
                         );
                     };
+                    let base = packed.frame.map_or(0, |frame| frame.base as u64);
                     for (row, key) in keys.iter_mut().enumerate() {
                         *key = if nulls.is_valid(row) {
                             let value = &bytes[row * packed.width..][..packed.width];
-                            key.with(read(value), packed.shift)
+                            let value = match packed.frame {
+                                None => read(value),
+                                Some(_) => {
+                                    read_extended(value, signed).wrapping_sub(base)
+                                }
+                            };
+                            key.with(value, packed.shift)
                         } else {
                             key.with(1, null_bit)
                         };
@@ -275,7 +482,16 @@ impl KeyPacking {
                 if is_short_string(&packed.data_type) {
                     return Ok(unpack_strings(keys, packed, nulls));
                 }
-                let values = unpack_values(keys, packed.width, packed.shift);
+                let values = match packed.frame {
+                    None => unpack_values(keys, packed.width, packed.shift),
+                    Some(frame) => unpack_offsets(
+                        keys,
+                        packed.width,
+                        packed.shift,
+                        frame,
+                        packed.null_bit,
+                    ),
+                };
                 let data = ArrayData::builder(packed.data_type.clone())
                     .len(keys.len())
                     .add_buffer(values)
@@ -413,6 +629,79 @@ fn unpack_values<K: PackedKey>(keys: &[K], width: usize, shift: u32) -> Buffer {
     }
 }
 
+/// Adds to `keys` the offsets from `base` of the values of `width` bytes in
+/// `bytes`, read signed if `signed`, at `shift`.
+fn pack_offsets<K: PackedKey>(
+    keys: &mut [K],
+    bytes: &[u8],
+    width: usize,
+    signed: bool,
+    base: u64,
+    shift: u32,
+) {
+    macro_rules! pack {
+        ($t:ty, $wide:ty) => {
+            for (key, value) in keys.iter_mut().zip(bytes.chunks_exact(width)) {
+                let value =
+                    <$t>::from_le_bytes(value.try_into().unwrap()) as $wide as u64;
+                *key = key.with(value.wrapping_sub(base), shift);
+            }
+        };
+    }
+    match (width, signed) {
+        (1, true) => pack!(i8, i64),
+        (2, true) => pack!(i16, i64),
+        (4, true) => pack!(i32, i64),
+        (8, true) => pack!(i64, i64),
+        (1, false) => pack!(u8, u64),
+        (2, false) => pack!(u16, u64),
+        (4, false) => pack!(u32, u64),
+        _ => pack!(u64, u64),
+    }
+}
+
+/// The values of `width` bytes whose offsets from the base of `frame` are at
+/// `shift` in `keys`; zero for the rows whose `null_bit` is set.
+fn unpack_offsets<K: PackedKey>(
+    keys: &[K],
+    width: usize,
+    shift: u32,
+    frame: Frame,
+    null_bit: Option<u32>,
+) -> Buffer {
+    let mask = (1_u64 << frame.bits) - 1;
+    let base = frame.base as u64;
+    let value = |key: &K| {
+        if null_bit.is_some_and(|bit| key.at(bit) & 1 == 1) {
+            0
+        } else {
+            (key.at(shift) & mask).wrapping_add(base)
+        }
+    };
+    macro_rules! unpack {
+        ($t:ty) => {
+            Buffer::from_vec(keys.iter().map(|key| value(key) as $t).collect::<Vec<$t>>())
+        };
+    }
+    match width {
+        1 => unpack!(u8),
+        2 => unpack!(u16),
+        4 => unpack!(u32),
+        _ => unpack!(u64),
+    }
+}
+
+/// The value of the little-endian `bytes`, sign-extended if `signed`.
+fn read_extended(bytes: &[u8], signed: bool) -> u64 {
+    let value = read(bytes);
+    let bits = 8 * bytes.len() as u32;
+    if signed && bits < 64 {
+        (((value << (64 - bits)) as i64) >> (64 - bits)) as u64
+    } else {
+        value
+    }
+}
+
 /// The value of the little-endian `bytes`.
 fn read(bytes: &[u8]) -> u64 {
     let mut value = [0; 8];
@@ -546,6 +835,79 @@ mod tests {
         round_trip::<Key128>(&fields[..2], columns[..2].to_vec());
         let fields = [fields[1].clone(), fields[2].clone()];
         round_trip::<Key128>(&fields, columns[1..].to_vec());
+    }
+
+    /// Framed columns take only their frames' bits, and their values,
+    /// negative, unsigned past `i64::MAX` or null, unpack as they were.
+    #[test]
+    fn framed_columns_take_their_frames_bits_and_unpack_their_values() {
+        let fields = [
+            Field::new("a", DataType::Int64, true),
+            Field::new("b", DataType::UInt64, false),
+            Field::new("c", DataType::Date32, false),
+        ];
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(Int64Array::from(vec![
+                Some(-5),
+                None,
+                Some(-1_000),
+                Some(-5),
+            ])),
+            Arc::new(UInt64Array::from(vec![
+                u64::MAX,
+                u64::MAX - 3,
+                u64::MAX - 70,
+                u64::MAX,
+            ])),
+            Arc::new(Date32Array::from(vec![-3, 20_000, 7, -3])),
+        ];
+        let ranges = frame_ranges(&columns, &[Some(Frame::EMPTY); 3]);
+        assert_eq!(ranges[0], Some((-1_000, -5)));
+        assert_eq!(ranges[1], Some((u64::MAX as i128 - 70, u64::MAX as i128)));
+        let frames: Vec<Option<Frame>> = ranges
+            .iter()
+            .zip(&fields)
+            .map(|(range, field)| {
+                let (low, high) = range.unwrap();
+                let frame = Frame::EMPTY.widened(field.data_type(), low, high).unwrap();
+                assert!(frame.holds(low, high));
+                Some(frame)
+            })
+            .collect();
+        // Ten bits and four spare, seven and four, fifteen and four, and a null bit.
+        let packing = KeyPacking::try_new_with_frames(&fields, &[0; 3], &frames).unwrap();
+        assert_eq!(packing.bits(), 14 + 1 + 11 + 19);
+        let mut keys: Vec<u64> = vec![];
+        packing.pack(&columns, &mut keys).unwrap();
+        assert_eq!(keys[0], keys[3]);
+        assert_ne!(keys[0], keys[1]);
+        let unpacked = packing.unpack(&keys).unwrap();
+        for (column, unpacked) in columns.iter().zip(&unpacked) {
+            assert_eq!(column.to_data(), unpacked.to_data());
+        }
+    }
+
+    /// A frame widens to hold new values and the old ones, by at least a bit,
+    /// stays within its type's values, and gives way to the whole width.
+    #[test]
+    fn frames_widen_within_their_types() {
+        let frame = Frame::EMPTY
+            .widened(&DataType::Int16, 32_700, 32_720)
+            .unwrap();
+        assert!(frame.holds(32_700, 32_720));
+        assert!(frame.base + (1 << frame.bits) - 1 <= i16::MAX as i128);
+        let wider = frame.widened(&DataType::Int16, 32_600, 32_605).unwrap();
+        assert!(wider.holds(32_600, 32_720) && wider.bits > frame.bits);
+        assert_eq!(frame.widened(&DataType::Int16, -32_768, 32_767), None);
+        // A byte's values take a frame only while few bits hold them.
+        assert!(Frame::EMPTY.widened(&DataType::Int8, 1, 3).is_some());
+        assert_eq!(Frame::EMPTY.widened(&DataType::Int8, 1, 100), None);
+        let date = Frame::EMPTY
+            .widened(&DataType::Date32, 20_000, 20_000)
+            .unwrap();
+        assert_eq!(date.bits, 4);
+        assert!(date.holds(20_000, 20_000));
+        assert_eq!(Frame::EMPTY.widened(&DataType::Float64, 0, 1), None);
     }
 
     #[test]
