@@ -191,6 +191,21 @@ impl JoinHashMapU32 {
     pub fn size_for(cap: usize) -> usize {
         size_of::<Self>() + JoinHashTable::<u32>::size_for(cap)
     }
+
+    /// See [`JoinHashTable::region_of`].
+    pub(crate) fn region_of(&self, hash: u64, regions: usize) -> usize {
+        self.table.region_of(hash, regions)
+    }
+
+    /// See [`JoinHashTable::extend_in_regions`].
+    pub(crate) fn extend_in_regions(
+        &mut self,
+        hashes: &[u64],
+        parts: &[Vec<Vec<u32>>],
+        regions: usize,
+    ) {
+        self.table.extend_in_regions(hashes, parts, regions);
+    }
 }
 
 impl Debug for JoinHashMapU32 {
