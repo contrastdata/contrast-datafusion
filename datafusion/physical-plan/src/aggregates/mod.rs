@@ -1031,7 +1031,7 @@ impl AggregateExec {
         let group_expr_mapping =
             ProjectionMapping::try_new(group_by.expr.clone(), &input.schema())?;
 
-        let cache = Self::compute_properties(
+        let mut cache = Self::compute_properties(
             &input,
             Arc::clone(&schema),
             &group_expr_mapping,
@@ -1040,6 +1040,27 @@ impl AggregateExec {
             &input_order_mode,
             aggr_expr.as_ref(),
         )?;
+        if group_by.has_grouping_set() && mode.input_mode() == AggregateInputMode::Raw {
+            // A grouping set writes NULL for the expressions it leaves out, so the
+            // rows of a partition keep its hash only on those that every set holds.
+            let held_by_every_set = group_expr_mapping
+                .iter()
+                .filter_map(|(source, targets)| {
+                    let held = targets
+                        .iter()
+                        .filter(|(_, index)| {
+                            group_by.groups.iter().all(|nulls| !nulls[*index])
+                        })
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    (!held.is_empty()).then(|| (Arc::clone(source), held.into()))
+                })
+                .collect::<ProjectionMapping>();
+            let partitioning = input
+                .output_partitioning()
+                .project(&held_by_every_set, input.equivalence_properties());
+            cache = cache.with_partitioning(partitioning);
+        }
 
         let mut exec = AggregateExec {
             mode,
