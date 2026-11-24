@@ -221,9 +221,11 @@ impl<'a> DFParquetMetadata<'a> {
             // Reuse the cache when it already has page index, when the file has
             // none to load, or when the caller asked to skip page index I/O
             // (footer-only metadata is sufficient).
-            if Self::metadata_has_page_index(cached_metadata.as_ref())
+            // The policy first: whether the file has a page index takes a look at every
+            // column chunk.
+            if page_index_policy == PageIndexPolicy::Skip
+                || Self::metadata_has_page_index(cached_metadata.as_ref())
                 || !Self::file_has_page_index(cached_metadata.as_ref())
-                || page_index_policy == PageIndexPolicy::Skip
             {
                 return Ok(cached_metadata);
             }
