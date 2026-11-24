@@ -6376,6 +6376,9 @@ impl serde::Serialize for ParquetOptions {
         if self.condition_cache_top_k.is_some() {
             len += 1;
         }
+        if self.verified_join_probe.is_some() {
+            len += 1;
+        }
         if self.data_pagesize_limit != 0 {
             len += 1;
         }
@@ -6493,6 +6496,9 @@ impl serde::Serialize for ParquetOptions {
         }
         if let Some(v) = self.condition_cache_top_k.as_ref() {
             struct_ser.serialize_field("conditionCacheTopK", v)?;
+        }
+        if let Some(v) = self.verified_join_probe.as_ref() {
+            struct_ser.serialize_field("verifiedJoinProbe", v)?;
         }
         if self.data_pagesize_limit != 0 {
             #[allow(clippy::needless_borrow)]
@@ -6691,6 +6697,8 @@ impl<'de> serde::Deserialize<'de> for ParquetOptions {
             "conditionCache",
             "condition_cache_top_k",
             "conditionCacheTopK",
+            "verified_join_probe",
+            "verifiedJoinProbe",
             "data_pagesize_limit",
             "dataPagesizeLimit",
             "write_batch_size",
@@ -6762,6 +6770,7 @@ impl<'de> serde::Deserialize<'de> for ParquetOptions {
             AdaptiveRowFilters,
             ConditionCache,
             ConditionCacheTopK,
+            VerifiedJoinProbe,
             DataPagesizeLimit,
             WriteBatchSize,
             WriterVersion,
@@ -6822,6 +6831,7 @@ impl<'de> serde::Deserialize<'de> for ParquetOptions {
                             "adaptiveRowFilters" | "adaptive_row_filters" => Ok(GeneratedField::AdaptiveRowFilters),
                             "conditionCache" | "condition_cache" => Ok(GeneratedField::ConditionCache),
                             "conditionCacheTopK" | "condition_cache_top_k" => Ok(GeneratedField::ConditionCacheTopK),
+                            "verifiedJoinProbe" | "verified_join_probe" => Ok(GeneratedField::VerifiedJoinProbe),
                             "dataPagesizeLimit" | "data_pagesize_limit" => Ok(GeneratedField::DataPagesizeLimit),
                             "writeBatchSize" | "write_batch_size" => Ok(GeneratedField::WriteBatchSize),
                             "writerVersion" | "writer_version" => Ok(GeneratedField::WriterVersion),
@@ -6880,6 +6890,7 @@ impl<'de> serde::Deserialize<'de> for ParquetOptions {
                 let mut adaptive_row_filters__ = None;
                 let mut condition_cache__ = None;
                 let mut condition_cache_top_k__ = None;
+                let mut verified_join_probe__ = None;
                 let mut data_pagesize_limit__ = None;
                 let mut write_batch_size__ = None;
                 let mut writer_version__ = None;
@@ -6965,6 +6976,12 @@ impl<'de> serde::Deserialize<'de> for ParquetOptions {
                                 return Err(serde::de::Error::duplicate_field("conditionCacheTopK"));
                             }
                             condition_cache_top_k__ = map_.next_value()?;
+                        }
+                        GeneratedField::VerifiedJoinProbe => {
+                            if verified_join_probe__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("verifiedJoinProbe"));
+                            }
+                            verified_join_probe__ = map_.next_value()?;
                         }
                         GeneratedField::DataPagesizeLimit => {
                             if data_pagesize_limit__.is_some() {
@@ -7174,6 +7191,7 @@ impl<'de> serde::Deserialize<'de> for ParquetOptions {
                     adaptive_row_filters: adaptive_row_filters__.unwrap_or_default(),
                     condition_cache: condition_cache__,
                     condition_cache_top_k: condition_cache_top_k__,
+                    verified_join_probe: verified_join_probe__,
                     data_pagesize_limit: data_pagesize_limit__.unwrap_or_default(),
                     write_batch_size: write_batch_size__.unwrap_or_default(),
                     writer_version: writer_version__.unwrap_or_default(),

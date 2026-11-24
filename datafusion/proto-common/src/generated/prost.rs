@@ -832,6 +832,9 @@ pub struct ParquetOptions {
     /// default = true
     #[prost(bool, optional, tag = "1003")]
     pub condition_cache_top_k: ::core::option::Option<bool>,
+    /// default = true
+    #[prost(bool, optional, tag = "1004")]
+    pub verified_join_probe: ::core::option::Option<bool>,
     /// default = 1024 * 1024
     #[prost(uint64, tag = "7")]
     pub data_pagesize_limit: u64,

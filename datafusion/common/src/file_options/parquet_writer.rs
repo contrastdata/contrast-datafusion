@@ -241,6 +241,7 @@ impl ParquetOptions {
             adaptive_row_filters: _,
             condition_cache: _,
             condition_cache_top_k: _,
+            verified_join_probe: _,
             allow_single_file_parallelism: _,
             maximum_parallel_row_group_writers: _,
             maximum_buffered_record_batches_per_stream: _,
@@ -502,6 +503,7 @@ mod tests {
             adaptive_row_filters: defaults.adaptive_row_filters,
             condition_cache: defaults.condition_cache,
             condition_cache_top_k: defaults.condition_cache_top_k,
+            verified_join_probe: defaults.verified_join_probe,
             allow_single_file_parallelism: defaults.allow_single_file_parallelism,
             maximum_parallel_row_group_writers: defaults
                 .maximum_parallel_row_group_writers,
@@ -625,6 +627,7 @@ mod tests {
                 adaptive_row_filters: global_options_defaults.adaptive_row_filters,
                 condition_cache: global_options_defaults.condition_cache,
                 condition_cache_top_k: global_options_defaults.condition_cache_top_k,
+                verified_join_probe: global_options_defaults.verified_join_probe,
                 allow_single_file_parallelism: global_options_defaults
                     .allow_single_file_parallelism,
                 maximum_parallel_row_group_writers: global_options_defaults

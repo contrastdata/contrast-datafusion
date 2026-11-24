@@ -907,6 +907,7 @@ impl TryFrom<&ParquetOptions> for protobuf::ParquetOptions {
             adaptive_row_filters: value.adaptive_row_filters,
             condition_cache: Some(value.condition_cache),
             condition_cache_top_k: Some(value.condition_cache_top_k),
+            verified_join_probe: Some(value.verified_join_probe),
             data_pagesize_limit: value.data_pagesize_limit as u64,
             write_batch_size: value.write_batch_size as u64,
             writer_version: value.writer_version.to_string(),
