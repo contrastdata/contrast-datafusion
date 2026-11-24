@@ -13,14 +13,14 @@ use crate::{OptimizerConfig, OptimizerRule};
 use arrow::datatypes::DataType;
 use datafusion_common::{
     Column, DataFusionError, HashSet, Result, assert_or_internal_err,
-    tree_node::Transformed,
+    internal_datafusion_err, tree_node::Transformed,
 };
 use datafusion_expr::builder::project;
 use datafusion_expr::expr::{AggregateFunctionParams, GroupingSet, ScalarFunction};
 use datafusion_expr::utils::grouping_set_to_exprlist;
 use datafusion_expr::{
-    AggregateUDF, Expr, ExprSchemable, ScalarUDF, bitwise_and, bitwise_or,
-    bitwise_shift_left, bitwise_shift_right, cast, col,
+    AggregateUDF, Expr, ExprSchemable, LogicalPlanBuilder, ScalarUDF, bitwise_and,
+    bitwise_or, bitwise_shift_left, bitwise_shift_right, cast, col,
     expr::AggregateFunction,
     lit,
     logical_plan::{Aggregate, LogicalPlan},
@@ -186,7 +186,7 @@ fn is_single_distinct_agg(
                     order_by,
                     null_treatment,
                 },
-        }) = expr
+        }) = unaliased(expr)
         {
             if filter.is_some() || !order_by.is_empty() {
                 return Ok(false);
@@ -209,6 +209,15 @@ fn is_single_distinct_agg(
         }
     }
     Ok(aggregate_count == aggr_expr.len() && fields_set.len() == 1)
+}
+
+/// `expr` without its alias: the projection above the rewrite gives each
+/// aggregate the name of its field.
+fn unaliased(expr: &Expr) -> &Expr {
+    match expr {
+        Expr::Alias(alias) => &alias.expr,
+        expr => expr,
+    }
 }
 
 /// The functions that make a `count` of the counts of the inner groups:
@@ -294,12 +303,23 @@ fn expanded_grouping_sets(group_expr: &[Expr]) -> Option<(Vec<Expr>, Vec<Vec<Exp
     unique.then_some((exprs, sets))
 }
 
+/// The name of the inner grouping ID in an outer aggregate over grouping sets
+/// of its own.
+const INNER_GROUPING_ID: &str = "inner_grouping_id";
+
 /// The rewrite of an aggregate over the grouping sets `sets` of the columns
 /// `exprs`: the inner aggregate groups by each set and the distinct argument,
 /// `distinct`, which finds the distinct values of each set's groups, and the
 /// outer one groups by the columns and the inner grouping ID, which tells the
 /// sets apart. The projection above makes the grouping ID of the original
 /// aggregate from the inner one's bits, as its columns are in another order.
+///
+/// An empty set gives the original aggregate a grand-total row even over no
+/// rows, which the inner sets, all of which hold the distinct argument, do
+/// not. The outer aggregate then also groups by the empty set and sums a 1
+/// for each inner row, and a filter keeps that group only where the sum is
+/// NULL: it is the grand total over no rows, the aggregates' values over no
+/// rows.
 #[expect(clippy::too_many_arguments)]
 fn rewrite_grouping_sets(
     input: Arc<LogicalPlan>,
@@ -312,6 +332,7 @@ fn rewrite_grouping_sets(
     summed_counts: &HashSet<usize>,
     sum_of_counts: Option<&SumOfCounts>,
 ) -> Result<LogicalPlan> {
+    let grand_total = sets.iter().any(Vec::is_empty);
     let inner_sets = sets
         .into_iter()
         .map(|set| set.into_iter().chain(distinct.iter().cloned()).collect())
@@ -324,7 +345,11 @@ fn rewrite_grouping_sets(
     let inner_exprs = grouping_set_to_exprlist(&inner_agg.group_expr)?;
     let inner_count = inner_exprs.len();
     let count = exprs.len();
-    let inner_id = cast(col(Aggregate::INTERNAL_GROUPING_ID), DataType::UInt64);
+    let inner_id_name = match grand_total {
+        true => INNER_GROUPING_ID,
+        false => Aggregate::INTERNAL_GROUPING_ID,
+    };
+    let inner_id = cast(col(inner_id_name), DataType::UInt64);
     let grouping_id = exprs
         .iter()
         .enumerate()
@@ -351,28 +376,72 @@ fn rewrite_grouping_sets(
         .reduce(bitwise_or)
         .unwrap_or_else(|| lit(0u64));
     let mut outer_group_exprs = exprs.clone();
-    outer_group_exprs.push(col(Aggregate::INTERNAL_GROUPING_ID));
-    let outer_aggr = LogicalPlan::Aggregate(Aggregate::try_new(
+    let aggr_count = outer_aggr_exprs.len();
+    let mut outer_aggr_exprs = outer_aggr_exprs;
+    let (outer_group_exprs, grouping_id) = if grand_total {
+        outer_group_exprs
+            .push(col(Aggregate::INTERNAL_GROUPING_ID).alias(INNER_GROUPING_ID));
+        let sum_of_counts = sum_of_counts.ok_or_else(|| {
+            internal_datafusion_err!(
+                "a grand total over grouping sets needs a sum of counts"
+            )
+        })?;
+        outer_aggr_exprs.push(Expr::AggregateFunction(AggregateFunction::new_udf(
+            Arc::clone(&sum_of_counts.sum),
+            vec![lit(1i64)],
+            false,
+            None,
+            vec![],
+            None,
+        )));
+        // The grand total has no inner grouping ID: every column is left out.
+        let grand_total_id = lit(u64::MAX.checked_shr((64 - count) as u32).unwrap_or(0));
+        (
+            vec![Expr::GroupingSet(GroupingSet::GroupingSets(vec![
+                outer_group_exprs,
+                vec![],
+            ]))],
+            Expr::ScalarFunction(ScalarFunction::new_udf(
+                Arc::clone(&sum_of_counts.coalesce),
+                vec![grouping_id, grand_total_id],
+            )),
+        )
+    } else {
+        outer_group_exprs.push(col(Aggregate::INTERNAL_GROUPING_ID));
+        (outer_group_exprs, grouping_id)
+    };
+    let outer = Aggregate::try_new(
         Arc::new(LogicalPlan::Aggregate(inner_agg)),
         outer_group_exprs,
-        outer_aggr_exprs.clone(),
-    )?);
+        outer_aggr_exprs,
+    )?;
+    let first_aggr = outer.group_expr_len()?;
+    let outer_schema = Arc::clone(&outer.schema);
+    let mut outer_aggr = LogicalPlan::Aggregate(outer);
+    if grand_total {
+        let (_, rows) = outer_schema.qualified_field(first_aggr + aggr_count);
+        let no_rows = col(Column::from_name(rows.name())).is_null();
+        outer_aggr = LogicalPlanBuilder::from(outer_aggr)
+            .filter(col(INNER_GROUPING_ID).is_not_null().or(no_rows))?
+            .build()?;
+    }
     let (_, id_field) = schema.qualified_field(count);
     let mut alias_expr = exprs;
     alias_expr.push(
         cast(grouping_id, id_field.data_type().clone())
             .alias(Aggregate::INTERNAL_GROUPING_ID),
     );
-    for (position, expr) in outer_aggr_exprs.into_iter().enumerate() {
-        let idx = position + count + 1;
+    for position in 0..aggr_count {
+        let value = Expr::Column(Column::from(
+            outer_schema.qualified_field(first_aggr + position),
+        ));
         let expr = match sum_of_counts {
             Some(sum_of_counts) if summed_counts.contains(&position) => {
-                let sum = Column::from(outer_aggr.schema().qualified_field(idx));
-                sum_of_counts.count(Expr::Column(sum))
+                sum_of_counts.count(value)
             }
-            _ => expr,
+            _ => value,
         };
-        let (qualifier, field) = schema.qualified_field(idx);
+        let (qualifier, field) = schema.qualified_field(position + count + 1);
         alias_expr.push(expr.alias_qualified(qualifier.cloned(), field.name()));
     }
     project(outer_aggr, alias_expr)
@@ -414,7 +483,12 @@ impl OptimizerRule for SingleDistinctToGroupBy {
             return Ok(Transformed::no(plan));
         }
         let grouping_sets = if contains_grouping_set(&aggregate.group_expr) {
-            let Some(sets) = expanded_grouping_sets(&aggregate.group_expr) else {
+            // A grand total over no rows is told apart by a sum of the inner rows.
+            let Some(sets) =
+                expanded_grouping_sets(&aggregate.group_expr).filter(|(_, sets)| {
+                    sum_of_counts.is_some() || !sets.iter().any(Vec::is_empty)
+                })
+            else {
                 return Ok(Transformed::no(plan));
             };
             Some(sets)
@@ -481,7 +555,14 @@ impl OptimizerRule for SingleDistinctToGroupBy {
                 let outer_aggr_exprs = aggr_expr
                     .into_iter()
                     .enumerate()
-                    .map(|(position, aggr_expr)| match aggr_expr {
+                    .map(|(position, aggr_expr)| {
+                    // An alias names its outer aggregate, which two equal distinct
+                    // aggregates would otherwise share.
+                    let (aggr_expr, name) = match aggr_expr {
+                        Expr::Alias(alias) => (*alias.expr, Some(alias.name)),
+                        aggr_expr => (aggr_expr, None),
+                    };
+                    let outer: Result<Expr> = match aggr_expr {
                         Expr::AggregateFunction(AggregateFunction {
                             func,
                             params:
@@ -576,7 +657,12 @@ impl OptimizerRule for SingleDistinctToGroupBy {
                                 )))
                             }
                         }
-                        _ => Ok(aggr_expr),
+                        aggr_expr => Ok(aggr_expr),
+                    };
+                    Ok(match name {
+                        Some(name) => outer?.alias(name),
+                        None => outer?,
+                    })
                     })
                     .collect::<Result<Vec<_>>>()?;
 
@@ -607,10 +693,11 @@ impl OptimizerRule for SingleDistinctToGroupBy {
                     .map(|(expr, _)| expr.clone())
                     .collect();
 
+                let aggr_count = outer_aggr_exprs.len();
                 let outer_aggr = LogicalPlan::Aggregate(Aggregate::try_new(
                     Arc::new(inner_agg),
                     outer_group_exprs,
-                    outer_aggr_exprs.clone(),
+                    outer_aggr_exprs,
                 )?);
 
                 // so the aggregates are displayed in the same way even after the rewrite
@@ -626,15 +713,16 @@ impl OptimizerRule for SingleDistinctToGroupBy {
                         None => group_expr,
                     })
                     .collect();
-                for (position, expr) in outer_aggr_exprs.into_iter().enumerate() {
+                for position in 0..aggr_count {
                     let idx = position + group_size;
+                    let value = Expr::Column(Column::from(
+                        outer_aggr.schema().qualified_field(idx),
+                    ));
                     let expr = match &sum_of_counts {
                         Some(sum_of_counts) if summed_counts.contains(&position) => {
-                            let sum =
-                                Column::from(outer_aggr.schema().qualified_field(idx));
-                            sum_of_counts.count(Expr::Column(sum))
+                            sum_of_counts.count(value)
                         }
-                        _ => expr,
+                        _ => value,
                     };
                     let (qualifier, field) = schema.qualified_field(idx);
                     let current_type = outer_aggr.schema().field(idx).data_type();
@@ -932,15 +1020,18 @@ mod tests {
             .aggregate(vec![grouping_set], vec![count_distinct(col("c"))])?
             .build()?;
 
-        assert_optimized_plan_equal!(
-            plan,
-            @r"
-        Projection: test.a, test.b, CAST(CAST(__grouping_id AS UInt64) >> UInt64(1) & UInt64(1) << UInt64(1) | CAST(__grouping_id AS UInt64) >> UInt64(0) & UInt64(1) << UInt64(0) AS UInt8) AS __grouping_id, count(alias1) AS count(DISTINCT test.c) [a:UInt32;N, b:UInt32;N, __grouping_id:UInt8, count(DISTINCT test.c):Int64]
-          Aggregate: groupBy=[[test.a, test.b, __grouping_id]], aggr=[[count(alias1)]] [a:UInt32;N, b:UInt32;N, __grouping_id:UInt8, count(alias1):Int64]
-            Aggregate: groupBy=[[GROUPING SETS ((test.c AS alias1), (test.a, test.c AS alias1), (test.b, test.c AS alias1), (test.a, test.b, test.c AS alias1))]], aggr=[[]] [alias1:UInt32;N, a:UInt32;N, b:UInt32;N, __grouping_id:UInt8]
-              TableScan: test [a:UInt32, b:UInt32, c:UInt32]
+        // The grand total of the empty set is the sum of no inner rows.
+        insta::assert_snapshot!(
+            optimized(plan, true, true)?,
+            @"
+        Projection: test.a, test.b, CAST(coalesce(CAST(inner_grouping_id AS UInt64) >> UInt64(1) & UInt64(1) << UInt64(1) | CAST(inner_grouping_id AS UInt64) >> UInt64(0) & UInt64(1) << UInt64(0), UInt64(3)) AS UInt8) AS __grouping_id, count(alias1) AS count(DISTINCT test.c) [a:UInt32;N, b:UInt32;N, __grouping_id:UInt8, count(DISTINCT test.c):Int64]
+          Filter: inner_grouping_id IS NOT NULL OR sum(Int64(1)) IS NULL [a:UInt32;N, b:UInt32;N, inner_grouping_id:UInt8;N, __grouping_id:UInt8, count(alias1):Int64, sum(Int64(1)):Int64;N]
+            Aggregate: groupBy=[[GROUPING SETS ((test.a, test.b, __grouping_id AS inner_grouping_id), ())]], aggr=[[count(alias1), sum(Int64(1))]] [a:UInt32;N, b:UInt32;N, inner_grouping_id:UInt8;N, __grouping_id:UInt8, count(alias1):Int64, sum(Int64(1)):Int64;N]
+              Aggregate: groupBy=[[GROUPING SETS ((test.c AS alias1), (test.a, test.c AS alias1), (test.b, test.c AS alias1), (test.a, test.b, test.c AS alias1))]], aggr=[[]] [alias1:UInt32;N, a:UInt32;N, b:UInt32;N, __grouping_id:UInt8]
+                TableScan: test [a:UInt32, b:UInt32, c:UInt32]
         "
-        )
+        );
+        Ok(())
     }
 
     #[test]
@@ -954,15 +1045,102 @@ mod tests {
             .aggregate(vec![grouping_set], vec![count_distinct(col("c"))])?
             .build()?;
 
-        assert_optimized_plan_equal!(
-            plan,
-            @r"
-        Projection: test.a, test.b, CAST(CAST(__grouping_id AS UInt64) >> UInt64(1) & UInt64(1) << UInt64(1) | CAST(__grouping_id AS UInt64) >> UInt64(0) & UInt64(1) << UInt64(0) AS UInt8) AS __grouping_id, count(alias1) AS count(DISTINCT test.c) [a:UInt32;N, b:UInt32;N, __grouping_id:UInt8, count(DISTINCT test.c):Int64]
-          Aggregate: groupBy=[[test.a, test.b, __grouping_id]], aggr=[[count(alias1)]] [a:UInt32;N, b:UInt32;N, __grouping_id:UInt8, count(alias1):Int64]
-            Aggregate: groupBy=[[GROUPING SETS ((test.c AS alias1), (test.a, test.c AS alias1), (test.a, test.b, test.c AS alias1))]], aggr=[[]] [alias1:UInt32;N, a:UInt32;N, b:UInt32;N, __grouping_id:UInt8]
+        // The grand total of the empty set is the sum of no inner rows.
+        insta::assert_snapshot!(
+            optimized(plan, true, true)?,
+            @"
+        Projection: test.a, test.b, CAST(coalesce(CAST(inner_grouping_id AS UInt64) >> UInt64(1) & UInt64(1) << UInt64(1) | CAST(inner_grouping_id AS UInt64) >> UInt64(0) & UInt64(1) << UInt64(0), UInt64(3)) AS UInt8) AS __grouping_id, count(alias1) AS count(DISTINCT test.c) [a:UInt32;N, b:UInt32;N, __grouping_id:UInt8, count(DISTINCT test.c):Int64]
+          Filter: inner_grouping_id IS NOT NULL OR sum(Int64(1)) IS NULL [a:UInt32;N, b:UInt32;N, inner_grouping_id:UInt8;N, __grouping_id:UInt8, count(alias1):Int64, sum(Int64(1)):Int64;N]
+            Aggregate: groupBy=[[GROUPING SETS ((test.a, test.b, __grouping_id AS inner_grouping_id), ())]], aggr=[[count(alias1), sum(Int64(1))]] [a:UInt32;N, b:UInt32;N, inner_grouping_id:UInt8;N, __grouping_id:UInt8, count(alias1):Int64, sum(Int64(1)):Int64;N]
+              Aggregate: groupBy=[[GROUPING SETS ((test.c AS alias1), (test.a, test.c AS alias1), (test.a, test.b, test.c AS alias1))]], aggr=[[]] [alias1:UInt32;N, a:UInt32;N, b:UInt32;N, __grouping_id:UInt8]
+                TableScan: test [a:UInt32, b:UInt32, c:UInt32]
+        "
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn grouping_sets_with_a_grand_total_need_a_sum_of_counts() -> Result<()> {
+        let plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .aggregate(
+                vec![Expr::GroupingSet(GroupingSet::Rollup(vec![col("a")]))],
+                vec![count_distinct(col("c"))],
+            )?
+            .build()?;
+        let kept = plan.display_indent_schema().to_string();
+        assert_eq!(optimized(plan, true, false)?, kept);
+        Ok(())
+    }
+
+    #[test]
+    fn counts_beside_a_distinct_count_under_rollup() -> Result<()> {
+        let plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .aggregate(
+                vec![Expr::GroupingSet(GroupingSet::Rollup(vec![
+                    col("a"),
+                    col("b"),
+                ]))],
+                vec![count_distinct(col("c")), count(lit(1i64))],
+            )?
+            .build()?;
+        insta::assert_snapshot!(
+            optimized(plan, true, true)?,
+            @"
+        Projection: test.a, test.b, CAST(coalesce(CAST(inner_grouping_id AS UInt64) >> UInt64(1) & UInt64(1) << UInt64(1) | CAST(inner_grouping_id AS UInt64) >> UInt64(0) & UInt64(1) << UInt64(0), UInt64(3)) AS UInt8) AS __grouping_id, count(alias1) AS count(DISTINCT test.c), coalesce(sum(alias2), Int64(0)) AS count(Int64(1)) [a:UInt32;N, b:UInt32;N, __grouping_id:UInt8, count(DISTINCT test.c):Int64, count(Int64(1)):Int64]
+          Filter: inner_grouping_id IS NOT NULL OR sum(Int64(1)) IS NULL [a:UInt32;N, b:UInt32;N, inner_grouping_id:UInt8;N, __grouping_id:UInt8, count(alias1):Int64, sum(alias2):Int64;N, sum(Int64(1)):Int64;N]
+            Aggregate: groupBy=[[GROUPING SETS ((test.a, test.b, __grouping_id AS inner_grouping_id), ())]], aggr=[[count(alias1), sum(alias2), sum(Int64(1))]] [a:UInt32;N, b:UInt32;N, inner_grouping_id:UInt8;N, __grouping_id:UInt8, count(alias1):Int64, sum(alias2):Int64;N, sum(Int64(1)):Int64;N]
+              Aggregate: groupBy=[[GROUPING SETS ((test.c AS alias1), (test.a, test.c AS alias1), (test.a, test.b, test.c AS alias1))]], aggr=[[count(Int64(1)) AS alias2]] [alias1:UInt32;N, a:UInt32;N, b:UInt32;N, __grouping_id:UInt8, alias2:Int64]
+                TableScan: test [a:UInt32, b:UInt32, c:UInt32]
+        "
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn aliased_aggregates_keep_their_names() -> Result<()> {
+        let plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .aggregate(
+                vec![col("a")],
+                vec![
+                    count_distinct(col("c")).alias("values"),
+                    count(lit(1i64)),
+                    count(lit(1i64)).alias("input_rows"),
+                ],
+            )?
+            .build()?;
+        insta::assert_snapshot!(
+            optimized(plan, true, true)?,
+            @"
+        Projection: test.a, values AS values, coalesce(sum(alias2), Int64(0)) AS count(Int64(1)), coalesce(input_rows, Int64(0)) AS input_rows [a:UInt32, values:Int64, count(Int64(1)):Int64, input_rows:Int64]
+          Aggregate: groupBy=[[test.a]], aggr=[[count(alias1) AS values, sum(alias2), sum(alias3) AS input_rows]] [a:UInt32, values:Int64, sum(alias2):Int64;N, input_rows:Int64;N]
+            Aggregate: groupBy=[[test.a, test.c AS alias1]], aggr=[[count(Int64(1)) AS alias2, count(Int64(1)) AS alias3]] [a:UInt32, alias1:UInt32, alias2:Int64, alias3:Int64]
               TableScan: test [a:UInt32, b:UInt32, c:UInt32]
         "
-        )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn equal_distinct_aggregates_keep_their_aliases() -> Result<()> {
+        let plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .aggregate(
+                vec![col("a")],
+                vec![
+                    count_distinct(col("c")).alias("x"),
+                    count_distinct(col("c")).alias("y"),
+                ],
+            )?
+            .build()?;
+        insta::assert_snapshot!(
+            optimized(plan, true, true)?,
+            @"
+        Projection: test.a, x AS x, y AS y [a:UInt32, x:Int64, y:Int64]
+          Aggregate: groupBy=[[test.a]], aggr=[[count(alias1) AS x, count(alias1) AS y]] [a:UInt32, x:Int64, y:Int64]
+            Aggregate: groupBy=[[test.a, test.c AS alias1]], aggr=[[]] [a:UInt32, alias1:UInt32]
+              TableScan: test [a:UInt32, b:UInt32, c:UInt32]
+        "
+        );
+        Ok(())
     }
 
     #[test]

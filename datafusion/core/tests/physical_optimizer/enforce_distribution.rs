@@ -3096,9 +3096,12 @@ fn key_grouped_aggregate_reuses_key_groups() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn key_grouped_grouping_set_aggregate_rehashes_with_grouping_id() -> Result<()> {
-    let input = key_grouped_scan(&["a"], "bucket[3](long)", 3)?;
+/// A final aggregate over grouping sets of `a` and `b`, `groups` marking what
+/// each set leaves out, above its partial aggregate over `input`.
+fn grouping_set_aggregate(
+    input: Arc<dyn ExecutionPlan>,
+    groups: Vec<Vec<bool>>,
+) -> Result<Arc<dyn ExecutionPlan>> {
     let input_schema = input.schema();
     let group_by = PhysicalGroupBy::new(
         vec![
@@ -3109,7 +3112,7 @@ fn key_grouped_grouping_set_aggregate_rehashes_with_grouping_id() -> Result<()> 
             (lit(ScalarValue::Int64(None)), "a".to_string()),
             (lit(ScalarValue::Int64(None)), "b".to_string()),
         ],
-        vec![vec![false, true], vec![false, false]],
+        groups,
         true,
     );
     let partial = Arc::new(AggregateExec::try_new(
@@ -3120,18 +3123,65 @@ fn key_grouped_grouping_set_aggregate_rehashes_with_grouping_id() -> Result<()> 
         input,
         Arc::clone(&input_schema),
     )?);
-    let aggregate = Arc::new(AggregateExec::try_new(
+    Ok(Arc::new(AggregateExec::try_new(
         AggregateMode::FinalPartitioned,
         group_by.as_final(),
         vec![],
         vec![],
         Arc::clone(&partial) as _,
         partial.schema(),
-    )?);
+    )?))
+}
+
+#[test]
+fn key_grouped_grouping_set_aggregate_keeps_key_groups_every_set_holds() -> Result<()> {
+    // `GROUPING SETS ((a), (a, b))`: the rows of a group share their `a`.
+    let aggregate = grouping_set_aggregate(
+        key_grouped_scan(&["a"], "bucket[3](long)", 3)?,
+        vec![vec![false, true], vec![false, false]],
+    )?;
+    assert!(repartitions_after_enforcement(aggregate, 3).is_empty());
+
+    Ok(())
+}
+
+#[test]
+fn key_grouped_grouping_set_aggregate_rehashes_with_grouping_id() -> Result<()> {
+    // `GROUPING SETS ((a), (b))`: the set `(b)` writes NULL for `a`.
+    let aggregate = grouping_set_aggregate(
+        key_grouped_scan(&["a"], "bucket[3](long)", 3)?,
+        vec![vec![false, true], vec![true, false]],
+    )?;
     assert_eq!(
         repartitions_after_enforcement(aggregate, 3),
         [
             "RepartitionExec: partitioning=Hash([a@0, b@1, __grouping_id@2], 3), input_partitions=3"
+        ]
+    );
+
+    Ok(())
+}
+
+#[test]
+fn hash_grouping_set_aggregate_keeps_the_hash_every_set_holds() -> Result<()> {
+    let hashed = || {
+        parquet_exec_with_output_partitioning(Partitioning::Hash(
+            vec![Arc::new(Column::new("a", 0))],
+            4,
+        ))
+    };
+    // `GROUPING SETS ((a), (a, b))` keeps `a`, `ROLLUP (a, b)` leaves it out of `()`.
+    let held =
+        grouping_set_aggregate(hashed(), vec![vec![false, true], vec![false, false]])?;
+    assert!(repartitions_after_enforcement(held, 4).is_empty());
+    let rollup = grouping_set_aggregate(
+        hashed(),
+        vec![vec![true, true], vec![false, true], vec![false, false]],
+    )?;
+    assert_eq!(
+        repartitions_after_enforcement(rollup, 4),
+        [
+            "RepartitionExec: partitioning=Hash([a@0, b@1, __grouping_id@2], 4), input_partitions=4"
         ]
     );
 
