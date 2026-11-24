@@ -204,6 +204,10 @@ fn column_bounds(
             .filter(|_| !whole)
             .and_then(|(column_index, offset_index)| {
                 let locations = offset_index.get(*row_group)?.get(leaf)?.page_locations();
+                // A page index loaded for other columns leaves this one without pages.
+                if locations.is_empty() {
+                    return None;
+                }
                 let row_groups = [row_group];
                 Some((
                     locations,
