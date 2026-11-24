@@ -2519,6 +2519,32 @@ pub(crate) fn build_pruning_predicates(
         .build(Arc::clone(predicate))
 }
 
+/// The gap below which the page index ranges of a scan are read as one: `object_store`'s
+/// coalescing gap, at which reading the bytes between costs about as much as another request.
+/// Smaller gaps made more requests and, with tens of thousands of ranges, more work per
+/// range than the bytes saved; reading the page index's whole region read more of it for
+/// selective scans.
+const PAGE_INDEX_COALESCE_GAP: u64 = object_store::OBJECT_STORE_COALESCE_DEFAULT;
+
+/// `ranges`, sorted, with those less than `gap` bytes apart read as one.
+fn coalesce_index_ranges(
+    ranges: &[std::ops::Range<u64>],
+    gap: u64,
+) -> Vec<std::ops::Range<u64>> {
+    let mut sorted = ranges.to_vec();
+    sorted.sort_unstable_by_key(|range| range.start);
+    let mut coalesced: Vec<std::ops::Range<u64>> = Vec::with_capacity(sorted.len());
+    for range in sorted {
+        match coalesced.last_mut() {
+            Some(last) if range.start <= last.end.saturating_add(gap) => {
+                last.end = last.end.max(range.end)
+            }
+            _ => coalesced.push(range),
+        }
+    }
+    coalesced
+}
+
 /// The column chunks whose column and offset indexes a scan of a file loads.
 struct PageIndexMasks {
     column_index: ColumnChunkMask,
@@ -2528,7 +2554,8 @@ struct PageIndexMasks {
 /// Returns a `ArrowReaderMetadata` with the page index of the column chunks
 /// `masks` selects loaded, loading it from the underlying `AsyncFileReader`
 /// of a file of `file_size` bytes if necessary: only their byte ranges, read
-/// as the file's metadata.
+/// as the file's metadata, those within [`PAGE_INDEX_COALESCE_GAP`] of each
+/// other as one.
 async fn load_page_index<T: AsyncFileReader>(
     reader_metadata: ArrowReaderMetadata,
     input: &mut T,
@@ -2558,6 +2585,7 @@ async fn load_page_index<T: AsyncFileReader>(
         let new_parquet_metadata = loop {
             match decoder.try_decode()? {
                 DecodeResult::NeedsData(ranges) => {
+                    let ranges = coalesce_index_ranges(&ranges, PAGE_INDEX_COALESCE_GAP);
                     let data = input.get_metadata_ranges(ranges.clone()).await?;
                     decoder.push_ranges(ranges, data)?;
                 }
@@ -5795,6 +5823,20 @@ mod test {
             (scanned as u64) < others + index_bytes / 50,
             "read {scanned} bytes, {others} of data and footer, {index_bytes} of page index"
         );
+    }
+
+    #[test]
+    fn page_index_ranges_coalesce_within_the_gap() {
+        assert_eq!(
+            coalesce_index_ranges(&[30..40, 0..10, 12..20, 100..110, 105..130], 2),
+            vec![0..20, 30..40, 100..130]
+        );
+        assert_eq!(coalesce_index_ranges(&[0..10, 25..30], 15), vec![0..30]);
+        assert_eq!(
+            coalesce_index_ranges(&[0..10, 25..30], 0),
+            vec![0..10, 25..30]
+        );
+        assert!(coalesce_index_ranges(&[], 10).is_empty());
     }
 
     /// Readers of `store` whose metadata has the column indexes of every column but the
