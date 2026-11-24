@@ -1271,6 +1271,8 @@ message ParquetScanExecNode {
   PhysicalExprNode predicate = 3;
 
   datafusion_common.TableParquetOptions parquet_options = 4;
+  // Advisory timestamp order for a scalar MIN/MAX. Older plans have no hint.
+  PhysicalSortExprNode preferred_extremum = 5;
 }
 
 message CsvScanExecNode {
