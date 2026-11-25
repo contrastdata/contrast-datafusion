@@ -1275,6 +1275,72 @@ mod tests {
         Ok(())
     }
 
+    /// Files of one morsel each, under a row limit and free to plan ahead: the first
+    /// `empty` files yield no rows, the next one a row each.
+    fn limited_files(empty: usize, total: usize) -> FileStreamMorselTest {
+        let mut test = FileStreamMorselTest::new();
+        for i in 0..total {
+            let batches = if i < empty {
+                vec![]
+            } else {
+                vec![41 + i as i32]
+            };
+            test = test.with_file(
+                MockPlanner::builder(format!("file{}.parquet", i + 1))
+                    .add_plan(
+                        MockPlanBuilder::new()
+                            .with_morsel_batches(MorselId(10 + i), batches),
+                    )
+                    .return_none(),
+            );
+        }
+        test.morselizer = test.morselizer.with_files_ahead(16);
+        test.with_max_lookahead(16).with_limit(1)
+    }
+
+    /// Verifies that under a row limit a stream free to plan ahead holds one file
+    /// while its files meet the limit: a limit the first file meets opens no other.
+    #[tokio::test]
+    async fn morsel_limit_met_by_the_first_file_plans_nothing_ahead() -> Result<()> {
+        let run = limited_files(0, 4).run().await.unwrap();
+        assert!(
+            run.starts_with("----- Output Stream -----\nBatch: 41\nDone"),
+            "{run}"
+        );
+        assert!(!run.contains("morselize_file: file2.parquet"), "{run}");
+        Ok(())
+    }
+
+    /// Verifies that under a row limit a stream plans files ahead once its files
+    /// come up short, in growing waves: one file, then four.
+    #[tokio::test]
+    async fn morsel_limit_plans_ahead_in_waves_once_files_come_up_short() -> Result<()> {
+        let run = limited_files(6, 8).run().await.unwrap();
+        assert!(
+            run.starts_with("----- Output Stream -----\nBatch: 47\nDone"),
+            "{run}"
+        );
+        // The first file alone, until it comes up short.
+        assert!(
+            line_of(&run, "morsel_stream_finished: MorselId(10)")
+                < line_of(&run, "morselize_file: file2.parquet"),
+            "{run}"
+        );
+        // Then four at once: the fifth is planned before the second is read.
+        assert!(
+            line_of(&run, "morselize_file: file5.parquet")
+                < line_of(&run, "morsel_stream_finished: MorselId(11)"),
+            "{run}"
+        );
+        // But not the sixth, which waits for the next wave.
+        assert!(
+            line_of(&run, "morsel_stream_finished: MorselId(11)")
+                < line_of(&run, "morselize_file: file6.parquet"),
+            "{run}"
+        );
+        Ok(())
+    }
+
     /// Return a morsel test with two partitions:
     /// Partition 0: file1, file2, file3
     /// Partition 1: file4

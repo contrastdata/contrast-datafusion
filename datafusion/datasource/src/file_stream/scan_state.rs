@@ -16,6 +16,10 @@ use futures::{FutureExt as _, StreamExt as _};
 use super::work_source::WorkSource;
 use super::{FileStreamMetrics, OnError};
 
+/// How many times a stream under a row limit grows the files it holds when they come up short:
+/// Spark's default `spark.sql.limit.scaleUpFactor`.
+const LIMIT_SCALE_UP: usize = 4;
+
 /// State [`FileStreamState::Scan`].
 ///
 /// There is one `ScanState` per `FileStream`, and thus per output partition.
@@ -28,9 +32,10 @@ use super::{FileStreamMetrics, OnError};
 ///
 /// Files are planned in order, each with at most one planner I/O outstanding:
 /// [`Morselizer::files_ahead`] files ahead of the one being read, up to
-/// `max_lookahead` once planning prunes a file. Nothing is planned ahead under a row limit, or while the
-/// morselizer would plan a file differently later; from a queue shared with
-/// siblings, only while a file is left for each of them.
+/// `max_lookahead` once planning prunes a file. Under a row limit nothing is planned ahead until
+/// files come up short of it, and then in growing waves (see [`ScanState::wanted_under_limit`]).
+/// Nothing is planned ahead while the morselizer would plan a file differently later; from a queue
+/// shared with siblings, only while a file is left for each of them.
 ///
 /// # State Transitions
 ///
@@ -55,6 +60,11 @@ pub(super) struct ScanState {
     work_source: WorkSource,
     /// Remaining row limit, if any.
     remain: Option<usize>,
+    /// The row limit the stream started with, if any.
+    limit: Option<usize>,
+    /// The files, or morsels of files, that the stream finished, read or pruned, short of its
+    /// limit: under a limit, how far it plans ahead grows with them.
+    short: usize,
     /// The morselizer used to plan files.
     morselizer: Box<dyn Morselizer>,
     /// Behavior if opening or scanning a file fails.
@@ -126,6 +136,8 @@ impl ScanState {
         Self {
             work_source,
             remain,
+            limit: remain,
+            short: 0,
             morselizer,
             on_error,
             files: VecDeque::new(),
@@ -146,11 +158,19 @@ impl ScanState {
     /// has finished. Finished files leave, so that pruned ones make room.
     fn plan(&mut self, cx: &mut Context<'_>) {
         loop {
+            let before = self.files.len();
+            self.files
+                .retain(|file| !(file.is_finished() && !file.has_data));
+            if self.remain.is_some() {
+                // A file pruned whole came up short of the limit.
+                self.short += before - self.files.len();
+            }
             self.files.retain(|file| !file.is_finished());
-            let wanted = if self.remain.is_some()
-                || (self.reader.is_none() && self.lookahead == 1)
-                || !self.morselizer.plans_ahead()
-            {
+            let wanted = if !self.morselizer.plans_ahead() {
+                1
+            } else if self.remain.is_some() {
+                self.wanted_under_limit()
+            } else if self.reader.is_none() && self.lookahead == 1 {
                 1
             } else {
                 1 + self.lookahead
@@ -181,6 +201,37 @@ impl ScanState {
                 return;
             }
         }
+    }
+
+    /// How many files a stream under a row limit holds, planned or being read: one, until files
+    /// come up short of the limit, and then waves that grow as Spark's take grows the partitions
+    /// it scans (`spark.sql.limit.scaleUpFactor`): by [`LIMIT_SCALE_UP`] times the files short
+    /// so far while none of their rows matched, else to the files that the rows found so far
+    /// suggest, with half as many again, at most that growth. The lookahead bounds it as it
+    /// bounds any stream: files with data, which planning fetches the first of, are planned at
+    /// most the morselizer's files ahead.
+    fn wanted_under_limit(&self) -> usize {
+        let (Some(limit), Some(remain)) = (self.limit, self.remain) else {
+            return 1;
+        };
+        let short = self.short;
+        if short == 0 {
+            return 1;
+        }
+        let most = short.saturating_mul(LIMIT_SCALE_UP);
+        let found = limit.saturating_sub(remain);
+        let next = if found == 0 {
+            most
+        } else {
+            // Spark: ceil(1.5 * limit * scanned / found) - scanned.
+            let estimate =
+                (3 * limit as u128 * short as u128).div_ceil(2 * found as u128);
+            usize::try_from(estimate)
+                .unwrap_or(usize::MAX)
+                .saturating_sub(short)
+                .clamp(1, most)
+        };
+        next.min(1 + self.lookahead)
     }
 
     /// Advances the planning of the file at `index` by its I/O, if it has
@@ -301,6 +352,9 @@ impl ScanState {
                 }
                 Poll::Ready(None) => {
                     self.reader = None;
+                    if self.remain.is_some() {
+                        self.short += 1;
+                    }
                     self.metrics.files_processed.add(1);
                     self.metrics.time_scanning_until_data.stop();
                     self.metrics.time_scanning_total.stop();
