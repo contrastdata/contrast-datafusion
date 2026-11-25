@@ -31,8 +31,8 @@ const MAX_CACHED_GROUP_WIDTH: usize = 16;
 const MIN_CAPACITY: usize = 16;
 /// Tables larger than this do not stay in a core's second-level cache, which
 /// its hardware threads share, so that their lookups pay for prefetching the
-/// memory of lookups ahead.
-const PREFETCH_ABOVE_BYTES: usize = 1 << 20;
+/// memory of lookups ahead; so do the group values that lookups compare.
+pub const PREFETCH_ABOVE_BYTES: usize = 1 << 20;
 /// How many lookups ahead [`GroupHashTable::prefetch_ahead`] prefetches: enough
 /// to cover a memory access.
 pub const PREFETCH_DISTANCE: usize = 16;
