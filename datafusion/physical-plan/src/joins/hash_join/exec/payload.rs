@@ -173,7 +173,7 @@ impl JoinBuild {
                 ))
             });
         let charge = reservation.new_empty();
-        if charge.try_grow(bytes).is_err() {
+        if charge.try_grow_optional(bytes).is_err() {
             return Ok(None);
         }
         let columns = schema
