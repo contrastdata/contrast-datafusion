@@ -349,7 +349,33 @@ impl DynamicFilterPhysicalExpr {
             self.remapped_children.as_ref(),
             new_expr,
         )?;
+        self.store(new_expr);
+        Ok(())
+    }
 
+    /// The children this filter was created with, as its creator sees them.
+    ///
+    /// [`PhysicalExpr::children`] returns the children as this instance sees them, which
+    /// [`PhysicalExpr::with_new_children`] remapped when the filter was pushed down, for example
+    /// into a scan's schema. An expression of these original children, passed to
+    /// [`Self::update_original`], reaches every instance of the filter with its own children.
+    pub fn original_children(&self) -> &[Arc<dyn PhysicalExpr>] {
+        &self.children
+    }
+
+    /// Updates the expression of every instance of this filter to `new_expr`, an expression of
+    /// [`Self::original_children`], and notifies all waiters, whichever instance it is called on.
+    ///
+    /// [`Self::update`] remaps `new_expr` to this instance's children first, which suits only this
+    /// instance and those with the same children: code that fills a filter from an instance it
+    /// found in a plan, such as a scan's, whose other instances read other schemas, calls this.
+    pub fn update_original(&self, new_expr: Arc<dyn PhysicalExpr>) -> Result<()> {
+        self.store(new_expr);
+        Ok(())
+    }
+
+    /// Stores `new_expr` as the filter's expression and notifies all waiters.
+    fn store(&self, new_expr: Arc<dyn PhysicalExpr>) {
         // Load the current inner, increment generation, and store the new one
         let mut current = self.inner.write();
         let new_generation = current.generation + 1;
@@ -380,7 +406,6 @@ impl DynamicFilterPhysicalExpr {
         let _ = self.state_watch.send(FilterState::InProgress {
             generation: new_generation,
         });
-        Ok(())
     }
 
     /// Mark this dynamic filter as complete and broadcast to all waiters.
@@ -904,6 +929,70 @@ mod test {
     use datafusion_common::ScalarValue;
 
     use super::*;
+
+    #[test]
+    fn test_update_original_from_a_remapped_instance() {
+        let table_schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("b", DataType::Int32, false),
+        ]));
+        let dynamic_filter = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![col("a", &table_schema).unwrap()],
+            lit(true) as Arc<dyn PhysicalExpr>,
+        ));
+        // Two scans whose schemas order the columns differently each see the filter with their
+        // own children.
+        let schema_1 = Arc::clone(&table_schema);
+        let schema_2 = Arc::new(Schema::new(vec![
+            Field::new("b", DataType::Int32, false),
+            Field::new("a", DataType::Int32, false),
+        ]));
+        let filter_1 =
+            reassign_expr_columns(Arc::clone(&dynamic_filter) as _, &schema_1).unwrap();
+        let filter_2 =
+            reassign_expr_columns(Arc::clone(&dynamic_filter) as _, &schema_2).unwrap();
+        let remapped = filter_2
+            .downcast_ref::<DynamicFilterPhysicalExpr>()
+            .unwrap();
+        // The second instance reads `a` at index 1; the filter was created with `a` at index 0.
+        assert_eq!(
+            remapped.original_children(),
+            dynamic_filter.original_children()
+        );
+        assert_ne!(
+            remapped.children()[0],
+            &dynamic_filter.original_children()[0]
+        );
+
+        // Filled from the second scan's instance, with the original children: `a > 42`.
+        let original = Arc::clone(&remapped.original_children()[0]);
+        remapped
+            .update_original(Arc::new(BinaryExpr::new(
+                original,
+                datafusion_expr::Operator::Gt,
+                lit(42) as Arc<dyn PhysicalExpr>,
+            )))
+            .unwrap();
+
+        // Each scan's rows: `a` 43 is kept, `a` 41 is not, wherever `a` is.
+        let a = || ScalarValue::Int32(Some(43)).to_array_of_size(1).unwrap();
+        let b = || ScalarValue::Int32(Some(41)).to_array_of_size(1).unwrap();
+        let batch_1 =
+            RecordBatch::try_new(Arc::clone(&schema_1), vec![a(), b()]).unwrap();
+        let batch_2 =
+            RecordBatch::try_new(Arc::clone(&schema_2), vec![b(), a()]).unwrap();
+        let kept = |filter: &Arc<dyn PhysicalExpr>, batch: &RecordBatch| {
+            let ColumnarValue::Array(kept) = filter.evaluate(batch).unwrap() else {
+                panic!("expected an array");
+            };
+            kept
+        };
+        let expected = ScalarValue::Boolean(Some(true))
+            .to_array_of_size(1)
+            .unwrap();
+        assert!(kept(&filter_1, &batch_1).eq(&expected));
+        assert!(kept(&filter_2, &batch_2).eq(&expected));
+    }
 
     #[test]
     fn test_remap_children() {
