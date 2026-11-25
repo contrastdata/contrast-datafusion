@@ -28,6 +28,13 @@ use futures::{FutureExt as _, StreamExt as _};
 
 use super::work_source::WorkSource;
 use super::{FileStreamMetrics, OnError};
+use datafusion_common::instant::Instant;
+use std::time::Duration;
+
+/// How long a stream waits for its next file before it plans more ahead: a request to an object
+/// store takes longer, while a read of a local cache, which planning ahead would not hide, takes
+/// less.
+pub(super) const WAIT_FOR_MORE_AHEAD: Duration = Duration::from_millis(2);
 
 /// How many times a stream under a row limit grows the files it holds when they come up short:
 /// Spark's default `spark.sql.limit.scaleUpFactor`.
@@ -88,6 +95,13 @@ pub(super) struct ScanState {
     lookahead: usize,
     /// The most files planned ahead, once planning prunes a file.
     max_lookahead: usize,
+    /// Whether the stream has read a file, after which waiting for the next one shows that
+    /// it plans too few ahead.
+    read_any: bool,
+    /// Since when the stream waits for the next file to be planned, having read one.
+    waiting: Option<Instant>,
+    /// How long a wait for the next file grows how far the stream plans ahead.
+    wait_for_more_ahead: Duration,
     /// The active reader, if any.
     reader: Option<BoxStream<'static, Result<RecordBatch>>>,
     /// Metrics for the active scan queues.
@@ -144,6 +158,7 @@ impl ScanState {
         morselizer: Box<dyn Morselizer>,
         on_error: OnError,
         max_lookahead: usize,
+        wait_for_more_ahead: Duration,
         metrics: FileStreamMetrics,
     ) -> Self {
         Self {
@@ -156,6 +171,9 @@ impl ScanState {
             files: VecDeque::new(),
             lookahead: max_lookahead.min(1),
             max_lookahead,
+            read_any: false,
+            waiting: None,
+            wait_for_more_ahead,
             reader: None,
             metrics,
         }
@@ -247,9 +265,16 @@ impl ScanState {
         next.min(1 + self.lookahead)
     }
 
+    /// The most files with data that the stream plans ahead: the morselizer's files ahead,
+    /// within `max_lookahead`.
+    fn lookahead_cap(&self) -> usize {
+        self.max_lookahead.min(self.morselizer.files_ahead())
+    }
+
     /// Advances the planning of the file at `index` by its I/O, if it has
     /// completed, and one planner's CPU work. Returns true if anything changed.
     fn step(&mut self, index: usize, cx: &mut Context<'_>) -> bool {
+        let cap = self.lookahead_cap();
         let file = &mut self.files[index];
         if file.error.is_some() {
             return false;
@@ -277,8 +302,9 @@ impl ScanState {
                 let morsels = plan.take_morsels();
                 if !morsels.is_empty() {
                     file.has_data = true;
-                    self.lookahead =
-                        self.max_lookahead.min(self.morselizer.files_ahead());
+                    // Files with data hold what planning fetched of them until they are read:
+                    // at most the morselizer's files ahead, as many as reading waits for.
+                    self.lookahead = self.lookahead.max(1).min(cap);
                 }
                 file.morsels.extend(morsels);
                 file.ready_planners.extend(plan.take_ready_planners());
@@ -398,6 +424,17 @@ impl ScanState {
             self.metrics.time_scanning_until_data.start();
             self.metrics.time_scanning_total.start();
             self.reader = Some(morsel.into_stream());
+            // Having waited as long as a remote read takes for the file, the stream plans
+            // twice as many ahead, at most the morselizer's files ahead, as a TCP sender
+            // doubles what it keeps in flight while acknowledgements keep up. A stream whose
+            // files are at hand, as cached ones are, waits too little, and plans one ahead.
+            if let Some(since) = self.waiting.take()
+                && since.elapsed() >= self.wait_for_more_ahead
+            {
+                let doubled = (self.lookahead.max(1) * 2).min(self.lookahead_cap());
+                self.lookahead = self.lookahead.max(doubled);
+            }
+            self.read_any = true;
             return ScanAndReturn::Continue;
         }
         // `plan` drops files that are planned and read, so this one is not planned
@@ -409,6 +446,9 @@ impl ScanState {
         }
         if self.metrics.time_opening.start.is_none() {
             self.metrics.time_opening.start();
+        }
+        if self.read_any && self.waiting.is_none() {
+            self.waiting = Some(Instant::now());
         }
         ScanAndReturn::Return(Poll::Pending)
     }
