@@ -1252,16 +1252,16 @@ impl AggregateExec {
                 )?));
             }
 
-            if self.should_use_single_hash_stream(context) {
-                return Ok(StreamType::SingleHash(SingleHashAggregateStream::new(
-                    self, context, partition,
-                )?));
-            }
-
             if let Some(stream) =
                 self.grouping_set_final_hash_stream(context, partition)?
             {
                 return Ok(StreamType::FinalHash(stream));
+            }
+
+            if self.should_use_single_hash_stream(context) {
+                return Ok(StreamType::SingleHash(SingleHashAggregateStream::new(
+                    self, context, partition,
+                )?));
             }
         }
 
@@ -1272,8 +1272,10 @@ impl AggregateExec {
     }
 
     /// A single aggregation over grouping sets as the final hash aggregation of the state rows
-    /// of its sets, which spills by partition rather than sorting what it spills. A grand total
-    /// over no rows is the single aggregation's own, so this takes no empty grouping set.
+    /// of its sets from the start, as Spark's `Expand` and Trino's `GroupId` hand their rows to an
+    /// aggregation. A grand total over no rows is the single aggregation's own, so this takes no
+    /// empty grouping set: with one, the single aggregation hands over only once its groups do not
+    /// fit.
     fn grouping_set_final_hash_stream(
         &self,
         context: &Arc<TaskContext>,
@@ -1375,7 +1377,6 @@ impl AggregateExec {
         ) && self.limit_options.is_none()
             && self.input_order_mode == InputOrderMode::Linear
             && !self.group_by.is_true_no_grouping()
-            && self.group_by.is_single()
     }
 
     fn should_use_ordered_final_aggregate_stream(&self, _context: &TaskContext) -> bool {
@@ -3371,7 +3372,6 @@ mod tests {
     use crate::execution_plan::Boundedness;
     use crate::expressions::col;
     use crate::filter::FilterExecBuilder;
-    use crate::metrics::MetricValue;
     use crate::statistics::{StatisticsArgs, StatisticsContext};
     use crate::test::TestMemoryExec;
     use crate::test::assert_is_pending;
@@ -6086,12 +6086,13 @@ mod tests {
     }
 
     /// `count(1)` by the grouping sets of `a` and `b` that `groups` give in a
-    /// single aggregate with a memory pool of `pool_size` bytes, over rows whose
-    /// `b` is NULL for some `a`, which `(a)` and `(a, b)` then both group as
-    /// `(a, NULL)`.
+    /// single aggregate with a memory pool of `pool_size` bytes, over `repeat`
+    /// times four rows whose `b` is NULL for some `a`, which `(a)` and `(a, b)`
+    /// then both group as `(a, NULL)`.
     async fn single_grouping_set_count(
         groups: Vec<Vec<bool>>,
         pool_size: usize,
+        repeat: usize,
     ) -> Result<(Vec<RecordBatch>, Arc<AggregateExec>)> {
         let schema = Arc::new(Schema::new(vec![
             Field::new("a", DataType::UInt32, false),
@@ -6100,9 +6101,9 @@ mod tests {
         let batch = RecordBatch::try_new(
             Arc::clone(&schema),
             vec![
-                Arc::new(UInt32Array::from([2, 3, 4, 4].repeat(1_000))),
+                Arc::new(UInt32Array::from([2, 3, 4, 4].repeat(repeat))),
                 Arc::new(Float64Array::from(
-                    [Some(1.0), None, Some(3.0), None].repeat(1_000),
+                    [Some(1.0), None, Some(3.0), None].repeat(repeat),
                 )),
             ],
         )?;
@@ -6144,8 +6145,8 @@ mod tests {
     #[tokio::test]
     async fn single_grouping_set_aggregate_spills_with_its_grouping_id() -> Result<()> {
         // `GROUPING SETS ((a), (a, b))` aggregates its state rows as a final
-        // aggregation does; with the grand total of `()`, the grouped hash
-        // aggregation keeps the sets.
+        // aggregation does; with the grand total of `()`, the single aggregation
+        // hands its states over to one once its groups do not fit.
         for (groups, grand_total) in [
             (vec![vec![false, true], vec![false, false]], ""),
             (
@@ -6154,9 +6155,10 @@ mod tests {
             ),
         ] {
             let (in_memory, aggregate) =
-                single_grouping_set_count(groups.clone(), 1_000_000).await?;
+                single_grouping_set_count(groups.clone(), 1_000_000, 1_000).await?;
             assert_spill_count_metric(false, aggregate);
-            let (spilled, aggregate) = single_grouping_set_count(groups, 20_000).await?;
+            let (spilled, aggregate) =
+                single_grouping_set_count(groups, 20_000, 1_000).await?;
             let final_hash = aggregate
                 .grouping_set_final_hash_stream(&Arc::new(TaskContext::default()), 0)?;
             assert_eq!(final_hash.is_some(), grand_total.is_empty());
@@ -6186,20 +6188,93 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn single_rollup_over_no_rows_has_its_grand_total() -> Result<()> {
+        let rollup = vec![vec![true, true], vec![false, true], vec![false, false]];
+        let (output, _) = single_grouping_set_count(rollup, 1_000_000, 0).await?;
+        assert_snapshot!(batches_to_sort_string(&output), @"
+        +---+---+---------------+----------+
+        | a | b | __grouping_id | COUNT(1) |
+        +---+---+---------------+----------+
+        |   |   | 3             | 0        |
+        +---+---+---------------+----------+
+        ");
+        let sets = vec![vec![false, true], vec![false, false]];
+        let (output, _) = single_grouping_set_count(sets, 1_000_000, 0).await?;
+        assert_eq!(output.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+        Ok(())
+    }
+
+    /// `count(DISTINCT b)` and `sum(b)` by `a % groups` in a single aggregate
+    /// with a memory pool of `pool_size` bytes, sorted by `a`.
+    async fn single_distinct_count(
+        pool_size: usize,
+    ) -> Result<(String, Arc<AggregateExec>)> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Int64, false),
+        ]));
+        let batches = (0..20i64)
+            .map(|batch| {
+                let rows = (0..1_000i64).map(|row| batch * 1_000 + row);
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(Int64Array::from_iter_values(
+                            rows.clone().map(|r| r % 2_000),
+                        )),
+                        Arc::new(Int64Array::from_iter_values(rows.map(|r| r % 7))),
+                    ],
+                )
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let plan: Arc<dyn ExecutionPlan> =
+            TestMemoryExec::try_new_exec(&[batches], Arc::clone(&schema), None)?;
+        let aggregate = Arc::new(AggregateExec::try_new(
+            AggregateMode::Single,
+            PhysicalGroupBy::new_single(vec![(col("a", &schema)?, "a".to_string())]),
+            vec![
+                Arc::new(
+                    AggregateExprBuilder::new(count_udaf(), vec![col("b", &schema)?])
+                        .schema(Arc::clone(&schema))
+                        .alias("COUNT(DISTINCT b)")
+                        .distinct()
+                        .build()?,
+                ),
+                Arc::new(
+                    AggregateExprBuilder::new(sum_udaf(), vec![col("b", &schema)?])
+                        .schema(Arc::clone(&schema))
+                        .alias("SUM(b)")
+                        .build()?,
+                ),
+            ],
+            vec![None, None],
+            plan,
+            Arc::clone(&schema),
+        )?);
+        let result = collect(aggregate.execute(0, new_spill_ctx(64, pool_size))?).await?;
+        Ok((batches_to_sort_string(&result), aggregate))
+    }
+
+    #[tokio::test]
+    async fn single_aggregate_hands_distinct_states_over() -> Result<()> {
+        let (in_memory, aggregate) = single_distinct_count(100_000_000).await?;
+        // The spill metrics show before any hand-over.
+        assert_eq!(aggregate.metrics().and_then(|m| m.spill_count()), Some(0));
+        assert_spill_count_metric(false, aggregate);
+        let (spilled, aggregate) = single_distinct_count(200_000).await?;
+        assert_spill_count_metric(true, aggregate);
+        assert_eq!(spilled, in_memory);
+        Ok(())
+    }
+
     fn assert_spill_count_metric(
         expect_spill: bool,
         single_aggregate: Arc<AggregateExec>,
     ) {
         if let Some(metrics_set) = single_aggregate.metrics() {
-            let mut spill_count = 0;
-
-            // Inspect metrics for SpillCount
-            for metric in metrics_set.iter() {
-                if let MetricValue::SpillCount(count) = metric.value() {
-                    spill_count = count.value();
-                    break;
-                }
-            }
+            // The streams of an aggregate that hands over count spills into metrics of their own.
+            let spill_count = metrics_set.spill_count().unwrap_or(0);
 
             if expect_spill && spill_count == 0 {
                 panic!(
