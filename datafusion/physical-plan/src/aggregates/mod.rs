@@ -150,6 +150,7 @@ use crate::aggregates::{
     aggregate_stream::AggregateStream,
     grouped_hash_stream::GroupedHashAggregateStream,
     grouped_topk_stream::GroupedTopKAggregateStream,
+    grouping_set_states::GroupingSetStates,
     hash_stream::{FinalHashAggregateStream, PartialHashAggregateStream},
     ordered_final_stream::OrderedFinalAggregateStream,
     ordered_partial_stream::OrderedPartialAggregateStream,
@@ -211,6 +212,7 @@ mod group_counts;
 pub mod group_values;
 mod grouped_hash_stream;
 mod grouped_topk_stream;
+mod grouping_set_states;
 mod hash_stream;
 pub mod order;
 mod ordered_final_stream;
@@ -1251,11 +1253,72 @@ impl AggregateExec {
                     self, context, partition,
                 )?));
             }
+
+            if let Some(stream) =
+                self.grouping_set_final_hash_stream(context, partition)?
+            {
+                return Ok(StreamType::FinalHash(stream));
+            }
         }
 
         // Execution paths that have not been migrated use the fallback implementation
         Ok(StreamType::GroupedHash(GroupedHashAggregateStream::new(
             self, context, partition,
+        )?))
+    }
+
+    /// A single aggregation over grouping sets as the final hash aggregation of the state rows
+    /// of its sets, which spills by partition rather than sorting what it spills. A grand total
+    /// over no rows is the single aggregation's own, so this takes no empty grouping set.
+    fn grouping_set_final_hash_stream(
+        &self,
+        context: &Arc<TaskContext>,
+        partition: usize,
+    ) -> Result<Option<FinalHashAggregateStream>> {
+        let final_mode = match self.mode {
+            AggregateMode::Single => AggregateMode::Final,
+            AggregateMode::SinglePartitioned => AggregateMode::FinalPartitioned,
+            _ => return Ok(None),
+        };
+        if !self.group_by.has_grouping_set()
+            || self.input_order_mode != InputOrderMode::Linear
+            || !self.limit_options_supported_by_hash_stream()
+            || self
+                .group_by
+                .groups()
+                .iter()
+                .any(|nulls| nulls.iter().all(|null| *null))
+        {
+            return Ok(None);
+        }
+        let partial = AggregateExec::try_new(
+            AggregateMode::Partial,
+            self.group_by.as_ref().clone(),
+            self.aggr_expr.to_vec(),
+            self.filter_expr.to_vec(),
+            Arc::clone(&self.input),
+            Arc::clone(&self.input_schema),
+        )?;
+        let states = GroupingSetStates::new(&partial)?;
+        let partial_schema = partial.schema();
+        let mut final_agg = AggregateExec::try_new(
+            final_mode,
+            self.group_by.as_final(),
+            self.aggr_expr.to_vec(),
+            vec![None; self.aggr_expr.len()],
+            Arc::new(partial),
+            partial_schema,
+        )?;
+        if final_agg.schema != self.schema {
+            return Ok(None);
+        }
+        // The state rows come in no order of the final grouping.
+        final_agg.input_order_mode = InputOrderMode::Linear;
+        final_agg.metrics = self.metrics.clone();
+        let input =
+            states.into_stream(self.input.execute(partition, Arc::clone(context))?);
+        Ok(Some(FinalHashAggregateStream::new_with_input(
+            &final_agg, context, partition, input, 0, None,
         )?))
     }
 
@@ -6002,10 +6065,12 @@ mod tests {
         Ok(())
     }
 
-    /// `count(1)` by `GROUPING SETS ((a), (a, b))` in a single aggregate with a
-    /// memory pool of `pool_size` bytes, over rows whose `b` is NULL for some
-    /// `a`, which the two sets then both group as `(a, NULL)`.
+    /// `count(1)` by the grouping sets of `a` and `b` that `groups` give in a
+    /// single aggregate with a memory pool of `pool_size` bytes, over rows whose
+    /// `b` is NULL for some `a`, which `(a)` and `(a, b)` then both group as
+    /// `(a, NULL)`.
     async fn single_grouping_set_count(
+        groups: Vec<Vec<bool>>,
         pool_size: usize,
     ) -> Result<(Vec<RecordBatch>, Arc<AggregateExec>)> {
         let schema = Arc::new(Schema::new(vec![
@@ -6035,7 +6100,7 @@ mod tests {
                 (lit(ScalarValue::UInt32(None)), "a".to_string()),
                 (lit(ScalarValue::Float64(None)), "b".to_string()),
             ],
-            vec![vec![false, true], vec![false, false]],
+            groups,
             true,
         );
         let aggregate = Arc::new(AggregateExec::try_new(
@@ -6058,27 +6123,46 @@ mod tests {
 
     #[tokio::test]
     async fn single_grouping_set_aggregate_spills_with_its_grouping_id() -> Result<()> {
-        let (in_memory, aggregate) = single_grouping_set_count(1_000_000).await?;
-        assert_spill_count_metric(false, aggregate);
-        let (spilled, aggregate) = single_grouping_set_count(20_000).await?;
-        assert_spill_count_metric(true, aggregate);
-        assert_eq!(
-            batches_to_sort_string(&spilled),
-            batches_to_sort_string(&in_memory)
-        );
-        assert_snapshot!(batches_to_sort_string(&spilled), @"
-        +---+-----+---------------+----------+
-        | a | b   | __grouping_id | COUNT(1) |
-        +---+-----+---------------+----------+
-        | 2 |     | 1             | 2000     |
-        | 2 | 1.0 | 0             | 2000     |
-        | 3 |     | 0             | 2000     |
-        | 3 |     | 1             | 2000     |
-        | 4 |     | 0             | 2000     |
-        | 4 |     | 1             | 4000     |
-        | 4 | 3.0 | 0             | 2000     |
-        +---+-----+---------------+----------+
-        ");
+        // `GROUPING SETS ((a), (a, b))` aggregates its state rows as a final
+        // aggregation does; with the grand total of `()`, the grouped hash
+        // aggregation keeps the sets.
+        for (groups, grand_total) in [
+            (vec![vec![false, true], vec![false, false]], ""),
+            (
+                vec![vec![false, true], vec![false, false], vec![true, true]],
+                "|   |     | 3             | 8000     |\n",
+            ),
+        ] {
+            let (in_memory, aggregate) =
+                single_grouping_set_count(groups.clone(), 1_000_000).await?;
+            assert_spill_count_metric(false, aggregate);
+            let (spilled, aggregate) = single_grouping_set_count(groups, 20_000).await?;
+            let final_hash = aggregate
+                .grouping_set_final_hash_stream(&Arc::new(TaskContext::default()), 0)?;
+            assert_eq!(final_hash.is_some(), grand_total.is_empty());
+            assert_spill_count_metric(true, aggregate);
+            assert_eq!(
+                batches_to_sort_string(&spilled),
+                batches_to_sort_string(&in_memory)
+            );
+            assert_eq!(
+                batches_to_sort_string(&spilled),
+                format!(
+                    "+---+-----+---------------+----------+\n\
+                     | a | b   | __grouping_id | COUNT(1) |\n\
+                     +---+-----+---------------+----------+\n\
+                     {grand_total}\
+                     | 2 |     | 1             | 2000     |\n\
+                     | 2 | 1.0 | 0             | 2000     |\n\
+                     | 3 |     | 0             | 2000     |\n\
+                     | 3 |     | 1             | 2000     |\n\
+                     | 4 |     | 0             | 2000     |\n\
+                     | 4 |     | 1             | 4000     |\n\
+                     | 4 | 3.0 | 0             | 2000     |\n\
+                     +---+-----+---------------+----------+"
+                )
+            );
+        }
         Ok(())
     }
 
