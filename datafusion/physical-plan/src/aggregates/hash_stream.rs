@@ -1294,7 +1294,7 @@ impl FinalHashAggregateStream {
 
     /// The final aggregation of `agg` over `input`, at `level` of splitting spilled partitions,
     /// with the reservation in `handoff` if it is an aggregation of a spilled partition.
-    fn new_with_input(
+    pub(super) fn new_with_input(
         agg: &AggregateExec,
         context: &Arc<TaskContext>,
         partition: usize,

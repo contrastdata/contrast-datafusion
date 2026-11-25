@@ -26,6 +26,7 @@ use std::sync::Arc;
 use crate::physical_optimizer::test_utils::parquet_exec;
 
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use datafusion_common::ScalarValue;
 use datafusion_common::config::ConfigOptions;
 use datafusion_functions_aggregate::count::count_udaf;
 use datafusion_functions_aggregate::sum::sum_udaf;
@@ -269,6 +270,109 @@ fn aggregations_with_limit_combined() -> datafusion_common::Result<()> {
         plan,
         @ r"
     AggregateExec: mode=Single, gby=[c@2 as c], aggr=[], lim=[5]
+      DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c], file_type=parquet
+    "
+    );
+    Ok(())
+}
+
+/// A final aggregate over the grouping sets of `a` and `b` that `groups` give,
+/// `groups` marking what each set leaves out, above its partial aggregate over
+/// `input`, in `mode`.
+fn grouping_set_aggregate(
+    input: Arc<dyn ExecutionPlan>,
+    groups: Vec<Vec<bool>>,
+    mode: AggregateMode,
+) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
+    let schema = input.schema();
+    let group_by = PhysicalGroupBy::new(
+        vec![
+            (col("a", &schema)?, "a".to_string()),
+            (col("b", &schema)?, "b".to_string()),
+        ],
+        vec![
+            (lit(ScalarValue::Int64(None)), "a".to_string()),
+            (lit(ScalarValue::Int64(None)), "b".to_string()),
+        ],
+        groups,
+        true,
+    );
+    let aggr_expr = vec![count_expr(col("c", &schema)?, "COUNT(c)", &schema)];
+    let partial = partial_aggregate_exec(input, group_by.clone(), aggr_expr.clone());
+    let partial_schema = partial.schema();
+    Ok(Arc::new(AggregateExec::try_new(
+        mode,
+        group_by.as_final(),
+        aggr_expr,
+        vec![None],
+        partial,
+        partial_schema,
+    )?))
+}
+
+fn hashed_on_a() -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
+    let input = parquet_exec(schema());
+    let a = col("a", &input.schema())?;
+    Ok(Arc::new(RepartitionExec::try_new(
+        input,
+        Partitioning::Hash(vec![a], 4),
+    )?))
+}
+
+#[test]
+fn grouping_set_aggregations_combined_on_a_key_every_set_holds()
+-> datafusion_common::Result<()> {
+    // `GROUPING SETS ((a), (a, b))`: the rows of a group share their `a`.
+    let plan = grouping_set_aggregate(
+        hashed_on_a()?,
+        vec![vec![false, true], vec![false, false]],
+        AggregateMode::FinalPartitioned,
+    )?;
+    assert_optimized!(
+        plan,
+        @ "
+    AggregateExec: mode=SinglePartitioned, gby=[(a@0 as a, NULL as b), (a@0 as a, b@1 as b)], aggr=[COUNT(c)]
+      RepartitionExec: partitioning=Hash([a@0], 4), input_partitions=1
+        DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c], file_type=parquet
+    "
+    );
+    Ok(())
+}
+
+#[test]
+fn grouping_set_aggregations_not_combined_on_a_key_a_set_leaves_out()
+-> datafusion_common::Result<()> {
+    // `GROUPING SETS ((a), (b))`: the set `(b)` writes NULL for `a`.
+    let plan = grouping_set_aggregate(
+        hashed_on_a()?,
+        vec![vec![false, true], vec![true, false]],
+        AggregateMode::FinalPartitioned,
+    )?;
+    assert_optimized!(
+        plan,
+        @ "
+    AggregateExec: mode=FinalPartitioned, gby=[a@0 as a, b@1 as b, __grouping_id@2 as __grouping_id], aggr=[COUNT(c)]
+      AggregateExec: mode=Partial, gby=[(a@0 as a, NULL as b), (NULL as a, b@1 as b)], aggr=[COUNT(c)]
+        RepartitionExec: partitioning=Hash([a@0], 4), input_partitions=1
+          DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c], file_type=parquet
+    "
+    );
+    Ok(())
+}
+
+#[test]
+fn grouping_set_aggregations_combined_in_one_partition() -> datafusion_common::Result<()>
+{
+    // `ROLLUP (a, b)` over one partition, where its grand total is one row.
+    let plan = grouping_set_aggregate(
+        parquet_exec(schema()),
+        vec![vec![true, true], vec![false, true], vec![false, false]],
+        AggregateMode::Final,
+    )?;
+    assert_optimized!(
+        plan,
+        @ "
+    AggregateExec: mode=Single, gby=[(NULL as a, NULL as b), (a@0 as a, NULL as b), (a@0 as a, b@1 as b)], aggr=[COUNT(c)]
       DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c], file_type=parquet
     "
     );
