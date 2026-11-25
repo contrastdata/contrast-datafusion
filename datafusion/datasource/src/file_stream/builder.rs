@@ -22,6 +22,7 @@ pub struct FileStreamBuilder<'a> {
     metrics: Option<&'a ExecutionPlanMetricsSet>,
     on_error: OnError,
     max_lookahead: usize,
+    wait_for_more_ahead: std::time::Duration,
     shared_work_source: Option<SharedWorkSource>,
 }
 
@@ -35,6 +36,7 @@ impl<'a> FileStreamBuilder<'a> {
             metrics: None,
             on_error: OnError::Fail,
             max_lookahead: 0,
+            wait_for_more_ahead: super::scan_state::WAIT_FOR_MORE_AHEAD,
             shared_work_source: None,
         }
     }
@@ -82,6 +84,14 @@ impl<'a> FileStreamBuilder<'a> {
         self
     }
 
+    /// Configure how long the stream waits for its next file before it plans more
+    /// ahead. Defaults to a few milliseconds: longer than a read of a local cache,
+    /// shorter than a request to an object store.
+    pub fn with_wait_for_more_ahead(mut self, wait: std::time::Duration) -> Self {
+        self.wait_for_more_ahead = wait;
+        self
+    }
+
     /// Configure the [`SharedWorkSource`] for sibling work stealing.
     pub(crate) fn with_shared_work_source(
         mut self,
@@ -100,6 +110,7 @@ impl<'a> FileStreamBuilder<'a> {
             metrics,
             on_error,
             max_lookahead,
+            wait_for_more_ahead,
             shared_work_source,
         } = self;
 
@@ -130,6 +141,7 @@ impl<'a> FileStreamBuilder<'a> {
             morselizer,
             on_error,
             max_lookahead,
+            wait_for_more_ahead,
             file_stream_metrics,
         ));
 
