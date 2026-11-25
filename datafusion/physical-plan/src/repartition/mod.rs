@@ -654,6 +654,35 @@ impl RepartitionExecState {
 pub struct BatchPartitioner {
     state: BatchPartitionerState,
     timer: metrics::Time,
+    /// The schema of the last batch partitioned, with this partitioner's own copy of it, which
+    /// the batches it builds carry (see [`OwnSchema`]).
+    own_schema: OwnSchema,
+}
+
+/// A copy of a schema that only one partitioner's batches hold.
+///
+/// Every batch holds a reference to its schema, counted in the schema's `Arc`. A partitioner
+/// builds a batch per output partition out of each batch it reads, and the batches of all the
+/// input tasks of a repartition share the input's schema, so all their threads would update one
+/// count of references, on one cache line, for every batch they build and drop: on many cores
+/// that contended counter took several percent of a query's CPU. A partitioner's own copy is
+/// counted on its own; its fields are shared, so the copy costs one allocation per input.
+#[derive(Default)]
+struct OwnSchema(Option<(SchemaRef, SchemaRef)>);
+
+impl OwnSchema {
+    fn of(&mut self, batch: &RecordBatch) -> SchemaRef {
+        match &self.0 {
+            Some((shared, own)) if Arc::ptr_eq(shared, batch.schema_ref()) => {
+                Arc::clone(own)
+            }
+            _ => {
+                let own = Arc::new(batch.schema_ref().as_ref().clone());
+                self.0 = Some((batch.schema(), Arc::clone(&own)));
+                own
+            }
+        }
+    }
 }
 
 enum BatchPartitionerState {
@@ -1000,6 +1029,7 @@ impl BatchPartitioner {
                 indices: vec![vec![]; num_partitions],
             },
             timer,
+            own_schema: OwnSchema::default(),
         })
     }
 
@@ -1026,6 +1056,7 @@ impl BatchPartitioner {
                 next_idx: (input_partition * num_partitions) / num_input_partitions,
             },
             timer,
+            own_schema: OwnSchema::default(),
         }
     }
 
@@ -1052,6 +1083,7 @@ impl BatchPartitioner {
                 indices: vec![vec![]; num_partitions],
             },
             timer,
+            own_schema: OwnSchema::default(),
         }
     }
 
@@ -1171,8 +1203,12 @@ impl BatchPartitioner {
                     // Finished building index-arrays for output partitions
                     timer.done();
 
-                    let partitioned_batches =
-                        Self::partition_grouped_take(&batch, indices, &self.timer)?;
+                    let partitioned_batches = Self::partition_grouped_take(
+                        &batch,
+                        self.own_schema.of(&batch),
+                        indices,
+                        &self.timer,
+                    )?;
 
                     Box::new(partitioned_batches.into_iter())
                 }
@@ -1207,8 +1243,12 @@ impl BatchPartitioner {
                         // Finished building index-arrays for output partitions
                         timer.done();
 
-                        let partitioned_batches =
-                            Self::partition_grouped_take(&batch, indices, &self.timer)?;
+                        let partitioned_batches = Self::partition_grouped_take(
+                            &batch,
+                            self.own_schema.of(&batch),
+                            indices,
+                            &self.timer,
+                        )?;
 
                         Box::new(partitioned_batches.into_iter())
                     }
@@ -1268,6 +1308,7 @@ impl BatchPartitioner {
     /// `partition 0 = slice(0, 2)` and `partition 2 = slice(2, 3)`.
     fn partition_grouped_take(
         batch: &RecordBatch,
+        schema: SchemaRef,
         indices: &mut [Vec<u32>],
         timer: &metrics::Time,
     ) -> Result<Vec<Result<(usize, RecordBatch)>>> {
@@ -1289,7 +1330,7 @@ impl BatchPartitioner {
                     let indices =
                         PrimitiveArray::<UInt32Type>::from_iter_values(rows.drain(..));
                     let columns = take_arrays(batch.columns(), &indices, None)?;
-                    gc_view_arrays(&RecordBatch::try_new(batch.schema(), columns)?)?
+                    gc_view_arrays(&RecordBatch::try_new(Arc::clone(&schema), columns)?)?
                 };
                 batches.push(Ok((partition, selected)));
             }
@@ -1321,7 +1362,7 @@ impl BatchPartitioner {
             let mut options = RecordBatchOptions::new();
             options = options.with_row_count(Some(indices_array.len()));
             let reordered_batch =
-                RecordBatch::try_new_with_options(batch.schema(), columns, &options)?;
+                RecordBatch::try_new_with_options(schema, columns, &options)?;
 
             partition_ranges
                 .into_iter()
@@ -2603,6 +2644,7 @@ mod tests {
         let mut indices = vec![vec![0, 2], vec![1, 3]];
         let parts = BatchPartitioner::partition_grouped_take(
             &batch,
+            batch.schema(),
             &mut indices,
             &metrics::Time::new(),
         )?;
@@ -2771,6 +2813,31 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn hash_partitioned_batches_hold_the_partitioners_own_schema() -> Result<()> {
+        let batch = create_batch();
+        let metrics = ExecutionPlanMetricsSet::new();
+        let timer = MetricBuilder::new(&metrics).subset_time("test", 0);
+        let exprs = vec![col("c0", &batch.schema())?];
+        let mut partitioner = BatchPartitioner::new_hash_partitioner(exprs, 4, timer)?;
+        let mut schemas = vec![];
+        for _ in 0..2 {
+            for result in partitioner.partition_iter(batch.clone())? {
+                let (_, part) = result?;
+                schemas.push(part.schema());
+            }
+        }
+        assert!(schemas.len() > 2);
+        // The same schema as the input's, in a copy of the partitioner's own, which every batch
+        // it builds shares, rather than the input's `Arc` that all input tasks share.
+        for schema in &schemas {
+            assert_eq!(schema, &batch.schema());
+            assert!(!Arc::ptr_eq(schema, batch.schema_ref()));
+            assert!(Arc::ptr_eq(schema, &schemas[0]));
+        }
+        Ok(())
     }
 
     #[test]
