@@ -28,8 +28,8 @@ use crate::assert_or_internal_err;
 use crate::error::{_exec_datafusion_err, _exec_err, _internal_datafusion_err};
 use crate::{Result, ScalarValue};
 use arrow::array::{
-    Array, ArrayRef, FixedSizeListArray, LargeListArray, ListArray, OffsetSizeTrait,
-    cast::AsArray,
+    Array, ArrayRef, FixedSizeListArray, LargeListArray, ListArray, MapArray,
+    OffsetSizeTrait, StructArray, cast::AsArray,
 };
 use arrow::array::{
     ArrowPrimitiveType, BooleanArray, Datum, GenericListArray, Int32Array, Int64Array,
@@ -1402,9 +1402,134 @@ pub fn normalize_float_zero(array: &ArrayRef) -> ArrayRef {
     normalize_float_array::<false>(array)
 }
 
-/// Normalize signed zeros and all NaN signs and payloads for SQL equality.
+/// The representative of `value` under the equality of float keys: `-0.0` as
+/// `+0.0`, and every NaN, whatever its sign and payload, as the canonical NaN.
+///
+/// Grouping, `DISTINCT` aggregates and the hashes that route their keys all
+/// compare floats this way, as Spark's `NormalizeFloatingNumbers` does, so that
+/// a query answers the same whichever of them a plan uses: a `COUNT(DISTINCT)`
+/// with distinct accumulators and the same count rewritten as a `GROUP BY`.
+#[inline]
+pub fn canonical_float<T: num_traits::Float>(value: T) -> T {
+    if value == T::zero() {
+        T::zero()
+    } else if value.is_nan() {
+        T::nan()
+    } else {
+        value
+    }
+}
+
+/// Whether `data_type` holds floats, at the top level or in a nested field.
+pub fn contains_float(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Float16 | DataType::Float32 | DataType::Float64 => true,
+        DataType::List(field)
+        | DataType::LargeList(field)
+        | DataType::FixedSizeList(field, _)
+        | DataType::Map(field, _) => contains_float(field.data_type()),
+        DataType::Struct(fields) => fields.iter().any(|f| contains_float(f.data_type())),
+        DataType::Dictionary(_, value) => contains_float(value),
+        _ => false,
+    }
+}
+
+/// Normalize signed zeros and all NaN signs and payloads for SQL equality, the
+/// equality of [`canonical_float`], in a float array or in the floats nested in
+/// a list, struct, map or dictionary. An array without such values is returned
+/// as it is, without a copy.
 pub fn normalize_float_for_equality(array: &ArrayRef) -> ArrayRef {
-    normalize_float_array::<true>(array)
+    if !contains_float(array.data_type()) {
+        return Arc::clone(array);
+    }
+    match array.data_type() {
+        DataType::Float16 | DataType::Float32 | DataType::Float64 => {
+            normalize_float_array::<true>(array)
+        }
+        DataType::List(field) => {
+            let list = array.as_list::<i32>();
+            let values = normalize_float_for_equality(list.values());
+            if Arc::ptr_eq(&values, list.values()) {
+                return Arc::clone(array);
+            }
+            Arc::new(ListArray::new(
+                Arc::clone(field),
+                list.offsets().clone(),
+                values,
+                list.nulls().cloned(),
+            ))
+        }
+        DataType::LargeList(field) => {
+            let list = array.as_list::<i64>();
+            let values = normalize_float_for_equality(list.values());
+            if Arc::ptr_eq(&values, list.values()) {
+                return Arc::clone(array);
+            }
+            Arc::new(LargeListArray::new(
+                Arc::clone(field),
+                list.offsets().clone(),
+                values,
+                list.nulls().cloned(),
+            ))
+        }
+        DataType::FixedSizeList(field, size) => {
+            let list = array.as_fixed_size_list();
+            let values = normalize_float_for_equality(list.values());
+            if Arc::ptr_eq(&values, list.values()) {
+                return Arc::clone(array);
+            }
+            Arc::new(FixedSizeListArray::new(
+                Arc::clone(field),
+                *size,
+                values,
+                list.nulls().cloned(),
+            ))
+        }
+        DataType::Struct(fields) => {
+            let structs = array.as_struct();
+            let columns: Vec<ArrayRef> = structs
+                .columns()
+                .iter()
+                .map(normalize_float_for_equality)
+                .collect();
+            if columns
+                .iter()
+                .zip(structs.columns())
+                .all(|(new, old)| Arc::ptr_eq(new, old))
+            {
+                return Arc::clone(array);
+            }
+            Arc::new(StructArray::new(
+                fields.clone(),
+                columns,
+                structs.nulls().cloned(),
+            ))
+        }
+        DataType::Map(field, sorted) => {
+            let map = array.as_map();
+            let entries: ArrayRef = Arc::new(map.entries().clone());
+            let normalized = normalize_float_for_equality(&entries);
+            if Arc::ptr_eq(&normalized, &entries) {
+                return Arc::clone(array);
+            }
+            Arc::new(MapArray::new(
+                Arc::clone(field),
+                map.offsets().clone(),
+                normalized.as_struct().clone(),
+                map.nulls().cloned(),
+                *sorted,
+            ))
+        }
+        DataType::Dictionary(_, _) => {
+            let dictionary = array.as_any_dictionary();
+            let values = normalize_float_for_equality(dictionary.values());
+            if Arc::ptr_eq(&values, dictionary.values()) {
+                return Arc::clone(array);
+            }
+            dictionary.with_values(values)
+        }
+        _ => Arc::clone(array),
+    }
 }
 
 fn normalize_float_array<const NORMALIZE_NAN: bool>(array: &ArrayRef) -> ArrayRef {
@@ -1417,15 +1542,15 @@ fn normalize_float_array<const NORMALIZE_NAN: bool>(array: &ArrayRef) -> ArrayRe
         T::Native: num_traits::Float,
     {
         use arrow::array::ArrowNativeTypeOp;
-        use num_traits::{Float, Zero};
+        use num_traits::Zero;
 
         let values = array.as_primitive::<T>();
         let zero = T::Native::zero();
         let canonical = |v: T::Native| {
-            if v == zero {
+            if NORMALIZE_NAN {
+                canonical_float(v)
+            } else if v == zero {
                 zero
-            } else if NORMALIZE_NAN && v.is_nan() {
-                T::Native::nan()
             } else {
                 v
             }
@@ -1915,6 +2040,69 @@ mod tests {
         // check above skips inner value of nulls
         assert_eq!(res.values(), expected.values());
         assert_eq!(res.offsets(), expected.offsets());
+    }
+
+    #[test]
+    fn canonical_float_folds_zeros_and_nans() {
+        let payload_nan = f64::from_bits(f64::NAN.to_bits() | 1);
+        for value in [-f64::NAN, payload_nan, f64::NAN] {
+            assert_eq!(canonical_float(value).to_bits(), f64::NAN.to_bits());
+        }
+        assert_eq!(canonical_float(-0.0f64).to_bits(), 0);
+        assert_eq!(canonical_float(-0.0f32).to_bits(), 0);
+        assert_eq!(canonical_float(-1.5f64), -1.5);
+        assert_eq!(canonical_float(f64::NEG_INFINITY), f64::NEG_INFINITY);
+    }
+
+    #[test]
+    fn normalize_float_for_equality_reaches_nested_floats() {
+        use arrow::array::{DictionaryArray, Float64Builder, ListBuilder};
+        use arrow::datatypes::{Float64Type, Int8Type};
+
+        let bits = |array: &ArrayRef| -> Vec<u64> {
+            array
+                .as_primitive::<Float64Type>()
+                .values()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect()
+        };
+        let canonical = vec![
+            0,
+            0,
+            f64::NAN.to_bits(),
+            f64::NAN.to_bits(),
+            1.5f64.to_bits(),
+        ];
+        let floats = vec![0.0, -0.0, f64::NAN, -f64::NAN, 1.5];
+
+        let mut builder = ListBuilder::new(Float64Builder::new());
+        builder.values().append_slice(&floats);
+        builder.append(true);
+        let list: ArrayRef = Arc::new(builder.finish());
+        let normalized = normalize_float_for_equality(&list);
+        assert_eq!(bits(normalized.as_list::<i32>().values()), canonical);
+
+        let column: ArrayRef = Arc::new(Float64Array::from(floats.clone()));
+        let structs: ArrayRef = Arc::new(StructArray::from(vec![(
+            Arc::new(Field::new("x", DataType::Float64, false)),
+            Arc::clone(&column),
+        )]));
+        let normalized = normalize_float_for_equality(&structs);
+        assert_eq!(bits(normalized.as_struct().column(0)), canonical);
+
+        let keys = arrow::array::Int8Array::from(vec![0, 1, 2, 3, 4]);
+        let dictionary: ArrayRef =
+            Arc::new(DictionaryArray::<Int8Type>::try_new(keys, column).unwrap());
+        let normalized = normalize_float_for_equality(&dictionary);
+        assert_eq!(bits(normalized.as_any_dictionary().values()), canonical);
+
+        // Arrays without a value to change, and arrays without floats, are
+        // returned as they are.
+        let clean: ArrayRef = Arc::new(Float64Array::from(vec![0.0, 1.5, f64::NAN]));
+        assert!(Arc::ptr_eq(&normalize_float_for_equality(&clean), &clean));
+        let ints: ArrayRef = Arc::new(Int32Array::from(vec![1, 2]));
+        assert!(Arc::ptr_eq(&normalize_float_for_equality(&ints), &ints));
     }
 
     #[test]

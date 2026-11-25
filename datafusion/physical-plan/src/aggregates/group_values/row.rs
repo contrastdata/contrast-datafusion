@@ -28,7 +28,7 @@ use datafusion_common::Result;
 use datafusion_common::hash_utils::RandomState;
 use datafusion_common::hash_utils::create_hashes;
 use datafusion_common::utils::memory::estimate_peak_capacity;
-use datafusion_common::utils::normalize_float_zero;
+use datafusion_common::utils::normalize_float_for_equality;
 use datafusion_execution::memory_pool::proxy::{HashTableAllocExt, VecAllocExt};
 use datafusion_expr::EmitTo;
 use hashbrown::hash_table::HashTable;
@@ -119,11 +119,12 @@ impl GroupValuesRows {
 
 impl GroupValues for GroupValuesRows {
     fn intern(&mut self, cols: &[ArrayRef], groups: &mut Vec<usize>) -> Result<()> {
-        // Normalize -0.0 → +0.0 so RowConverter (IEEE 754 totalOrder) and
-        // primitive hashing both group ±0 together. No-op for non-float
-        // columns.
+        // Normalize -0.0 → +0.0 and every NaN to the canonical NaN, in float
+        // columns and the floats nested in others, so that RowConverter
+        // (IEEE 754 totalOrder) and hashing group them together, as `DISTINCT`
+        // aggregates do. No-op for columns without floats.
         let normalized_cols: Vec<ArrayRef> =
-            cols.iter().map(normalize_float_zero).collect();
+            cols.iter().map(normalize_float_for_equality).collect();
         let cols = normalized_cols.as_slice();
 
         // Convert the group keys into the row format

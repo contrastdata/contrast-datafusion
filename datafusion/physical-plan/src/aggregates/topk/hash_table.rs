@@ -615,7 +615,7 @@ mod tests {
         let other = f64::from_bits(nan.to_bits() + 1);
         let mut ht = new_hash_table(2, DataType::Float64)?;
         ht.set_batch(Arc::new(arrow::array::Float64Array::from(vec![
-            nan, nan, other, -0.0, 0.0, 7.0,
+            nan, -nan, other, -0.0, 0.0, 7.0,
         ])));
         assert!(ht.insert_null(0));
         assert!(!ht.insert_null(1));
@@ -624,12 +624,14 @@ mod tests {
         let (nan_idx, kind) = ht.find_or_insert(0, 0);
         assert_eq!(kind, InsertKind::ReplacedNull);
         assert_eq!(ht.find_or_insert(1, 0).1, InsertKind::Existing);
-        let (other_idx, kind) = ht.find_or_insert(2, 0);
+        // A NaN of other bits is the same group, as in ordinary grouping.
+        assert_eq!(ht.find_or_insert(2, 0), (nan_idx, InsertKind::Existing));
+        let (zero_idx, kind) = ht.find_or_insert(3, 0);
         assert_eq!(kind, InsertKind::New);
-        let (zero_idx, kind) = ht.find_or_insert(3, nan_idx);
+        assert_eq!(ht.find_or_insert(4, 0), (zero_idx, InsertKind::Existing));
+        // The table is full: 7.0 evicts the NaN group.
+        let (seven_idx, kind) = ht.find_or_insert(5, nan_idx);
         assert_eq!(kind, InsertKind::New);
-        assert_eq!(ht.find_or_insert(4, 0).1, InsertKind::Existing);
-        let (seven_idx, _) = ht.find_or_insert(5, other_idx);
         let values = ht.take_all(vec![zero_idx, seven_idx]);
         let values = values.as_primitive::<arrow::datatypes::Float64Type>();
         assert_eq!(values.value(0).to_bits(), 0.0_f64.to_bits());

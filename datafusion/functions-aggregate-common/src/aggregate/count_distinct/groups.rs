@@ -718,9 +718,11 @@ macro_rules! distinct_native_float {
         impl DistinctNative for $t {
             type Key = $bits;
 
+            /// Equal under SQL equality, as grouping compares floats: -0.0 as
+            /// +0.0 and every NaN as the canonical NaN.
             #[inline(always)]
             fn to_key(self) -> $bits {
-                self.to_bits()
+                datafusion_common::utils::canonical_float(self).to_bits()
             }
 
             #[inline(always)]

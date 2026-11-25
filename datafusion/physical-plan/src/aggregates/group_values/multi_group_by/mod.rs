@@ -49,6 +49,7 @@ use arrow::datatypes::{
 use datafusion_common::hash_utils::RandomState;
 use datafusion_common::hash_utils::create_hashes;
 use datafusion_common::utils::memory::estimate_peak_capacity;
+use datafusion_common::utils::normalize_float_for_equality;
 use datafusion_common::{Result, internal_datafusion_err, not_impl_err};
 use datafusion_execution::memory_pool::proxy::VecAllocExt;
 use datafusion_expr::EmitTo;
@@ -1168,6 +1169,13 @@ fn make_group_column(field: &Field) -> Result<Box<dyn GroupColumn>> {
 
 impl<const STREAMING: bool> GroupValues for GroupValuesColumn<STREAMING> {
     fn intern(&mut self, cols: &[ArrayRef], groups: &mut Vec<usize>) -> Result<()> {
+        // Floats group under SQL equality, as `DISTINCT` aggregates and hashing
+        // compare them: -0.0 as +0.0 and every NaN as the canonical NaN, also
+        // when nested in the row-encoded columns. No-op for columns without
+        // floats.
+        let normalized: Vec<ArrayRef> =
+            cols.iter().map(normalize_float_for_equality).collect();
+        let cols = normalized.as_slice();
         // `try_new` and the reset points in `emit` / `clear_shrink` keep
         // `self.group_values` populated with one builder per schema field,
         // so no lazy initialization is needed here.

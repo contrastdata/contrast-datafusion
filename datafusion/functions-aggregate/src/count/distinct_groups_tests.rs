@@ -202,6 +202,9 @@ fn expected(batches: &[&Batch], num_groups: usize) -> Vec<i64> {
                 DataType::Dictionary(_, value_type) => cast(&values, value_type).unwrap(),
                 _ => values,
             };
+            // Floats are distinct under SQL equality: -0.0 as +0.0 and every
+            // NaN as one value.
+            let values = datafusion_common::utils::normalize_float_for_equality(&values);
             for row in 0..values.len() {
                 if values.is_valid(row) {
                     set.insert(ScalarValue::try_from_array(&values, row).unwrap());
@@ -492,10 +495,11 @@ fn wide_values_differ_in_any_word() -> Result<()> {
     )
 }
 
-/// Floating-point values are distinct when their bits are: zero and negative
-/// zero are two values, and so are two NaNs of different bits.
+/// Floating-point values are distinct under SQL equality, as grouping compares
+/// them: zero and negative zero are one value, and so are all NaNs, whatever
+/// their sign and payload.
 #[test]
-fn floats_are_distinct_by_bits() -> Result<()> {
+fn floats_are_distinct_under_sql_equality() -> Result<()> {
     let mut values = vec![
         0.0,
         -0.0,
@@ -530,8 +534,11 @@ fn floats_are_distinct_by_bits() -> Result<()> {
         f64::NAN,
         -f64::NAN,
     ]));
-    zeros.update_batch(&[values], &[0, 0, 0, 0, 0], None, 1)?;
-    assert_eq!(counts(&zeros.evaluate(EmitTo::All)?), vec![4]);
+    zeros.update_batch(&[Arc::clone(&values)], &[0, 0, 0, 0, 0], None, 1)?;
+    assert_eq!(counts(&zeros.evaluate(EmitTo::All)?), vec![2]);
+    let mut single = count.single();
+    single.update_batch(&[values])?;
+    assert_eq!(single.evaluate()?, ScalarValue::Int64(Some(2)));
     Ok(())
 }
 
