@@ -499,6 +499,12 @@ impl PhysicalGroupBy {
         self.has_grouping_set
     }
 
+    /// Whether every grouping set holds the group expression at `index`, which
+    /// a grouping set that leaves it out writes NULL for.
+    pub fn held_by_every_set(&self, index: usize) -> bool {
+        self.groups.iter().all(|nulls| !nulls[index])
+    }
+
     /// Returns true if this `PhysicalGroupBy` has no group expressions
     pub fn is_empty(&self) -> bool {
         self.expr.is_empty()
@@ -1050,9 +1056,7 @@ impl AggregateExec {
                 .filter_map(|(source, targets)| {
                     let held = targets
                         .iter()
-                        .filter(|(_, index)| {
-                            group_by.groups.iter().all(|nulls| !nulls[*index])
-                        })
+                        .filter(|(_, index)| group_by.held_by_every_set(*index))
                         .cloned()
                         .collect::<Vec<_>>();
                     (!held.is_empty()).then(|| (Arc::clone(source), held.into()))
@@ -2194,6 +2198,22 @@ impl ExecutionPlan for AggregateExec {
         InputDistributionRequirements::new(match &self.mode {
             AggregateMode::Partial | AggregateMode::PartialReduce => {
                 vec![Distribution::UnspecifiedDistribution]
+            }
+            // The rows of a group over grouping sets share only the expressions
+            // that every set holds; without one, its groups meet in one partition.
+            AggregateMode::SinglePartitioned if self.group_by.has_grouping_set() => {
+                let held = self
+                    .group_by
+                    .expr
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| self.group_by.held_by_every_set(*index))
+                    .map(|(_, (expr, _))| Arc::clone(expr))
+                    .collect::<Vec<_>>();
+                vec![match held.is_empty() {
+                    true => Distribution::SinglePartition,
+                    false => Distribution::KeyPartitioned(held),
+                }]
             }
             AggregateMode::FinalPartitioned | AggregateMode::SinglePartitioned => {
                 vec![Distribution::KeyPartitioned(self.group_by.input_exprs())]
