@@ -2829,7 +2829,8 @@ mod tests {
                 schemas.push(part.schema());
             }
         }
-        assert!(schemas.len() > 2);
+        // At least a batch from each input, however the rows hash.
+        assert!(schemas.len() >= 2);
         // The same schema as the input's, in a copy of the partitioner's own, which every batch
         // it builds shares, rather than the input's `Arc` that all input tasks share.
         for schema in &schemas {
