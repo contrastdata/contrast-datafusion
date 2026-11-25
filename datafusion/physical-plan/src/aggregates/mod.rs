@@ -6002,6 +6002,86 @@ mod tests {
         Ok(())
     }
 
+    /// `count(1)` by `GROUPING SETS ((a), (a, b))` in a single aggregate with a
+    /// memory pool of `pool_size` bytes, over rows whose `b` is NULL for some
+    /// `a`, which the two sets then both group as `(a, NULL)`.
+    async fn single_grouping_set_count(
+        pool_size: usize,
+    ) -> Result<(Vec<RecordBatch>, Arc<AggregateExec>)> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::UInt32, false),
+            Field::new("b", DataType::Float64, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(UInt32Array::from([2, 3, 4, 4].repeat(1_000))),
+                Arc::new(Float64Array::from(
+                    [Some(1.0), None, Some(3.0), None].repeat(1_000),
+                )),
+            ],
+        )?;
+        let plan: Arc<dyn ExecutionPlan> = TestMemoryExec::try_new_exec(
+            &[vec![batch.clone(), batch]],
+            Arc::clone(&schema),
+            None,
+        )?;
+        let group_by = PhysicalGroupBy::new(
+            vec![
+                (col("a", &schema)?, "a".to_string()),
+                (col("b", &schema)?, "b".to_string()),
+            ],
+            vec![
+                (lit(ScalarValue::UInt32(None)), "a".to_string()),
+                (lit(ScalarValue::Float64(None)), "b".to_string()),
+            ],
+            vec![vec![false, true], vec![false, false]],
+            true,
+        );
+        let aggregate = Arc::new(AggregateExec::try_new(
+            AggregateMode::Single,
+            group_by,
+            vec![Arc::new(
+                AggregateExprBuilder::new(count_udaf(), vec![lit(1i8)])
+                    .schema(Arc::clone(&schema))
+                    .alias("COUNT(1)")
+                    .build()?,
+            )],
+            vec![None],
+            plan,
+            Arc::clone(&schema),
+        )?);
+        let task_ctx = new_spill_ctx(2, pool_size);
+        let result = collect(aggregate.execute(0, task_ctx)?).await?;
+        Ok((result, aggregate))
+    }
+
+    #[tokio::test]
+    async fn single_grouping_set_aggregate_spills_with_its_grouping_id() -> Result<()> {
+        let (in_memory, aggregate) = single_grouping_set_count(1_000_000).await?;
+        assert_spill_count_metric(false, aggregate);
+        let (spilled, aggregate) = single_grouping_set_count(20_000).await?;
+        assert_spill_count_metric(true, aggregate);
+        assert_eq!(
+            batches_to_sort_string(&spilled),
+            batches_to_sort_string(&in_memory)
+        );
+        assert_snapshot!(batches_to_sort_string(&spilled), @"
+        +---+-----+---------------+----------+
+        | a | b   | __grouping_id | COUNT(1) |
+        +---+-----+---------------+----------+
+        | 2 |     | 1             | 2000     |
+        | 2 | 1.0 | 0             | 2000     |
+        | 3 |     | 0             | 2000     |
+        | 3 |     | 1             | 2000     |
+        | 4 |     | 0             | 2000     |
+        | 4 |     | 1             | 4000     |
+        | 4 | 3.0 | 0             | 2000     |
+        +---+-----+---------------+----------+
+        ");
+        Ok(())
+    }
+
     fn assert_spill_count_metric(
         expect_spill: bool,
         single_aggregate: Arc<AggregateExec>,
