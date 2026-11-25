@@ -220,6 +220,19 @@ pub trait MemoryPool: Any + Send + Sync + std::fmt::Debug + Display {
         self.try_grow(reservation, additional)
     }
 
+    /// Attempt to grow the provided `reservation` by `additional` bytes for optional work: an
+    /// optimization the caller skips when refused. A pool answers at once, without waiting,
+    /// spilling or cancelling anything to make room for it.
+    ///
+    /// On error the `allocation` will not be increased in size
+    fn try_grow_optional(
+        &self,
+        reservation: &MemoryReservation,
+        additional: usize,
+    ) -> Result<()> {
+        self.try_grow(reservation, additional)
+    }
+
     /// Records that `bytes` of what `reservation` grew by ahead are allocated now, or no
     /// longer will be.
     fn backed(&self, _reservation: &MemoryReservation, _bytes: usize) {}
@@ -530,6 +543,15 @@ impl MemoryReservation {
     /// in the pool.
     pub fn try_grow(&self, capacity: usize) -> Result<()> {
         self.registration.pool.try_grow(self, capacity)?;
+        self.size.fetch_add(capacity, atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Try to increase the size of this reservation by `capacity` bytes for optional work, which
+    /// the caller skips if refused; the pool neither waits nor makes room for it. See
+    /// [`MemoryPool::try_grow_optional`].
+    pub fn try_grow_optional(&self, capacity: usize) -> Result<()> {
+        self.registration.pool.try_grow_optional(self, capacity)?;
         self.size.fetch_add(capacity, atomic::Ordering::Relaxed);
         Ok(())
     }

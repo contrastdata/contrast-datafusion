@@ -227,6 +227,25 @@ impl MemoryPool for MergeMemoryPool {
         Ok(())
     }
 
+    /// Optional growth beyond the retained workspace is optional growth of the parent
+    /// reservation.
+    fn try_grow_optional(
+        &self,
+        _reservation: &MemoryReservation,
+        additional: usize,
+    ) -> Result<()> {
+        let mut state = self.state.lock();
+        let Some(used) = state.used.checked_add(additional) else {
+            return resources_err!("Sort merge memory reservation overflow");
+        };
+        let size = state.reservation.size();
+        if used > size {
+            state.reservation.try_grow_optional(used - size)?;
+        }
+        state.used = used;
+        Ok(())
+    }
+
     fn shrink(&self, _reservation: &MemoryReservation, subtractive: usize) {
         self.release(subtractive);
     }
@@ -255,6 +274,21 @@ mod tests {
         let reservation = MemoryConsumer::new("merge children")
             .register(&(Arc::clone(&pool) as Arc<dyn MemoryPool>));
         (pool, reservation)
+    }
+
+    #[test]
+    fn optional_growth_takes_workspace_then_the_parent() -> Result<()> {
+        let parent: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(100));
+        let (pool, reservation) = reservation(&parent);
+        reservation.try_grow(30)?;
+        pool.retain(30);
+        reservation.free();
+        reservation.try_grow_optional(50)?;
+        assert_eq!(parent.reserved(), 50);
+        assert!(reservation.try_grow_optional(51).is_err());
+        assert_eq!(reservation.size(), 50);
+        assert_eq!(parent.reserved(), 50);
+        Ok(())
     }
 
     #[test]

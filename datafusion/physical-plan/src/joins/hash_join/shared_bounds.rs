@@ -669,7 +669,7 @@ impl SharedBuildAccumulator {
             }
         }
         let size = JoinBloomFilter::capped_size_for(keys, self.bloom_max_size)?;
-        if self.bloom_reservation.try_grow(size).is_err() {
+        if self.bloom_reservation.try_grow_optional(size).is_err() {
             return None;
         }
         let mut filter = JoinBloomFilter::with_size(size);

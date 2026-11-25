@@ -596,6 +596,16 @@ impl<I: MemoryPool> MemoryPool for TrackConsumersPool<I> {
         })
     }
 
+    fn try_grow_optional(
+        &self,
+        reservation: &MemoryReservation,
+        additional: usize,
+    ) -> Result<()> {
+        self.track_growth(reservation, additional, |pool| {
+            pool.try_grow_optional(reservation, additional)
+        })
+    }
+
     fn backed(&self, reservation: &MemoryReservation, bytes: usize) {
         self.inner.backed(reservation, bytes);
     }
@@ -666,6 +676,55 @@ mod tests {
             "$1#[ID](can spill: $2)",
         );
         settings
+    }
+
+    /// A pool that refuses ordinary growth and admits optional growth, as one that would wait
+    /// for the former.
+    #[derive(Debug)]
+    struct OptionalOnly(GreedyMemoryPool);
+
+    impl Display for OptionalOnly {
+        fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+            write!(f, "OptionalOnly")
+        }
+    }
+
+    impl MemoryPool for OptionalOnly {
+        fn name(&self) -> &str {
+            "optional only"
+        }
+        fn grow(&self, reservation: &MemoryReservation, additional: usize) {
+            self.0.grow(reservation, additional)
+        }
+        fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
+            self.0.shrink(reservation, shrink)
+        }
+        fn try_grow(&self, _: &MemoryReservation, _: usize) -> Result<()> {
+            Err(resources_datafusion_err!("waits for memory"))
+        }
+        fn try_grow_optional(
+            &self,
+            reservation: &MemoryReservation,
+            additional: usize,
+        ) -> Result<()> {
+            self.0.try_grow(reservation, additional)
+        }
+        fn reserved(&self) -> usize {
+            self.0.reserved()
+        }
+    }
+
+    #[test]
+    fn tracked_consumers_pass_optional_growth_on() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(TrackConsumersPool::new(
+            OptionalOnly(GreedyMemoryPool::new(100)),
+            NonZeroUsize::new(3).unwrap(),
+        ));
+        let reservation = MemoryConsumer::new("table sized ahead").register(&pool);
+        assert!(reservation.try_grow(10).is_err());
+        reservation.try_grow_optional(10).unwrap();
+        assert_eq!(reservation.size(), 10);
+        assert_eq!(pool.reserved(), 10);
     }
 
     #[test]
