@@ -207,6 +207,16 @@ impl MemoryPool for PeakRecordingPool {
         Ok(())
     }
 
+    fn try_grow_optional(
+        &self,
+        reservation: &MemoryReservation,
+        additional: usize,
+    ) -> Result<()> {
+        self.inner.try_grow_optional(reservation, additional)?;
+        self.record(additional);
+        Ok(())
+    }
+
     fn try_grow_ahead(
         &self,
         reservation: &MemoryReservation,

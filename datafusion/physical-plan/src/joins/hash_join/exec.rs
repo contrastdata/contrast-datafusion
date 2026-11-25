@@ -818,14 +818,14 @@ impl BuildReuse {
             policy::Layout::default()
         };
         let copies = build.copies(layout.index);
-        if reservation.try_grow(copies).is_ok() {
+        if reservation.try_grow_optional(copies).is_ok() {
             build = build.compacted(layout.index)?;
             let freed = copies.saturating_add(bytes.saturating_sub(build.size()));
             reservation.shrink(freed.min(reservation.size()));
         }
         if layout.values {
             let scratch = build.packing_bytes();
-            if scratch > 0 && reservation.try_grow(scratch).is_ok() {
+            if scratch > 0 && reservation.try_grow_optional(scratch).is_ok() {
                 if let Some((packed, allocated)) = build.pack_payload()? {
                     let packed = Arc::new(packed);
                     let held = self.keep(&packed);

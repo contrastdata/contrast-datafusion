@@ -384,7 +384,7 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
         };
         let group_values = &mut self.state.building_mut().group_values;
         let size = group_values.size_to_reserve(groups);
-        if size == 0 || reservation.try_grow(size).is_err() {
+        if size == 0 || reservation.try_grow_optional(size).is_err() {
             return;
         }
         group_values.reserve_groups(groups);
