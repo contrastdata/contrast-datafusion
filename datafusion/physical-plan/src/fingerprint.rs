@@ -231,6 +231,58 @@ fn write_order_of_first_rows(
     Ok(())
 }
 
+/// The fingerprint of a node within one query, with those of its inputs: see
+/// [`fingerprint_plan_in_query`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InQueryFingerprint {
+    /// The digest of the node with its inputs, and the dynamic filters read at
+    /// it and under it that no node under it fills, by expression id, once for
+    /// each node that reads one in the order of the nodes; or why it has none.
+    pub key: Result<(Fingerprint, Vec<u64>), NoFingerprint>,
+    /// Whether the node returns the states of an aggregation that no node has
+    /// finished.
+    pub partial: bool,
+    /// The fingerprints of the inputs of the node, in their order.
+    pub inputs: Vec<InQueryFingerprint>,
+}
+
+/// The fingerprints of `plan` and of every node under it within one query, as
+/// [`fingerprint_plan`] has them, except that a node that reads a dynamic
+/// filter that a node above it fills has one too: its digest with the filters
+/// it reads that way. Two nodes of one plan with the same such fingerprint read
+/// the same data, the same filters and the same values, and return the same
+/// rows, as the same plan run twice on the same data would; a node of another
+/// plan, or of another run of the plan, reads other filters.
+pub fn fingerprint_plan_in_query(
+    plan: &dyn ExecutionPlan,
+    salt: &Fingerprint,
+    rule: &NodeRule<'_>,
+) -> InQueryFingerprint {
+    fn walk_in_query(
+        plan: &dyn ExecutionPlan,
+        salt: &Fingerprint,
+        rule: &NodeRule<'_>,
+    ) -> (Walked, InQueryFingerprint) {
+        let (inputs, plans): (Vec<Walked>, Vec<InQueryFingerprint>) = plan
+            .children()
+            .into_iter()
+            .map(|input| walk_in_query(input.as_ref(), salt, rule))
+            .unzip();
+        let walked = walk_node(plan, &inputs.iter().collect::<Vec<_>>(), salt, rule);
+        let key = walked
+            .digest
+            .clone()
+            .map(|digest| (digest, walked.dynamic.clone()));
+        let fingerprint = InQueryFingerprint {
+            key,
+            partial: walked.partial,
+            inputs: plans,
+        };
+        (walked, fingerprint)
+    }
+    walk_in_query(plan, salt, rule).1
+}
+
 /// What the walk knows of `plan` and of every node under it, and their
 /// fingerprints.
 fn walk(
@@ -764,6 +816,42 @@ mod tests {
         // fingerprint.
         let unfilled = of(&plan(false).0);
         assert!(unfilled.fingerprint.is_err());
+    }
+
+    #[test]
+    fn copies_that_read_the_same_unfilled_filter_share_an_in_query_key() {
+        let dynamic = || {
+            Arc::new(DynamicFilterPhysicalExpr::new(
+                vec![column("c", 0)],
+                lit(true),
+            ))
+        };
+        let (same, other) = (dynamic(), dynamic());
+        let copy = |read: &Arc<DynamicFilterPhysicalExpr>| {
+            filter(
+                Arc::clone(read) as Arc<dyn PhysicalExpr>,
+                table(&["c", "d"]),
+            )
+        };
+        let plan =
+            UnionExec::try_new(vec![copy(&same), copy(&same), copy(&other)]).unwrap();
+        let salt = Fingerprint::from_bytes([1; 16]);
+        let keys = fingerprint_plan_in_query(plan.as_ref(), &salt, &no_rule);
+        let [first, second, third] = keys.inputs.as_slice() else {
+            panic!("three copies");
+        };
+        // The copies read the same filter: the same rows within the query.
+        assert!(first.key.is_ok());
+        assert_eq!(first.key, second.key);
+        // Another filter may hold other values.
+        assert_ne!(first.key, third.key);
+        // Across queries what the filter holds is not known: no fingerprint.
+        assert!(of(&plan).inputs[0].fingerprint.is_err());
+        // A copy whose node has no rule has no key either.
+        let memory: Plan =
+            TestMemoryExec::try_new_exec(&[vec![]], schema(&["a", "b"]), None).unwrap();
+        let keys = fingerprint_plan_in_query(memory.as_ref(), &salt, &no_rule);
+        assert!(keys.key.is_err());
     }
 
     #[test]
