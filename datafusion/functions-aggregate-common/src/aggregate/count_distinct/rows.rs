@@ -26,6 +26,7 @@ use arrow::datatypes::DataType;
 use arrow::row::{RowConverter, SortField};
 use datafusion_common::cast::as_list_array;
 use datafusion_common::utils::SingleRowListArrayBuilder;
+use datafusion_common::utils::normalize_float_for_equality;
 use datafusion_common::{Result, ScalarValue, internal_datafusion_err};
 use datafusion_expr_common::accumulator::Accumulator;
 use datafusion_physical_expr_common::binary_map::{ArrowBytesSet, OutputType};
@@ -57,6 +58,9 @@ impl RowDistinctCountAccumulator {
     }
 
     fn insert(&mut self, values: &ArrayRef) -> Result<()> {
+        // Nested floats are distinct under SQL equality, as grouping compares
+        // them: -0.0 as +0.0 and every NaN as the canonical NaN.
+        let values = &normalize_float_for_equality(values);
         let rows = self.converter.convert_columns(&[Arc::clone(values)])?;
         let (offsets, bytes, _) = LargeBinaryArray::from_iter_values(&rows).into_parts();
         let rows = LargeBinaryArray::new(offsets, bytes, values.logical_nulls());

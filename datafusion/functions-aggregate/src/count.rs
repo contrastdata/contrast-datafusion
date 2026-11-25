@@ -31,6 +31,7 @@ use arrow::{
 use datafusion_common::hash_utils::RandomState;
 use datafusion_common::heap_size::{DFHeapSize, DFHeapSizeCtx};
 use datafusion_common::utils::memory::estimate_peak_capacity;
+use datafusion_common::utils::normalize_float_for_equality;
 use datafusion_common::{
     HashMap, Result, ScalarValue, downcast_value, exec_err, internal_err, not_impl_err,
     stats::Precision, utils::expr::COUNT_STAR_EXPANSION,
@@ -495,7 +496,7 @@ impl Accumulator for SlidingDistinctCountAccumulator {
     }
 
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
-        let arr = &values[0];
+        let arr = &normalize_float_for_equality(&values[0]);
         for i in 0..arr.len() {
             let v = ScalarValue::try_from_array(arr, i)?;
             if v.is_null() {
@@ -512,7 +513,7 @@ impl Accumulator for SlidingDistinctCountAccumulator {
     }
 
     fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
-        let arr = &values[0];
+        let arr = &normalize_float_for_equality(&values[0]);
         for i in 0..arr.len() {
             let v = ScalarValue::try_from_array(arr, i)?;
             if !v.is_null()
@@ -530,6 +531,7 @@ impl Accumulator for SlidingDistinctCountAccumulator {
     fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
         let list_arr = states[0].as_list::<i32>();
         for inner in list_arr.iter().flatten() {
+            let inner = normalize_float_for_equality(&inner);
             for j in 0..inner.len() {
                 let v = ScalarValue::try_from_array(&*inner, j)?;
                 match self.counts.get_mut(&v) {
@@ -916,7 +918,9 @@ impl Accumulator for DistinctCountAccumulator {
             return Ok(());
         }
 
-        let arr = &values[0];
+        // Floats, also nested, are distinct under SQL equality, as grouping
+        // compares them: -0.0 as +0.0 and every NaN as the canonical NaN.
+        let arr = &normalize_float_for_equality(&values[0]);
         if arr.data_type() == &DataType::Null {
             return Ok(());
         }
