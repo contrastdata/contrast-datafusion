@@ -7,6 +7,7 @@ use crate::aggregates::group_values::multi_group_by::{
     GroupColumn, Nulls, nulls_equal_to,
 };
 use crate::aggregates::group_values::null_builder::NullBufferBuilderExt;
+use crate::common::prefetch;
 use arrow::array::{
     Array, ArrayRef, ArrowPrimitiveType, BooleanBufferBuilder, PrimitiveArray,
     cast::AsArray,
@@ -20,6 +21,9 @@ use datafusion_common::utils::memory::estimate_peak_capacity;
 use datafusion_common::utils::split_vec_min_alloc;
 use datafusion_execution::memory_pool::proxy::VecAllocExt;
 use datafusion_expr::GroupSelection;
+use datafusion_physical_expr_common::group_hash_table::{
+    PREFETCH_ABOVE_BYTES, PREFETCH_DISTANCE,
+};
 use std::iter;
 use std::mem::size_of;
 use std::sync::Arc;
@@ -53,7 +57,9 @@ where
         }
     }
 
-    fn vectorized_equal_to_non_nullable(
+    /// With `PREFETCH`, the stored values of the rows ahead load while these
+    /// compare; without, the loop is free of prefetches and vectorizes.
+    fn vectorized_equal_to_non_nullable<const PREFETCH: bool>(
         &self,
         lhs_rows: &[usize],
         array: &ArrayRef,
@@ -73,6 +79,12 @@ where
 
         for (i, (&lhs_row, &rhs_row)) in lhs_rows.iter().zip(rhs_rows.iter()).enumerate()
         {
+            if PREFETCH
+                && let Some(&ahead) = lhs_rows.get(i + PREFETCH_DISTANCE)
+                && let Some(value) = self.group_values.get(ahead)
+            {
+                prefetch(value);
+            }
             if !equal_to_results.get_bit(i) {
                 continue;
             }
@@ -104,7 +116,7 @@ where
         );
     }
 
-    pub fn vectorized_equal_nullable(
+    fn vectorized_equal_nullable<const PREFETCH: bool>(
         &self,
         lhs_rows: &[usize],
         array: &ArrayRef,
@@ -117,6 +129,12 @@ where
         for (idx, (&lhs_row, &rhs_row)) in
             lhs_rows.iter().zip(rhs_rows.iter()).enumerate()
         {
+            if PREFETCH
+                && let Some(&ahead) = lhs_rows.get(idx + PREFETCH_DISTANCE)
+                && let Some(value) = self.group_values.get(ahead)
+            {
+                prefetch(value);
+            }
             if !equal_to_results.get_bit(idx) {
                 continue;
             }
@@ -182,15 +200,25 @@ where
         rhs_rows: &[usize],
         equal_to_results: &mut BooleanBufferBuilder,
     ) {
-        if !NULLABLE || (array.null_count() == 0 && !self.nulls.might_have_nulls()) {
-            self.vectorized_equal_to_non_nullable(
-                lhs_rows,
-                array,
-                rhs_rows,
-                equal_to_results,
-            );
-        } else {
-            self.vectorized_equal_nullable(lhs_rows, array, rhs_rows, equal_to_results);
+        // The groups' values are read at random: past the cache, prefetching
+        // the values of the rows ahead overlaps their loads.
+        let prefetch = size_of_val(self.group_values.as_slice()) > PREFETCH_ABOVE_BYTES;
+        let non_nullable =
+            !NULLABLE || (array.null_count() == 0 && !self.nulls.might_have_nulls());
+        let (lhs, rhs, results) = (lhs_rows, rhs_rows, equal_to_results);
+        match (non_nullable, prefetch) {
+            (true, true) => {
+                self.vectorized_equal_to_non_nullable::<true>(lhs, array, rhs, results)
+            }
+            (true, false) => {
+                self.vectorized_equal_to_non_nullable::<false>(lhs, array, rhs, results)
+            }
+            (false, true) => {
+                self.vectorized_equal_nullable::<true>(lhs, array, rhs, results)
+            }
+            (false, false) => {
+                self.vectorized_equal_nullable::<false>(lhs, array, rhs, results)
+            }
         }
     }
 

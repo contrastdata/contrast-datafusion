@@ -1667,6 +1667,66 @@ mod tests {
         assert_eq!(col_rest.len(), schema.fields().len());
     }
 
+    /// Columns of more stored values than `PREFETCH_ABOVE_BYTES` prefetch the
+    /// values they compare ahead: interning every group again in another order
+    /// must find each one's first index.
+    // With colliding hashes every row is compared with every group: quadratic in
+    // the groups a table must hold to prefetch.
+    #[cfg(not(feature = "force_hash_collisions"))]
+    #[test]
+    fn large_tables_find_every_group_again() {
+        use datafusion_physical_expr_common::group_hash_table::PREFETCH_ABOVE_BYTES;
+
+        let groups = 150_000;
+        assert!(groups * size_of::<i64>() > PREFETCH_ABOVE_BYTES);
+        let schema: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("name", DataType::Utf8, true),
+            Field::new("label", DataType::Utf8View, true),
+        ]));
+        // Every seventh id is null and every third label fits in its view, so
+        // the nullable primitive path and both view layouts compare.
+        let batch = |order: &[usize]| -> Vec<ArrayRef> {
+            let id = order
+                .iter()
+                .map(|&g| (g % 7 != 0).then_some(g as i64))
+                .collect::<Int64Array>();
+            let name = order
+                .iter()
+                .map(|&g| Some(format!("name {g:08}")))
+                .collect::<StringArray>();
+            let label = order
+                .iter()
+                .map(|&g| {
+                    Some(if g % 3 == 0 {
+                        format!("{g}")
+                    } else {
+                        format!("a longer label {g:08}")
+                    })
+                })
+                .collect::<StringViewArray>();
+            vec![Arc::new(id), Arc::new(name), Arc::new(label)]
+        };
+        let first: Vec<usize> = (0..groups).collect();
+        // 7919 shares no factor with `groups`, so this visits each group once.
+        let again: Vec<usize> = (0..groups).map(|i| i * 7919 % groups).collect();
+
+        let mut group_values = GroupValuesColumn::<false>::try_new(schema).unwrap();
+        let mut first_indices = vec![];
+        group_values
+            .intern(&batch(&first), &mut first_indices)
+            .unwrap();
+        let mut again_indices = vec![];
+        group_values
+            .intern(&batch(&again), &mut again_indices)
+            .unwrap();
+
+        assert_eq!(group_values.len(), groups);
+        for (row, &g) in again.iter().enumerate() {
+            assert_eq!(again_indices[row], first_indices[g], "group {g}");
+        }
+    }
+
     /// Pins which types take the `GroupValuesColumn` path and which fall back
     /// to `GroupValuesRows`.
     ///
