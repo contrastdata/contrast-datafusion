@@ -479,13 +479,18 @@ impl GroupedHashAggregateStream {
             AggregateMode::Partial,
         )?);
 
-        // Need to update the GROUP BY expressions to point to the correct column after schema change
-        let merging_group_by_expr = agg_group_by
-            .expr
+        // Need to update the GROUP BY expressions to point to the correct column after schema change.
+        // Spilled state is merged on every group column, the grouping ID of grouping sets among
+        // them, which tells apart the groups of two sets that hold the same values.
+        let merging_group_by_expr = group_schema
+            .fields()
             .iter()
             .enumerate()
-            .map(|(idx, (_, name))| {
-                (Arc::new(Column::new(name.as_str(), idx)) as _, name.clone())
+            .map(|(idx, field)| {
+                (
+                    Arc::new(Column::new(field.name(), idx)) as _,
+                    field.name().clone(),
+                )
             })
             .collect();
 

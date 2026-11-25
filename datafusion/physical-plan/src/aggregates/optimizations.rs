@@ -24,7 +24,7 @@ use super::{
 };
 use crate::execution_plan::EmissionType;
 use crate::metrics::ExecutionPlanMetricsSet;
-use crate::{ExecutionPlan, ExecutionPlanProperties};
+use crate::{ChildSatisfactionOptions, ExecutionPlan, ExecutionPlanProperties};
 
 // Hooks are grouped by the optimizer rules that use them.
 impl AggregateExec {
@@ -260,10 +260,9 @@ impl AggregateExec {
         let input_filter_expr = partial.filter_expr();
 
         // Compare the partial's output expressions with the final's input expressions.
-        let can_combine = physical_exprs_equal(
-            &input_group_by.output_exprs(),
-            &final_group_by.input_exprs(),
-        ) && input_group_by.groups() == final_group_by.groups()
+        // The final aggregate over grouping sets groups by the partial's output, the
+        // grouping ID among it, in one set.
+        let same_groups = input_group_by.groups() == final_group_by.groups()
             && input_group_by.null_expr().len() == final_group_by.null_expr().len()
             && input_group_by
                 .null_expr()
@@ -271,7 +270,13 @@ impl AggregateExec {
                 .zip(final_group_by.null_expr().iter())
                 .all(|((lhs_expr, lhs_str), (rhs_expr, rhs_str))| {
                     lhs_expr.eq(rhs_expr) && lhs_str == rhs_str
-                })
+                });
+        let final_of_grouping_sets = input_group_by.has_grouping_set()
+            && *final_group_by == input_group_by.as_final();
+        let can_combine = physical_exprs_equal(
+            &input_group_by.output_exprs(),
+            &final_group_by.input_exprs(),
+        ) && (same_groups || final_of_grouping_sets)
             && final_aggr_expr.len() == input_aggr_expr.len()
             && final_aggr_expr
                 .iter()
@@ -322,6 +327,9 @@ impl AggregateExec {
             // Not possible in the default optimizer pipeline
             _ => return Ok(Transformed::no(plan)),
         };
+        if input_group_by.has_grouping_set() && !input_satisfies_distribution(&combined) {
+            return Ok(Transformed::no(plan));
+        }
         Ok(Transformed::yes(Arc::new(combined)))
     }
 
@@ -599,4 +607,19 @@ impl AggregateExec {
 #[doc(hidden)]
 pub fn topk_types_supported(key_type: &DataType, value_type: &DataType) -> bool {
     is_supported_hash_key_type(key_type) && is_supported_heap_type(value_type)
+}
+
+/// Whether the input of `aggregate`, a combined aggregate over grouping sets,
+/// is distributed as it requires: partitioned on the expressions that every
+/// set holds, which the partitioning that satisfied the final aggregate's
+/// keys, the grouping ID among them, need not be.
+fn input_satisfies_distribution(aggregate: &AggregateExec) -> bool {
+    aggregate
+        .input_distribution_requirements()
+        .child_satisfaction(
+            0,
+            aggregate.input().as_ref(),
+            ChildSatisfactionOptions::new().with_allow_subset(true),
+        )
+        .is_ok_and(|satisfaction| satisfaction.is_satisfied())
 }

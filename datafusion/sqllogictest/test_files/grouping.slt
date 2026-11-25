@@ -70,9 +70,8 @@ logical_plan
 03)----TableScan: grouping_set_ordered projection=[b, c]
 physical_plan
 01)ProjectionExec: expr=[b@0 as b, c@1 as c, CAST(__grouping_id@2 & 3 AS Int32) as gid]
-02)--AggregateExec: mode=Final, gby=[b@0 as b, c@1 as c, __grouping_id@2 as __grouping_id], aggr=[]
-03)----AggregateExec: mode=Partial, gby=[(b@0 as b, c@1 as c), (NULL as b, c@1 as c)], aggr=[]
-04)------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/core/tests/data/window_2.csv]]}, projection=[b, c], output_ordering=[c@1 ASC NULLS LAST], file_type=csv, has_header=true
+02)--AggregateExec: mode=Single, gby=[(b@0 as b, c@1 as c), (NULL as b, c@1 as c)], aggr=[]
+03)----DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/core/tests/data/window_2.csv]]}, projection=[b, c], output_ordering=[c@1 ASC NULLS LAST], file_type=csv, has_header=true
 
 # The grouping sets produce two rows for each value of c.
 query I
@@ -143,11 +142,10 @@ logical_plan
 physical_plan
 01)SortExec: expr=[a@0 ASC NULLS LAST, b@1 ASC], preserve_partitioning=[false]
 02)--ProjectionExec: expr=[a@0 as a, b@1 as b]
-03)----AggregateExec: mode=Final, gby=[a@0 as a, b@1 as b, __grouping_id@2 as __grouping_id], aggr=[]
-04)------AggregateExec: mode=Partial, gby=[(a@0 as a, b@1 as b), (a@0 as a, NULL as b)], aggr=[]
-05)--------ProjectionExec: expr=[column1@0 as a, column2@1 as b]
-06)----------FilterExec: column2@1 = column1@0
-07)------------DataSourceExec: partitions=1, partition_sizes=[1]
+03)----AggregateExec: mode=Single, gby=[(a@0 as a, b@1 as b), (a@0 as a, NULL as b)], aggr=[]
+04)------ProjectionExec: expr=[column1@0 as a, column2@1 as b]
+05)--------FilterExec: column2@1 = column1@0
+06)----------DataSourceExec: partitions=1, partition_sizes=[1]
 
 query II
 SELECT a, b FROM (VALUES (1, 1), (2, 2)) AS t (a, b) WHERE a = b
