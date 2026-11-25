@@ -253,6 +253,15 @@ pub fn get_true_start_end(
         return Ok((start, end));
     }
 
+    // So they do in any string as far as its first non-ASCII byte: a string
+    // whose bytes up to the last position asked for are ASCII needs no
+    // decoding, as DuckDB's substring checks each string. Checking those bytes
+    // takes a few word-wide comparisons, decoding them a branch per character.
+    let needed = if count.is_some() { end } else { start };
+    if input.as_bytes()[..needed].is_ascii() {
+        return Ok((start, end));
+    }
+
     // Otherwise, calculate byte indices from char indices.  We initialize both
     // `byte_start` and `byte_end` to the string length to handle cases where
     // the requested 'start' or 'end' positions are at or beyond the end of the
@@ -421,8 +430,61 @@ mod tests {
     use datafusion_common::{Result, ScalarValue, exec_err};
     use datafusion_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl};
 
-    use crate::unicode::substr::SubstrFunc;
+    use crate::unicode::substr::{SubstrFunc, get_true_start_end};
     use crate::utils::test::test_function;
+
+    /// Byte bounds of `substr(input, start, count)` found by decoding every
+    /// character, as PostgreSQL counts them.
+    fn decoded_start_end(input: &str, start: i64, count: Option<i64>) -> (usize, usize) {
+        let chars = input.chars().count() as i64;
+        let first = (start - 1).clamp(0, chars);
+        let last = count
+            .map_or(chars, |count| (start - 1).saturating_add(count))
+            .clamp(first, chars);
+        let byte = |char_index: i64| {
+            input
+                .char_indices()
+                .nth(char_index as usize)
+                .map_or(input.len(), |(byte, _)| byte)
+        };
+        (byte(first), byte(last))
+    }
+
+    #[test]
+    fn strings_ascii_as_far_as_asked_need_no_decoding() {
+        // A non-ASCII character before, inside and after the bounds asked for.
+        let inputs = [
+            "",
+            "a",
+            "plain",
+            "é",
+            "éabcdef",
+            "abécdef",
+            "abcdeéf",
+            "abcdefé",
+            "ab🌏cd",
+            "🌏🌏",
+            "joséésoj",
+        ];
+        for input in inputs {
+            for start in -2..10 {
+                for count in [None, Some(0), Some(1), Some(2), Some(3), Some(5), Some(20)]
+                {
+                    let expected = decoded_start_end(input, start, count);
+                    let found = get_true_start_end(input, start, count, false).unwrap();
+                    assert_eq!(found, expected, "substr({input:?}, {start}, {count:?})");
+                    if input.is_ascii() {
+                        let ascii =
+                            get_true_start_end(input, start, count, true).unwrap();
+                        assert_eq!(
+                            ascii, expected,
+                            "ascii substr({input:?}, {start}, {count:?})"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn test_functions() -> Result<()> {
