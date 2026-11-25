@@ -10,7 +10,7 @@ use arrow::array::{
 };
 use arrow::datatypes::{DataType, i256};
 use datafusion_common::Result;
-use datafusion_common::float_semantics::normalize_float;
+use datafusion_common::float_semantics::canonical_float;
 use datafusion_common::hash_utils::RandomState;
 use datafusion_common::utils::memory::{estimate_memory_size, estimate_peak_capacity};
 use datafusion_common::utils::split_vec_min_alloc;
@@ -28,8 +28,10 @@ pub trait HashValue {
 
     /// Return a canonical representative whose bit pattern is identical for
     /// all values that should be grouped together. Default is the identity;
-    /// floats override this with [`normalize_float`] so the bit-equal
-    /// `is_eq` check used during insertion follows SQL equality.
+    /// floats override this with [`canonical_float`] so the bit-equal
+    /// `is_eq` check used during insertion follows SQL equality: `-0.0` as
+    /// `+0.0` and every NaN as the canonical NaN, as `DISTINCT` aggregates and
+    /// hashing compare them.
     #[inline]
     fn normalize_key(self) -> Self
     where
@@ -73,7 +75,7 @@ macro_rules! hash_float {
 
             #[inline]
             fn normalize_key(self) -> Self {
-                normalize_float(self)
+                canonical_float(self)
             }
         })+
     };

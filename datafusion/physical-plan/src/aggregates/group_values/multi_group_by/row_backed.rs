@@ -56,11 +56,11 @@ use std::mem::size_of;
 /// # Float `-0.0` / `NaN`
 ///
 /// Equality here is byte equality under arrow's IEEE-754 *totalOrder* row
-/// encoding, which treats `-0.0` and `+0.0` as distinct and canonicalizes
-/// `NaN`. Because hashing is performed separately (on the raw input array), a
-/// caller must ensure the two agree — e.g. by normalizing `-0.0 → +0.0` on the
-/// input columns before hashing when a float leaf is present (as
-/// [`GroupValuesRows`] does). See the module docs.
+/// encoding, which treats `-0.0` and `+0.0`, and NaNs of different signs and
+/// payloads, as distinct. Because hashing is performed separately (on the raw
+/// input array), a caller must ensure the two agree by normalizing the input
+/// columns with `normalize_float_for_equality` first, as `GroupValuesColumn`
+/// and [`GroupValuesRows`] do. See the module docs.
 ///
 /// [row format]: arrow::row
 /// [`GroupValuesRows`]: crate::aggregates::group_values::GroupValuesRows

@@ -1625,6 +1625,33 @@ mod tests {
 
     #[test]
     #[cfg(not(feature = "force_hash_collisions"))]
+    fn test_create_hashes_folds_nan_encodings_and_zeros() {
+        let negative_nan = -f64::NAN;
+        let payload_nan = f64::from_bits(f64::NAN.to_bits() | 1);
+        assert!(negative_nan.is_nan() && payload_nan.is_nan());
+        let random_state = RandomState::with_seed(0);
+        for array in [
+            Arc::new(Float64Array::from(vec![
+                f64::NAN,
+                negative_nan,
+                payload_nan,
+            ])) as ArrayRef,
+            Arc::new(Float32Array::from(vec![f32::NAN, -f32::NAN, f32::NAN])),
+        ] {
+            let mut hashes = vec![0; array.len()];
+            create_hashes(&[array], &random_state, &mut hashes).unwrap();
+            assert!(hashes.iter().all(|&h| h == hashes[0]), "{hashes:?}");
+        }
+        // Also with rehashing over a second column.
+        let ones: ArrayRef = Arc::new(Int32Array::from(vec![1, 1]));
+        let zeros: ArrayRef = Arc::new(Float64Array::from(vec![0.0, -0.0]));
+        let mut hashes = vec![0; 2];
+        create_hashes(&[ones, zeros], &random_state, &mut hashes).unwrap();
+        assert_eq!(hashes[0], hashes[1]);
+    }
+
+    #[test]
+    #[cfg(not(feature = "force_hash_collisions"))]
     fn test_create_hashes_dictionary_with_custom_hasher() {
         let strings = [Some("foo"), None, Some("bar"), Some("foo"), None];
         let string_array: ArrayRef =

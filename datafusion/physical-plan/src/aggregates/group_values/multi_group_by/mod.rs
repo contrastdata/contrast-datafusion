@@ -32,7 +32,9 @@ use arrow::datatypes::{
     BinaryViewType, DataType, Field, Int8Type, Int16Type, Int32Type, Int64Type, Schema,
     SchemaRef, StringViewType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
 };
-use datafusion_common::float_semantics::{has_float_leaf, normalize_floats};
+use datafusion_common::float_semantics::{
+    has_float_leaf, normalize_floats_for_equality,
+};
 use datafusion_common::hash_utils::RandomState;
 use datafusion_common::hash_utils::create_hashes;
 use datafusion_common::utils::memory::estimate_peak_capacity;
@@ -1064,10 +1066,14 @@ fn make_group_column(field: &Field) -> Result<Box<dyn GroupColumn>> {
 
 impl<const STREAMING: bool> GroupValues for GroupValuesColumn<STREAMING> {
     fn intern(&mut self, cols: &[ArrayRef], groups: &mut Vec<usize>) -> Result<()> {
+        // Floats group under SQL equality, as `DISTINCT` aggregates and hashing
+        // compare them: -0.0 as +0.0 and every NaN as the canonical NaN. The
+        // builders of float columns normalize their keys (`normalize_key`);
+        // floats nested in row-encoded columns are normalized here.
         let normalized: Option<Vec<ArrayRef>> = cols
             .iter()
             .any(|col| col.data_type().is_nested() && has_float_leaf(col.data_type()))
-            .then(|| cols.iter().map(normalize_floats).collect());
+            .then(|| cols.iter().map(normalize_floats_for_equality).collect());
         let cols = normalized.as_deref().unwrap_or(cols);
 
         // `try_new` and the reset points in `emit` / `clear_shrink` keep

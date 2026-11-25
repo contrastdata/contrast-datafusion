@@ -11,6 +11,11 @@
 //! [`ScalarValue::normalize`]. Ordering still follows totalOrder, so
 //! [`compare_floats`] sorts `-0.0` before `+0.0`.
 //!
+//! Equality, grouping, `DISTINCT` aggregates and hashing also take every NaN,
+//! whatever its sign and payload, as one value ([`canonical_float`],
+//! [`normalize_floats_for_equality`], [`hash_input`]), as Spark's
+//! `NormalizeFloatingNumbers` does.
+//!
 //! Every comparison, hash or grouping boundary should be built from these
 //! helpers rather than inspecting float bits itself:
 //!
@@ -106,12 +111,31 @@ pub fn float_gt<T: FloatSemantics>(left: T, right: T) -> bool {
     compare_floats(left, right).is_gt()
 }
 
-/// The value that DataFusion hashes in place of a float. Values that DataFusion
-/// treats as equal hash the same, so this is the value [`normalize_float`]
+/// The representative of `value` under the equality of float keys: `-0.0` as
+/// `+0.0`, and every NaN, whatever its sign and payload, as the canonical NaN.
+///
+/// Grouping, `DISTINCT` aggregates and the hashes that route their keys all
+/// compare floats this way, as Spark's `NormalizeFloatingNumbers` does, so that
+/// a query answers the same whichever of them a plan uses: a `COUNT(DISTINCT)`
+/// with distinct accumulators and the same count rewritten as a `GROUP BY`.
+#[inline]
+pub fn canonical_float<T: num_traits::Float>(value: T) -> T {
+    if value == T::zero() {
+        T::zero()
+    } else if value.is_nan() {
+        T::nan()
+    } else {
+        value
+    }
+}
+
+/// The value that DataFusion hashes in place of a float. Values that equality,
+/// grouping and `DISTINCT` aggregates treat as equal hash the same, so that
+/// equal keys meet in one partition: this is the value [`canonical_float`]
 /// returns.
 #[inline]
-pub fn hash_input<T: FloatSemantics>(v: T) -> T {
-    normalize_float(v)
+pub fn hash_input<T: FloatSemantics + num_traits::Float>(v: T) -> T {
+    canonical_float(v)
 }
 
 /// Applies [`normalize_float`] to every float in `array`, including floats
@@ -130,29 +154,36 @@ pub fn normalize_floats(array: &ArrayRef) -> ArrayRef {
         DataType::Float16 => normalize_primitive::<Float16Type>(array),
         DataType::Float32 => normalize_primitive::<Float32Type>(array),
         DataType::Float64 => normalize_primitive::<Float64Type>(array),
-        dt if has_float_leaf(dt) => {
-            let data = array.to_data();
-            let children = data
-                .child_data()
-                .iter()
-                .map(|child| normalize_floats(&make_array(child.clone())).to_data())
-                .collect::<Vec<_>>();
-            if children
-                .iter()
-                .zip(data.child_data())
-                .all(|(new, old)| new.ptr_eq(old))
-            {
-                return Arc::clone(array);
-            }
-            make_array(
-                data.into_builder()
-                    .child_data(children)
-                    .build()
-                    .expect("rewriting float leaves preserves the array layout"),
-            )
-        }
+        dt if has_float_leaf(dt) => map_float_children(array, normalize_floats),
         _ => Arc::clone(array),
     }
+}
+
+/// `array` with `normalize` applied to its children, which hold its nested
+/// floats; `array` itself if none changes.
+fn map_float_children(
+    array: &ArrayRef,
+    normalize: fn(&ArrayRef) -> ArrayRef,
+) -> ArrayRef {
+    let data = array.to_data();
+    let children = data
+        .child_data()
+        .iter()
+        .map(|child| normalize(&make_array(child.clone())).to_data())
+        .collect::<Vec<_>>();
+    if children
+        .iter()
+        .zip(data.child_data())
+        .all(|(new, old)| new.ptr_eq(old))
+    {
+        return Arc::clone(array);
+    }
+    make_array(
+        data.into_builder()
+            .child_data(children)
+            .build()
+            .expect("rewriting float leaves preserves the array layout"),
+    )
 }
 
 fn normalize_primitive<T>(array: &ArrayRef) -> ArrayRef
@@ -168,14 +199,19 @@ where
 }
 
 /// Like [`normalize_floats`], and for SQL equality also folds every NaN sign
-/// and payload into one NaN: arrow's comparison kernels compare float bits.
-/// Arrays without such values are shared rather than copied.
+/// and payload into one NaN ([`canonical_float`]), also in floats nested in
+/// lists, structs, maps, unions, dictionaries and run-end encoded arrays:
+/// arrow's comparison kernels and row encoding compare float bits. Arrays
+/// without such values are shared rather than copied.
 pub fn normalize_floats_for_equality(array: &ArrayRef) -> ArrayRef {
     match array.data_type() {
         DataType::Float16 => normalize_primitive_for_equality::<Float16Type>(array),
         DataType::Float32 => normalize_primitive_for_equality::<Float32Type>(array),
         DataType::Float64 => normalize_primitive_for_equality::<Float64Type>(array),
-        _ => normalize_floats(array),
+        dt if has_float_leaf(dt) => {
+            map_float_children(array, normalize_floats_for_equality)
+        }
+        _ => Arc::clone(array),
     }
 }
 
@@ -451,5 +487,75 @@ mod tests {
         assert_eq!(child.value(0).to_bits(), 0.0_f64.to_bits());
         assert_eq!(child.value(1).to_bits(), nan.to_bits());
         assert!(child.is_null(2));
+    }
+
+    #[test]
+    fn canonical_float_folds_zeros_and_nans() {
+        let payload_nan = f64::from_bits(f64::NAN.to_bits() | 1);
+        for value in [-f64::NAN, payload_nan, f64::NAN] {
+            assert_eq!(canonical_float(value).to_bits(), f64::NAN.to_bits());
+        }
+        assert_eq!(canonical_float(-0.0f64).to_bits(), 0);
+        assert_eq!(canonical_float(-0.0f32).to_bits(), 0);
+        assert_eq!(canonical_float(-1.5f64), -1.5);
+        assert_eq!(canonical_float(f64::NEG_INFINITY), f64::NEG_INFINITY);
+    }
+
+    #[test]
+    fn normalize_floats_for_equality_reaches_nested_floats() {
+        use arrow::array::{Float64Builder, ListBuilder, StructArray};
+
+        let bits = |array: &ArrayRef| -> Vec<u64> {
+            array
+                .as_primitive::<Float64Type>()
+                .values()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect()
+        };
+        let canonical = vec![
+            0,
+            0,
+            f64::NAN.to_bits(),
+            f64::NAN.to_bits(),
+            1.5f64.to_bits(),
+        ];
+        let floats = vec![0.0, -0.0, f64::NAN, -f64::NAN, 1.5];
+
+        let mut builder = ListBuilder::new(Float64Builder::new());
+        builder.values().append_slice(&floats);
+        builder.append(true);
+        let list: ArrayRef = Arc::new(builder.finish());
+        let normalized = normalize_floats_for_equality(&list);
+        assert_eq!(bits(normalized.as_list::<i32>().values()), canonical);
+
+        let column: ArrayRef = Arc::new(Float64Array::from(floats.clone()));
+        let structs: ArrayRef = Arc::new(StructArray::from(vec![(
+            Arc::new(Field::new("x", DataType::Float64, false)),
+            Arc::clone(&column),
+        )]));
+        let normalized = normalize_floats_for_equality(&structs);
+        assert_eq!(bits(normalized.as_struct().column(0)), canonical);
+
+        let keys = Int8Array::from(vec![0, 1, 2, 3, 4]);
+        let dictionary: ArrayRef =
+            Arc::new(DictionaryArray::<Int8Type>::try_new(keys, column).unwrap());
+        let normalized = normalize_floats_for_equality(&dictionary);
+        assert_eq!(bits(normalized.as_any_dictionary().values()), canonical);
+
+        // Arrays without a value to change, and arrays without floats, are
+        // returned as they are.
+        let clean: ArrayRef = Arc::new(Float64Array::from(vec![0.0, 1.5, f64::NAN]));
+        assert!(Arc::ptr_eq(&normalize_floats_for_equality(&clean), &clean));
+        let ints: ArrayRef = Arc::new(Int32Array::from(vec![1, 2]));
+        assert!(Arc::ptr_eq(&normalize_floats_for_equality(&ints), &ints));
+    }
+
+    #[test]
+    fn hash_input_folds_nans() {
+        let payload_nan = f64::from_bits(f64::NAN.to_bits() | 1);
+        assert_eq!(hash_input(payload_nan).to_bits(), f64::NAN.to_bits());
+        assert_eq!(hash_input(-f32::NAN).to_bits(), f32::NAN.to_bits());
+        assert_eq!(hash_input(-f16::NAN).to_bits(), f16::NAN.to_bits());
     }
 }
