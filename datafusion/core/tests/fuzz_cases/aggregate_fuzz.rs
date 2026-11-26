@@ -37,7 +37,6 @@ use datafusion_physical_expr::aggregate::AggregateExprBuilder;
 use datafusion_physical_plan::aggregates::{
     AggregateExec, AggregateMode, GroupClusteringMode, PhysicalGroupBy,
 };
-use datafusion_physical_plan::metrics::MetricValue;
 use datafusion_physical_plan::{ExecutionPlan, collect, displayable};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng, random, rng};
@@ -633,15 +632,8 @@ pub(crate) fn assert_spill_count_metric(
     plan_that_spills: Arc<dyn ExecutionPlan>,
 ) -> usize {
     if let Some(metrics_set) = plan_that_spills.metrics() {
-        let mut spill_count = 0;
-
-        // Inspect metrics for SpillCount
-        for metric in metrics_set.iter() {
-            if let MetricValue::SpillCount(count) = metric.value() {
-                spill_count = count.value();
-                break;
-            }
-        }
+        // The streams of an aggregate that hands over count spills into metrics of their own.
+        let spill_count = metrics_set.spill_count().unwrap_or(0);
 
         if expect_spill && spill_count == 0 {
             panic!("Expected spill but SpillCount metric not found or SpillCount was 0.");

@@ -6,28 +6,27 @@
 //!
 //! See comments in [`SingleHashAggregateStream`] for details.
 
-use std::mem::size_of;
 use std::sync::Arc;
 
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
+use datafusion_common::utils::memory::get_record_batch_memory_size;
 use datafusion_common::{DataFusionError, Result};
 use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion_execution::{TaskContext, TryEmitter, async_try_stream};
 use futures::stream::StreamExt;
 
-use super::aggregate_hash_table::{
-    AggregateHashTable, ClusteredAggregateTableMetrics, SingleMarker,
-};
+use super::aggregate_hash_table::{AggregateHashTable, SingleMarker};
 use super::group_counts::GroupCounts;
+use super::grouping_set_states::GroupingSetStates;
+use super::hash_stream::FinalHashAggregateStream;
 use super::order::GroupClusteringMode;
 use super::pool_share::PoolShare;
-use super::spill::AggregateSpill;
 use super::{AggregateExec, create_schema};
-use crate::SendableRecordBatchStream;
 use crate::aggregates::AggregateMode;
-use crate::metrics::{BaselineMetrics, SpillMetrics};
-use crate::stream::{ObservedStream, RecordBatchStreamAdapter};
+use crate::metrics::{BaselineMetrics, RecordOutput, SpillMetrics};
+use crate::stream::RecordBatchStreamAdapter;
+use crate::{ExecutionPlan, SendableRecordBatchStream};
 
 /// Hash aggregation can run the full logical aggregation in one operator. This
 /// stream implements the single stage for grouped hash aggregation.
@@ -51,29 +50,29 @@ use crate::stream::{ObservedStream, RecordBatchStreamAdapter};
 /// Output: final aggregate values for all groups (for example, `AVG(x)`)
 ///
 /// This stream implements the complete aggregation without a partial/final
-/// split. It consumes raw input rows and emits final aggregate values.
+/// split. It consumes raw input rows and emits final aggregate values, of
+/// every grouping set of its group by, the grand total of an empty grouping
+/// set among them even over no rows.
 ///
 /// # Grouping Sets
 ///
 /// `GROUPING SETS`, `CUBE` and `ROLLUP` are expanded while consuming raw input:
 /// every grouping set of an input batch is evaluated and interned into the same
 /// hash table, the same way [`super::hash_stream::PartialHashAggregateStream`]
-/// does it. When spilling, the expanded keys are sorted and replayed as a plain
-/// group by.
+/// does it. Grouping sets without the empty set aggregate their state rows in a
+/// final hash aggregation from the start (see `grouping_set_final_hash_stream`).
 ///
 /// # Spilling
 ///
-/// During aggregation, group keys and states accumulate. If memory usage exceeds
-/// the budget, spilling is triggered as follows:
-/// 1. After aggregating a new input batch, if the memory reservation, which covers
-///    what the table may grow into over the next batch, exceeds its limit, spill
-///    all accumulated groups and states.
-///    - Sort all groups by the group keys before spilling.
-/// 2. Repeat until the input is exhausted.
-/// 3. Perform a sort-preserving merge of all spill files and feed the merged output
-///    into an ordered streaming aggregation, which ensures bounded memory usage and
-///    evaluates the final result.
-///    - [`ClusteredFinalAggregateStream`](super::clustered_final_stream::ClusteredFinalAggregateStream) is reused for the streaming aggregation.
+/// While its groups fit, the stream updates them from raw rows. Once the memory
+/// reservation, which covers what the table may grow into over the next batch,
+/// is refused, it hands the aggregation over to a [`FinalHashAggregateStream`],
+/// which spills by partition of the group keys. The table's intermediate states
+/// spill first, as the final aggregation's own table's would: the largest
+/// partitions go to disk, and the rest into the final table if the pool makes
+/// room for them. The rest of the input follows, turned into states row by row.
+/// Nothing is sorted or merged, and each spilled row is written and read once
+/// per level, as a final aggregation's own input is.
 ///
 /// # Optimization: DISTINCT LIMIT Soft Limit
 ///
@@ -95,16 +94,14 @@ use crate::stream::{ObservedStream, RecordBatchStreamAdapter};
 /// After each input batch, the stream checks whether the soft limit has been
 /// reached. If so, it emits the accumulated groups and stops reading input.
 ///
-/// This early termination is skipped after spilling has occurred to keep the
-/// spill and replay path simple. In that case, the stream consumes the remaining
-/// input and merges all spill runs before producing output.
+/// This early termination is skipped once the stream handed over, which keeps the
+/// limit only until it spills.
 ///
 /// This operator does not guarantee an exact limit because a single batch can
 /// cross the threshold. The downstream limit operator enforces the exact result
 /// size.
 pub(crate) struct SingleHashAggregateStream {
-    /// Covers group keys, accumulators, and spill sorting; replay takes over
-    /// what it holds.
+    /// Covers group keys and accumulators; a hand-over takes what it holds.
     reservation: MemoryReservation,
     context: SingleHashAggregateContext,
     stage: ExecutionStage,
@@ -114,7 +111,68 @@ pub(crate) struct SingleHashAggregateStream {
 enum ExecutionStage {
     Aggregating(Aggregating),
     Outputting(Outputting),
-    MergingSpills(SendableRecordBatchStream),
+    HandedOver(SendableRecordBatchStream),
+}
+
+/// What the aggregation is handed over to once its groups do not fit: the aggregate and the
+/// task, if the stream can spill.
+struct HandOver {
+    agg: AggregateExec,
+    context: Arc<TaskContext>,
+}
+
+impl HandOver {
+    /// The final aggregation, spilling by partition, of `groups`, the table's states, held in
+    /// `held`, and of the states of the rows of `rest`, the raw input that remains. The table's
+    /// states spill first, as the final aggregation spills its own table's.
+    fn into_stream(
+        self,
+        partition: usize,
+        groups: Option<RecordBatch>,
+        held: MemoryReservation,
+        rest: SendableRecordBatchStream,
+    ) -> Result<SendableRecordBatchStream> {
+        let Self { agg, context } = self;
+        let partial = AggregateExec::try_new(
+            AggregateMode::Partial,
+            Arc::clone(agg.group_by()),
+            agg.aggr_expr().to_vec(),
+            agg.filter_expr().to_vec(),
+            Arc::clone(&agg.input),
+            Arc::clone(&agg.input_schema),
+        )?;
+        let states = GroupingSetStates::new(&partial)?;
+        let partial_schema = partial.schema();
+        let final_agg = AggregateExec::try_new(
+            match agg.mode {
+                AggregateMode::SinglePartitioned => AggregateMode::FinalPartitioned,
+                _ => AggregateMode::Final,
+            },
+            agg.group_by().as_final(),
+            agg.aggr_expr().to_vec(),
+            vec![None; agg.aggr_expr().len()],
+            Arc::new(partial),
+            partial_schema,
+        )?;
+        // The soft limit of a distinct aggregation, which a final aggregation keeps until it
+        // spills.
+        let mut final_agg = final_agg
+            .clone()
+            .restore_limit_options(agg.limit_options())
+            .unwrap_or(final_agg);
+        // The states come in no order of the final grouping.
+        final_agg.group_clustering_mode = GroupClusteringMode::None;
+        final_agg.metrics = agg.metrics.clone();
+        let output = FinalHashAggregateStream::new_handed_over(
+            &final_agg,
+            &context,
+            partition,
+            states.into_stream(rest),
+            groups,
+            held,
+        )?;
+        Ok(output.into_stream())
+    }
 }
 
 struct Aggregating {
@@ -122,8 +180,9 @@ struct Aggregating {
     input: SendableRecordBatchStream,
     /// The hash table owns the lower-level state for emitting output batches.
     hash_table: AggregateHashTable<SingleMarker>,
-    /// `None` if spilling is not supported by the configured `DiskManager`.
-    spill_context: Option<Box<AggregateSpill>>,
+    /// What the aggregation hands over to once its groups do not fit; `None` if
+    /// spilling is not supported by the configured `DiskManager`.
+    hand_over: Option<Box<HandOver>>,
     /// The groups the plan's partitions reach, for later runs to allocate
     /// ahead, recorded once a partition aggregated all its input in memory.
     group_counts: Arc<GroupCounts>,
@@ -166,7 +225,9 @@ impl SingleHashAggregateStream {
         let input_schema = input.schema();
         let batch_size = context.session_config().batch_size();
         let baseline_metrics = BaselineMetrics::new(&agg.metrics, partition);
-        let spill_metrics = SpillMetrics::new(&agg.metrics, partition);
+        // Preserve the existing aggregate metric surface for this plan node: the spill metrics
+        // show before any hand-over, which counts into them.
+        let _spill_metrics = SpillMetrics::new(&agg.metrics, partition);
         let state_schema = Arc::new(create_schema(
             input_schema.as_ref(),
             agg.group_by(),
@@ -178,24 +239,17 @@ impl SingleHashAggregateStream {
             agg,
             partition,
             Arc::clone(&schema),
-            Arc::clone(&state_schema),
+            state_schema,
             batch_size,
         )?;
 
         let can_spill = context.runtime_env().disk_manager.tmp_files_enabled();
-        let spill_context = if can_spill {
-            Some(Box::new(AggregateSpill::try_new(
-                "SingleHashAggregateSpill",
-                agg,
-                context,
-                batch_size,
-                &GroupClusteringMode::None,
-                &state_schema,
-                spill_metrics,
-            )?))
-        } else {
-            None
-        };
+        let hand_over = can_spill.then(|| {
+            Box::new(HandOver {
+                agg: agg.clone(),
+                context: Arc::clone(context),
+            })
+        });
 
         let reservation =
             MemoryConsumer::new(format!("SingleHashAggregateStream[{partition}]"))
@@ -221,7 +275,7 @@ impl SingleHashAggregateStream {
             stage: ExecutionStage::Aggregating(Aggregating {
                 input,
                 hash_table,
-                spill_context,
+                hand_over,
                 group_counts: agg.group_counts.shared(),
                 partition,
             }),
@@ -247,7 +301,7 @@ impl SingleHashAggregateStream {
     ///                        v                            v
     ///              +-------------------+         +------------------+
     ///              |                   |         |                  |
-    ///         +--->|   MergingSpills   |---[8]-->|      Done        |-[9]->(end)
+    ///         +--->|    HandedOver     |---[8]-->|      Done        |-[9]->(end)
     ///         |    |                   |         |                  |
     ///         |    +-------------------+         +------------------+
     ///         |              |
@@ -258,23 +312,21 @@ impl SingleHashAggregateStream {
     ///
     /// - [`Aggregating`]: Aggregate raw input batches into the hash table.
     /// - [`Outputting`]: Emit final aggregate values from the in-memory hash table.
-    /// - [`ExecutionStage::MergingSpills`]: If OOM and spilled before, use this
-    ///   stage to finish execution.
+    /// - [`ExecutionStage::HandedOver`]: Once the groups do not fit, the final
+    ///   aggregation the stream handed over to finishes execution.
     ///
     /// ## Transition Edges
     ///
     /// 1. Start.
-    /// 2. Aggregate one input batch:
-    ///    - If memory fits, continue reading input.
-    ///    - If OOM, spill all accumulated groups as one sorted run and continue.
-    /// 3. Input was exhausted without spilling, or the soft group limit was
-    ///    reached before any spill: switch the hash table to output mode.
+    /// 2. Aggregate one input batch while memory fits, and continue reading input.
+    /// 3. Input was exhausted, or the soft group limit was reached: switch the
+    ///    hash table to output mode.
     /// 4. Incremental output at `batch_size`.
     /// 5. All final aggregate values were emitted.
-    /// 6. Input was exhausted after spilling: spill the last in-memory run and
-    ///    build the replay stream over the merged spill runs.
-    /// 7. Forward output of the replay stream.
-    /// 8. The replay stream was fully consumed.
+    /// 6. OOM: hand the table's states and the rest of the input over to a final
+    ///    hash aggregation, which spills by partition.
+    /// 7. Forward output of the final aggregation.
+    /// 8. The final aggregation was fully consumed.
     /// 9. End.
     pub(crate) fn into_stream(self) -> SendableRecordBatchStream {
         let Self {
@@ -283,7 +335,6 @@ impl SingleHashAggregateStream {
             stage,
         } = self;
         let schema = Arc::clone(&context.schema);
-        let metrics = context.baseline_metrics.clone();
         let stream = async_try_stream(|mut emitter| async move {
             let mut stage = Some(stage);
             while let Some(current_stage) = stage {
@@ -296,7 +347,8 @@ impl SingleHashAggregateStream {
                             .handle_stage(&context, &reservation, &mut emitter)
                             .await?
                     }
-                    ExecutionStage::MergingSpills(mut stream) => {
+                    // The final aggregation counts its output, and its spilled partitions' theirs.
+                    ExecutionStage::HandedOver(mut stream) => {
                         while let Some(batch) = stream.next().await.transpose()? {
                             emitter.emit(batch).await;
                         }
@@ -304,42 +356,32 @@ impl SingleHashAggregateStream {
                     }
                 };
             }
+            context.baseline_metrics.done();
             Ok(())
         });
-        let stream = Box::pin(RecordBatchStreamAdapter::new(schema, stream));
-        Box::pin(ObservedStream::new(stream, metrics, None))
+        Box::pin(RecordBatchStreamAdapter::new(schema, stream))
     }
 }
 
 impl Aggregating {
-    /// Reserve memory for the current aggregate table and, if it can spill, for
-    /// its growth over a next batch of `num_rows` rows, so that it spills first.
+    /// Reserve memory for the current aggregate table and, if it can hand over,
+    /// for its growth over a next batch of `num_rows` rows, so that it hands
+    /// over first.
     fn reserve(
         &self,
         context: &SingleHashAggregateContext,
         reservation: &MemoryReservation,
         num_rows: usize,
     ) -> Result<()> {
-        if self.spill_context.is_none() {
+        if self.hand_over.is_none() {
             return reservation.try_resize(self.hash_table.memory_size());
         }
         let size = self.hash_table.memory_size_for_next_batch(num_rows);
-        // Count extra space needed for in-memory sorting and spilling. Only
-        // count memory for indices, the payload will be materialize incrementally
-        // in smaller chunks.
-        let sort_size = self
-            .hash_table
-            .building_group_count()
-            .saturating_mul(size_of::<u32>());
         context.pool_share.try_reserve_ahead(
             reservation,
-            size.saturating_add(sort_size),
+            size,
             size.saturating_sub(self.hash_table.memory_size()),
         )
-    }
-
-    fn has_spills(&self) -> bool {
-        self.spill_context.as_ref().is_some_and(|s| s.has_spills())
     }
 
     /// See the "Optimization: DISTINCT LIMIT Soft Limit" section in
@@ -351,7 +393,8 @@ impl Aggregating {
     }
 
     /// Aggregates raw input batches until the input is exhausted or the soft
-    /// group limit is reached, then moves to output or spill replay.
+    /// group limit is reached, then moves to output; or, once the groups do not
+    /// fit, hands the aggregation over.
     async fn handle_stage(
         mut self,
         context: &SingleHashAggregateContext,
@@ -367,70 +410,60 @@ impl Aggregating {
             match self.reserve(context, reservation, batch.num_rows()) {
                 Ok(()) => {}
                 Err(oom @ DataFusionError::ResourcesExhausted(_)) => {
-                    let Some(spill_context) = self.spill_context.as_mut() else {
+                    let Some(hand_over) = self.hand_over.take() else {
                         return Err(oom.context(
                             "Single hash aggregate cannot spill because temporary files are not enabled in the DiskManager",
                         ));
                     };
                     if self.hash_table.building_group_count() == 0 {
-                        // With nothing to spill, the batch's groups are counted: the next
-                        // refusal spills them.
+                        // With nothing to hand over, the batch's groups are counted: the next
+                        // refusal hands them over.
                         reservation.resize(self.hash_table.memory_size());
+                        self.hand_over = Some(hand_over);
                         continue;
                     }
-                    spill_context.sort_and_spill(self.hash_table.take_state_batch()?)?;
-                    // Spilling empties the aggregate table and releases its
-                    // accumulated memory. Only shrink the reservation: the
-                    // emptied table can keep capacity that the refused batch
-                    // added, and growing could fail at the memory limit.
-                    let held = reservation.size();
-                    reservation
-                        .shrink(held.saturating_sub(self.hash_table.memory_size()));
-                    continue;
+                    return self.hand_over(*hand_over, reservation).map(Some);
                 }
                 Err(e) => return Err(e),
             }
 
-            // Soft group limits are usually small and rarely coincide with
-            // spilling. Once spilling has occurred, skip this optimization to
-            // make the internal logic simpler.
-            if self.hit_soft_group_limit(context) && !self.has_spills() {
+            if self.hit_soft_group_limit(context) {
                 break;
             }
         }
 
-        // Release upstream resources before producing output or replaying spills.
+        // Release upstream resources before producing output.
         drop(self.input);
         let _timer = elapsed_compute.timer();
 
-        if let Some(mut spill_context) = self.spill_context.filter(|s| s.has_spills()) {
-            // Input was exhausted after spilling. Spill the last in-memory run.
-            let mut hash_table = self.hash_table;
-            hash_table
-                .take_state_batch()
-                .and_then(|batch| spill_context.sort_and_spill(batch))?;
-
-            // Construct the replay stream: an ordered final aggregate stream
-            // over the sort-preserving merge of all spill runs.
-            let metrics = ClusteredAggregateTableMetrics::from_hash_table(&hash_table);
-            drop(hash_table);
-            // The outer ObservedStream counts output; replay only shares compute time.
-            // Hand the memory over to the replay: given back to the pool, a
-            // sibling could take it before the replay asks for it.
-            let stream = spill_context.into_replay_stream(
-                &context.baseline_metrics.intermediate(),
-                metrics,
-                reservation.split(reservation.size()),
-            )?;
-            return Ok(Some(ExecutionStage::MergingSpills(stream)));
-        }
-
-        // Either all the input fit in memory or hit soft group limit with no spilling
+        // Either all the input fit in memory or hit soft group limit
         let mut hash_table = self.hash_table;
         self.group_counts
             .record(self.partition, hash_table.building_group_count());
         hash_table.start_output()?;
         Ok(Some(ExecutionStage::Outputting(Outputting { hash_table })))
+    }
+
+    /// Hands the table's groups and the rest of the input over to the final
+    /// aggregation of their states: see [`SingleHashAggregateStream`].
+    fn hand_over(
+        self,
+        hand_over: HandOver,
+        reservation: &MemoryReservation,
+    ) -> Result<ExecutionStage> {
+        let Self {
+            input,
+            mut hash_table,
+            partition,
+            ..
+        } = self;
+        let groups = hash_table.take_state_batch()?;
+        drop(hash_table);
+        // A reservation of its own goes on holding the states until they are taken.
+        let held = reservation.split(reservation.size());
+        held.resize(groups.as_ref().map_or(0, get_record_batch_memory_size));
+        let stream = hand_over.into_stream(partition, groups, held, input)?;
+        Ok(ExecutionStage::HandedOver(stream))
     }
 }
 
@@ -473,7 +506,9 @@ impl Outputting {
             }
 
             timer.done();
-            emitter.emit(batch).await;
+            emitter
+                .emit(batch.record_output(&context.baseline_metrics))
+                .await;
         }
     }
 }

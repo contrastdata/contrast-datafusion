@@ -12,13 +12,18 @@
 //! next bits if a partition still does not fit. A group's rows all land in one partition, so each
 //! group is aggregated once; unlike spilling sorted runs, nothing is sorted or merged, and each
 //! spilled row is written and read once per level.
+//!
+//! Every batch written is a message to encode, read back and decode. A batch of input that
+//! routes only a few rows to a partition does not write them as a message of their own: they are
+//! copied into the partition's [`BatchCoalescer`] until there is a batch of them, and are part of
+//! what the aggregation holds meanwhile.
 
 use std::sync::Arc;
 
 use arrow::array::{RecordBatch, UInt32Array};
-use arrow::compute::take_record_batch;
-use datafusion_common::Result;
+use arrow::compute::{BatchCoalescer, take_record_batch};
 use datafusion_common::hash_utils::{RandomState, create_hashes};
+use datafusion_common::{Result, internal_err};
 use datafusion_execution::SpillFile;
 
 use crate::spill::in_progress_spill_file::InProgressSpillFile;
@@ -30,6 +35,12 @@ const PARTITION_BITS: usize = 4;
 /// Aggregations of spilled partitions split again at most this deep; deeper, they spill sorted
 /// runs.
 pub(super) const MAX_LEVEL: usize = 3;
+/// The rows of a batch of input below which a partition gathers them rather than writing them as
+/// a message of their own.
+const GATHERED_ROWS: usize = 256;
+/// The bytes of rows a partition gathers before it writes them, if fewer than a batch of rows:
+/// all partitions together gather at most 4 MiB.
+const GATHERED_BYTES: usize = 256 << 10;
 
 /// The partition of a group whose keys hash to `hash`, at `level`: middle bits of the hash, other
 /// bits at each level.
@@ -52,10 +63,21 @@ pub(super) struct PartitionSpill {
     random_state: RandomState,
     files: Vec<Option<InProgressSpillFile>>,
     hashes: Vec<u64>,
+    /// The rows each spilled partition gathered and has not written yet, and their bytes.
+    gathered: Vec<Option<(BatchCoalescer, usize)>>,
+    /// The bytes of the rows gathered in all partitions.
+    gathered_bytes: usize,
+    /// The rows a partition writes at once.
+    batch_size: usize,
 }
 
 impl PartitionSpill {
-    pub(super) fn new(level: usize, group_columns: usize, manager: SpillManager) -> Self {
+    pub(super) fn new(
+        level: usize,
+        group_columns: usize,
+        manager: SpillManager,
+        batch_size: usize,
+    ) -> Self {
         Self {
             level,
             group_columns,
@@ -63,7 +85,15 @@ impl PartitionSpill {
             random_state: random_state(),
             files: (0..PARTITIONS).map(|_| None).collect(),
             hashes: vec![],
+            gathered: (0..PARTITIONS).map(|_| None).collect(),
+            gathered_bytes: 0,
+            batch_size: batch_size.max(1),
         }
+    }
+
+    /// The bytes of the rows gathered for spilled partitions and not written yet.
+    pub(super) fn gathered_bytes(&self) -> usize {
+        self.gathered_bytes
     }
 
     pub(super) fn any_spilled(&self) -> bool {
@@ -162,9 +192,7 @@ impl PartitionSpill {
                 );
             }
             let part = take_record_batch(batch, &UInt32Array::from(rows))?;
-            if let Some(file) = &mut self.files[partition] {
-                file.append_batch(&part)?;
-            }
+            self.gather(partition, part)?;
         }
         if kept.is_empty() {
             return Ok(None);
@@ -172,8 +200,71 @@ impl PartitionSpill {
         Ok(Some(take_record_batch(batch, &UInt32Array::from(kept))?))
     }
 
+    /// Writes `part` to the file of `partition`, or, if it has few rows, copies them into the rows
+    /// the partition gathered, which are written once they make a batch or their bytes reach
+    /// [`GATHERED_BYTES`].
+    fn gather(&mut self, partition: usize, part: RecordBatch) -> Result<()> {
+        if part.num_rows() >= GATHERED_ROWS {
+            return self.append(partition, &part);
+        }
+        let batch_size = self.batch_size;
+        let (coalescer, _) = self.gathered[partition]
+            .get_or_insert_with(|| (BatchCoalescer::new(part.schema(), batch_size), 0));
+        coalescer.push_batch(part)?;
+        let full = coalescer.size() >= GATHERED_BYTES;
+        if full {
+            coalescer.finish_buffered_batch()?;
+        }
+        self.write_completed(partition)
+    }
+
+    /// Writes the batches the rows `partition` gathered make, and counts the bytes of the rest.
+    fn write_completed(&mut self, partition: usize) -> Result<()> {
+        let Some((mut coalescer, bytes)) = self.gathered[partition].take() else {
+            return Ok(());
+        };
+        while let Some(batch) = coalescer.next_completed_batch() {
+            self.append(partition, &batch)?;
+        }
+        let size = coalescer.size();
+        self.gathered_bytes = self.gathered_bytes - bytes + size;
+        self.gathered[partition] = Some((coalescer, size));
+        Ok(())
+    }
+
+    /// Writes the rows `partition` gathered, and frees what gathered them.
+    fn write_gathered(&mut self, partition: usize) -> Result<()> {
+        let Some((mut coalescer, bytes)) = self.gathered[partition].take() else {
+            return Ok(());
+        };
+        self.gathered_bytes -= bytes;
+        coalescer.finish_buffered_batch()?;
+        while let Some(batch) = coalescer.next_completed_batch() {
+            self.append(partition, &batch)?;
+        }
+        Ok(())
+    }
+
+    /// Writes the rows every partition gathered: the aggregation holds none of them after.
+    pub(super) fn write_all_gathered(&mut self) -> Result<()> {
+        for partition in 0..PARTITIONS {
+            self.write_gathered(partition)?;
+        }
+        Ok(())
+    }
+
+    fn append(&mut self, partition: usize, batch: &RecordBatch) -> Result<()> {
+        match &mut self.files[partition] {
+            Some(file) => file.append_batch(batch).map(|_| ()),
+            None => internal_err!(
+                "Aggregation partition {partition} gathered rows without a file"
+            ),
+        }
+    }
+
     /// The files of the spilled partitions.
     pub(super) fn finish(&mut self) -> Result<Vec<Arc<dyn SpillFile>>> {
+        self.write_all_gathered()?;
         let mut files = vec![];
         for file in self.files.iter_mut().flat_map(Option::take) {
             let mut file = file;
@@ -371,7 +462,7 @@ mod tests {
         let metrics = SpillMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
         let manager =
             SpillManager::new(RuntimeEnvBuilder::new().build_arc()?, metrics, schema);
-        Ok(PartitionSpill::new(0, 1, manager))
+        Ok(PartitionSpill::new(0, 1, manager, 8192))
     }
 
     // Groups spread over partitions by their hashes, which colliding hashes do not.
@@ -405,6 +496,36 @@ mod tests {
         assert!(spill.spill_state(&state, |_| false)?.is_none());
         let files = spill.finish()?;
         assert_eq!(files.len(), PARTITIONS);
+        Ok(())
+    }
+
+    // Groups spread over partitions by their hashes, which colliding hashes do not.
+    #[cfg(not(feature = "force_hash_collisions"))]
+    #[tokio::test]
+    async fn rows_routed_a_few_at_a_time_are_written_in_batches() -> Result<()> {
+        let schema = state(0)?.schema();
+        let mut spill = partition_spill(Arc::clone(&schema))?;
+        assert!(spill.spill_state(&state(10_000)?, |_| false)?.is_none());
+        // Each batch routes about 4 rows to each partition.
+        for _ in 0..100 {
+            assert!(spill.route(&state(64)?)?.is_none());
+        }
+        assert!(spill.gathered_bytes() > 0);
+        let files = spill.finish()?;
+        assert_eq!(spill.gathered_bytes(), 0);
+        assert_eq!(files.len(), PARTITIONS);
+
+        let metrics = SpillMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
+        let manager =
+            SpillManager::new(RuntimeEnvBuilder::new().build_arc()?, metrics, schema);
+        let mut rows = 0;
+        for file in files {
+            let batches = collect(manager.read_spill_as_stream(file, None)?).await?;
+            // The partition's rows of the state, then the rows routed to it, gathered.
+            assert!(batches.len() <= 2, "{} batches", batches.len());
+            rows += batches.iter().map(RecordBatch::num_rows).sum::<usize>();
+        }
+        assert_eq!(rows, 10_000 + 100 * 64);
         Ok(())
     }
 

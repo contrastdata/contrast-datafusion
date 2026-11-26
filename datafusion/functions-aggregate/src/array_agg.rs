@@ -526,8 +526,17 @@ struct ArrayAggGroupsAccumulator {
     batches: Vec<ArrayRef>,
     /// Per-batch list of (group_idx, row_idx) pairs.
     batch_entries: Vec<Vec<(u32, u32)>>,
+    /// The bytes of `batches` and of `batch_entries`, counted as each batch is stored: `size()`
+    /// is asked after every batch.
+    stored_bytes: usize,
     /// Total number of groups tracked.
     num_groups: usize,
+}
+
+/// The bytes of a stored batch: the part of `array` it refers to, and its `entries`.
+fn stored_size(array: &ArrayRef, entries: &Vec<(u32, u32)>) -> usize {
+    array.to_data().get_slice_memory_size().unwrap_or_default()
+        + entries.capacity() * size_of::<(u32, u32)>()
 }
 
 impl ArrayAggGroupsAccumulator {
@@ -537,6 +546,7 @@ impl ArrayAggGroupsAccumulator {
             ignore_nulls,
             batches: Vec::new(),
             batch_entries: Vec::new(),
+            stored_bytes: 0,
             num_groups: 0,
         }
     }
@@ -546,6 +556,7 @@ impl ArrayAggGroupsAccumulator {
         // buffers instead of using `clear()`.
         self.batches = Vec::new();
         self.batch_entries = Vec::new();
+        self.stored_bytes = 0;
         self.num_groups = 0;
     }
 
@@ -616,6 +627,11 @@ impl ArrayAggGroupsAccumulator {
             batch_entries.push(retained_entries);
         }
 
+        self.stored_bytes = batches
+            .iter()
+            .zip(&batch_entries)
+            .map(|(batch, entries)| stored_size(batch, entries))
+            .sum();
         self.batches = batches;
         self.batch_entries = batch_entries;
         self.num_groups -= emit_groups as usize;
@@ -672,6 +688,7 @@ impl GroupsAccumulator for ArrayAggGroupsAccumulator {
 
         // We only need to record the batch if it was non-empty.
         if !entries.is_empty() {
+            self.stored_bytes += stored_size(input, &entries);
             self.batches.push(Arc::clone(input));
             self.batch_entries.push(entries);
         }
@@ -772,9 +789,13 @@ impl GroupsAccumulator for ArrayAggGroupsAccumulator {
 
         self.num_groups = self.num_groups.max(total_num_groups);
 
-        // Push the ListArray's backing values array as a single batch.
-        let list_values = input_list.values();
+        // Push the part of the ListArray's backing values array that its rows refer to as a
+        // single batch: a sliced list refers to part of the values, which its other slices
+        // share.
         let list_offsets = input_list.offsets();
+        let first = list_offsets[0] as usize;
+        let last = list_offsets[input_list.len()] as usize;
+        let list_values = input_list.values().slice(first, last - first);
 
         // Without null rows, every value in the offset span becomes an entry
         let mut entries = if input_list.null_count() == 0 {
@@ -787,15 +808,16 @@ impl GroupsAccumulator for ArrayAggGroupsAccumulator {
             if input_list.is_null(row_idx) {
                 continue;
             }
-            let start = list_offsets[row_idx] as u32;
-            let end = list_offsets[row_idx + 1] as u32;
+            let start = (list_offsets[row_idx] as usize - first) as u32;
+            let end = (list_offsets[row_idx + 1] as usize - first) as u32;
             for pos in start..end {
                 entries.push((group_idx as u32, pos));
             }
         }
 
         if !entries.is_empty() {
-            self.batches.push(Arc::clone(list_values));
+            self.stored_bytes += stored_size(&list_values, &entries);
+            self.batches.push(list_values);
             self.batch_entries.push(entries);
         }
 
@@ -817,16 +839,8 @@ impl GroupsAccumulator for ArrayAggGroupsAccumulator {
         )])
     }
     fn size(&self) -> usize {
-        self.batches
-            .iter()
-            .map(|arr| arr.to_data().get_slice_memory_size().unwrap_or_default())
-            .sum::<usize>()
+        self.stored_bytes
             + self.batches.capacity() * size_of::<ArrayRef>()
-            + self
-                .batch_entries
-                .iter()
-                .map(|e| e.capacity() * size_of::<(u32, u32)>())
-                .sum::<usize>()
             + self.batch_entries.capacity() * size_of::<Vec<(u32, u32)>>()
     }
 }
@@ -4315,6 +4329,37 @@ mod tests {
         assert_eq!(vals[0], Some(vec![Some(1), Some(3), Some(5)]));
         assert_eq!(vals[1], Some(vec![Some(2), Some(4), Some(6)]));
 
+        Ok(())
+    }
+
+    #[test]
+    fn groups_accumulator_merges_slices_of_a_state_once() -> Result<()> {
+        let mut source = ArrayAggGroupsAccumulator::new(DataType::Int32, false);
+        let values: ArrayRef = Arc::new((0..4096).collect::<Int32Array>());
+        let groups: Vec<usize> = (0..4096).map(|row| row % 64).collect();
+        source.update_batch(&[values], &groups, None, 64)?;
+        let state = source.state(EmitTo::All)?;
+
+        let mut whole = ArrayAggGroupsAccumulator::new(DataType::Int32, false);
+        whole.merge_batch(&state, &(0..64).collect::<Vec<_>>(), 64)?;
+        let mut sliced = ArrayAggGroupsAccumulator::new(DataType::Int32, false);
+        for start in (0..64).step_by(8) {
+            let slice = state[0].slice(start, 8);
+            sliced.merge_batch(&[slice], &(start..start + 8).collect::<Vec<_>>(), 64)?;
+        }
+
+        // The slices share the state's values: together they count them once.
+        let values_size = 4096 * size_of::<i32>();
+        assert!(
+            sliced.size() < whole.size() + values_size,
+            "slices count {}, the whole state {}",
+            sliced.size(),
+            whole.size()
+        );
+        assert_eq!(
+            eval_i32_lists(&mut sliced, EmitTo::All)?,
+            eval_i32_lists(&mut whole, EmitTo::All)?
+        );
         Ok(())
     }
 

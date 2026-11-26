@@ -32,9 +32,7 @@ use arrow::datatypes::{
     BinaryViewType, DataType, Field, Int8Type, Int16Type, Int32Type, Int64Type, Schema,
     SchemaRef, StringViewType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
 };
-use datafusion_common::float_semantics::{
-    has_float_leaf, normalize_floats_for_equality,
-};
+use datafusion_common::float_semantics::{has_float_leaf, normalize_floats_for_equality};
 use datafusion_common::hash_utils::RandomState;
 use datafusion_common::hash_utils::create_hashes;
 use datafusion_common::utils::memory::estimate_peak_capacity;
