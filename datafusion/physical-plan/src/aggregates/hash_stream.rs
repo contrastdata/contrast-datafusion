@@ -404,9 +404,12 @@ struct ParkedTable {
 }
 
 impl ParkedTable {
-    /// Spills partitions until the table holds `bytes` fewer, or nothing: what it keeps is
-    /// reserved ahead before it is copied, or every partition goes.
+    /// Writes the rows gathered for spilled partitions, then spills partitions until the table
+    /// holds `bytes` fewer than both did, or nothing: what it keeps is reserved ahead before it
+    /// is copied, or every partition goes.
     fn spill(mut self, bytes: usize) -> Result<Self> {
+        let bytes = bytes.saturating_sub(self.partition_spill.gathered_bytes());
+        self.partition_spill.write_all_gathered()?;
         let target = self.hash_table.memory_size().saturating_sub(bytes);
         while self.hash_table.memory_size() > target {
             let Some(state) = self.hash_table.take_state_batch()? else {
@@ -422,7 +425,9 @@ impl ParkedTable {
                 self.hash_table.aggregate_batch(&kept)?;
             }
         }
-        self.reservation.resize(self.hash_table.memory_size());
+        self.reservation.resize(
+            self.hash_table.memory_size() + self.partition_spill.gathered_bytes(),
+        );
         Ok(self)
     }
 }
@@ -435,10 +440,14 @@ type AggregateReclaimer = Parking<ParkedTable>;
 fn aggregate_reclaimer() -> Option<Arc<AggregateReclaimer>> {
     Parking::start(
         |table: &ParkedTable| {
+            let gathered = table.partition_spill.gathered_bytes();
             if table.hash_table.building_group_count() > 1 {
-                table.reservation.size().min(table.hash_table.memory_size())
+                table
+                    .reservation
+                    .size()
+                    .min(table.hash_table.memory_size() + gathered)
             } else {
-                0
+                table.reservation.size().min(gathered)
             }
         },
         ParkedTable::spill,
@@ -1334,7 +1343,12 @@ impl FinalHashAggregateStream {
                 Arc::clone(&input_schema),
             )
             .with_compression_type(context.session_config().spill_compression());
-            Ok(PartitionSpill::new(level, group_columns, manager))
+            Ok(PartitionSpill::new(
+                level,
+                group_columns,
+                manager,
+                batch_size,
+            ))
         });
         let partition_spill = partition_spill.transpose()?;
         let spill_context = if can_spill {
@@ -1410,9 +1424,66 @@ impl FinalHashAggregateStream {
         })
     }
 
+    /// Starts from `state`, the state rows of a table that did not fit, which `held` holds: as
+    /// this aggregation's own table spills, the largest partitions of `state` go to disk, and the
+    /// rest into the table if the pool makes room for a copy of them; then `held` frees `state`.
+    pub(super) fn spill_first(
+        &mut self,
+        state: RecordBatch,
+        held: MemoryReservation,
+    ) -> Result<()> {
+        let (
+            Some(partition_spill),
+            Some(FinalHashAggregateState::ReadingInput { hash_table, .. }),
+        ) = (&mut self.partition_spill, &mut self.state)
+        else {
+            return internal_err!(
+                "Final hash aggregation spills a table's states without spilling partitions"
+            );
+        };
+        let reservation = &self.reservation;
+        let kept = partition_spill
+            .spill_state(&state, |bytes| reservation.try_grow_ahead(bytes).is_ok())?;
+        // The copy of the kept rows is made.
+        self.reservation.backed(usize::MAX);
+        drop(state);
+        drop(held);
+        if let Some(kept) = kept {
+            hash_table.aggregate_batch(&kept)?;
+        }
+        self.reservation
+            .resize(hash_table.memory_size() + partition_spill.gathered_bytes());
+        Ok(())
+    }
+
     fn close_input(&mut self) {
         let input_schema = self.input.schema();
         self.input = Box::pin(EmptyRecordBatchStream::new(input_schema));
+    }
+
+    /// The bytes of the rows gathered for spilled partitions and not written yet.
+    fn gathered_bytes(&self) -> usize {
+        self.partition_spill
+            .as_ref()
+            .map_or(0, PartitionSpill::gathered_bytes)
+    }
+
+    /// Holds the bytes of the rows gathered for spilled partitions with the table's, or, if the
+    /// pool refuses them, writes the rows.
+    fn hold_gathered(
+        &mut self,
+        hash_table: &AggregateHashTable<FinalMarker>,
+    ) -> Result<()> {
+        let wanted = self.held_for(hash_table.memory_size());
+        if self.reservation.size() >= wanted
+            || self.reservation.try_resize(wanted).is_ok()
+        {
+            return Ok(());
+        }
+        if let Some(partition_spill) = &mut self.partition_spill {
+            partition_spill.write_all_gathered()?;
+        }
+        Ok(())
     }
 
     /// The aggregation of the spilled partitions, once the input is done, if any spilled.
@@ -1486,7 +1557,10 @@ impl FinalHashAggregateStream {
         self.pool_share.try_reserve_ahead(
             &self.reservation,
             size.saturating_add(sort_size),
-            size.saturating_sub(hash_table.memory_size().max(self.reservation.size())),
+            size.saturating_sub(
+                (hash_table.memory_size() + self.gathered_bytes())
+                    .max(self.reservation.size()),
+            ),
         )
     }
 
@@ -1545,7 +1619,11 @@ impl FinalHashAggregateStream {
                 // Rows of spilled partitions go to their files.
                 let batch = match &mut self.partition_spill {
                     Some(partition_spill) if partition_spill.any_spilled() => {
-                        match partition_spill.route(&batch) {
+                        let routed = partition_spill.route(&batch).and_then(|kept| {
+                            self.hold_gathered(&hash_table)?;
+                            Ok(kept)
+                        });
+                        match routed {
                             Ok(Some(kept)) => kept,
                             Ok(None) => {
                                 timer.done();
@@ -1748,6 +1826,7 @@ impl FinalHashAggregateStream {
             // The largest partitions go to disk and the rest back into the emptied table, until
             // what the table keeps fits its reservation.
             Some(partition_spill) => (|| loop {
+                partition_spill.write_all_gathered()?;
                 let Some(state) = hash_table.take_state_batch()? else {
                     return Ok(());
                 };
@@ -1762,7 +1841,7 @@ impl FinalHashAggregateStream {
                 self.reservation.backed(usize::MAX);
                 drop(state);
                 hash_table.aggregate_batch(&kept)?;
-                let size = hash_table.memory_size();
+                let size = hash_table.memory_size() + partition_spill.gathered_bytes();
                 if size <= self.reservation.size()
                     || self.reservation.try_resize(size).is_ok()
                 {
@@ -1921,10 +2000,12 @@ impl FinalHashAggregateStream {
         }
     }
 
-    /// The bytes to hold for a table of `size`: no fewer than the reservation holds while it is
-    /// the reservation that passes between aggregations of spilled partitions, so that what one
-    /// partition frees stays for the next instead of going back to the pool.
+    /// The bytes to hold for a table of `size` and the rows gathered for spilled partitions: no
+    /// fewer than the reservation holds while it is the reservation that passes between
+    /// aggregations of spilled partitions, so that what one partition frees stays for the next
+    /// instead of going back to the pool.
     fn held_for(&self, size: usize) -> usize {
+        let size = size + self.gathered_bytes();
         if self.replays_partition || self.replay_stream.is_some() {
             size.max(self.reservation.size())
         } else {
