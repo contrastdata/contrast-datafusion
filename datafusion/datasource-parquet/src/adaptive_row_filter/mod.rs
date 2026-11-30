@@ -59,7 +59,7 @@ use futures::{StreamExt, ready};
 use parking_lot::Mutex;
 use parquet::file::metadata::ParquetMetaData;
 
-use self::counted::{CountedExpr, Counts, DeferredExpr};
+use self::counted::{BaselineExpr, CountedExpr, Counts, DeferredExpr};
 use crate::row_filter::{is_row_filter_candidate, root_column_bytes};
 use crate::row_group_filter::{proven_by_statistics, proving_predicate};
 
@@ -579,8 +579,10 @@ impl PlacedConjuncts {
                     && bytes > 0.0
                     && read.iter().all(|i| projected.contains(i))
                     && saved_bytes() * empty_share > bytes
-                    && let Some(verified) = verified_membership(conjunct)
+                    && let Some(verified) =
+                        verified_membership(conjunct, Some(&verification))
                 {
+                    verification.baseline.set_decoding(saved_bytes(), bytes);
                     // The reader now evaluates a fixed snapshot of this completed
                     // predicate. Keep the producer generation for re-sampling.
                     verification
@@ -652,30 +654,40 @@ impl PlacedConjuncts {
 /// For a completed predicate, replace positive conjunctive Bloom tests with
 /// their build-map checks. Keep all bounds and avoid strengthening a test
 /// inside a negation, an outer-join null guard, or a conditional expression.
+/// With `counts`, a single Bloom test counts what it does alone into their
+/// baseline, so that the check is credited only with what it adds.
 fn verified_membership(
     conjunct: &Arc<dyn PhysicalExpr>,
+    counts: Option<&Arc<Counts>>,
 ) -> Option<Arc<dyn PhysicalExpr>> {
     use datafusion_expr::Operator;
     use datafusion_physical_expr::expressions::{BinaryExpr, KeySetExpr};
-    fn verified(expr: &Arc<dyn PhysicalExpr>) -> Option<Arc<dyn PhysicalExpr>> {
+    fn verified(
+        expr: &Arc<dyn PhysicalExpr>,
+        counts: Option<&Arc<Counts>>,
+        blooms: &mut usize,
+    ) -> Option<Arc<dyn PhysicalExpr>> {
         if let Some(bloom) = expr.downcast_ref::<BloomLookupExpr>() {
             let check = Arc::clone(bloom.verification()?);
-            return Some(Arc::new(BinaryExpr::new(
-                Arc::clone(expr),
-                Operator::And,
-                check,
-            )));
+            *blooms += 1;
+            let bloom: Arc<dyn PhysicalExpr> = match counts {
+                Some(counts) => {
+                    Arc::new(BaselineExpr::new(Arc::clone(expr), Arc::clone(counts)))
+                }
+                None => Arc::clone(expr),
+            };
+            return Some(Arc::new(BinaryExpr::new(bloom, Operator::And, check)));
         }
         if let Some(keys) = expr.downcast_ref::<KeySetExpr>() {
             // Key summaries change pruning, not row evaluation.
-            return verified(keys.inner()?);
+            return verified(keys.inner()?, counts, blooms);
         }
         let binary = expr.downcast_ref::<BinaryExpr>()?;
         if *binary.op() != Operator::And {
             return None;
         }
-        let left = verified(binary.left());
-        let right = verified(binary.right());
+        let left = verified(binary.left(), counts, blooms);
+        let right = verified(binary.right(), counts, blooms);
         if left.is_none() && right.is_none() {
             return None;
         }
@@ -686,9 +698,18 @@ fn verified_membership(
         )))
     }
     let filter = conjunct.downcast_ref::<DynamicFilterPhysicalExpr>()?;
-    filter
-        .is_complete()
-        .then(|| verified(&filter.current().ok()?))?
+    if !filter.is_complete() {
+        return None;
+    }
+    let current = filter.current().ok()?;
+    let mut blooms = 0;
+    let checked = verified(&current, counts, &mut blooms)?;
+    if counts.is_some() && blooms > 1 {
+        // Several Bloom tests' counts would add up to no one baseline: the
+        // check is measured whole, as before.
+        return verified(&current, None, &mut 0);
+    }
+    Some(checked)
 }
 
 /// For each conjunct of a filter over files of one schema, the predicate whose
@@ -1021,18 +1042,18 @@ mod tests {
         ));
         completed.mark_complete();
         let completed: Arc<dyn PhysicalExpr> = completed;
-        assert!(verified_membership(&completed).is_none());
+        assert!(verified_membership(&completed, None).is_none());
         // An incomplete producer may change its bounds.
-        assert!(verified_membership(&expr).is_none());
+        assert!(verified_membership(&expr, None).is_none());
         dynamic.mark_complete();
-        assert!(verified_membership(&expr).is_some());
+        assert!(verified_membership(&expr, None).is_some());
         let negated = Arc::new(DynamicFilterPhysicalExpr::new(
             vec![key],
             Arc::new(NotExpr::new(bloom)),
         ));
         negated.mark_complete();
         let negated: Arc<dyn PhysicalExpr> = negated;
-        assert!(verified_membership(&negated).is_none());
+        assert!(verified_membership(&negated, None).is_none());
 
         // Two independent probes cannot both claim the same payload savings.
         let other: Arc<dyn PhysicalExpr> = Arc::new(DynamicFilterPhysicalExpr::new(
@@ -1102,6 +1123,64 @@ mod tests {
         let dynamic = Arc::new(DynamicFilterPhysicalExpr::new(vec![key], bloom));
         dynamic.mark_complete();
         (schema, dynamic)
+    }
+
+    #[cfg(feature = "experimental-verified-parquet-probe")]
+    #[test]
+    fn the_bloom_test_under_an_exact_check_counts_what_it_does_alone() {
+        let (schema, expr) = verified_probe_fixture();
+        let filters = AdaptiveRowFilters::default();
+        let placed = filters.place_conjuncts(&expr, &[0, 1], sizes);
+        assert_eq!(placed.dynamic_row_filters.len(), 1);
+        let (_, check) = &placed.dynamic_row_filters[0];
+        check.evaluate(&batch(&schema, 1000)).unwrap();
+        let counts = filters
+            .counts
+            .lock()
+            .iter()
+            .find(|(key, _)| matches!(key, Key::Verified(_)))
+            .map(|(_, counts)| Arc::clone(counts))
+            .unwrap();
+        assert_eq!(counts.baseline.checked.load(Ordering::Relaxed), 1000);
+        assert_eq!(counts.checked.load(Ordering::Relaxed), 1000);
+        // The exact check rejects no more than the Bloom test it strengthens.
+        assert!(
+            counts.kept.load(Ordering::Relaxed)
+                <= counts.baseline.kept.load(Ordering::Relaxed)
+        );
+    }
+
+    #[test]
+    fn an_exact_check_is_credited_only_with_what_it_adds_to_the_bloom_test() {
+        let counts = Counts::new(true);
+        let rows = SAMPLE_ROWS;
+        // The Bloom test alone keeps 50.5% at 3 ns a row; with the exact check,
+        // 50% at 10 ns a row. Spared decoding 80 ns a row, the key again 8 ns.
+        counts.checked.store(rows, Ordering::Relaxed);
+        counts.kept.store(rows / 2, Ordering::Relaxed);
+        counts.runs.store(rows / 4, Ordering::Relaxed);
+        counts.nanos.store(10 * rows, Ordering::Relaxed);
+        counts.baseline.checked.store(rows, Ordering::Relaxed);
+        counts
+            .baseline
+            .kept
+            .store(rows / 2 + rows / 200, Ordering::Relaxed);
+        counts.baseline.nanos.store(3 * rows, Ordering::Relaxed);
+        counts.baseline.set_decoding(40.0, 4.0);
+        // Rejecting half the rows at 10 ns a row pays, measured whole; what the
+        // check adds, 0.5% of the rows, does not pay for 7 ns and a key decode.
+        assert!(!counts.pays());
+        // Unless it rejects whole batches, sparing their other columns.
+        counts
+            .empty_batch_rows
+            .store(rows * 3 / 10, Ordering::Relaxed);
+        assert!(counts.pays());
+        // Without a baseline, the check is measured whole.
+        let whole = Counts::new(true);
+        whole.checked.store(rows, Ordering::Relaxed);
+        whole.kept.store(rows / 2, Ordering::Relaxed);
+        whole.nanos.store(10 * rows, Ordering::Relaxed);
+        assert!(whole.pays());
     }
 
     #[cfg(feature = "experimental-verified-parquet-probe")]
