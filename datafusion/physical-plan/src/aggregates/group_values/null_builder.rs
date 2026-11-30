@@ -17,6 +17,7 @@
 
 use arrow::array::NullBufferBuilder;
 use arrow::buffer::NullBuffer;
+use datafusion_common::utils::memory::estimate_peak_capacity;
 
 /// Builder for an (optional) null mask
 ///
@@ -65,6 +66,11 @@ impl MaybeNullBufferBuilder {
     pub fn allocated_size(&self) -> usize {
         // NullBufferBuilder builder::allocated_size returns capacity in bits
         self.nulls.allocated_size() / 8
+    }
+
+    /// Returns the most heap bytes this holds while it grows to `len` rows
+    pub fn allocated_size_to_hold(&self, len: usize) -> usize {
+        estimate_peak_capacity(self.nulls.allocated_size(), len).div_ceil(8)
     }
 
     /// Return a NullBuffer representing the accumulated nulls so far

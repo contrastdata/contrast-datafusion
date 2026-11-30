@@ -19,6 +19,7 @@
 //! partitions to M output partitions based on a partitioning scheme, optionally
 //! maintaining the order of the input rows in the output.
 
+use crate::fingerprint::{Fingerprinter, NoFingerprint, NodeFingerprint};
 use std::cmp::Ordering;
 use std::fmt::{Debug, Display, Formatter};
 use std::pin::Pin;
@@ -38,6 +39,7 @@ use crate::hash_utils::create_hashes;
 use crate::metrics::{BaselineMetrics, SpillMetrics};
 use crate::projection::{ProjectionExec, all_columns, make_with_child, update_expr};
 use crate::sorts::streaming_merge::StreamingMergeBuilder;
+use crate::spill::gc_view_arrays;
 use crate::spill::spill_manager::SpillManager;
 use crate::spill::spill_pool::{self, SpillPoolSink, SpillPoolWriter};
 use crate::statistics::{ChildStats, StatisticsArgs};
@@ -47,7 +49,9 @@ use crate::{
     PlanProperties, ReplaceChildrenOptions, Statistics, validate_child_count,
 };
 
-use arrow::array::{Array, PrimitiveArray, RecordBatch, RecordBatchOptions, UInt64Array};
+use arrow::array::{
+    Array, AsArray, PrimitiveArray, RecordBatch, RecordBatchOptions, UInt64Array,
+};
 use arrow::compute::take_arrays;
 use arrow::datatypes::{DataType, Schema, SchemaRef, UInt32Type};
 use arrow_schema::SortOptions;
@@ -208,6 +212,28 @@ impl PartitionSpillWriters {
     }
 }
 
+/// A single row of an aggregate's list state can hold millions of values.
+/// The offsets describe the selected rows even when a slice shares a larger
+/// child array. Ordinary short lists follow the grouped-take and coalesce path.
+fn has_wide_lists(batch: &RecordBatch) -> bool {
+    const ELEMENTS_PER_ROW: usize = 8192;
+    let threshold = batch.num_rows().saturating_mul(ELEMENTS_PER_ROW);
+    batch.columns().iter().any(|column| {
+        let elements = match column.data_type() {
+            DataType::List(_) => {
+                let offsets = column.as_list::<i32>().value_offsets();
+                (offsets[offsets.len() - 1] - offsets[0]) as usize
+            }
+            DataType::LargeList(_) => {
+                let offsets = column.as_list::<i64>().value_offsets();
+                (offsets[offsets.len() - 1] - offsets[0]) as usize
+            }
+            _ => return false,
+        };
+        elements > threshold
+    })
+}
+
 impl OutputChannel {
     fn coalesce(&mut self, batch: RecordBatch) -> Result<Vec<RecordBatch>> {
         match &self.shared_coalescer {
@@ -288,9 +314,19 @@ impl SharedCoalescer {
     fn push_and_drain(&self, batch: RecordBatch) -> Result<Vec<RecordBatch>> {
         let mut acc = Vec::new();
         let mut c = self.inner.lock();
-        c.push_batch(batch)?;
-        while let Some(b) = c.next_completed_batch() {
-            acc.push(b);
+        if has_wide_lists(&batch) {
+            // Send wide states to the reservation gate immediately, after any
+            // smaller rows that were already buffered for this destination.
+            c.flush_buffered_batch()?;
+            while let Some(b) = c.next_completed_batch() {
+                acc.push(b);
+            }
+            acc.push(batch);
+        } else {
+            c.push_batch(batch)?;
+            while let Some(b) = c.next_completed_batch() {
+                acc.push(b);
+            }
         }
         Ok(acc)
     }
@@ -618,6 +654,35 @@ impl RepartitionExecState {
 pub struct BatchPartitioner {
     state: BatchPartitionerState,
     timer: metrics::Time,
+    /// The schema of the last batch partitioned, with this partitioner's own copy of it, which
+    /// the batches it builds carry (see [`OwnSchema`]).
+    own_schema: OwnSchema,
+}
+
+/// A copy of a schema that only one partitioner's batches hold.
+///
+/// Every batch holds a reference to its schema, counted in the schema's `Arc`. A partitioner
+/// builds a batch per output partition out of each batch it reads, and the batches of all the
+/// input tasks of a repartition share the input's schema, so all their threads would update one
+/// count of references, on one cache line, for every batch they build and drop: on many cores
+/// that contended counter took several percent of a query's CPU. A partitioner's own copy is
+/// counted on its own; its fields are shared, so the copy costs one allocation per input.
+#[derive(Default)]
+struct OwnSchema(Option<(SchemaRef, SchemaRef)>);
+
+impl OwnSchema {
+    fn of(&mut self, batch: &RecordBatch) -> SchemaRef {
+        match &self.0 {
+            Some((shared, own)) if Arc::ptr_eq(shared, batch.schema_ref()) => {
+                Arc::clone(own)
+            }
+            _ => {
+                let own = Arc::new(batch.schema_ref().as_ref().clone());
+                self.0 = Some((batch.schema(), Arc::clone(&own)));
+                own
+            }
+        }
+    }
 }
 
 enum BatchPartitionerState {
@@ -964,6 +1029,7 @@ impl BatchPartitioner {
                 indices: vec![vec![]; num_partitions],
             },
             timer,
+            own_schema: OwnSchema::default(),
         })
     }
 
@@ -990,6 +1056,7 @@ impl BatchPartitioner {
                 next_idx: (input_partition * num_partitions) / num_input_partitions,
             },
             timer,
+            own_schema: OwnSchema::default(),
         }
     }
 
@@ -1016,6 +1083,7 @@ impl BatchPartitioner {
                 indices: vec![vec![]; num_partitions],
             },
             timer,
+            own_schema: OwnSchema::default(),
         }
     }
 
@@ -1135,8 +1203,12 @@ impl BatchPartitioner {
                     // Finished building index-arrays for output partitions
                     timer.done();
 
-                    let partitioned_batches =
-                        Self::partition_grouped_take(&batch, indices, &self.timer)?;
+                    let partitioned_batches = Self::partition_grouped_take(
+                        &batch,
+                        self.own_schema.of(&batch),
+                        indices,
+                        &self.timer,
+                    )?;
 
                     Box::new(partitioned_batches.into_iter())
                 }
@@ -1171,8 +1243,12 @@ impl BatchPartitioner {
                         // Finished building index-arrays for output partitions
                         timer.done();
 
-                        let partitioned_batches =
-                            Self::partition_grouped_take(&batch, indices, &self.timer)?;
+                        let partitioned_batches = Self::partition_grouped_take(
+                            &batch,
+                            self.own_schema.of(&batch),
+                            indices,
+                            &self.timer,
+                        )?;
 
                         Box::new(partitioned_batches.into_iter())
                     }
@@ -1215,7 +1291,8 @@ impl BatchPartitioner {
 
     /// Build repartitioned hash/range output batches using one `take` per input batch.
     ///
-    /// The routers first fills one index vector per output partition. This method
+    /// Very wide list rows are taken per destination so that each output owns
+    /// its selected values. For ordinary batches, the router fills one index vector per output partition. This method
     /// concatenates those index vectors, performs one grouped `take_arrays`, and
     /// then returns each output partition as a slice of the reordered batch.
     ///
@@ -1231,9 +1308,34 @@ impl BatchPartitioner {
     /// `partition 0 = slice(0, 2)` and `partition 2 = slice(2, 3)`.
     fn partition_grouped_take(
         batch: &RecordBatch,
+        schema: SchemaRef,
         indices: &mut [Vec<u32>],
         timer: &metrics::Time,
     ) -> Result<Vec<Result<(usize, RecordBatch)>>> {
+        if has_wide_lists(batch) {
+            let _timer = timer.timer();
+            let mut batches = Vec::new();
+            for (partition, rows) in indices.iter_mut().enumerate() {
+                if rows.is_empty() {
+                    continue;
+                }
+                // Taking only this destination's rows gives lists their own
+                // child offsets and values. Byte views may still refer to other
+                // groups' backing buffers, so compact them before queueing.
+                let count = rows.len();
+                let selected = if count == batch.num_rows() {
+                    rows.clear();
+                    batch.clone()
+                } else {
+                    let indices =
+                        PrimitiveArray::<UInt32Type>::from_iter_values(rows.drain(..));
+                    let columns = take_arrays(batch.columns(), &indices, None)?;
+                    gc_view_arrays(&RecordBatch::try_new(Arc::clone(&schema), columns)?)?
+                };
+                batches.push(Ok((partition, selected)));
+            }
+            return Ok(batches);
+        }
         let mut partition_ranges = Vec::with_capacity(indices.len());
         let mut reordered_indices = Vec::with_capacity(batch.num_rows());
 
@@ -1260,7 +1362,7 @@ impl BatchPartitioner {
             let mut options = RecordBatchOptions::new();
             options = options.with_row_count(Some(indices_array.len()));
             let reordered_batch =
-                RecordBatch::try_new_with_options(batch.schema(), columns, &options)?;
+                RecordBatch::try_new_with_options(schema, columns, &options)?;
 
             partition_ranges
                 .into_iter()
@@ -1537,6 +1639,22 @@ impl DisplayAs for RepartitionExec {
 }
 
 impl ExecutionPlan for RepartitionExec {
+    fn fingerprint(
+        &self,
+        _state: &mut Fingerprinter,
+    ) -> Result<NodeFingerprint, NoFingerprint> {
+        // Which partition a row goes to, which the partitioning in the properties
+        // decides, does not change the row.
+        let Self {
+            input: _,
+            state: _,
+            metrics: _,
+            preserve_order: _,
+            cache: _,
+        } = self;
+        Ok(NodeFingerprint::Transparent)
+    }
+
     fn name(&self) -> &'static str {
         "RepartitionExec"
     }
@@ -1935,8 +2053,9 @@ impl ExecutionPlan for RepartitionExec {
         new_properties.partitioning = match new_properties.partitioning {
             RoundRobinBatch(_) => RoundRobinBatch(target_partitions),
             Hash(hash, _) => Hash(hash, target_partitions),
-            Range(_) => {
-                // Number of partitions is constrained by the split points and cannot be changed
+            Range(_) | KeyGrouped(_) => {
+                // Number of partitions is constrained by the split points or the
+                // source's key groups and cannot be changed
                 return Ok(None);
             }
             UnknownPartitioning(_) => UnknownPartitioning(target_partitions),
@@ -2025,6 +2144,11 @@ impl RepartitionExec {
         input: Arc<dyn ExecutionPlan>,
         partitioning: Partitioning,
     ) -> Result<Self> {
+        if let Partitioning::KeyGrouped(grouped) = &partitioning {
+            return not_impl_err!(
+                "Cannot repartition into a source-declared key grouping: {grouped}"
+            );
+        }
         let preserve_order = false;
         let cache = Self::compute_properties(&input, partitioning, preserve_order);
         Ok(RepartitionExec {
@@ -2491,6 +2615,68 @@ mod tests {
     use datafusion_physical_expr::{PhysicalSortExpr, RangePartitioning, SplitPoint};
     use insta::assert_snapshot;
 
+    #[test]
+    fn wide_list_state_keeps_only_its_partition_and_bypasses_row_coalescing() -> Result<()>
+    {
+        use arrow::array::{ListArray, StringViewArray};
+        use arrow::buffer::OffsetBuffer;
+
+        use datafusion_common::utils::memory::get_record_batch_memory_size;
+
+        const VALUES: usize = 9000;
+        let values = StringViewArray::from_iter_values(
+            (0..4 * VALUES).map(|i| format!("long-value-number-{i}")),
+        );
+        let field = Arc::new(Field::new_list_field(DataType::Utf8View, false));
+        let lists = ListArray::new(
+            field,
+            OffsetBuffer::from_lengths([VALUES; 4]),
+            Arc::new(values),
+            None,
+        );
+        let batch = RecordBatch::try_from_iter([("list", Arc::new(lists) as ArrayRef)])?;
+        let indices = UInt32Array::from(vec![0, 2, 1, 3]);
+        let grouped = RecordBatch::try_new(
+            batch.schema(),
+            take_arrays(batch.columns(), &indices, None)?,
+        )?;
+        let shared_slice_bytes = get_record_batch_memory_size(&grouped.slice(0, 2));
+        let mut indices = vec![vec![0, 2], vec![1, 3]];
+        let parts = BatchPartitioner::partition_grouped_take(
+            &batch,
+            batch.schema(),
+            &mut indices,
+            &metrics::Time::new(),
+        )?;
+        for part in parts {
+            let (partition, part) = part?;
+            let lists = part.column(0).as_list::<i32>();
+            assert_eq!(lists.values().len(), 2 * VALUES);
+            let values = lists.values().as_string_view();
+            assert_eq!(
+                values.value(0),
+                format!("long-value-number-{}", partition * VALUES)
+            );
+            assert_eq!(
+                values.value(VALUES),
+                format!("long-value-number-{}", (partition + 2) * VALUES)
+            );
+            assert!(get_record_batch_memory_size(&part) < shared_slice_bytes * 3 / 4);
+            let small_lists = ListArray::new(
+                Arc::new(Field::new_list_field(DataType::Utf8View, false)),
+                OffsetBuffer::from_lengths([1]),
+                lists.values().slice(0, 1),
+                None,
+            );
+            let small = RecordBatch::try_new(part.schema(), vec![Arc::new(small_lists)])?;
+            let coalescer = SharedCoalescer::new(part.schema(), 8192, 1);
+            assert!(coalescer.push_and_drain(small.clone())?.is_empty());
+            assert_eq!(coalescer.push_and_drain(part.clone())?, vec![small, part]);
+            assert!(coalescer.finalize()?.is_empty());
+        }
+        Ok(())
+    }
+
     #[derive(Debug)]
     struct UnboundedTestPartition {
         schema: SchemaRef,
@@ -2627,6 +2813,32 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn hash_partitioned_batches_hold_the_partitioners_own_schema() -> Result<()> {
+        let batch = create_batch();
+        let metrics = ExecutionPlanMetricsSet::new();
+        let timer = MetricBuilder::new(&metrics).subset_time("test", 0);
+        let exprs = vec![col("c0", &batch.schema())?];
+        let mut partitioner = BatchPartitioner::new_hash_partitioner(exprs, 4, timer)?;
+        let mut schemas = vec![];
+        for _ in 0..2 {
+            for result in partitioner.partition_iter(batch.clone())? {
+                let (_, part) = result?;
+                schemas.push(part.schema());
+            }
+        }
+        // At least a batch from each input, however the rows hash.
+        assert!(schemas.len() >= 2);
+        // The same schema as the input's, in a copy of the partitioner's own, which every batch
+        // it builds shares, rather than the input's `Arc` that all input tasks share.
+        for schema in &schemas {
+            assert_eq!(schema, &batch.schema());
+            assert!(!Arc::ptr_eq(schema, batch.schema_ref()));
+            assert!(Arc::ptr_eq(schema, &schemas[0]));
+        }
+        Ok(())
     }
 
     #[test]

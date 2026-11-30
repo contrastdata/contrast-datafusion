@@ -37,7 +37,8 @@ pub use datafusion_expr::{Accumulator, ColumnarValue};
 use datafusion_physical_expr::PhysicalSortExpr;
 pub use datafusion_physical_expr::window::WindowExpr;
 pub use datafusion_physical_expr::{
-    Distribution, Partitioning, PhysicalExpr, RangePartitioning, SplitPoint, expressions,
+    Distribution, KeyGroupedPartitioning, Partitioning, PhysicalExpr, RangePartitioning,
+    SplitPoint, expressions,
 };
 
 pub use crate::display::{DefaultDisplay, DisplayAs, DisplayFormatType, VerboseDisplay};
@@ -85,6 +86,7 @@ pub mod execution_plan;
 pub mod explain;
 pub mod filter;
 pub mod filter_pushdown;
+pub mod fingerprint;
 pub mod joins;
 pub mod limit;
 pub mod memory;
@@ -94,8 +96,10 @@ pub mod placeholder_row;
 pub mod projection;
 #[cfg(feature = "proto")]
 pub mod proto;
+pub(crate) mod reclaim;
 pub mod recursive_query;
 pub mod repartition;
+pub mod reuse;
 pub mod scalar_subquery;
 pub mod sort_pushdown;
 pub mod sorts;

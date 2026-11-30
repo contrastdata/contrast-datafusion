@@ -854,6 +854,31 @@ async fn roundtrip_logical_plan_copy_to_sql_options() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "json")]
+#[test]
+fn parquet_condition_cache_options_json_presence() {
+    for condition_cache in [None, Some(false), Some(true)] {
+        for condition_cache_top_k in [None, Some(false), Some(true)] {
+            let proto = datafusion_proto_common::protobuf_common::ParquetOptions {
+                condition_cache,
+                condition_cache_top_k,
+                writer_version: "1.0".to_string(),
+                ..Default::default()
+            };
+            let json = serde_json::to_string(&proto).unwrap();
+            let decoded: datafusion_proto_common::protobuf_common::ParquetOptions =
+                serde_json::from_str(&json).unwrap();
+            let options =
+                datafusion_common::config::ParquetOptions::try_from(&decoded).unwrap();
+            assert_eq!(options.condition_cache, condition_cache.unwrap_or(true));
+            assert_eq!(
+                options.condition_cache_top_k,
+                condition_cache_top_k.unwrap_or(true)
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn roundtrip_logical_plan_copy_to_writer_options() -> Result<()> {
     let ctx = SessionContext::new();

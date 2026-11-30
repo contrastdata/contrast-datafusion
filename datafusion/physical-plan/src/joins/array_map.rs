@@ -239,6 +239,15 @@ impl ArrayMap {
         self.num_of_distinct_key
     }
 
+    /// One build row of each distinct key.
+    pub fn first_rows(&self) -> Vec<u64> {
+        self.data
+            .iter()
+            .filter(|&&index| index != 0)
+            .map(|&index| u64::from(index) - 1)
+            .collect()
+    }
+
     /// Returns the memory usage of this [`ArrayMap`] in bytes.
     pub fn size(&self) -> usize {
         self.data.capacity() * size_of::<u32>() + self.next.capacity() * size_of::<u32>()
@@ -249,6 +258,7 @@ impl ArrayMap {
         prob_side_keys: &[ArrayRef],
         limit: usize,
         current_offset: MapOffset,
+        existence_only: bool,
         probe_indices: &mut Vec<u32>,
         build_indices: &mut Vec<u64>,
     ) -> Result<Option<MapOffset>> {
@@ -267,6 +277,7 @@ impl ArrayMap {
                 array,
                 limit,
                 current_offset,
+                existence_only,
                 probe_indices,
                 build_indices
             )
@@ -288,6 +299,7 @@ impl ArrayMap {
         array: &ArrayRef,
         limit: usize,
         current_offset: MapOffset,
+        existence_only: bool,
         probe_indices: &mut Vec<u32>,
         build_indices: &mut Vec<u64>,
     ) -> Result<Option<MapOffset>>
@@ -301,7 +313,7 @@ impl ArrayMap {
 
         let have_null = arr.null_count() > 0;
 
-        if self.next.is_empty() {
+        if existence_only || self.next.is_empty() {
             for prob_idx in current_offset.0..arr.len() {
                 if build_indices.len() == limit {
                     return Ok(Some((prob_idx, None)));
@@ -427,6 +439,56 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn existence_probe_skips_the_chain_and_preserves_it_for_other_joins() -> Result<()> {
+        let build: ArrayRef =
+            Arc::new(Int32Array::from(vec![Some(1), Some(1), None, Some(2)]));
+        let map = ArrayMap::try_new(&build, 1, 2)?;
+        let probe = [Arc::new(Int32Array::from(vec![
+            Some(1),
+            Some(1),
+            None,
+            Some(3),
+            Some(2),
+        ])) as ArrayRef];
+        let mut probes = Vec::new();
+        let mut builds = Vec::new();
+        let mut offset = map.get_matched_indices_with_limit_offset(
+            &probe,
+            1,
+            (0, None),
+            true,
+            &mut probes,
+            &mut builds,
+        )?;
+        assert_eq!(probes, [0]);
+        assert_eq!(builds, [0]);
+        let mut all_probes = probes.clone();
+        while let Some(next) = offset {
+            offset = map.get_matched_indices_with_limit_offset(
+                &probe,
+                1,
+                next,
+                true,
+                &mut probes,
+                &mut builds,
+            )?;
+            all_probes.extend_from_slice(&probes);
+        }
+        assert_eq!(all_probes, [0, 1, 4]);
+        let next = map.get_matched_indices_with_limit_offset(
+            &probe,
+            8,
+            (0, None),
+            false,
+            &mut probes,
+            &mut builds,
+        )?;
+        assert_eq!(next, None);
+        assert_eq!(probes, [0, 0, 1, 1, 4]);
+        Ok(())
+    }
+
+    #[test]
     fn test_array_map_limit_offset_duplicate_elements() -> Result<()> {
         let build: ArrayRef = Arc::new(Int32Array::from(vec![1, 1, 2]));
         let map = ArrayMap::try_new(&build, 1, 2)?;
@@ -442,6 +504,7 @@ mod tests {
                 &probe,
                 1,
                 o,
+                false,
                 &mut prob_idx,
                 &mut build_idx,
             )?;
@@ -469,6 +532,7 @@ mod tests {
             &probe,
             1,
             (0, None),
+            false,
             &mut p_idx,
             &mut b_idx,
         )?;
@@ -481,6 +545,7 @@ mod tests {
             &probe,
             1,
             next.unwrap(),
+            false,
             &mut p_idx,
             &mut b_idx,
         )?;
@@ -506,6 +571,7 @@ mod tests {
             &prob_side_keys,
             3,
             (0, None),
+            false,
             &mut prob_indices,
             &mut build_indices,
         )?;
@@ -544,6 +610,7 @@ mod tests {
             &probe,
             10,
             (0, None),
+            false,
             &mut matched_probe_indices,
             &mut matched_build_indices,
         )?;
@@ -581,6 +648,7 @@ mod tests {
             &prob_side_keys,
             10, // A batch size larger than number of probes
             (0, None),
+            false,
             &mut prob_indices,
             &mut build_indices,
         )?;

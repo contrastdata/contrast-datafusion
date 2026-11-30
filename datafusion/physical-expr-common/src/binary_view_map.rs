@@ -18,6 +18,7 @@
 //! [`ArrowBytesViewMap`] and [`ArrowBytesViewSet`] for storing maps/sets of values from
 //! `StringViewArray`/`BinaryViewArray`.
 use crate::binary_map::OutputType;
+use crate::group_hash_table::GroupHashTable;
 use arrow::array::NullBufferBuilder;
 use arrow::array::cast::AsArray;
 use arrow::array::{Array, ArrayRef, BinaryViewArray, ByteView, make_view};
@@ -25,7 +26,7 @@ use arrow::buffer::{Buffer, ScalarBuffer};
 use arrow::datatypes::{BinaryViewType, ByteViewType, DataType, StringViewType};
 use datafusion_common::hash_utils::RandomState;
 use datafusion_common::hash_utils::create_hashes;
-use datafusion_common::utils::proxy::{HashTableAllocExt, VecAllocExt};
+use datafusion_common::utils::proxy::VecAllocExt;
 use std::fmt::Debug;
 use std::mem::size_of;
 use std::sync::Arc;
@@ -124,9 +125,7 @@ where
     /// Should the output be StringView or BinaryView?
     output_type: OutputType,
     /// Underlying hash set for each distinct value
-    map: hashbrown::hash_table::HashTable<Entry<V>>,
-    /// Total size of the map in bytes
-    map_size: usize,
+    map: GroupHashTable<Entry<V>>,
 
     /// Views for all stored values (in insertion order)
     views: Vec<u128>,
@@ -147,9 +146,6 @@ where
     null: Option<(V, usize)>,
 }
 
-/// The size, in number of entries, of the initial hash table
-const INITIAL_MAP_CAPACITY: usize = 512;
-
 impl<V> ArrowBytesViewMap<V>
 where
     V: Debug + PartialEq + Eq + Clone + Copy + Default,
@@ -157,8 +153,7 @@ where
     pub fn new(output_type: OutputType) -> Self {
         Self {
             output_type,
-            map: hashbrown::hash_table::HashTable::with_capacity(INITIAL_MAP_CAPACITY),
-            map_size: 0,
+            map: GroupHashTable::default(),
             views: Vec::new(),
             in_progress: Vec::new(),
             completed: Vec::new(),
@@ -175,6 +170,21 @@ where
         let mut new_self = Self::new(self.output_type);
         std::mem::swap(self, &mut new_self);
         new_self
+    }
+
+    /// The bytes [`Self::reserve`] allocates for `groups` distinct values.
+    pub fn size_to_reserve(&self, groups: usize) -> usize {
+        if !self.is_empty() {
+            return 0;
+        }
+        GroupHashTable::<Entry<V>>::size_for_capacity(groups) + groups * size_of::<u128>()
+    }
+
+    /// Makes room for `groups` distinct values before any is inserted.
+    pub fn reserve(&mut self, groups: usize) {
+        if self.is_empty() && self.views.try_reserve(groups).is_ok() {
+            self.map = GroupHashTable::with_capacity(groups);
+        }
     }
 
     /// Inserts each value from `values` into the map, invoking `payload_fn` for
@@ -271,6 +281,7 @@ where
         assert_eq!(values.len(), self.hashes_buffer.len());
 
         for i in 0..values.len() {
+            self.map.prefetch_ahead(&self.hashes_buffer, i);
             let view_u128 = input_views[i];
             let hash = self.hashes_buffer[i];
 
@@ -367,8 +378,7 @@ where
                     payload,
                 };
 
-                self.map
-                    .insert_accounted(new_header, |h| h.hash, &mut self.map_size);
+                self.map.insert(hash, new_header, |h| h.hash);
                 payload
             };
             observe_payload_fn(payload);
@@ -476,7 +486,7 @@ where
         let completed_size: usize = self.completed.iter().map(|b| b.len()).sum();
         let nulls_size = self.nulls.allocated_size();
 
-        self.map_size
+        self.map.allocated_size()
             + views_size
             + in_progress_size
             + completed_size
@@ -492,7 +502,7 @@ where
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ArrowBytesMap")
             .field("map", &"<map>")
-            .field("map_size", &self.map_size)
+            .field("map_size", &self.map.allocated_size())
             .field("views_len", &self.views.len())
             .field("completed_buffers", &self.completed.len())
             .field("random_state", &self.random_state)

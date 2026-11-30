@@ -29,7 +29,7 @@ use std::{
 use arrow::datatypes::{DataType, FieldRef};
 
 use crate::expr::WindowFunction;
-use crate::udf_eq::UdfEq;
+use crate::udf_eq::{ReuseRegistration, UdfEq};
 use crate::{
     Expr, PartitionEvaluator, Signature, function::WindowFunctionSimplification,
 };
@@ -39,6 +39,7 @@ use datafusion_expr_common::dyn_eq::{DynEq, DynHash};
 use datafusion_functions_window_common::expr::ExpressionArgs;
 use datafusion_functions_window_common::field::WindowUDFFieldArgs;
 use datafusion_functions_window_common::partition::PartitionEvaluatorArgs;
+use datafusion_physical_expr_common::fingerprint::Fingerprinter;
 use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
 
 /// Logical representation of a user-defined window function (UDWF).
@@ -68,9 +69,24 @@ use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
 /// [`create_udwf`]: crate::expr_fn::create_udwf
 /// [`simple_udwf.rs`]: https://github.com/apache/datafusion/blob/main/datafusion-examples/examples/udf/simple_udwf.rs
 /// [`advanced_udwf.rs`]: https://github.com/apache/datafusion/blob/main/datafusion-examples/examples/udf/advanced_udwf.rs
-#[derive(Debug, Clone, PartialOrd)]
+#[derive(Clone)]
 pub struct WindowUDF {
     inner: Arc<dyn WindowUDFImpl>,
+    registration: ReuseRegistration,
+}
+
+impl Debug for WindowUDF {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WindowUDF")
+            .field("inner", &self.inner)
+            .finish()
+    }
+}
+
+impl PartialOrd for WindowUDF {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        self.inner.partial_cmp(&other.inner)
+    }
 }
 
 /// Defines how the WindowUDF is shown to users
@@ -95,6 +111,30 @@ impl Hash for WindowUDF {
 }
 
 impl WindowUDF {
+    /// Name a singleton whose implementation is identical in every process
+    /// sharing the cache namespace. Include all configuration affecting its
+    /// result in the namespace. Ordinary registrations are process-local.
+    pub fn with_reuse_registration(mut self, name: &'static str) -> Self {
+        self.registration = ReuseRegistration::Singleton(name);
+        self
+    }
+
+    /// Include this registration in an artifact key. Unequal implementations
+    /// are allowed to produce identical Rust hashes.
+    pub fn fingerprint_registration(&self, state: &mut Fingerprinter) {
+        self.registration.fingerprint(state);
+    }
+
+    /// Whether this function, including through aliases, identifies its implementation
+    /// by a closure address that can be recycled between queries.
+    pub fn is_closure_backed(&self) -> bool {
+        let mut implementation = self.inner.as_ref();
+        while let Some(alias) = implementation.downcast_ref::<AliasedWindowUDFImpl>() {
+            implementation = alias.inner.as_ref();
+        }
+        implementation.is::<crate::expr_fn::SimpleWindowUDF>()
+    }
+
     /// Create a new `WindowUDF` from a `[WindowUDFImpl]` trait object
     ///
     /// Note this is the same as using the `From` impl (`WindowUDF::from`)
@@ -107,7 +147,10 @@ impl WindowUDF {
 
     /// Create a new `WindowUDF` from a `[WindowUDFImpl]` trait object
     pub fn new_from_shared_impl(fun: Arc<dyn WindowUDFImpl>) -> WindowUDF {
-        Self { inner: fun }
+        Self {
+            inner: fun,
+            registration: ReuseRegistration::new(),
+        }
     }
 
     /// Return the underlying [`WindowUDFImpl`] trait object for this function

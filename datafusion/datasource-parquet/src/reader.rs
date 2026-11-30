@@ -25,6 +25,7 @@ use datafusion_common::HashMap;
 use datafusion_datasource::PartitionedFile;
 use datafusion_execution::cache::cache_manager::FileMetadata;
 use datafusion_execution::cache::cache_manager::FileMetadataCache;
+use datafusion_execution::cache::condition_cache::ConditionCache;
 use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
 use futures::FutureExt;
 use futures::TryFutureExt;
@@ -34,6 +35,7 @@ use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::arrow::async_reader::AsyncFileReader;
 use parquet::errors::ParquetError;
 use parquet::file::metadata::ParquetMetaData;
+use parquet::file::page_cache::PageCache;
 use std::any::Any;
 use std::fmt::Debug;
 use std::ops::Range;
@@ -44,6 +46,10 @@ use std::sync::Arc;
 /// The combined implementations of [`ParquetFileReaderFactory`] and
 /// [`AsyncFileReader`] can be used to provide custom data access operations
 /// such as pre-cached metadata, I/O coalescing, etc.
+///
+/// With plan reuse enabled, a reader must serve the bytes of the file version
+/// identified by the scan. A runtime that redirects readers to another dataset
+/// must give that dataset a distinct artifact namespace.
 ///
 /// See [`DefaultParquetFileReaderFactory`] for a simple implementation.
 pub trait ParquetFileReaderFactory: Debug + Send + Sync + 'static {
@@ -68,6 +74,86 @@ pub trait ParquetFileReaderFactory: Debug + Send + Sync + 'static {
         metadata_size_hint: Option<usize>,
         metrics: &ExecutionPlanMetricsSet,
     ) -> datafusion_common::Result<Box<dyn AsyncFileReader + Send>>;
+
+    /// The cache of the granules that scan filters match no row of, which the
+    /// scans whose readers this creates read and fill.
+    fn condition_cache(&self) -> Option<Arc<ConditionCache>> {
+        None
+    }
+
+    /// The decompressed pages of `partitioned_file` that scans whose readers
+    /// this creates take pages from and offer the pages they decompress to;
+    /// `None` (the default) for none.
+    fn page_cache(
+        &self,
+        _partitioned_file: &PartitionedFile,
+    ) -> Option<Arc<dyn PageCache>> {
+        None
+    }
+
+    /// How many files with data a scan plans ahead of the one it reads, each
+    /// prefetching its first data meanwhile: see
+    /// [`Morselizer::files_ahead`](datafusion_datasource::morsel::Morselizer::files_ahead).
+    /// By default one, so that no more files' data is held in memory before it
+    /// is read.
+    fn files_ahead(&self) -> usize {
+        1
+    }
+
+    /// Returns a [`ParquetFilePrefetch`] that the scan of `partitioned_file`
+    /// gives the byte ranges its decoder reads next, after pruning, before it
+    /// reads them; `None` (the default) for none.
+    fn create_prefetch(
+        &self,
+        _partition_index: usize,
+        _partitioned_file: &PartitionedFile,
+    ) -> Option<Box<dyn ParquetFilePrefetch>> {
+        None
+    }
+}
+
+/// Starts fetching byte ranges of a Parquet file before its reader reads them.
+pub trait ParquetFilePrefetch: Send {
+    /// Starts fetching `ranges`, which the reader reads next, without waiting;
+    /// returns whether it started on all of them.
+    fn prefetch(&mut self, ranges: &[Range<u64>]) -> bool;
+
+    /// Starts fetching predicted ranges beyond the decoder's next request. A cache
+    /// can defer local read-ahead for these until the decoder requests them.
+    fn prefetch_ahead(&mut self, ranges: &[Range<u64>]) -> bool {
+        self.prefetch(ranges)
+    }
+
+    /// How far beyond the ranges the decoder asks for the scan prefetches
+    /// through this; by default no further.
+    fn reach(&self) -> PrefetchReach {
+        PrefetchReach::default()
+    }
+}
+
+/// How far beyond the byte ranges its decoder asks for a file scan prefetches,
+/// for a [`ParquetFilePrefetch`] whose fetches hold no memory of their own, as a
+/// cache's do.
+///
+/// The decoder reads a row group in phases, the columns its row filter reads
+/// before the pages of the other columns that hold the rows it keeps, and the
+/// row groups one after another. On object storage each phase is a round trip
+/// that costs as much time as fetching megabytes, so a scan of small row groups
+/// waits on round trips rather than bytes. Only what the decoder would read
+/// under the scan's row selection is prefetched: the selected pages by the
+/// offset index, else whole chunks, as the decoder then reads them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PrefetchReach {
+    /// With the columns the decoder asks for first of a row group, the row
+    /// group's other columns that it reads, each of up to this many bytes, as
+    /// Velox loads a row group's streams together, once the partition's
+    /// decoders have read at least half of what that fetches; 0 for none.
+    pub speculative_chunk_bytes: u64,
+    /// The bytes of the row groups after the one the decoder reads next that a
+    /// scan keeps prefetched ahead of it, as Arrow's datasets pre-buffer the
+    /// row groups they read; 0 for none. Not under a limit, which the next row
+    /// group may reach.
+    pub read_ahead_bytes: u64,
 }
 
 /// Default implementation of [`ParquetFileReaderFactory`]
@@ -122,6 +208,7 @@ impl ParquetFileReaderFactory for DefaultParquetFileReaderFactory {
 pub struct CachedParquetFileReaderFactory {
     store: Arc<dyn ObjectStore>,
     metadata_cache: Arc<FileMetadataCache>,
+    condition_cache: Option<Arc<ConditionCache>>,
 }
 
 impl CachedParquetFileReaderFactory {
@@ -132,7 +219,15 @@ impl CachedParquetFileReaderFactory {
         Self {
             store,
             metadata_cache,
+            condition_cache: None,
         }
+    }
+
+    /// The factory with the cache of the granules that scan filters match no
+    /// row of, which the scans whose readers it creates read and fill.
+    pub fn with_condition_cache(mut self, cache: Option<Arc<ConditionCache>>) -> Self {
+        self.condition_cache = cache;
+        self
     }
 }
 
@@ -159,6 +254,10 @@ impl ParquetFileReaderFactory for CachedParquetFileReaderFactory {
         .with_metadata_cache(Some(Arc::clone(&self.metadata_cache)));
 
         Ok(Box::new(reader))
+    }
+
+    fn condition_cache(&self) -> Option<Arc<ConditionCache>> {
+        self.condition_cache.clone()
     }
 }
 
@@ -193,7 +292,7 @@ impl ParquetFileReader {
     /// [`Self::with_metadata_cache`] to read and populate a cache (as
     /// [`CachedParquetFileReaderFactory`] does), and
     /// [`Self::with_metadata_hint`] to set the size hint.
-    pub(crate) fn new(
+    pub fn new(
         file_metrics: ParquetFileMetrics,
         store: Arc<dyn ObjectStore>,
         partitioned_file: PartitionedFile,

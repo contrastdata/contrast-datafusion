@@ -86,6 +86,7 @@
 //! let stats = registry.compute(plan.as_ref())?;
 //! ```
 
+use std::collections::HashMap;
 use std::fmt::{self, Debug};
 use std::sync::Arc;
 
@@ -376,8 +377,46 @@ impl StatisticsRegistry {
                 .collect::<Result<Vec<_>>>()?
         };
 
+        self.compute_from_children(plan, &child_stats)
+    }
+
+    /// [`Self::compute`], reading the statistics of `plan` and of each node below it from
+    /// `cache` and keeping them there: a rule that asks for the statistics of many nodes of a
+    /// plan computes each once. The cache holds each node it keys, so that no other node takes
+    /// its address while the cache lives.
+    pub fn compute_cached(
+        &self,
+        plan: &Arc<dyn ExecutionPlan>,
+        cache: &mut StatisticsCache,
+    ) -> Result<ExtendedStatistics> {
+        let address = Arc::as_ptr(plan).cast::<()>() as usize;
+        if let Some((_, stats)) = cache.nodes.get(&address) {
+            return Ok(stats.clone());
+        }
+        let stats = if self.providers.is_empty() {
+            self.compute(plan.as_ref())?
+        } else {
+            let child_stats = plan
+                .children()
+                .into_iter()
+                .map(|child| self.compute_cached(child, cache))
+                .collect::<Result<Vec<_>>>()?;
+            self.compute_from_children(plan.as_ref(), &child_stats)?
+        };
+        cache
+            .nodes
+            .insert(address, (Arc::clone(plan), stats.clone()));
+        Ok(stats)
+    }
+
+    /// The statistics of `plan` from those of its children, `child_stats`.
+    fn compute_from_children(
+        &self,
+        plan: &dyn ExecutionPlan,
+        child_stats: &[ExtendedStatistics],
+    ) -> Result<ExtendedStatistics> {
         for provider in &self.providers {
-            match provider.compute_statistics(plan, &child_stats)? {
+            match provider.compute_statistics(plan, child_stats)? {
                 StatisticsResult::Computed(stats) => return Ok(stats),
                 StatisticsResult::Delegate => continue,
             }
@@ -392,6 +431,21 @@ impl StatisticsRegistry {
     /// Convenience method for callers that don't need extensions.
     pub fn compute_base(&self, plan: &dyn ExecutionPlan) -> Result<Statistics> {
         Ok(self.compute(plan)?.base().clone())
+    }
+}
+
+/// The statistics [`StatisticsRegistry::compute_cached`] computed of the nodes of plans, with
+/// the nodes.
+#[derive(Default)]
+pub struct StatisticsCache {
+    nodes: HashMap<usize, (Arc<dyn ExecutionPlan>, ExtendedStatistics)>,
+}
+
+impl Debug for StatisticsCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StatisticsCache")
+            .field("nodes", &self.nodes.len())
+            .finish()
     }
 }
 

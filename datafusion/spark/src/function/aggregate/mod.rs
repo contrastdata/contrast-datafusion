@@ -60,3 +60,64 @@ pub fn collect_set() -> Arc<AggregateUDF> {
 pub fn functions() -> Vec<Arc<AggregateUDF>> {
     vec![avg(), try_sum(), collect_list(), collect_set()]
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::collections::HashSet;
+
+    use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::physical_expr::aggregate::AggregateExprBuilder;
+    use datafusion::physical_expr::expressions::Column;
+    use datafusion::physical_expr_common::fingerprint::Fingerprinter;
+
+    #[test]
+    fn every_function_is_told_to_follow_from_its_rows_or_not() {
+        let columns = [
+            ("i", DataType::Int64),
+            ("f", DataType::Float64),
+            ("d", DataType::Decimal128(10, 2)),
+        ];
+        let fields = columns
+            .iter()
+            .map(|(name, data_type)| Field::new(*name, data_type.clone(), true));
+        let schema = Arc::new(Schema::new(fields.collect::<Vec<_>>()));
+        // Each function over the column named, and whether its value
+        // follows from the bag of its rows: if not, it is one of several
+        // valid results.
+        let functions: &[(&str, &str, bool)] = &[
+            // An average of floating-point numbers.
+            ("avg", "f", false),
+            // A sum that is null once it overflows on the way, which it
+            // does or not by the order of what it adds: of the greatest
+            // integer, one and minus one, say.
+            ("try_sum", "i", false),
+            ("try_sum", "d", false),
+            ("try_sum", "f", false),
+            // Values in the order of their rows, with or without repeats.
+            ("collect_list", "i", false),
+            ("collect_set", "i", false),
+        ];
+        let all = super::functions();
+        for (name, arg, exact) in functions {
+            let function = all.iter().find(|function| function.name() == *name);
+            let function = function.unwrap_or_else(|| panic!("no function {name}"));
+            let arg = Arc::new(Column::new(arg, schema.index_of(arg).unwrap()));
+            let aggregate = AggregateExprBuilder::new(Arc::clone(function), vec![arg])
+                .schema(Arc::clone(&schema))
+                .alias("x")
+                .build()
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            let follows = aggregate.fingerprint(&mut Fingerprinter::part());
+            assert_eq!(follows.as_ref(), Ok(exact), "{name}");
+        }
+        // No function is left to be told by a default.
+        let told = functions
+            .iter()
+            .map(|(name, ..)| *name)
+            .collect::<HashSet<_>>();
+        let all = all.iter().map(|function| function.name());
+        assert_eq!(told, all.collect::<HashSet<_>>());
+    }
+}

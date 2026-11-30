@@ -33,8 +33,8 @@ use crate::metrics::{
 };
 use crate::projection::{ProjectionExec, ProjectionExpr};
 use crate::{
-    ColumnStatistics, ExecutionPlan, ExecutionPlanProperties, Partitioning,
-    RangePartitioning, Statistics,
+    ColumnStatistics, ExecutionPlan, ExecutionPlanProperties, KeyGroupedPartitioning,
+    Partitioning, RangePartitioning, Statistics,
 };
 // compatibility
 pub use super::join_filter::JoinFilter;
@@ -156,6 +156,18 @@ pub fn adjust_right_output_partitioning(
                 ordering,
                 range.split_points().to_vec(),
             ))
+        }
+        Partitioning::KeyGrouped(grouped) => {
+            let exprs = grouped
+                .exprs()
+                .iter()
+                .map(|expr| add_offset_to_expr(Arc::clone(expr), left_columns_len as _))
+                .collect::<Result<_>>()?;
+            Partitioning::KeyGrouped(KeyGroupedPartitioning::try_new(
+                exprs,
+                grouped.schemes().to_vec(),
+                grouped.partition_count(),
+            )?)
         }
         result => result.clone(),
     };
@@ -363,12 +375,15 @@ pub fn build_join_schema(
 /// Each output partition waits on the same `OnceAsync` before proceeding.
 pub(crate) struct OnceAsync<T> {
     fut: Mutex<Option<SharedResult<OnceFut<T>>>>,
+    /// How many callers of [`OnceAsync::try_once_for`] have the current computation.
+    handed: Mutex<usize>,
 }
 
 impl<T> Default for OnceAsync<T> {
     fn default() -> Self {
         Self {
             fut: Mutex::new(None),
+            handed: Mutex::new(0),
         }
     }
 }
@@ -397,6 +412,29 @@ impl<T: 'static> OnceAsync<T> {
             .get_or_insert_with(|| f().map(OnceFut::new).map_err(Arc::new))
             .clone()
             .map_err(DataFusionError::Shared)
+    }
+
+    /// As [`Self::try_once`], for a computation that `users` callers share: once the last of
+    /// them has its [`OnceFut`], this object lets go of the computation, so that its result
+    /// lives only as long as they hold it, as a join's build side should. A later call starts
+    /// it again.
+    pub(crate) fn try_once_for<F, Fut>(&self, users: usize, f: F) -> Result<OnceFut<T>>
+    where
+        F: FnOnce() -> Result<Fut>,
+        Fut: Future<Output = Result<T>> + Send + 'static,
+    {
+        let mut fut = self.fut.lock();
+        let once = fut
+            .get_or_insert_with(|| f().map(OnceFut::new).map_err(Arc::new))
+            .clone()
+            .map_err(DataFusionError::Shared);
+        let mut handed = self.handed.lock();
+        *handed += 1;
+        if *handed >= users {
+            *fut = None;
+            *handed = 0;
+        }
+        once
     }
 }
 
@@ -544,18 +582,24 @@ fn estimate_join_cardinality(
                 _ => unreachable!(),
             };
 
+            let num_rows = *cardinality.get_value()?;
+            // Outer joins pad the other side's columns with nulls for unmatched rows.
+            let left_padded = matches!(join_type, JoinType::Right | JoinType::Full);
+            let right_padded = matches!(join_type, JoinType::Left | JoinType::Full);
+            let column_statistics =
+                normalize_join_column_statistics(left_stats, num_rows, left_padded)
+                    .chain(normalize_join_column_statistics(
+                        right_stats,
+                        num_rows,
+                        right_padded,
+                    ))
+                    .collect::<Vec<_>>();
             Some(PartialJoinStatistics {
-                num_rows: *cardinality.get_value()?,
-                total_byte_size: Precision::Absent,
-                // We don't do anything specific here, just combine the existing
-                // statistics which might yield subpar results (although it is
-                // true, esp regarding min/max). For a better estimation, we need
-                // filter selectivity analysis first.
-                column_statistics: left_stats
-                    .column_statistics
-                    .into_iter()
-                    .chain(right_stats.column_statistics)
-                    .collect(),
+                num_rows,
+                total_byte_size: total_byte_size_from_column_statistics(
+                    &column_statistics,
+                ),
+                column_statistics,
             })
         }
 
@@ -667,6 +711,45 @@ fn estimate_join_cardinality(
     }
 }
 
+/// Adjusts one input's column statistics to describe its columns in the
+/// `output_num_rows` rows of an inner or outer join, where an input row appears
+/// in as many output rows as it matches:
+///
+/// - `byte_size` and `null_count` are scaled by the output/input row ratio, so
+///   the join's size follows its rows as each input's row width allows.
+/// - `distinct_count` is capped at the number of output rows.
+/// - `sum_value` is dropped, since the input sum does not apply to the output.
+///
+/// Columns that the join pads with nulls (`null_padded`) have an unknown
+/// `null_count`.
+fn normalize_join_column_statistics(
+    statistics: Statistics,
+    output_num_rows: usize,
+    null_padded: bool,
+) -> impl Iterator<Item = ColumnStatistics> {
+    let input_num_rows = statistics.num_rows.get_value().copied();
+    statistics.column_statistics.into_iter().map(move |stats| {
+        let mut stats = stats.to_inexact();
+        let scale = |count| match input_num_rows {
+            Some(input_num_rows) => {
+                scale_subset_count(count, input_num_rows, output_num_rows)
+            }
+            None => Precision::Absent,
+        };
+        stats.null_count = if null_padded {
+            Precision::Absent
+        } else {
+            scale(stats.null_count).min(&Precision::Inexact(output_num_rows))
+        };
+        stats.distinct_count = stats
+            .distinct_count
+            .min(&Precision::Inexact(output_num_rows));
+        stats.byte_size = scale(stats.byte_size);
+        stats.sum_value = Precision::Absent;
+        stats
+    })
+}
+
 fn equijoin_column_indices(
     left: &PhysicalExprRef,
     right: &PhysicalExprRef,
@@ -751,8 +834,9 @@ fn normalize_semi_anti_join_key_null_count(
     }
 }
 
-// Scale a column-level count to an estimated row subset. Rounding up keeps a
-// small non-zero count from disappearing solely because the subset is small.
+// Scale a column-level count from `input_num_rows` rows to an estimate of
+// `output_num_rows`. Rounding up keeps a small non-zero count from disappearing
+// solely because the output is small.
 fn scale_subset_count(
     count: Precision<usize>,
     input_num_rows: usize,
@@ -2944,6 +3028,15 @@ mod tests {
         }
     }
 
+    /// Asserts that a join's output columns keep the bounds of its inputs' columns.
+    fn assert_bounds_kept(output: &[ColumnStatistics], inputs: &[ColumnStatistics]) {
+        assert_eq!(output.len(), inputs.len());
+        for (output, input) in output.iter().zip(inputs) {
+            assert_eq!(output.min_value, input.min_value.clone().to_inexact());
+            assert_eq!(output.max_value, input.max_value.clone().to_inexact());
+        }
+    }
+
     type PartialStats = (
         usize,
         Precision<i64>,
@@ -3171,10 +3264,12 @@ mod tests {
                 partial_join_stats.clone().map(|s| Inexact(s.num_rows)),
                 expected_cardinality.clone()
             );
-            assert_eq!(
-                partial_join_stats.map(|s| s.column_statistics),
-                expected_cardinality.map(|_| [left_col_stats, right_col_stats].concat())
-            );
+            if let Some(stats) = partial_join_stats {
+                assert_bounds_kept(
+                    &stats.column_statistics,
+                    &[left_col_stats, right_col_stats].concat(),
+                );
+            }
         }
         Ok(())
     }
@@ -3343,9 +3438,9 @@ mod tests {
             )
             .unwrap();
             assert_eq!(partial_join_stats.num_rows, expected_num_rows);
-            assert_eq!(
-                partial_join_stats.column_statistics,
-                [left_col_stats.clone(), right_col_stats.clone()].concat()
+            assert_bounds_kept(
+                &partial_join_stats.column_statistics,
+                &[left_col_stats.clone(), right_col_stats.clone()].concat(),
             );
         }
 
@@ -3408,9 +3503,9 @@ mod tests {
         assert_eq!(stats_ab.num_rows, 1000);
         assert_eq!(stats_ba.num_rows, stats_ab.num_rows);
         assert_eq!(stats_ba.column_statistics, stats_ab.column_statistics);
-        assert_eq!(
-            stats_ab.column_statistics,
-            [left_col_stats, right_col_stats].concat()
+        assert_bounds_kept(
+            &stats_ab.column_statistics,
+            &[left_col_stats, right_col_stats].concat(),
         );
 
         Ok(())
@@ -3479,9 +3574,9 @@ mod tests {
             )
             .unwrap();
             assert_eq!(partial_join_stats.num_rows, expected_num_rows);
-            assert_eq!(
-                partial_join_stats.column_statistics,
-                [left_col_stats.clone(), right_col_stats.clone()].concat()
+            assert_bounds_kept(
+                &partial_join_stats.column_statistics,
+                &[left_col_stats.clone(), right_col_stats.clone()].concat(),
             );
         }
 
@@ -4063,6 +4158,57 @@ mod tests {
         assert_eq!(result.column_statistics[1].distinct_count, Inexact(31));
         assert_eq!(result.column_statistics[1].sum_value, Absent);
         assert_eq!(result.column_statistics[1].byte_size, Inexact(256));
+    }
+
+    #[test]
+    fn test_inner_and_outer_join_column_statistics_follow_output_rows() {
+        let join_on = vec![(
+            Arc::new(Column::new("l_key", 0)) as _,
+            Arc::new(Column::new("r_key", 0)) as _,
+        )];
+        // 1000 unique left keys, each 8 bytes, and 10 right keys among them.
+        let side = |rows: usize| Statistics {
+            num_rows: Inexact(rows),
+            total_byte_size: Absent,
+            column_statistics: vec![ColumnStatistics {
+                byte_size: Inexact(rows * 8),
+                sum_value: Inexact(ScalarValue::from(1_i64)),
+                ..create_column_stats(
+                    Inexact(1),
+                    Inexact(rows as i64),
+                    Inexact(rows),
+                    Inexact(0),
+                )
+            }],
+        };
+        let estimate = |join_type| {
+            estimate_join_cardinality(
+                &join_type,
+                side(1000),
+                side(10),
+                &join_on,
+                NullEquality::NullEqualsNothing,
+            )
+            .expect("join cardinality should be estimated")
+        };
+
+        let inner = estimate(JoinType::Inner);
+        assert_eq!(inner.num_rows, 10);
+        assert_eq!(inner.column_statistics[0].byte_size, Inexact(80));
+        assert_eq!(inner.column_statistics[0].distinct_count, Inexact(10));
+        assert_eq!(inner.column_statistics[0].sum_value, Absent);
+        assert_eq!(inner.column_statistics[1].byte_size, Inexact(80));
+        assert_eq!(inner.total_byte_size, Inexact(160));
+
+        // Every left row survives; the right side is padded with nulls.
+        let left = estimate(JoinType::Left);
+        assert_eq!(left.num_rows, 1000);
+        assert_eq!(left.column_statistics[0].byte_size, Inexact(8000));
+        assert_eq!(left.column_statistics[0].null_count, Inexact(0));
+        assert_eq!(left.column_statistics[1].byte_size, Inexact(8000));
+        assert_eq!(left.column_statistics[1].null_count, Absent);
+        assert_eq!(left.column_statistics[1].distinct_count, Inexact(10));
+        assert_eq!(left.total_byte_size, Inexact(16_000));
     }
 
     #[test]

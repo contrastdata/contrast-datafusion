@@ -557,6 +557,73 @@ async fn roundtrip_projection_source() -> Result<()> {
 }
 
 #[tokio::test]
+async fn roundtrip_filtered_timestamp_extrema() -> Result<()> {
+    use arrow::array::TimestampMicrosecondArray;
+    use datafusion::physical_plan::collect;
+    use datafusion::prelude::{ParquetReadOptions, SessionConfig};
+    use datafusion_proto::bytes::{physical_plan_from_bytes, physical_plan_to_bytes};
+
+    let mut config = SessionConfig::new().with_target_partitions(2);
+    config
+        .options_mut()
+        .execution
+        .enable_file_stream_work_stealing = false;
+    config.options_mut().execution.parquet.pushdown_filters = true;
+    let ctx = SessionContext::new_with_config(config);
+    let url = ObjectStoreUrl::parse("memory://extrema")?;
+    ctx.register_object_store(
+        url.as_ref(),
+        Arc::new(object_store::memory::InMemory::new()),
+    );
+    for (file, region) in [2, 0, 1, 3].into_iter().enumerate() {
+        let start = region * 100;
+        ctx.sql(&format!(
+            "COPY (SELECT tenant, to_timestamp_micros(v) AS ts FROM              (VALUES (0, CAST(NULL AS BIGINT)), (1, {}), (1, {}), (4, {})) AS vals(tenant, v))              TO 'memory://extrema/data/{file}.parquet' STORED AS PARQUET",
+             start + 1, start + 5, start + 9,
+        )).await?.collect().await?;
+    }
+    ctx.register_parquet("t", "memory://extrema/data/", ParquetReadOptions::default())
+        .await?;
+    for (func, tenant, expected) in [
+        ("MIN", 1, Some(1)),
+        ("MAX", 1, Some(305)),
+        ("MIN", 0, None),
+        ("MAX", 0, None),
+        ("MIN", 3, None),
+        ("MAX", 3, None),
+    ] {
+        let sql = format!("SELECT {func}(ts) FROM t WHERE tenant = {tenant}");
+        let plan = ctx.sql(&sql).await?.create_physical_plan().await?;
+        let bytes = physical_plan_to_bytes(plan)?;
+        let task = ctx.task_ctx();
+        let decoded = physical_plan_from_bytes(&bytes, &task)?;
+        let display = displayable(decoded.as_ref()).indent(false).to_string();
+        assert!(
+            display.contains("sort_order_for_reorder=[ts@"),
+            "{sql}\n{display}"
+        );
+        assert_eq!(
+            display.contains("reverse_row_groups=true"),
+            func == "MAX",
+            "{display}"
+        );
+        let batches = collect(decoded, task).await?;
+        let values: Vec<_> = batches
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_any()
+                    .downcast_ref::<TimestampMicrosecondArray>()
+                    .unwrap()
+                    .iter()
+            })
+            .collect();
+        assert_eq!(values, [expected], "{sql}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn roundtrip_parquet_select_star() -> Result<()> {
     let ctx = all_types_context().await?;
     let sql = "select * from alltypes_plain";

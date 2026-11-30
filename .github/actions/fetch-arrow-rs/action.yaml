@@ -1,0 +1,39 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+name: Fetch arrow-rs
+description: 'Unpack the source of Lakeserve''s arrow-rs fork beside the checkout, where Cargo.toml''s patch expects it'
+runs:
+  using: "composite"
+  steps:
+    - name: Fetch the arrow-rs fork
+      shell: bash
+      # contrastdata/arrow-rs is private and this workflow's token reads this repository only,
+      # so its source comes from the `arrow-rs-fork` release here, which Lakeserve's
+      # ci/publish-fork-source.sh attaches.
+      env:
+        GH_TOKEN: ${{ github.token }}
+        REPO: ${{ github.repository }}
+      run: |
+        set -euo pipefail
+        api=https://api.github.com/repos/$REPO/releases/tags/arrow-rs-fork
+        asset=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" "$api" \
+          | grep -o '"url": *"[^"]*/releases/assets/[0-9]*"' | head -1 | sed 's/.*"\(http[^"]*\)"/\1/')
+        cd "$GITHUB_WORKSPACE/.."
+        curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/octet-stream" "$asset" \
+          | tar -xzf -
+        ls -d arrow-rs/parquet

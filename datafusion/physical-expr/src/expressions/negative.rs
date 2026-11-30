@@ -17,6 +17,7 @@
 
 //! Negation (-) expression
 
+use datafusion_physical_expr_common::fingerprint::{Fingerprinter, NoFingerprint};
 use std::hash::Hash;
 use std::sync::Arc;
 
@@ -79,6 +80,11 @@ impl std::fmt::Display for NegativeExpr {
 }
 
 impl PhysicalExpr for NegativeExpr {
+    fn fingerprint(&self, _state: &mut Fingerprinter) -> Result<(), NoFingerprint> {
+        let Self { arg: _ } = self;
+        Ok(())
+    }
+
     fn data_type(&self, input_schema: &Schema) -> Result<DataType> {
         self.arg.data_type(input_schema)
     }

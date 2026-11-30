@@ -1221,11 +1221,15 @@ where t1.t1_id > 40 or t1.t1_id in (select t2.t2_id from t2 where t1.t1_int > 0)
 ----
 logical_plan
 01)Projection: t1.t1_id, t1.t1_name, t1.t1_int
-02)--Filter: t1.t1_id > Int32(40) OR __correlated_sq_1.mark
-03)----LeftMark Join: t1.t1_id = __correlated_sq_1.t2_id Filter: t1.t1_int > Int32(0)
-04)------TableScan: t1 projection=[t1_id, t1_name, t1_int]
-05)------SubqueryAlias: __correlated_sq_1
-06)--------TableScan: t2 projection=[t2_id]
+02)--Filter: t1.t1_id > Int32(40) OR __correlated_sq_1.mark OR __correlated_sq_2.mark AND NOT __correlated_sq_1.mark AND Boolean(NULL)
+03)----LeftMark Join:  Filter: t1.t1_int > Int32(0) AND t1.t1_id = __correlated_sq_2.t2_id IS NULL
+04)------Filter: t1.t1_id > Int32(40) OR __correlated_sq_1.mark OR NOT __correlated_sq_1.mark AND Boolean(NULL)
+05)--------LeftMark Join: t1.t1_id = __correlated_sq_1.t2_id Filter: t1.t1_int > Int32(0)
+06)----------TableScan: t1 projection=[t1_id, t1_name, t1_int]
+07)----------SubqueryAlias: __correlated_sq_1
+08)------------TableScan: t2 projection=[t2_id]
+09)------SubqueryAlias: __correlated_sq_2
+10)--------TableScan: t2 projection=[t2_id]
 
 query ITI rowsort
 select t1.t1_id,
@@ -1248,12 +1252,15 @@ where t1.t1_id = 11 or t1.t1_id + 12 not in (select t2.t2_id + 1 from t2 where t
 ----
 logical_plan
 01)Projection: t1.t1_id, t1.t1_name, t1.t1_int
-02)--Filter: t1.t1_id = Int32(11) OR NOT __correlated_sq_1.mark
-03)----LeftMark Join: CAST(t1.t1_id AS Int64) + Int64(12) = __correlated_sq_1.t2.t2_id + Int64(1) Filter: t1.t1_int > Int32(0)
-04)------TableScan: t1 projection=[t1_id, t1_name, t1_int]
-05)------SubqueryAlias: __correlated_sq_1
-06)--------Projection: CAST(t2.t2_id AS Int64) + Int64(1)
-07)----------TableScan: t2 projection=[t2_id]
+02)--Filter: t1.t1_id = Int32(11) OR NOT __correlated_sq_1.mark AND (__correlated_sq_2.mark AND Boolean(NULL) OR NOT __correlated_sq_2.mark)
+03)----LeftMark Join:  Filter: t1.t1_int > Int32(0) AND CAST(t1.t1_id AS Int64) + Int64(12) = CAST(__correlated_sq_2.t2_id AS Int64) + Int64(1) IS NULL
+04)------Filter: t1.t1_id = Int32(11) OR NOT __correlated_sq_1.mark
+05)--------LeftMark Join: CAST(t1.t1_id AS Int64) + Int64(12) = CAST(__correlated_sq_1.t2_id AS Int64) + Int64(1) Filter: t1.t1_int > Int32(0)
+06)----------TableScan: t1 projection=[t1_id, t1_name, t1_int]
+07)----------SubqueryAlias: __correlated_sq_1
+08)------------TableScan: t2 projection=[t2_id]
+09)------SubqueryAlias: __correlated_sq_2
+10)--------TableScan: t2 projection=[t2_id]
 
 query ITI rowsort
 select t1.t1_id,
@@ -1387,18 +1394,27 @@ WHERE t1_id > 40 OR t1_id IN (SELECT t2_id FROM t2 WHERE t1_int > 0)
 ----
 logical_plan
 01)Projection: t1.t1_name, t1.t1_id
-02)--Filter: t1.t1_id > Int32(40) OR __correlated_sq_1.mark
-03)----Projection: t1.t1_id, t1.t1_name, __correlated_sq_1.mark
-04)------LeftMark Join: t1.t1_id = __correlated_sq_1.t2_id Filter: t1.t1_int > Int32(0)
-05)--------TableScan: t1 projection=[t1_id, t1_name, t1_int]
-06)--------SubqueryAlias: __correlated_sq_1
-07)----------TableScan: t2 projection=[t2_id]
+02)--Filter: t1.t1_id > Int32(40) OR __correlated_sq_1.mark OR __correlated_sq_2.mark AND NOT __correlated_sq_1.mark AND Boolean(NULL)
+03)----Projection: t1.t1_id, t1.t1_name, __correlated_sq_1.mark, __correlated_sq_2.mark
+04)------LeftMark Join:  Filter: t1.t1_int > Int32(0) AND t1.t1_id = __correlated_sq_2.t2_id IS NULL
+05)--------Filter: t1.t1_id > Int32(40) OR __correlated_sq_1.mark OR NOT __correlated_sq_1.mark AND Boolean(NULL)
+06)----------LeftMark Join: t1.t1_id = __correlated_sq_1.t2_id Filter: t1.t1_int > Int32(0)
+07)------------TableScan: t1 projection=[t1_id, t1_name, t1_int]
+08)------------SubqueryAlias: __correlated_sq_1
+09)--------------TableScan: t2 projection=[t2_id]
+10)--------SubqueryAlias: __correlated_sq_2
+11)----------TableScan: t2 projection=[t2_id]
 physical_plan
-01)FilterExec: t1_id@0 > 40 OR mark@2, projection=[t1_name@1, t1_id@0]
-02)--HashJoinExec: mode=CollectLeft, join_type=RightMark, on=[(t2_id@0, t1_id@0)], filter=t1_int@0 > 0, projection=[t1_id@0, t1_name@1, mark@3]
-03)----DataSourceExec: partitions=1, partition_sizes=[2]
-04)----RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
-05)------DataSourceExec: partitions=1, partition_sizes=[2]
+01)FilterExec: t1_id@0 > 40 OR mark@2 OR mark@3 AND NOT mark@2 AND NULL, projection=[t1_name@1, t1_id@0]
+02)--NestedLoopJoinExec: join_type=LeftMark, filter=t1_int@1 > 0 AND t1_id@0 = t2_id@2 IS NULL, projection=[t1_id@0, t1_name@1, mark@3, mark@4]
+03)----CoalescePartitionsExec
+04)------FilterExec: t1_id@0 > 40 OR mark@3 OR NOT mark@3 AND NULL
+05)--------HashJoinExec: mode=CollectLeft, join_type=RightMark, on=[(t2_id@0, t1_id@0)], filter=t1_int@0 > 0
+06)----------DataSourceExec: partitions=1, partition_sizes=[2]
+07)----------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+08)------------DataSourceExec: partitions=1, partition_sizes=[2]
+09)----RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+10)------DataSourceExec: partitions=1, partition_sizes=[2]
 
 query TI rowsort
 SELECT t1_name, t1_id FROM t1
@@ -1483,14 +1499,18 @@ where t1.t1_id in (select t3.t3_id from t3) and (t1.t1_id > 40 or t1.t1_id in (s
 ----
 logical_plan
 01)Projection: t1.t1_id, t1.t1_name, t1.t1_int
-02)--Filter: t1.t1_id > Int32(40) OR __correlated_sq_2.mark
-03)----LeftMark Join: t1.t1_id = __correlated_sq_2.t2_id Filter: t1.t1_int > Int32(0)
-04)------LeftSemi Join: t1.t1_id = __correlated_sq_1.t3_id
-05)--------TableScan: t1 projection=[t1_id, t1_name, t1_int]
-06)--------SubqueryAlias: __correlated_sq_1
-07)----------TableScan: t3 projection=[t3_id]
-08)------SubqueryAlias: __correlated_sq_2
-09)--------TableScan: t2 projection=[t2_id]
+02)--Filter: t1.t1_id > Int32(40) OR __correlated_sq_2.mark OR __correlated_sq_3.mark AND NOT __correlated_sq_2.mark AND Boolean(NULL)
+03)----LeftMark Join:  Filter: t1.t1_int > Int32(0) AND t1.t1_id = __correlated_sq_3.t2_id IS NULL
+04)------Filter: t1.t1_id > Int32(40) OR __correlated_sq_2.mark OR NOT __correlated_sq_2.mark AND Boolean(NULL)
+05)--------LeftMark Join: t1.t1_id = __correlated_sq_2.t2_id Filter: t1.t1_int > Int32(0)
+06)----------LeftSemi Join: t1.t1_id = __correlated_sq_1.t3_id
+07)------------TableScan: t1 projection=[t1_id, t1_name, t1_int]
+08)------------SubqueryAlias: __correlated_sq_1
+09)--------------TableScan: t3 projection=[t3_id]
+10)----------SubqueryAlias: __correlated_sq_2
+11)------------TableScan: t2 projection=[t2_id]
+12)------SubqueryAlias: __correlated_sq_3
+13)--------TableScan: t2 projection=[t2_id]
 
 query ITI rowsort
 select t1.t1_id,
@@ -2668,3 +2688,144 @@ DROP TABLE nia_right_no_null;
 
 statement ok
 reset datafusion.optimizer.prefer_hash_join;
+
+# IN and NOT IN subqueries whose output reads the outer query's columns: `oref_u` has no
+# `owner_id`, so `SELECT oref_o.owner_id FROM oref_u` yields the outer row's value once per
+# row of `oref_u`. NOT IN is TRUE for an empty subquery and NULL for a NULL value.
+
+statement ok
+CREATE TABLE oref_o(id INT, owner_id VARCHAR) AS VALUES (1, 'u1'), (2, 'u2'), (3, NULL);
+
+statement ok
+CREATE TABLE oref_u(id VARCHAR) AS VALUES ('u1'), ('u2');
+
+statement ok
+CREATE TABLE oref_empty(id VARCHAR);
+
+statement ok
+CREATE TABLE oref_k(k INT) AS VALUES (0), (1), (NULL);
+
+query I
+SELECT id FROM oref_o WHERE owner_id IN (SELECT oref_o.owner_id FROM oref_u) ORDER BY id;
+----
+1
+2
+
+query I
+SELECT id FROM oref_o WHERE owner_id NOT IN (SELECT oref_o.owner_id FROM oref_u) ORDER BY id;
+----
+
+query I
+SELECT id FROM oref_o WHERE owner_id NOT IN (SELECT oref_o.owner_id FROM oref_empty) ORDER BY id;
+----
+1
+2
+3
+
+query IBBB
+SELECT id, owner_id IN (SELECT oref_o.owner_id FROM oref_u) AS a,
+  owner_id NOT IN (SELECT oref_o.owner_id FROM oref_u) AS b,
+  owner_id NOT IN (SELECT oref_o.owner_id FROM oref_empty) AS c
+FROM oref_o ORDER BY id;
+----
+1 true false true
+2 true false true
+3 NULL NULL true
+
+query II
+SELECT (SELECT COUNT(*) FROM oref_o WHERE NOT oref_o.owner_id IN (SELECT oref_o.owner_id FROM oref_u)) AS a,
+  (SELECT COUNT(*) FROM oref_o WHERE NOT oref_o.owner_id IN (SELECT oref_o.owner_id FROM oref_empty)) AS b;
+----
+0 3
+
+query IBBB
+SELECT id, id + 1 IN (SELECT oref_o.id + k FROM oref_k) AS a,
+  id + 5 NOT IN (SELECT oref_o.id + k FROM oref_k) AS b,
+  id + 5 NOT IN (SELECT oref_o.id + k FROM oref_k WHERE k IS NOT NULL) AS c
+FROM oref_o ORDER BY id;
+----
+1 true NULL true
+2 true NULL true
+3 true NULL true
+
+query I
+SELECT id FROM oref_o
+WHERE id + 5 NOT IN (SELECT oref_o.id + k FROM oref_k WHERE k IS NOT NULL)
+  AND id + 1 IN (SELECT oref_o.id + k FROM oref_k)
+ORDER BY id;
+----
+1
+2
+3
+
+# A correlated `x = x` is NULL for a NULL `x`.
+query I
+SELECT id FROM oref_o WHERE EXISTS (SELECT 1 FROM oref_u WHERE oref_o.owner_id = oref_o.owner_id) ORDER BY id;
+----
+1
+2
+
+statement ok
+DROP TABLE oref_o;
+
+statement ok
+DROP TABLE oref_u;
+
+statement ok
+DROP TABLE oref_empty;
+
+statement ok
+DROP TABLE oref_k;
+
+# Correlated IN and NOT IN whose comparisons may be NULL compare each outer row with the
+# rows of its own correlation: the NULL `y` of `cin_t` correlates only with `d` below 1.
+statement ok
+CREATE TABLE cin_o(id INT, x VARCHAR, d INT) AS VALUES (1, 'a', 10), (2, 'b', 1), (3, 'c', 20), (4, 'a', 0), (5, NULL, 2);
+
+statement ok
+CREATE TABLE cin_t(y VARCHAR, d INT) AS VALUES ('a', 1), ('b', 5), ('c', 1), (NULL, 1);
+
+query I
+SELECT id FROM cin_o WHERE x NOT IN (SELECT y FROM cin_t WHERE cin_t.d > cin_o.d) ORDER BY id;
+----
+1
+3
+
+query I
+SELECT id FROM cin_o WHERE x NOT IN (SELECT y FROM cin_t WHERE cin_t.d = cin_o.d) ORDER BY id;
+----
+1
+3
+4
+5
+
+query IBBB
+SELECT id, x IN (SELECT y FROM cin_t WHERE cin_t.d > cin_o.d) AS a,
+  x NOT IN (SELECT y FROM cin_t WHERE cin_t.d > cin_o.d) AS b,
+  x NOT IN (SELECT y FROM cin_t WHERE cin_t.d = cin_o.d) AS c
+FROM cin_o ORDER BY id;
+----
+1 false true true
+2 true false NULL
+3 false true true
+4 true false true
+5 NULL NULL true
+
+query I
+SELECT id FROM cin_o WHERE x NOT IN (SELECT DISTINCT y FROM cin_t WHERE cin_t.d > cin_o.d) ORDER BY id;
+----
+1
+3
+
+query I
+SELECT id FROM cin_o WHERE NOT x IN (SELECT y FROM cin_t WHERE cin_t.d > cin_o.d) OR id = 2 ORDER BY id;
+----
+1
+2
+3
+
+statement ok
+DROP TABLE cin_o;
+
+statement ok
+DROP TABLE cin_t;
