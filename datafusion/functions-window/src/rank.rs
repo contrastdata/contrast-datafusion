@@ -21,7 +21,7 @@
 use arrow::datatypes::FieldRef;
 use datafusion_common::arrow::array::ArrayRef;
 use datafusion_common::arrow::array::{Float64Array, UInt64Array};
-use datafusion_common::arrow::compute::SortOptions;
+use datafusion_common::arrow::compute::{SortOptions, partition};
 use datafusion_common::arrow::datatypes::DataType;
 use datafusion_common::arrow::datatypes::Field;
 use datafusion_common::utils::get_row_at_idx;
@@ -269,6 +269,14 @@ struct RankEvaluator {
 }
 
 impl PartitionEvaluator for RankEvaluator {
+    fn partition_summary(&self) -> Option<datafusion_expr::PartitionSummary> {
+        Some(match self.rank_type {
+            RankType::Basic => datafusion_expr::PartitionSummary::Rank,
+            RankType::Dense => datafusion_expr::PartitionSummary::DenseRank,
+            RankType::Percent => datafusion_expr::PartitionSummary::PercentRank,
+        })
+    }
+
     fn is_causal(&self) -> bool {
         matches!(self.rank_type, RankType::Basic | RankType::Dense)
     }
@@ -309,6 +317,42 @@ impl PartitionEvaluator for RankEvaluator {
                 exec_err!("Can not execute PERCENT_RANK in a streaming fashion")
             }
         }
+    }
+
+    fn evaluate_segments(
+        &mut self,
+        values: &[ArrayRef],
+        segments: &[Range<usize>],
+    ) -> Result<Option<ArrayRef>> {
+        let dense = match self.rank_type {
+            RankType::Basic => false,
+            RankType::Dense => true,
+            RankType::Percent => return Ok(None),
+        };
+        let num_rows = segments.last().map_or(0, |s| s.end);
+        // `peer_start[i]`: row `i` starts a new run of equal ORDER BY values,
+        // found as `evaluate_all_with_rank` finds its peers. Without ORDER BY
+        // columns every row of a partition is a peer of the others.
+        let mut peer_start = vec![false; num_rows];
+        if !values.is_empty() {
+            for peers in partition(values)?.ranges() {
+                peer_start[peers.start] = true;
+            }
+        }
+        let mut ranks = Vec::with_capacity(num_rows);
+        for segment in segments {
+            // rank: one more than the rows before the row's peers; dense
+            // rank: the number of peer groups up to the row
+            let (mut rank, mut group) = (1u64, 1u64);
+            for row in segment.clone() {
+                if row > segment.start && peer_start[row] {
+                    rank = (row - segment.start) as u64 + 1;
+                    group += 1;
+                }
+                ranks.push(if dense { group } else { rank });
+            }
+        }
+        Ok(Some(Arc::new(UInt64Array::from(ranks))))
     }
 
     fn evaluate_all_with_rank(

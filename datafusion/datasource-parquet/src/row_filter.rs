@@ -436,25 +436,7 @@ pub fn build_row_filter(
     reorder_predicates: bool,
     file_metrics: &ParquetFileMetrics,
 ) -> Result<Option<RowFilter>> {
-    let rows_pruned = &file_metrics.pushdown_rows_pruned;
-    let rows_matched = &file_metrics.pushdown_rows_matched;
-    let time = &file_metrics.row_pushdown_eval_time;
-
-    // Split into conjuncts:
-    // `a = 1 AND b = 2 AND c = 3` -> [`a = 1`, `b = 2`, `c = 3`]
-    let predicates = split_conjunction(expr);
-
-    // Determine which conjuncts can be evaluated as ArrowPredicates, if any
-    let mut candidates: Vec<FilterCandidate> = predicates
-        .into_iter()
-        .map(|expr| {
-            FilterCandidateBuilder::new(Arc::clone(expr), Arc::clone(file_schema))
-                .build(metadata)
-        })
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .flatten()
-        .collect();
+    let mut candidates = filter_candidates(expr, file_schema, metadata)?;
 
     // no candidates
     if candidates.is_empty() {
@@ -464,6 +446,66 @@ pub fn build_row_filter(
     if reorder_predicates {
         candidates.sort_unstable_by_key(|c| c.required_bytes);
     }
+
+    arrow_predicates(candidates, file_metrics)
+        .map(|filters| Some(RowFilter::new(filters)))
+}
+
+/// The [`build_row_filter`] of `before` and `after`, in that order, with
+/// `between` evaluated on the rows the predicates of `before` keep, before
+/// those of `after`; `None` if `before` has no candidates.
+pub(crate) fn build_row_filter_around(
+    before: &Arc<dyn PhysicalExpr>,
+    between: Box<dyn ArrowPredicate>,
+    after: Option<&Arc<dyn PhysicalExpr>>,
+    file_schema: &SchemaRef,
+    metadata: &ParquetMetaData,
+    file_metrics: &ParquetFileMetrics,
+) -> Result<Option<RowFilter>> {
+    let mut candidates = filter_candidates(before, file_schema, metadata)?;
+    let position = candidates.len();
+    if position == 0 {
+        return Ok(None);
+    }
+    if let Some(after) = after {
+        candidates.extend(filter_candidates(after, file_schema, metadata)?);
+    }
+    let mut filters = arrow_predicates(candidates, file_metrics)?;
+    filters.insert(position, between);
+    Ok(Some(RowFilter::new(filters)))
+}
+
+/// The conjuncts of `expr` that the decoder can evaluate, in order.
+fn filter_candidates(
+    expr: &Arc<dyn PhysicalExpr>,
+    file_schema: &SchemaRef,
+    metadata: &ParquetMetaData,
+) -> Result<Vec<FilterCandidate>> {
+    // Split into conjuncts:
+    // `a = 1 AND b = 2 AND c = 3` -> [`a = 1`, `b = 2`, `c = 3`]
+    let predicates = split_conjunction(expr);
+
+    // Determine which conjuncts can be evaluated as ArrowPredicates, if any
+    Ok(predicates
+        .into_iter()
+        .map(|expr| {
+            FilterCandidateBuilder::new(Arc::clone(expr), Arc::clone(file_schema))
+                .build(metadata)
+        })
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .flatten()
+        .collect())
+}
+
+/// The predicates of a row filter of `candidates`, in order.
+fn arrow_predicates(
+    candidates: Vec<FilterCandidate>,
+    file_metrics: &ParquetFileMetrics,
+) -> Result<Vec<Box<dyn ArrowPredicate>>> {
+    let rows_pruned = &file_metrics.pushdown_rows_pruned;
+    let rows_matched = &file_metrics.pushdown_rows_matched;
+    let time = &file_metrics.row_pushdown_eval_time;
 
     // To avoid double-counting metrics when multiple predicates are used:
     // - All predicates should count rows_pruned (cumulative pruned rows)
@@ -495,8 +537,7 @@ pub fn build_row_filter(
             )
             .map(|pred| Box::new(pred) as _)
         })
-        .collect::<Result<Vec<_>, _>>()
-        .map(|filters| Some(RowFilter::new(filters)))
+        .collect()
 }
 
 /// Builds row filters for a parquet decoder.

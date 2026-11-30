@@ -255,19 +255,28 @@ macro_rules! hash_value {
 hash_value!(i8, i16, i32, i64, i128, i256, u8, u16, u32, u64, u128);
 hash_value!(bool, str, [u8], IntervalDayTime, IntervalMonthDayNano);
 
+/// The bits of the canonical representative of a float key: `+0.0` for both
+/// zeros and the canonical NaN for every NaN.
+macro_rules! canonical_float_bits {
+    ($value:expr, $t:ty, $i:ty) => {{
+        let value: $t = if $value.is_nan() { <$t>::NAN } else { *$value };
+        let bits = <$i>::from_ne_bytes(value.to_ne_bytes());
+        if bits << 1 == 0 { 0 } else { bits }
+    }};
+}
+
 macro_rules! hash_float_value {
     ($(($t:ty, $i:ty)),+) => {
         $(impl HashValue for $t {
             fn hash_one<S: BuildHasher>(&self, state: &S) -> u64 {
-                // +0.0 and -0.0 differ only in the sign bit but compare equal
-                // under IEEE 754; normalize -0.0 → +0.0 so Hash agrees with Eq.
-                let bits = <$i>::from_ne_bytes(self.to_ne_bytes());
-                let bits = if bits << 1 == 0 { 0 } else { bits };
-                state.hash_one(bits)
+                // Keys that grouping and DISTINCT treat as equal hash alike:
+                // -0.0 as +0.0 and every NaN as the canonical NaN (see
+                // `utils::canonical_float`), so that equal keys meet in one
+                // partition.
+                state.hash_one(canonical_float_bits!(self, $t, $i))
             }
             fn hash_write(&self, hasher: &mut impl Hasher) {
-                let bits = <$i>::from_ne_bytes(self.to_ne_bytes());
-                let bits: $i = if bits << 1 == 0 { 0 } else { bits };
+                let bits: $i = canonical_float_bits!(self, $t, $i);
                 hasher.write(&bits.to_ne_bytes())
             }
         })+
@@ -1571,6 +1580,33 @@ mod tests {
 
         create_hashes_with_hasher([&array], &hash_builder, &mut hashes).unwrap();
 
+        assert_eq!(hashes[0], hashes[1]);
+    }
+
+    #[test]
+    #[cfg(not(feature = "force_hash_collisions"))]
+    fn test_create_hashes_folds_nan_encodings_and_zeros() {
+        let negative_nan = -f64::NAN;
+        let payload_nan = f64::from_bits(f64::NAN.to_bits() | 1);
+        assert!(negative_nan.is_nan() && payload_nan.is_nan());
+        let random_state = RandomState::with_seed(0);
+        for array in [
+            Arc::new(Float64Array::from(vec![
+                f64::NAN,
+                negative_nan,
+                payload_nan,
+            ])) as ArrayRef,
+            Arc::new(Float32Array::from(vec![f32::NAN, -f32::NAN, f32::NAN])),
+        ] {
+            let mut hashes = vec![0; array.len()];
+            create_hashes(&[array], &random_state, &mut hashes).unwrap();
+            assert!(hashes.iter().all(|&h| h == hashes[0]), "{hashes:?}");
+        }
+        // Also with rehashing over a second column.
+        let ones: ArrayRef = Arc::new(Int32Array::from(vec![1, 1]));
+        let zeros: ArrayRef = Arc::new(Float64Array::from(vec![0.0, -0.0]));
+        let mut hashes = vec![0; 2];
+        create_hashes(&[ones, zeros], &random_state, &mut hashes).unwrap();
         assert_eq!(hashes[0], hashes[1]);
     }
 

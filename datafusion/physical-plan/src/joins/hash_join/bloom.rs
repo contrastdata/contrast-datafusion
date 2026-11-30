@@ -38,6 +38,7 @@ use datafusion_physical_expr_common::physical_expr::{
 };
 use datafusion_physical_expr_common::utils::evaluate_expressions_to_arrays;
 
+use crate::joins::hash_join::build_lookup::BuildLookup;
 use crate::joins::hash_join::partitioned_hash_eval::SeededRandomState;
 
 /// The largest filter that stays in a core's L2 cache.
@@ -46,6 +47,8 @@ const IN_CACHE_BYTES: usize = 1 << 20;
 const BITS_PER_KEY_IN_CACHE: usize = 16;
 /// Bits per key of a larger filter: about 1% false positives.
 const BITS_PER_KEY: usize = 10;
+/// Below five bits per key the eight-bit probes become too likely to pass absent keys.
+const MIN_BITS_PER_KEY: usize = 5;
 /// How many rows ahead a check of a filter larger than the cache prefetches,
 /// enough to cover a memory access.
 const PREFETCH_ROWS: usize = 32;
@@ -61,26 +64,35 @@ const SALT: [u32; 8] = [
 struct Block([u32; 8]);
 
 /// A split-block bloom filter over 64-bit key hashes.
-pub(crate) struct JoinBloomFilter {
+pub struct JoinBloomFilter {
     blocks: Vec<Block>,
 }
 
 impl JoinBloomFilter {
     /// The bytes a filter for `keys` distinct keys takes.
-    pub(crate) fn size_for(keys: usize) -> usize {
+    pub fn size_for(keys: usize) -> usize {
         Self::blocks_for(keys) * size_of::<Block>()
     }
 
+    /// Fit a block-aligned filter below the cap while retaining enough bits
+    /// to reject most keys absent from the build side.
+    pub(super) fn capped_size_for(keys: usize, cap: usize) -> Option<usize> {
+        let max_blocks = cap / size_of::<Block>();
+        let min_bits = keys.max(1) as u128 * MIN_BITS_PER_KEY as u128;
+        if (max_blocks as u128) * 256 < min_bits {
+            return None;
+        }
+        Some(Self::blocks_for(keys).min(max_blocks) * size_of::<Block>())
+    }
+
     /// The blocks of a filter for `keys` distinct keys: 16 bits per key while
-    /// the filter stays in cache, otherwise 10, rounded up to a power of two.
+    /// the filter stays in cache, otherwise 10.
     fn blocks_for(keys: usize) -> usize {
         let blocks = |bits_per_key: usize| {
-            (keys.max(1) * bits_per_key)
-                .div_ceil(256)
-                .next_power_of_two()
+            (keys.max(1) as u128 * bits_per_key as u128).div_ceil(256) as usize
         };
         let in_cache = blocks(BITS_PER_KEY_IN_CACHE);
-        if in_cache * size_of::<Block>() <= IN_CACHE_BYTES {
+        if in_cache <= IN_CACHE_BYTES / size_of::<Block>() {
             in_cache
         } else {
             blocks(BITS_PER_KEY)
@@ -88,9 +100,14 @@ impl JoinBloomFilter {
     }
 
     /// A filter sized for `keys` distinct keys.
-    pub(crate) fn with_keys(keys: usize) -> Self {
+    pub fn with_keys(keys: usize) -> Self {
+        Self::with_size(Self::size_for(keys))
+    }
+
+    pub(super) fn with_size(bytes: usize) -> Self {
+        debug_assert!(bytes > 0 && bytes.is_multiple_of(size_of::<Block>()));
         Self {
-            blocks: vec![Block::default(); Self::blocks_for(keys)],
+            blocks: vec![Block::default(); bytes / size_of::<Block>()],
         }
     }
 
@@ -103,7 +120,7 @@ impl JoinBloomFilter {
         SALT.map(|salt| 1 << (key.wrapping_mul(salt) >> 27))
     }
 
-    pub(crate) fn insert(&mut self, hash: u64) {
+    pub fn insert(&mut self, hash: u64) {
         let index = self.block(hash);
         let block = &mut self.blocks[index].0;
         for (word, bit) in block.iter_mut().zip(Self::mask(hash)) {
@@ -114,7 +131,7 @@ impl JoinBloomFilter {
     /// Whether each of `hashes` may be in the filter. A filter larger than the
     /// cache prefetches the blocks of rows ahead, so that their memory accesses
     /// overlap.
-    pub(crate) fn contains_each(&self, hashes: &[u64]) -> BooleanBuffer {
+    pub fn contains_each(&self, hashes: &[u64]) -> BooleanBuffer {
         if self.size() <= IN_CACHE_BYTES {
             return BooleanBuffer::collect_bool(hashes.len(), |row| {
                 self.contains(hashes[row])
@@ -131,7 +148,7 @@ impl JoinBloomFilter {
     /// Whether `hash` may be in the filter. It checks every word without a
     /// branch: the filters worth checking reject most keys, on which an early
     /// exit would mispredict.
-    pub(crate) fn contains(&self, hash: u64) -> bool {
+    pub fn contains(&self, hash: u64) -> bool {
         let block = &self.blocks[self.block(hash)].0;
         let mask = Self::mask(hash);
         let mut missing = 0;
@@ -141,7 +158,7 @@ impl JoinBloomFilter {
         missing == 0
     }
 
-    pub(crate) fn size(&self) -> usize {
+    pub fn size(&self) -> usize {
         self.blocks.len() * size_of::<Block>()
     }
 }
@@ -149,25 +166,43 @@ impl JoinBloomFilter {
 /// Physical expression that keeps the rows whose join keys may be in a hash
 /// join's build side, by a [`JoinBloomFilter`] over the build's key hashes. A row
 /// with a NULL key does not match.
-pub(crate) struct BloomLookupExpr {
+pub struct BloomLookupExpr {
     /// Columns in the ON clause used to compute the join key
     on_columns: Vec<PhysicalExprRef>,
     /// Random state the build side hashed its keys with
     random_state: SeededRandomState,
-    bloom: Arc<JoinBloomFilter>,
+    /// The filter, which the join lets go once its probe side is done
+    bloom: Arc<BuildLookup<JoinBloomFilter>>,
+    /// Optional verification against the existing join build for selective readers.
+    verification: Option<PhysicalExprRef>,
 }
 
 impl BloomLookupExpr {
-    pub(crate) fn new(
+    pub fn new(
         on_columns: Vec<PhysicalExprRef>,
         random_state: SeededRandomState,
-        bloom: Arc<JoinBloomFilter>,
+        bloom: Arc<BuildLookup<JoinBloomFilter>>,
     ) -> Self {
         Self {
             on_columns,
             random_state,
             bloom,
+            verification: None,
         }
+    }
+
+    /// Attach the build's verifier only for a single join key. Composite keys
+    /// keep the usual approximate Bloom check.
+    pub fn with_verification(mut self, verification: PhysicalExprRef) -> Self {
+        if self.on_columns.len() == 1 {
+            self.verification = Some(verification);
+        }
+        self
+    }
+
+    /// The build's membership predicate, when the join published one for this Bloom.
+    pub fn verification(&self) -> Option<&PhysicalExprRef> {
+        self.verification.as_ref()
     }
 }
 
@@ -179,7 +214,8 @@ impl std::fmt::Debug for BloomLookupExpr {
             .map(|e| e.to_string())
             .collect::<Vec<_>>()
             .join(", ");
-        write!(f, "{self}({columns}; {} bytes)", self.bloom.size())
+        let bytes = self.bloom.get().map_or(0, |bloom| bloom.size());
+        write!(f, "{self}({columns}; {bytes} bytes)")
     }
 }
 
@@ -189,6 +225,7 @@ impl Hash for BloomLookupExpr {
         self.random_state.seed().hash(state);
         // The filter is compared by identity.
         Arc::as_ptr(&self.bloom).hash(state);
+        self.verification.hash(state);
     }
 }
 
@@ -197,6 +234,7 @@ impl PartialEq for BloomLookupExpr {
         self.on_columns == other.on_columns
             && self.random_state.seed() == other.random_state.seed()
             && Arc::ptr_eq(&self.bloom, &other.bloom)
+            && self.verification == other.verification
     }
 }
 
@@ -210,18 +248,24 @@ impl Display for BloomLookupExpr {
 
 impl PhysicalExpr for BloomLookupExpr {
     fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> {
-        self.on_columns.iter().collect()
+        self.on_columns
+            .iter()
+            .chain(self.verification.iter())
+            .collect()
     }
 
     fn with_new_children(
         self: Arc<Self>,
-        children: Vec<Arc<dyn PhysicalExpr>>,
+        mut children: Vec<Arc<dyn PhysicalExpr>>,
     ) -> Result<Arc<dyn PhysicalExpr>> {
-        Ok(Arc::new(BloomLookupExpr::new(
+        let verification = self.verification.as_ref().and_then(|_| children.pop());
+        let mut lookup = BloomLookupExpr::new(
             children,
             self.random_state.clone(),
             Arc::clone(&self.bloom),
-        )))
+        );
+        lookup.verification = verification;
+        Ok(Arc::new(lookup))
     }
 
     fn data_type(&self, _input_schema: &Schema) -> Result<DataType> {
@@ -233,10 +277,17 @@ impl PhysicalExpr for BloomLookupExpr {
     }
 
     fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
+        let Some(bloom) = self.bloom.get() else {
+            // The join's probe side is done: let every row through.
+            return Ok(ColumnarValue::Array(Arc::new(BooleanArray::from(vec![
+                true;
+                batch.num_rows()
+            ]))));
+        };
         let keys = evaluate_expressions_to_arrays(&self.on_columns, batch)?;
         let mut matched =
             with_hashes(&keys, self.random_state.random_state(), |hashes| {
-                Ok(self.bloom.contains_each(hashes))
+                Ok(bloom.contains_each(hashes))
             })?;
         for key in &keys {
             if let Some(nulls) = key.logical_nulls() {
@@ -304,8 +355,12 @@ mod tests {
                 .iter()
                 .filter(|&&hash| bloom.contains(hash))
                 .count();
-            // 16 bits per key while in cache: well under 1%.
-            assert!(false_positives < 500, "{false_positives} of 100000");
+            if cfg!(feature = "force_hash_collisions") {
+                assert_eq!(false_positives, hashes.len() - 10_000);
+            } else {
+                // 16 bits per key while in cache: well under 1%.
+                assert!(false_positives < 500, "{false_positives} of 100000");
+            }
             assert_eq!(bloom.size(), JoinBloomFilter::size_for(10_000));
         }
     }
@@ -323,6 +378,26 @@ mod tests {
             (0..hashes.len()).all(|row| each.value(row) == bloom.contains(hashes[row]))
         );
         assert!((0..keys).all(|row| each.value(row)));
+    }
+
+    #[test]
+    fn capped_bloom_respects_block_and_density_limits() {
+        assert_eq!(JoinBloomFilter::capped_size_for(512, 319), None);
+        assert_eq!(JoinBloomFilter::capped_size_for(512, 321), Some(320));
+        assert_eq!(JoinBloomFilter::capped_size_for(0, 0), None);
+        assert_eq!(JoinBloomFilter::capped_size_for(usize::MAX, 1024), None);
+        let bytes = JoinBloomFilter::capped_size_for(10_000, 6272).unwrap();
+        assert_eq!(bytes, 6272);
+        let mut filter = JoinBloomFilter::with_size(bytes);
+        let hashes = join_hashes(&[Arc::new(Int64Array::from_iter_values(0..110_000))]);
+        hashes[..10_000]
+            .iter()
+            .for_each(|&hash| filter.insert(hash));
+        let matches = filter.contains_each(&hashes);
+        assert!((0..10_000).all(|i| matches.value(i)));
+        if !cfg!(feature = "force_hash_collisions") {
+            assert!(matches.count_set_bits() - 10_000 < 30_000);
+        }
     }
 
     #[test]

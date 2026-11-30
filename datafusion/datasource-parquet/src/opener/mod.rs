@@ -17,26 +17,40 @@
 
 //! [`ParquetMorselizer`] state machines for opening Parquet files
 
+pub(crate) mod condition;
 mod early_stop;
 mod encryption;
+mod file_plan;
+mod proven;
 
 use self::early_stop::EarlyStoppingStream;
 #[cfg(feature = "parquet_encryption")]
 use self::encryption::EncryptionContext;
+use self::file_plan::{
+    FileInParts, FilePruning, FileSchemaPlan, FilesInParts, PrunedFile, PruningOptions,
+};
+pub(crate) use self::file_plan::{FileSchemaPlans, ScanFileSchemaPlans, ScanInputs};
+use self::proven::unproven_in_rows;
 use crate::access_plan::PreparedAccessPlan;
-use crate::adaptive_row_filter::{AdaptiveRowFilters, FileFilters, coalesce_batches};
-use crate::bloom_filter_probe::load_probed;
-use crate::decoder_projection::DecoderProjection;
+use crate::adaptive_row_filter::{
+    AdaptiveRowFilters, ConjunctProofs, FileFilters, Recording, awaits_dynamic_filter,
+    coalesce_batches, dynamic_conjunct_pending, unproven_conjuncts,
+};
+use crate::bloom_filter_probe::{bloom_columns, load_probed};
+use crate::byte_strings::ByteStrings;
+use crate::decoder_projection::{BatchFilters, DecoderProjection};
 use crate::page_filter::PagePruningAccessPlanFilter;
+use crate::prefetch_plan::{LateReads, PrefetchPlan};
 use crate::push_decoder::{
     DecoderBuilderConfig, PushDecoderStreamState, RgPlanEntry, RowGroupPruner,
 };
 use crate::row_filter::RowFilterGenerator;
-use crate::row_group_filter::RowGroupAccessPlanFilter;
+use crate::row_group_filter::{RowGroupAccessPlanFilter, statistics_verdicts};
+use crate::schema_coercion::narrow_filtered_decimals;
 use crate::{
-    BloomFilterStatistics, Int96Coercer, ParquetAccessPlan, ParquetFileMetrics,
-    ParquetFileReaderFactory, ParquetRowSelection, ParquetVirtualColumn,
-    apply_file_schema_type_coercions,
+    BloomFilterStatistics, DeferredParquetRowSelection, Int96Coercer, ParquetAccessPlan,
+    ParquetFileMetrics, ParquetFileReaderFactory, ParquetRowSelection,
+    ParquetVirtualColumn, RowGroupAccess, apply_file_schema_type_coercions,
 };
 use arrow::array::RecordBatch;
 use arrow::datatypes::DataType;
@@ -48,9 +62,10 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::mem;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use arrow::datatypes::{FieldRef, Schema, SchemaRef, TimeUnit};
+use condition::ConditionRows;
 #[cfg(feature = "parquet_encryption")]
 use datafusion_common::encryption::FileDecryptionProperties;
 use datafusion_common::stats::Precision;
@@ -59,13 +74,19 @@ use datafusion_common::{
     ColumnStatistics, HashSet, Result, ScalarValue, Statistics, exec_err, internal_err,
 };
 use datafusion_datasource::{PartitionedFile, TableSchema};
-use datafusion_physical_expr::expressions::{Column, DynamicFilterTracking};
+use datafusion_execution::cache::condition_cache::{
+    ConditionCache, ConditionEntry, ConditionKey,
+};
+use datafusion_physical_expr::expressions::{
+    Column, DynamicFilterPhysicalExpr, DynamicFilterTracking,
+};
 use datafusion_physical_expr::simplifier::PhysicalExprSimplifier;
+use datafusion_physical_expr::utils::{collect_columns, conjunction, split_conjunction};
 use datafusion_physical_expr_adapter::PhysicalExprAdapterFactory;
 use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
 use datafusion_physical_expr_common::sort_expr::LexOrdering;
 use datafusion_physical_plan::metrics::{
-    BaselineMetrics, Count, ExecutionPlanMetricsSet, MetricBuilder, MetricCategory,
+    BaselineMetrics, Count, ExecutionPlanMetricsSet, MetricBuilder, MetricType,
 };
 use datafusion_pruning::{FilePruner, PruningPredicate, PruningPredicateBuilder};
 
@@ -73,16 +94,23 @@ use datafusion_pruning::{FilePruner, PruningPredicate, PruningPredicateBuilder};
 use datafusion_common::config::EncryptionFactoryOptions;
 #[cfg(feature = "parquet_encryption")]
 use datafusion_execution::parquet_encryption::EncryptionFactory;
-use futures::{FutureExt, StreamExt, future::BoxFuture, stream::BoxStream};
+use futures::{FutureExt, StreamExt, TryStreamExt, future::BoxFuture, stream::BoxStream};
 use log::debug;
+use parquet::DecodeResult;
 use parquet::arrow::ParquetRecordBatchStreamBuilder;
+use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::metrics::ArrowReaderMetrics;
-use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
+use parquet::arrow::arrow_reader::{
+    ArrowPredicate, ArrowReaderMetadata, ArrowReaderOptions, RowSelection,
+};
 use parquet::arrow::async_reader::AsyncFileReader;
 use parquet::arrow::parquet_column;
 use parquet::basic::Type;
 use parquet::bloom_filter::Sbbf;
-use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataReader, RowGroupMetaData};
+use parquet::file::metadata::{
+    ColumnChunkMask, PageIndexPolicy, ParquetMetaData, ParquetMetaDataPushDecoder,
+    RowGroupMetaData,
+};
 
 /// Morselizer-level state for virtual columns, precomputed once per scan
 /// partition so each file skips the validator walks, `null_replacements`
@@ -241,6 +269,8 @@ pub(super) struct ParquetMorselizer {
     pub(crate) partition_index: usize,
     /// Projection to apply on top of the table schema (i.e. can reference partition columns).
     pub projection: ProjectionExprs,
+    /// The schema that `projection` gives the table schema.
+    pub(crate) output_schema: SchemaRef,
     /// Target number of rows in each output RecordBatch
     pub batch_size: usize,
     /// Optional limit on the number of rows to read
@@ -258,6 +288,9 @@ pub(super) struct ParquetMorselizer {
     pub metrics: ExecutionPlanMetricsSet,
     /// Factory for instantiating parquet reader
     pub parquet_file_reader_factory: Arc<dyn ParquetFileReaderFactory>,
+    /// What the decoders of this partition's files read of the columns they
+    /// ask for after their filters, from which their prefetches learn.
+    pub(crate) late_reads: Arc<LateReads>,
     /// Should the filters be evaluated during the parquet scan using
     /// [`DatafusionArrowPredicate`](crate::row_filter::DatafusionArrowPredicate)?
     pub pushdown_filters: bool,
@@ -300,6 +333,9 @@ pub(super) struct ParquetMorselizer {
     /// container-level pruning. Sourced from
     /// `datafusion.execution.parquet.max_in_list_size`.
     pub max_in_list_size: usize,
+    /// Whether the files' inexact column minimums and maximums bound every
+    /// value of the files: see `ParquetSource::with_statistics_bounds`.
+    pub statistics_bounds: bool,
     /// Whether to read row groups in reverse order
     pub reverse_row_groups: bool,
     /// Optional sort order used to reorder row groups by their min/max statistics.
@@ -307,6 +343,25 @@ pub(super) struct ParquetMorselizer {
     /// Per-scan virtual-column state (validation already performed). `None`
     /// when no virtual columns are requested — the common path.
     pub(crate) virtual_state: Option<Arc<VirtualColumnsState>>,
+    /// The plans that the scan's files of one schema open by, shared by the
+    /// scan's partitions.
+    pub(crate) file_plans: Arc<ScanFileSchemaPlans>,
+    /// Counts the predicates that could not be built for pruning.
+    pub(crate) predicate_creation_errors: Count,
+    /// The metrics of the files and parts that their statistics ruled out before
+    /// they were prepared to open: those of the first, which the others count in.
+    pub(crate) pruned_file_metrics: OnceLock<ParquetFileMetrics>,
+    /// The files this partition opened parts of.
+    pub(crate) files_in_parts: Arc<FilesInParts>,
+    /// The granules that the scan's static filter matches no row of in its
+    /// files, which the scan skips and fills in.
+    pub(crate) condition_cache: Option<Arc<ConditionCache>>,
+    /// The row numbers that the scan's files read to fill `condition_cache`,
+    /// if they may.
+    pub(crate) condition_rows: Option<ConditionRows>,
+    /// The hash of the scan's files and projection, which the bounds of its
+    /// TopK filters depend on, if their recorded granules may be skipped.
+    pub(crate) condition_scan: Option<u64>,
 }
 
 impl fmt::Debug for ParquetMorselizer {
@@ -323,6 +378,16 @@ impl fmt::Debug for ParquetMorselizer {
 impl Morselizer for ParquetMorselizer {
     fn plan_file(&self, file: PartitionedFile) -> Result<Box<dyn MorselPlanner>> {
         Ok(Box::new(ParquetMorselPlanner::try_new(self, file)?))
+    }
+
+    fn plans_ahead(&self) -> bool {
+        // A file planned while a dynamic filter has yet to check anything is
+        // neither pruned by it nor evaluates it while decoding.
+        !self.predicate.as_ref().is_some_and(awaits_dynamic_filter)
+    }
+
+    fn files_ahead(&self) -> usize {
+        self.parquet_file_reader_factory.files_ahead()
     }
 }
 
@@ -457,6 +522,7 @@ struct PreparedParquetOpen {
     enable_page_index: bool,
     enable_bloom_filter: bool,
     enable_row_group_stats_pruning: bool,
+    late_reads: Arc<LateReads>,
     limit: Option<usize>,
     coerce_int96: Option<TimeUnit>,
     coerce_int96_tz: Option<Arc<str>>,
@@ -469,6 +535,18 @@ struct PreparedParquetOpen {
     preserve_order: bool,
     #[cfg(feature = "parquet_encryption")]
     file_decryption_properties: Option<Arc<FileDecryptionProperties>>,
+    /// The scan's plans by file schema, if the file opens by one: its filter
+    /// and projection are the scan's own.
+    file_plans: Option<Arc<ScanFileSchemaPlans>>,
+    /// The files the partition opened parts of, if this file is one: other
+    /// partitions may open it too, each for some of it.
+    files_in_parts: Option<Arc<FilesInParts>>,
+    /// The values of the columns that `predicate` and `projection` read as
+    /// constants in this file: its partition values and constant columns.
+    literal_columns: ConstantColumns,
+    condition_cache: Option<Arc<ConditionCache>>,
+    condition_rows: Option<ConditionRows>,
+    condition_scan: Option<u64>,
 }
 
 /// State of [`ParquetOpenState`]
@@ -478,6 +556,12 @@ struct MetadataLoadedParquetOpen {
     prepared: PreparedParquetOpen,
     reader_metadata: ArrowReaderMetadata,
     options: ArrowReaderOptions,
+    /// The rows chosen by the file's [`DeferredParquetRowSelection`], if any.
+    deferred_row_selection: Option<RowSelection>,
+    /// The plan of the file's schema, if an earlier file of the scan had it.
+    plan: Option<Arc<FileSchemaPlan>>,
+    /// What the file's parts share, if it opens in parts by a plan.
+    file_in_parts: Option<Arc<FileInParts>>,
 }
 
 /// State of [`ParquetOpenState`]
@@ -486,8 +570,9 @@ struct MetadataLoadedParquetOpen {
 /// specialized for the files specific schema.
 struct FiltersPreparedParquetOpen {
     loaded: MetadataLoadedParquetOpen,
-    pruning_predicate: Option<Arc<PruningPredicate>>,
-    page_pruning_predicate: Option<Arc<PagePruningAccessPlanFilter>>,
+    pruning: Arc<FilePruning>,
+    /// What `pruning` rules out of the file, if its parts share that.
+    pruned_file: Option<Arc<PrunedFile>>,
 }
 
 /// State of [`ParquetOpenState`]
@@ -496,6 +581,18 @@ struct FiltersPreparedParquetOpen {
 struct RowGroupsPrunedParquetOpen {
     prepared: FiltersPreparedParquetOpen,
     row_groups: RowGroupAccessPlanFilter,
+    /// The row groups of the file that its range takes, before the predicate
+    /// pruned any.
+    part: ParquetAccessPlan,
+    /// What the condition cache knows of the file, if the scan has one.
+    condition: Option<ConditionState>,
+}
+
+/// The hashes of a file's filter, and the entry of the condition cache that
+/// the file records in, if any, with the entry the cache has for it yet.
+struct ConditionState {
+    hashes: condition::ConditionHashes,
+    recording: Option<(ConditionKey, Option<Arc<ConditionEntry>>)>,
 }
 
 /// State of [`ParquetOpenState`]
@@ -583,10 +680,7 @@ impl ParquetOpenState {
                             .boxed(),
                     ))
                 } else {
-                    if prepared_row_groups
-                        .prepared
-                        .page_pruning_predicate
-                        .is_some()
+                    if prepared_row_groups.prepared.pruning.pages.is_some()
                         && !prepared_row_groups.row_groups.is_empty()
                     {
                         let prepared = &prepared_row_groups.prepared.loaded.prepared;
@@ -663,7 +757,11 @@ impl fmt::Debug for ParquetMorselPlanner {
 
 impl ParquetMorselPlanner {
     fn try_new(morselizer: &ParquetMorselizer, file: PartitionedFile) -> Result<Self> {
-        let prepared = morselizer.prepare_open_file(file)?;
+        let Some(prepared) = morselizer.prepare_open_file(file)? else {
+            return Ok(Self {
+                state: ParquetOpenState::Done,
+            });
+        };
         #[cfg(feature = "parquet_encryption")]
         let state = ParquetOpenState::Start {
             prepared: Box::new(prepared),
@@ -748,33 +846,13 @@ impl ParquetMorselizer {
     fn prepare_open_file(
         &self,
         partitioned_file: PartitionedFile,
-    ) -> Result<PreparedParquetOpen> {
+    ) -> Result<Option<PreparedParquetOpen>> {
         let file_range = partitioned_file.range.clone();
         let extensions = partitioned_file.extensions.clone();
-        let file_name = partitioned_file.object_meta.location.to_string();
-        let file_metrics =
-            ParquetFileMetrics::new(self.partition_index, &file_name, &self.metrics);
-        let baseline_metrics = BaselineMetrics::new(&self.metrics, self.partition_index);
-
-        let metadata_size_hint = partitioned_file
-            .metadata_size_hint
-            .or(self.metadata_size_hint);
-
-        let async_file_reader: Box<dyn AsyncFileReader> =
-            self.parquet_file_reader_factory.create_reader(
-                self.partition_index,
-                partitioned_file.clone(),
-                metadata_size_hint,
-                &self.metrics,
-            )?;
-
-        // Calculate the output schema from the original projection (before literal replacement)
+        // The output schema comes from the original projection (before literal replacement)
         // so we get correct field names from column references
         let logical_file_schema = Arc::clone(self.table_schema.file_schema());
-        let output_schema = Arc::new(
-            self.projection
-                .project_schema(self.table_schema.table_schema())?,
-        );
+        let output_schema = Arc::clone(&self.output_schema);
 
         // Build a combined map for replacing column references with literal values.
         // This includes:
@@ -810,39 +888,98 @@ impl ParquetMorselizer {
             &logical_file_schema,
         ));
 
-        let mut projection = self.projection.clone();
         let mut predicate = self.predicate.clone();
         if !literal_columns.is_empty() {
-            projection = projection.try_map_exprs(|expr| {
-                replace_columns_with_literals(Arc::clone(&expr), &literal_columns)
-            })?;
             predicate = predicate
                 .map(|p| replace_columns_with_literals(p, &literal_columns))
                 .transpose()?;
         }
-
-        // Replace any `input_file_name()` UDFs in the projection with a literal for this file.
-        projection = rewrite_input_file_name_in_projection(projection, &file_name)?;
-
-        let predicate_creation_errors = MetricBuilder::new(&self.metrics)
-            .with_category(MetricCategory::Rows)
-            .global_counter("num_predicate_creation_errors");
+        let predicate_creation_errors = self.predicate_creation_errors.clone();
 
         // `FilePruner::try_new` decides whether a pruner is worthwhile (it needs
         // a statistics struct, and either real column statistics or a dynamic
         // filter that can prune via partition-value folding) and returns `None`
         // otherwise. For a static predicate the pruner's tracker reports no
         // changes, so it runs once and adds no ongoing cost.
-        let file_pruner = predicate.as_ref().and_then(|p| {
-            FilePruner::try_new(
+        let mut file_pruner = predicate.as_ref().and_then(|p| {
+            let pruner = FilePruner::try_new(
                 Arc::clone(p),
                 &logical_file_schema,
                 &partitioned_file,
                 predicate_creation_errors.clone(),
-            )
+            )?
+            .with_inexact_bounds(self.statistics_bounds);
+            // The files whose predicate no literal changed prune alike.
+            Some(match &self.predicate {
+                Some(scan) if Arc::ptr_eq(scan, p) => pruner
+                    .with_shared_predicate(Arc::clone(&self.file_plans.file_pruning)),
+                _ => pruner,
+            })
         });
+        // A file or part that its statistics rule out needs nothing more: most
+        // parts of a top-N scan are ruled out as its filter tightens.
+        if let Some(file_pruner) = &mut file_pruner
+            && file_pruner.should_prune()?
+        {
+            self.pruned_file_metrics
+                .get_or_init(|| {
+                    ParquetFileMetrics::new(
+                        self.partition_index,
+                        partitioned_file.object_meta.location.as_ref(),
+                        &self.metrics,
+                    )
+                })
+                .files_ranges_pruned_statistics
+                .add_pruned(1);
+            return Ok(None);
+        }
 
-        Ok(PreparedParquetOpen {
+        let file_name = partitioned_file.object_meta.location.to_string();
+        let file_metrics =
+            ParquetFileMetrics::new(self.partition_index, &file_name, &self.metrics);
+        let baseline_metrics = BaselineMetrics::new(&self.metrics, self.partition_index);
+
+        let metadata_size_hint = partitioned_file
+            .metadata_size_hint
+            .or(self.metadata_size_hint);
+
+        let async_file_reader: Box<dyn AsyncFileReader> =
+            self.parquet_file_reader_factory.create_reader(
+                self.partition_index,
+                partitioned_file.clone(),
+                metadata_size_hint,
+                &self.metrics,
+            )?;
+
+        let mut projection = self.projection.clone();
+        if !literal_columns.is_empty() {
+            projection = projection.try_map_exprs(|expr| {
+                replace_columns_with_literals(Arc::clone(&expr), &literal_columns)
+            })?;
+        }
+
+        // Replace any `input_file_name()` UDFs in the projection with a literal for this file.
+        let before_file_name = projection.clone();
+        projection = rewrite_input_file_name_in_projection(projection, &file_name)?;
+
+        // A projection that names the file is the file's own.
+        let shares_plan =
+            projection == before_file_name && partitioned_file.arrow_schema.is_none();
+        // A range from the first page, which follows the 4-byte magic, to the
+        // end of the file holds every row group: repartitioning gives such a
+        // range to every file it does not split, and it is the file's only
+        // part.
+        let part_of_file = file_range.as_ref().is_some_and(|range| {
+            range.start > 4
+                || u64::try_from(range.end)
+                    .is_ok_and(|end| end < partitioned_file.object_meta.size)
+        });
+        let opened_in_parts = part_of_file
+            || extensions.get::<ParquetAccessPlan>().is_some()
+            || extensions.get::<ParquetRowSelection>().is_some();
+        let files_in_parts = opened_in_parts.then(|| Arc::clone(&self.files_in_parts));
+
+        Ok(Some(PreparedParquetOpen {
             partition_index: self.partition_index,
             partitioned_file,
             file_range,
@@ -870,6 +1007,7 @@ impl ParquetMorselizer {
             enable_page_index: self.enable_page_index,
             enable_bloom_filter: self.enable_bloom_filter,
             enable_row_group_stats_pruning: self.enable_row_group_stats_pruning,
+            late_reads: Arc::clone(&self.late_reads),
             limit: self.limit,
             coerce_int96: self.coerce_int96,
             coerce_int96_tz: self.coerce_int96_tz.clone(),
@@ -882,7 +1020,13 @@ impl ParquetMorselizer {
             preserve_order: self.preserve_order,
             #[cfg(feature = "parquet_encryption")]
             file_decryption_properties: None,
-        })
+            file_plans: shares_plan.then(|| Arc::clone(&self.file_plans)),
+            files_in_parts,
+            literal_columns,
+            condition_cache: self.condition_cache.clone(),
+            condition_rows: self.condition_rows.clone(),
+            condition_scan: self.condition_scan,
+        }))
     }
 }
 
@@ -946,17 +1090,75 @@ impl PreparedParquetOpen {
         // the returned metadata may actually include page indexes as some
         // readers may return page indexes even when not requested -- for
         // example when they are cached)
-        let reader_metadata =
-            ArrowReaderMetadata::load_async(&mut self.async_file_reader, options.clone())
-                .await?;
+        let metadata = self.async_file_reader.get_metadata(Some(&options)).await?;
+        // A decrypted file opens on its own.
+        #[cfg(feature = "parquet_encryption")]
+        if self.file_decryption_properties.is_some() {
+            self.file_plans = None;
+        }
+        let plan = self
+            .file_plans
+            .as_ref()
+            .and_then(|plans| plans.get(&metadata, &self.literal_columns));
+        let (reader_metadata, file_in_parts) = match &plan {
+            Some(plan) => {
+                options = plan.options.clone();
+                self.reader_metadata_by_plan(plan, metadata)?
+            }
+            None => (
+                ArrowReaderMetadata::try_new(metadata, options.clone())?,
+                None,
+            ),
+        };
         metadata_timer.stop();
         drop(metadata_timer);
+
+        let deferred_row_selection =
+            match self.extensions.get::<DeferredParquetRowSelection>() {
+                Some(deferred) => {
+                    deferred
+                        .selector()
+                        .row_selection(reader_metadata.metadata())
+                        .await?
+                }
+                None => None,
+            };
 
         Ok(MetadataLoadedParquetOpen {
             prepared: self,
             reader_metadata,
             options,
+            deferred_row_selection,
+            plan,
+            file_in_parts,
         })
+    }
+
+    /// The reader metadata of the file whose reader loaded `metadata`, as the
+    /// `plan` of its schema decodes it, and what its parts share if it opens
+    /// in parts.
+    fn pruning_options(&self) -> PruningOptions {
+        PruningOptions {
+            enable_page_index: self.enable_page_index,
+            max_in_list_size: self.max_in_list_size,
+        }
+    }
+
+    fn reader_metadata_by_plan(
+        &self,
+        plan: &FileSchemaPlan,
+        metadata: Arc<ParquetMetaData>,
+    ) -> Result<(ArrowReaderMetadata, Option<Arc<FileInParts>>)> {
+        let Some(files) = &self.files_in_parts else {
+            let reader_metadata =
+                ArrowReaderMetadata::try_new(metadata, plan.options.clone())?;
+            return Ok((reader_metadata, None));
+        };
+        let file = plan.file_in_parts(&self.partitioned_file.object_meta, |options| {
+            ArrowReaderMetadata::try_new(metadata, options.clone())
+        })?;
+        files.keep(&file);
+        Ok((file.reader_metadata(), Some(file)))
     }
 }
 
@@ -968,7 +1170,39 @@ impl MetadataLoadedParquetOpen {
             mut prepared,
             mut reader_metadata,
             mut options,
+            deferred_row_selection,
+            plan,
+            file_in_parts,
         } = self;
+
+        if let Some(plan) = plan {
+            return Ok(prepared.with_plan(
+                plan,
+                file_in_parts,
+                reader_metadata,
+                options,
+                deferred_row_selection,
+            ));
+        }
+
+        // The partitions that open files of a schema at once wait for the
+        // first to plan it rather than each plan it.
+        let plans = prepared.file_plans.clone();
+        let _planning = plans.as_ref().map(|plans| plans.planning());
+        if let Some(plan) = plans.as_ref().and_then(|plans| {
+            plans.get(reader_metadata.metadata(), &prepared.literal_columns)
+        }) {
+            let (reader_metadata, file_in_parts) = prepared
+                .reader_metadata_by_plan(&plan, Arc::clone(reader_metadata.metadata()))?;
+            let options = plan.options.clone();
+            return Ok(prepared.with_plan(
+                plan,
+                file_in_parts,
+                reader_metadata,
+                options,
+                deferred_row_selection,
+            ));
+        }
 
         // Note about schemas: we are actually dealing with **3 different schemas** here:
         // - The table schema as defined by the TableProvider.
@@ -990,6 +1224,21 @@ impl MetadataLoadedParquetOpen {
             &physical_file_schema,
         ) {
             physical_file_schema = Arc::new(merged);
+            options = options.with_schema(Arc::clone(&physical_file_schema));
+            metadata_dirty = true;
+        }
+
+        // A filter evaluated in the scan reads the decimals it compares at their
+        // stored width; the expression adapter casts what the scan returns.
+        if (prepared.pushdown_filters || prepared.adaptive_row_filters.is_some())
+            && let Some(predicate) = prepared.predicate.as_ref()
+            && let Some(narrowed) = narrow_filtered_decimals(
+                &physical_file_schema,
+                reader_metadata.parquet_schema(),
+                predicate,
+            )
+        {
+            physical_file_schema = Arc::new(narrowed);
             options = options.with_schema(Arc::clone(&physical_file_schema));
             metadata_dirty = true;
         }
@@ -1074,39 +1323,90 @@ impl MetadataLoadedParquetOpen {
         }
         prepared.physical_file_schema = Arc::clone(&physical_file_schema);
 
-        // Build predicates for this specific file
-        let pruning_predicate = build_pruning_predicates(
-            prepared.predicate.as_ref(),
-            &physical_file_schema,
-            &prepared.predicate_creation_errors,
-            prepared.max_in_list_size,
-        );
-
-        // Only build page pruning predicate if page index is enabled
-        let page_pruning_predicate = if prepared.enable_page_index {
-            prepared.predicate.as_ref().and_then(|predicate| {
-                let p = build_page_pruning_predicate(predicate, &physical_file_schema);
-                (p.filter_number() > 0).then_some(p)
-            })
-        } else {
-            None
+        let Some(plans) = plans.as_ref() else {
+            let pruning = Arc::new(FilePruning::new(
+                prepared.predicate.as_ref(),
+                &physical_file_schema,
+                prepared.pruning_options(),
+                &prepared.predicate_creation_errors,
+            ));
+            return Ok(FiltersPreparedParquetOpen {
+                loaded: MetadataLoadedParquetOpen {
+                    prepared,
+                    reader_metadata,
+                    options,
+                    deferred_row_selection,
+                    plan: None,
+                    file_in_parts: None,
+                },
+                pruning,
+                pruned_file: None,
+            });
         };
+        let plan = plans.insert(FileSchemaPlan::new(
+            &reader_metadata,
+            mem::take(&mut prepared.literal_columns),
+            options.clone(),
+            physical_file_schema,
+            prepared.predicate.take(),
+            prepared.projection.clone(),
+            prepared.pruning_options(),
+        ));
+        let file_in_parts = match &prepared.files_in_parts {
+            Some(files) => {
+                let file = plan
+                    .file_in_parts(&prepared.partitioned_file.object_meta, |_| {
+                        Ok(reader_metadata.clone())
+                    })?;
+                files.keep(&file);
+                Some(file)
+            }
+            None => None,
+        };
+        Ok(prepared.with_plan(
+            plan,
+            file_in_parts,
+            reader_metadata,
+            options,
+            deferred_row_selection,
+        ))
+    }
+}
 
-        Ok(FiltersPreparedParquetOpen {
+impl PreparedParquetOpen {
+    /// The file with its filters prepared by the `plan` of its schema.
+    fn with_plan(
+        mut self,
+        plan: Arc<FileSchemaPlan>,
+        file_in_parts: Option<Arc<FileInParts>>,
+        reader_metadata: ArrowReaderMetadata,
+        options: ArrowReaderOptions,
+        deferred_row_selection: Option<RowSelection>,
+    ) -> FiltersPreparedParquetOpen {
+        self.predicate.clone_from(&plan.predicate);
+        self.projection = plan.projection.clone();
+        self.physical_file_schema = Arc::clone(&plan.physical_file_schema);
+        let pruning = plan.pruning(&self.predicate_creation_errors);
+        let pruned_file = file_in_parts.as_ref().map(|file| file.pruned(&pruning));
+        FiltersPreparedParquetOpen {
             loaded: MetadataLoadedParquetOpen {
-                prepared,
+                prepared: self,
                 reader_metadata,
                 options,
+                deferred_row_selection,
+                plan: Some(plan),
+                file_in_parts,
             },
-            pruning_predicate,
-            page_pruning_predicate,
-        })
+            pruning,
+            pruned_file,
+        }
     }
 }
 
 impl FiltersPreparedParquetOpen {
     /// Prune row groups using file ranges and parquet metadata.
-    fn prune_row_groups(self) -> Result<RowGroupsPrunedParquetOpen> {
+    fn prune_row_groups(mut self) -> Result<RowGroupsPrunedParquetOpen> {
+        let deferred_row_selection = self.loaded.deferred_row_selection.take();
         let loaded = &self.loaded;
         let prepared = &loaded.prepared;
         let file_metadata = Arc::clone(loaded.reader_metadata.metadata());
@@ -1114,27 +1414,47 @@ impl FiltersPreparedParquetOpen {
 
         // Determine which row groups to actually read. The idea is to skip
         // as many row groups as possible based on the metadata and query
-        let mut row_groups = RowGroupAccessPlanFilter::new(create_initial_plan(
-            &prepared.file_name,
-            &prepared.extensions,
-            rg_metadata,
-        )?);
+        let mut access_plan =
+            create_initial_plan(&prepared.file_name, &prepared.extensions, rg_metadata)?;
+        if let Some(selection) = deferred_row_selection {
+            access_plan.restrict_to_overall_row_selection(selection, rg_metadata)?;
+        }
+        let mut row_groups = RowGroupAccessPlanFilter::new(access_plan);
 
         // If there is a range restricting what parts of the file to read
         if let Some(range) = prepared.file_range.as_ref() {
             row_groups.prune_by_range(rg_metadata, range);
         }
+        let part = row_groups.clone().build();
 
         // If there is a predicate that can be evaluated against the metadata
-        if let Some(predicate) = self.pruning_predicate.as_ref().map(|p| p.as_ref()) {
+        if let Some(predicate) = self.pruning.row_groups.as_deref() {
             if prepared.enable_row_group_stats_pruning {
-                row_groups.prune_by_statistics(
-                    &prepared.physical_file_schema,
-                    loaded.reader_metadata.parquet_schema(),
-                    rg_metadata,
-                    predicate,
-                    &prepared.file_metrics,
-                );
+                match &self.pruned_file {
+                    // The first part of the file to come here asks the
+                    // statistics of every row group for all the parts.
+                    Some(pruned_file) => row_groups.prune_by_file_verdicts(
+                        pruned_file.row_groups.get_or_init(|| {
+                            statistics_verdicts(
+                                &prepared.physical_file_schema,
+                                loaded.reader_metadata.parquet_schema(),
+                                rg_metadata,
+                                &(0..rg_metadata.len()).collect::<Vec<_>>(),
+                                predicate,
+                                &self.pruning.fully_matched,
+                            )
+                        }),
+                        &prepared.file_metrics,
+                    ),
+                    None => row_groups.prune_by_statistics_with(
+                        &prepared.physical_file_schema,
+                        loaded.reader_metadata.parquet_schema(),
+                        rg_metadata,
+                        predicate,
+                        &self.pruning.fully_matched,
+                        &prepared.file_metrics,
+                    ),
+                }
             } else {
                 // Update metrics: statistics unavailable, so all row groups are
                 // matched (not pruned)
@@ -1165,9 +1485,52 @@ impl FiltersPreparedParquetOpen {
                 .add_matched(remaining);
         }
 
+        // The granules that earlier scans of the file recorded the scan's
+        // filter matches no row of are left out, before the file reads what
+        // decides about the rest: of its static conjuncts, and of those with
+        // its TopK filters.
+        let condition = match (&prepared.condition_cache, &prepared.predicate) {
+            (Some(cache), Some(predicate)) => {
+                let hashes = condition::condition_hashes(
+                    predicate,
+                    &prepared.physical_file_schema,
+                    prepared.condition_scan,
+                );
+                let mut access_plan = row_groups.build();
+                let mut recording = None;
+                for (hash, records) in
+                    [(hashes.fixed, hashes.top_k.is_none()), (hashes.top_k, true)]
+                {
+                    let Some(hash) = hash else {
+                        continue;
+                    };
+                    let key =
+                        ConditionKey::new(&prepared.partitioned_file.object_meta, hash);
+                    let entry = cache.get(&key);
+                    if let Some(entry) = &entry {
+                        prepared.file_metrics.condition_cache_rows_skipped.add(
+                            condition::skip_unmatched(
+                                &mut access_plan,
+                                entry,
+                                rg_metadata,
+                            ),
+                        );
+                    }
+                    if records {
+                        recording = Some((key, entry));
+                    }
+                }
+                row_groups = RowGroupAccessPlanFilter::new(access_plan);
+                Some(ConditionState { hashes, recording })
+            }
+            _ => None,
+        };
+
         Ok(RowGroupsPrunedParquetOpen {
             prepared: self,
             row_groups,
+            part,
+            condition,
         })
     }
 }
@@ -1185,8 +1548,7 @@ impl RowGroupsPrunedParquetOpen {
     /// 2. There is a page index for at least one predicate column (some
     ///    parquet writers do not write the page index).
     fn should_load_page_index(&self) -> bool {
-        let Some(page_pruning_predicate) = self.prepared.page_pruning_predicate.as_ref()
-        else {
+        let Some(page_pruning_predicate) = self.prepared.pruning.pages.as_ref() else {
             return false;
         };
         let row_groups = &self.row_groups;
@@ -1222,6 +1584,14 @@ impl RowGroupsPrunedParquetOpen {
     /// `column_index` decides whether its column index is loaded, which only
     /// page pruning reads.
     async fn load_page_index(mut self, column_index: PageIndexPolicy) -> Result<Self> {
+        let masks = self.page_index_masks();
+        let file_size = self
+            .prepared
+            .loaded
+            .prepared
+            .partitioned_file
+            .object_meta
+            .size;
         self.prepared.loaded.reader_metadata = load_page_index(
             self.prepared.loaded.reader_metadata.clone(),
             &mut self.prepared.loaded.prepared.async_file_reader,
@@ -1231,10 +1601,70 @@ impl RowGroupsPrunedParquetOpen {
                 .clone()
                 .with_page_index_policy(PageIndexPolicy::Optional),
             column_index,
+            masks,
+            file_size,
         )
         .await?;
+        let loaded = &self.prepared.loaded;
+        if let Some(file) = &loaded.file_in_parts {
+            file.set_reader_metadata(&loaded.reader_metadata);
+        }
 
         Ok(self)
+    }
+
+    /// The column chunks whose column and offset indexes the scan of the file uses: the
+    /// column indexes of the columns its predicate reads, which pruning and proofs of the
+    /// rows it reads take bounds from, and the offset indexes of those and of the columns it
+    /// projects, which locate the pages it reads; of the row groups left after pruning,
+    /// unless other openings of the file in parts share its page index. A file's other column
+    /// chunks would make loading the page index of a wide file take far more than the
+    /// columns a scan reads; their indexes are left out, and their pages, if read after all,
+    /// are read whole.
+    fn page_index_masks(&self) -> PageIndexMasks {
+        let loaded = &self.prepared.loaded;
+        let prepared = &loaded.prepared;
+        let parquet_schema = loaded.reader_metadata.parquet_schema();
+        let roots = parquet_schema.root_schema().get_fields().len();
+        // The columns of the scan's predicate and projection are those of the physical file
+        // schema, whose fields are the file's root columns, then any virtual columns.
+        let leaves = |columns: &mut dyn Iterator<Item = usize>| {
+            let mask = ProjectionMask::roots(
+                parquet_schema,
+                columns.filter(|&column| column < roots),
+            );
+            (0..parquet_schema.num_columns())
+                .filter(|&leaf| mask.leaf_included(leaf))
+                .collect::<Vec<_>>()
+        };
+        let filtered = leaves(
+            &mut prepared
+                .predicate
+                .iter()
+                .flat_map(collect_columns)
+                .map(|column| column.index()),
+        );
+        let read = leaves(&mut prepared.projection.column_indices().into_iter().chain(
+            filtered.iter().map(|&leaf| {
+                // `leaves` takes roots: the root of each filtered leaf.
+                parquet_schema.get_column_root_idx(leaf)
+            }),
+        ));
+        let row_groups = loaded
+            .file_in_parts
+            .is_none()
+            .then(|| self.row_groups.row_group_indexes().collect::<Vec<_>>());
+        let mask = |columns: Vec<usize>| match &row_groups {
+            Some(row_groups) => ColumnChunkMask::row_groups_and_columns(
+                row_groups.iter().copied(),
+                columns,
+            ),
+            None => ColumnChunkMask::columns(columns),
+        };
+        PageIndexMasks {
+            column_index: mask(filtered),
+            offset_index: mask(read),
+        }
     }
 
     /// Load bloom filters needed for pruning when enabled and a pruning predicate exists.
@@ -1248,33 +1678,44 @@ impl RowGroupsPrunedParquetOpen {
         let mut row_group_bloom_filters =
             vec![BloomFilterStatistics::new(); num_row_groups];
 
-        if let Some(predicate) =
-            self.prepared.pruning_predicate.as_ref().map(|p| p.as_ref())
+        let pruning = Arc::clone(&self.prepared.pruning);
+        if let Some(predicate) = pruning.row_groups.as_deref()
             && self.prepared.loaded.prepared.enable_bloom_filter
             && !self.row_groups.is_empty()
         {
             let reader_metadata = self.prepared.loaded.reader_metadata.clone();
-            let row_groups: Vec<usize> = self.row_groups.row_group_indexes().collect();
             let prepared = &mut self.prepared.loaded.prepared;
-            let parquet_columns: Vec<(String, usize, Type, i32)> = predicate
-                .literal_columns()
-                .into_iter()
-                .filter_map(|column_name| {
-                    let parquet_schema = reader_metadata.parquet_schema();
-                    let (column_idx, _) = parquet_column(
-                        parquet_schema,
-                        &prepared.physical_file_schema,
-                        &column_name,
-                    )?;
-                    Some((
-                        column_name,
-                        column_idx,
-                        parquet_schema.column(column_idx).physical_type(),
-                        parquet_schema.column(column_idx).type_length(),
-                    ))
-                })
-                .collect();
+            let parquet_columns: Vec<(String, usize, Type, i32)> =
+                bloom_columns(predicate)
+                    .filter_map(|column_name| {
+                        let parquet_schema = reader_metadata.parquet_schema();
+                        let (column_idx, _) = parquet_column(
+                            parquet_schema,
+                            &prepared.physical_file_schema,
+                            column_name,
+                        )?;
+                        Some((
+                            column_name.to_owned(),
+                            column_idx,
+                            parquet_schema.column(column_idx).physical_type(),
+                            parquet_schema.column(column_idx).type_length(),
+                        ))
+                    })
+                    .collect();
 
+            let row_groups = self
+                .row_groups
+                .row_group_indexes()
+                .filter(|&idx| {
+                    pruning.bloom_sample.as_ref().is_none_or(|sample| {
+                        sample.take(
+                            idx,
+                            reader_metadata.metadata().row_group(idx),
+                            &parquet_columns,
+                        )
+                    })
+                })
+                .collect::<Vec<_>>();
             // Probe large filters for the blocks the predicate's values map to;
             // read the others whole.
             let unprobed = load_probed(
@@ -1344,20 +1785,19 @@ impl BloomFiltersLoadedParquetOpen {
             .bloom_filter_eval_time
             .clone();
         let _timer_guard = bloom_filter_eval_time.timer();
-        if let Some(predicate) = self
-            .prepared
-            .prepared
-            .pruning_predicate
-            .as_ref()
-            .map(|p| p.as_ref())
+        let pruning = Arc::clone(&self.prepared.prepared.pruning);
+        if let Some(predicate) = pruning.row_groups.as_deref()
             && self.prepared.prepared.loaded.prepared.enable_bloom_filter
             && !self.prepared.row_groups.is_empty()
         {
-            self.prepared.row_groups.prune_by_bloom_filters(
+            let ruled_out = self.prepared.row_groups.apply_bloom_filters(
                 predicate,
                 &self.prepared.prepared.loaded.prepared.file_metrics,
                 &self.row_group_bloom_filters,
             );
+            if ruled_out && let Some(sample) = &pruning.bloom_sample {
+                sample.observe(true);
+            }
         }
 
         self.prepared
@@ -1370,19 +1810,49 @@ impl RowGroupsPrunedParquetOpen {
         let RowGroupsPrunedParquetOpen {
             prepared,
             mut row_groups,
+            part,
+            condition,
         } = self;
         let FiltersPreparedParquetOpen {
             loaded,
-            pruning_predicate: _,
-            page_pruning_predicate,
+            pruning,
+            pruned_file,
         } = prepared;
         let MetadataLoadedParquetOpen {
             prepared,
             reader_metadata,
-            options: _,
+            options,
+            deferred_row_selection: _,
+            plan,
+            file_in_parts,
         } = loaded;
 
         let file_metadata = Arc::clone(reader_metadata.metadata());
+        // The string columns that the filters the scan evaluates compare only
+        // as bytes, which the decoder reads without checking them.
+        let byte_strings = prepared
+            .predicate
+            .as_ref()
+            .filter(|_| {
+                prepared.pushdown_filters || prepared.adaptive_row_filters.is_some()
+            })
+            .and_then(|predicate| {
+                ByteStrings::try_new(
+                    predicate,
+                    &prepared.physical_file_schema,
+                    reader_metadata.parquet_schema(),
+                    &prepared.projection.column_indices(),
+                )
+            });
+        let filter_schema = byte_strings
+            .as_ref()
+            .map_or(&prepared.physical_file_schema, |columns| {
+                columns.decode_schema()
+            });
+        let as_bytes = |filter: &Arc<dyn PhysicalExpr>| match &byte_strings {
+            Some(columns) => columns.rewrite(Arc::clone(filter)),
+            None => Ok(Arc::clone(filter)),
+        };
         let rg_metadata = file_metadata.row_groups();
 
         // Prune by limit if limit is set and limit order is not sensitive
@@ -1400,24 +1870,98 @@ impl RowGroupsPrunedParquetOpen {
         // with that range can be skipped as well.
         if prepared.enable_page_index
             && !access_plan.is_empty()
-            && let Some(page_pruning_predicate) = page_pruning_predicate
+            && let Some(page_pruning_predicate) = pruning.pages.as_ref()
         {
-            let page_pruning_result = page_pruning_predicate
-                .prune_plan_with_page_index_and_metrics(
-                    access_plan,
-                    &prepared.physical_file_schema,
-                    reader_metadata.parquet_schema(),
-                    file_metadata.as_ref(),
-                    &prepared.file_metrics,
+            let prune_pages = |access_plan| {
+                let page_pruning_result = page_pruning_predicate
+                    .prune_plan_with_page_index_and_metrics(
+                        access_plan,
+                        &prepared.physical_file_schema,
+                        reader_metadata.parquet_schema(),
+                        file_metadata.as_ref(),
+                        &prepared.file_metrics,
+                    );
+                ParquetFileMetrics::add_page_index_pages_skipped_by_fully_matched(
+                    &prepared.metrics,
+                    prepared.partition_index,
+                    &prepared.file_name,
+                    page_pruning_result.pages_skipped_by_fully_matched,
                 );
-            access_plan = page_pruning_result.access_plan;
-            ParquetFileMetrics::add_page_index_pages_skipped_by_fully_matched(
-                &prepared.metrics,
-                prepared.partition_index,
-                &prepared.file_name,
-                page_pruning_result.pages_skipped_by_fully_matched,
-            );
+                page_pruning_result.access_plan
+            };
+            match &pruned_file {
+                // The first part of the file to read a row group prunes its
+                // pages for all the parts that read it.
+                Some(pruned_file) => {
+                    let pages = pruned_file.pages(rg_metadata.len());
+                    for idx in access_plan.row_group_indexes() {
+                        if access_plan.is_fully_matched(idx) {
+                            continue;
+                        }
+                        let pruned = pages[idx].get_or_init(|| {
+                            let mut row_group =
+                                ParquetAccessPlan::new_none(rg_metadata.len());
+                            row_group.scan(idx);
+                            prune_pages(row_group).inner()[idx].clone()
+                        });
+                        match pruned {
+                            RowGroupAccess::Skip => access_plan.skip(idx),
+                            RowGroupAccess::Scan => {}
+                            RowGroupAccess::Selection(selection) => {
+                                access_plan.scan_selection(idx, selection.clone())
+                            }
+                        }
+                    }
+                }
+                None => access_plan = prune_pages(access_plan),
+            }
         }
+
+        // A file that the scan reads in full records the granules its filter
+        // matches no row of where no scan has yet: of its TopK filters with
+        // its static conjuncts if it has any, else of the latter.
+        let recorder = match (&prepared.condition_cache, condition) {
+            (Some(cache), Some(ConditionState { hashes, recording })) => {
+                recording.and_then(|(key, entry)| {
+                    // What a TopK filter's bounds pruned of the part has no
+                    // row that passes them either: the file reads the part.
+                    let read = match hashes.top_k {
+                        Some(_) => &part,
+                        None => &access_plan,
+                    };
+                    let unrecorded = entry.as_ref().is_none_or(|entry| {
+                        read.row_group_index_iter().any(|idx| !entry.recorded(idx))
+                    });
+                    // Filters pushed down whole would drop rows by the dynamic
+                    // filters before a static recorder sees them.
+                    (prepared.condition_rows.is_some()
+                        && prepared.adaptive_row_filters.is_some()
+                        && (hashes.top_k.is_some() || !prepared.pushdown_filters)
+                        && unrecorded)
+                        .then(|| {
+                            let rows: Vec<usize> = rg_metadata
+                                .iter()
+                                .map(|row_group| row_group.num_rows() as usize)
+                                .collect();
+                            Arc::new(condition::ConditionRecorder::new(
+                                cache.get_or_insert(&key, &rows),
+                                read,
+                                rg_metadata,
+                                hashes.top_k.is_some(),
+                            ))
+                        })
+                })
+            }
+            _ => None,
+        };
+        // A file the scan reads no row of, and records nothing of, needs no
+        // decoder.
+        if access_plan.row_group_index_iter().next().is_none() && recorder.is_none() {
+            return Ok(futures::stream::empty().boxed());
+        }
+        let records_static = recorder
+            .as_ref()
+            .is_some_and(|recorder| !recorder.observes_output());
 
         // Prepare access plans, then apply row-group ordering tweaks per
         // run. Two composable steps:
@@ -1458,18 +2002,106 @@ impl RowGroupsPrunedParquetOpen {
 
         // With adaptive row filters, the filters this file evaluates while decoding
         // and on the decoded batches.
+        // A file that records its static filter alone notes, while
+        // decoding, the rows its static row filters ahead of its dynamic ones
+        // keep: the dynamic ones still spare decoding the rows they reject.
+        let recording_predicate = recorder
+            .as_ref()
+            .filter(|_| records_static)
+            .zip(prepared.condition_rows.as_ref())
+            .map(|(recorder, rows)| {
+                Box::new(condition::RecordingPredicate::new(
+                    Arc::clone(recorder),
+                    &rows.name,
+                    reader_metadata.parquet_schema(),
+                )) as Box<dyn ArrowPredicate>
+            });
         let FileFilters {
             row_filter: adaptive_row_filter,
             after_decoding,
+            dynamic_after_decoding,
+            records,
         } = match &prepared.adaptive_row_filters {
-            Some(filters) => filters.file_filters(
-                prepared.predicate.as_ref(),
-                &prepared.physical_file_schema,
-                file_metadata.as_ref(),
-                &prepared.projection.column_indices(),
-                &prepared.file_metrics,
-            )?,
+            Some(filters) => {
+                let own_proofs = ConjunctProofs::default();
+                let proofs = plan.as_ref().map_or(&own_proofs, |plan| &plan.proofs);
+                let unproven = || {
+                    unproven_conjuncts(
+                        prepared.predicate.as_ref(),
+                        proofs,
+                        &prepared.physical_file_schema,
+                        file_metadata.as_ref(),
+                    )
+                };
+                let own_conjuncts;
+                let conjuncts = match &pruned_file {
+                    Some(pruned_file) => pruned_file.unproven.get_or_init(unproven),
+                    None => {
+                        own_conjuncts = unproven();
+                        &own_conjuncts
+                    }
+                };
+                // The rows this opening reads may have bounds narrower than the file's,
+                // which prove conjuncts for them alone.
+                let narrowed;
+                let conjuncts = match &prepared.predicate {
+                    Some(predicate) => {
+                        narrowed = unproven_in_rows(
+                            conjuncts,
+                            predicate,
+                            proofs,
+                            &access_plan,
+                            file_metadata.as_ref(),
+                            &prepared.physical_file_schema,
+                        );
+                        &narrowed
+                    }
+                    None => conjuncts,
+                };
+                let conjuncts =
+                    conjuncts.iter().map(as_bytes).collect::<Result<Vec<_>>>()?;
+                filters.file_filters(
+                    &conjuncts,
+                    filter_schema,
+                    file_metadata.as_ref(),
+                    &prepared.projection.column_indices(),
+                    &prepared.file_metrics,
+                    recording_predicate,
+                )?
+            }
             None => FileFilters::default(),
+        };
+        // A file that records its static filter alone reads every row group
+        // it plans; one that records its TopK filters too reads as any other.
+        let recorder = recorder
+            .filter(|recorder| recorder.observes_output() || records != Recording::None);
+        let records_static = recorder
+            .as_ref()
+            .is_some_and(|recorder| !recorder.observes_output());
+        // Only a file that records decodes the row numbers it records by.
+        let condition_rows = prepared
+            .condition_rows
+            .as_ref()
+            .filter(|_| recorder.is_some());
+        let recording_state = condition_rows.and_then(|rows| rows.virtual_state.as_ref());
+        let virtual_state = recording_state.or(prepared.virtual_state.as_ref());
+
+        // A file that records what passes its TopK filters checks them
+        // itself where the TopKs would.
+        let observed = match (&recorder, &prepared.predicate) {
+            (Some(recorder), Some(predicate)) if recorder.observes_output() => {
+                let dynamic = split_conjunction(predicate)
+                    .into_iter()
+                    .filter(|conjunct| {
+                        conjunct
+                            .downcast_ref::<DynamicFilterPhysicalExpr>()
+                            .is_some()
+                    })
+                    .map(as_bytes)
+                    .collect::<Result<Vec<_>>>()?;
+                (!dynamic.is_empty()).then(|| conjunction(dynamic))
+            }
+            _ => None,
         };
 
         // Build the decoder projection (mask + per-batch transform) in a
@@ -1481,18 +2113,29 @@ impl RowGroupsPrunedParquetOpen {
             &prepared.physical_file_schema,
             reader_metadata.parquet_schema(),
             &prepared.output_schema,
-            prepared.virtual_state.as_deref(),
-            after_decoding.as_ref(),
+            virtual_state.map(Arc::as_ref),
+            BatchFilters {
+                filter: after_decoding.as_ref(),
+                dynamic_filter: dynamic_after_decoding.as_ref(),
+                recorder: recorder
+                    .as_ref()
+                    .filter(|_| records != Recording::WhileDecoding)
+                    .zip(condition_rows.map(|rows| rows.name.as_str())),
+                observed: observed.as_ref(),
+            },
+            byte_strings.as_ref(),
         )?;
 
-        let (decoder, rg_plan, has_row_selection) = {
+        let (decoder, rg_plan, has_row_selection, row_selection) = {
             let pushdown_predicate = prepared
                 .pushdown_filters
                 .then_some(prepared.predicate.as_ref())
-                .flatten();
+                .flatten()
+                .map(as_bytes)
+                .transpose()?;
             let mut row_filter_generator = RowFilterGenerator::new(
-                pushdown_predicate,
-                &prepared.physical_file_schema,
+                pushdown_predicate.as_ref(),
+                filter_schema,
                 file_metadata.as_ref(),
                 prepared.reorder_predicates,
                 &prepared.file_metrics,
@@ -1511,7 +2154,12 @@ impl RowGroupsPrunedParquetOpen {
                 arrow_reader_metrics: &arrow_reader_metrics,
                 force_filter_selections: prepared.force_filter_selections,
                 // Rows that filters after decoding drop do not count toward the limit.
-                decoder_limit: prepared.limit.filter(|_| after_decoding.is_none()),
+                decoder_limit: prepared.limit.filter(|_| {
+                    after_decoding.is_none() && dynamic_after_decoding.is_none()
+                }),
+                page_cache: prepared
+                    .parquet_file_reader_factory
+                    .page_cache(&prepared.partitioned_file),
             };
 
             let prepared_access_plan = prepare_access_plan(access_plan)?;
@@ -1527,6 +2175,7 @@ impl RowGroupsPrunedParquetOpen {
             // https://github.com/apache/arrow-rs/issues/10624 /
             // https://github.com/apache/datafusion/issues/24358.
             let has_row_selection = prepared_access_plan.row_selection.is_some();
+            let row_selection = prepared_access_plan.row_selection.clone();
             let rg_plan: VecDeque<RgPlanEntry> = prepared_access_plan
                 .row_group_indexes
                 .iter()
@@ -1534,8 +2183,33 @@ impl RowGroupsPrunedParquetOpen {
                 .map(|rg_index| RgPlanEntry { rg_index })
                 .collect();
 
+            // The parts of a file share the metadata that decodes it, but for
+            // one that records, which decodes its row numbers too.
+            let decoder_metadata = match (&byte_strings, &file_in_parts, recording_state)
+            {
+                (None, _, None) => reader_metadata.clone(),
+                (None, _, Some(state)) => ArrowReaderMetadata::try_new(
+                    Arc::clone(&file_metadata),
+                    options
+                        .clone()
+                        .with_virtual_columns(state.virtual_columns().to_vec())?,
+                )?,
+                (Some(columns), _, Some(state)) => columns.reader_metadata(
+                    &file_metadata,
+                    &options
+                        .clone()
+                        .with_virtual_columns(state.virtual_columns().to_vec())?,
+                )?,
+                (Some(columns), None, None) => {
+                    columns.reader_metadata(&file_metadata, &options)?
+                }
+                (Some(columns), Some(file), None) => file
+                    .byte_strings(&file_metadata, || {
+                        columns.reader_metadata(&file_metadata, &options)
+                    })?,
+            };
             let mut builder =
-                decoder_config.build(prepared_access_plan, reader_metadata.clone());
+                decoder_config.build(prepared_access_plan, decoder_metadata);
             if let Some(row_filter) =
                 row_filter_generator.next_filter().or(adaptive_row_filter)
             {
@@ -1547,7 +2221,7 @@ impl RowGroupsPrunedParquetOpen {
                 }
             }
 
-            (builder.build()?, rg_plan, has_row_selection)
+            (builder.build()?, rg_plan, has_row_selection, row_selection)
         };
 
         let predicate_cache_inner_records =
@@ -1574,13 +2248,15 @@ impl RowGroupsPrunedParquetOpen {
         // `with_row_groups(...)`, which drops row groups without slicing the
         // carried selection to match, so pruning under a live selection returns
         // wrong results. Decline to prune in that case.
+        // A file that records its filter reads every row group it plans.
         let row_group_pruner =
             match (&prepared.predicate, rg_plan.len() > 1, has_row_selection) {
                 (Some(predicate), true, false)
-                    if matches!(
-                        DynamicFilterTracking::classify(predicate),
-                        DynamicFilterTracking::Watching(_)
-                    ) =>
+                    if !records_static
+                        && matches!(
+                            DynamicFilterTracking::classify(predicate),
+                            DynamicFilterTracking::Watching(_)
+                        ) =>
                 {
                     Some(RowGroupPruner::new(
                         Arc::clone(predicate),
@@ -1598,6 +2274,38 @@ impl RowGroupsPrunedParquetOpen {
             .row_groups_pruned_dynamic_filter
             .clone();
 
+        // Prefetch only if the scan reads every row group it plans to, which a
+        // dynamic filter or a limit the decoder does not count may prevent.
+        let reads_its_plan = row_group_pruner.is_none()
+            && !prepared
+                .file_pruner
+                .as_ref()
+                .is_some_and(FilePruner::is_watching)
+            && (prepared.limit.is_none() || after_decoding.is_none());
+        let prefetch = if reads_its_plan {
+            prepared
+                .parquet_file_reader_factory
+                .create_prefetch(prepared.partition_index, &prepared.partitioned_file)
+        } else {
+            None
+        };
+
+        let prefetch_plan = prefetch.as_ref().and_then(|prefetch| {
+            let row_groups: Vec<usize> = rg_plan.iter().map(|e| e.rg_index).collect();
+            let mut reach = prefetch.reach();
+            // A limit may end the scan within the next row group.
+            if prepared.limit.is_some() {
+                reach.read_ahead_bytes = 0;
+            }
+            PrefetchPlan::try_new(
+                Arc::clone(reader_metadata.metadata()),
+                &row_groups,
+                row_selection.as_ref(),
+                decoder_projection.projection_mask(),
+                reach,
+                Arc::clone(&prepared.late_reads),
+            )
+        });
         let mut stream = PushDecoderStreamState {
             decoder: Some(decoder),
             active_reader: None,
@@ -1611,29 +2319,69 @@ impl RowGroupsPrunedParquetOpen {
             baseline_metrics: prepared.baseline_metrics,
             row_group_pruner,
             row_groups_pruned_dynamic,
+            prefetch,
+            ahead: None,
+            prefetch_plan,
         };
         stream.start_first_fetch()?;
         let mut stream = stream.into_stream();
-        if after_decoding.is_some() {
+        if after_decoding.is_some() || dynamic_after_decoding.is_some() {
             stream = coalesce_batches(stream, prepared.batch_size, prepared.limit);
         }
-
         // Wrap the stream so a dynamic filter can stop the file scan early, but
         // only when the pruner is still watching a filter that can change
         // mid-scan. For a static (or already-complete) predicate the up-front
         // `prune_file` check already captured everything that can be pruned, so
         // per-batch re-checking would only add overhead.
-        match prepared.file_pruner {
-            Some(file_pruner) if file_pruner.is_watching() => {
-                Ok(EarlyStoppingStream::new(
+        let stream = match prepared.file_pruner {
+            Some(file_pruner) if file_pruner.is_watching() && !records_static => {
+                EarlyStoppingStream::new(
                     stream,
                     file_pruner,
                     files_ranges_pruned_statistics,
                 )
-                .boxed())
+                .boxed()
             }
-            _ => Ok(stream),
-        }
+            _ => stream,
+        };
+        // Count at the scan output, before any downstream exchange. A batch
+        // counts once even when several pushed filters are pending.
+        let mut dynamic: Vec<_> = prepared
+            .predicate
+            .iter()
+            .flat_map(split_conjunction)
+            .filter(|expr| expr.downcast_ref::<DynamicFilterPhysicalExpr>().is_some())
+            .cloned()
+            .collect();
+        let stream = if dynamic.is_empty() {
+            stream
+        } else {
+            let rows = MetricBuilder::new(&prepared.metrics)
+                .with_type(MetricType::Summary)
+                .counter(
+                    "output_rows_with_pending_dynamic_filter",
+                    prepared.partition_index,
+                );
+            dynamic.retain(dynamic_conjunct_pending);
+            if dynamic.is_empty() {
+                stream
+            } else {
+                stream
+                    .inspect_ok(move |batch| {
+                        dynamic.retain(dynamic_conjunct_pending);
+                        if !dynamic.is_empty() {
+                            rows.add(batch.num_rows());
+                        }
+                    })
+                    .boxed()
+            }
+        };
+        // Outside the early stop: what a TopK filter ends early has no row
+        // that passes it.
+        Ok(match recorder {
+            Some(recorder) => condition::recording(stream, recorder),
+            None => stream,
+        })
     }
 }
 
@@ -1678,6 +2426,8 @@ fn constant_value_from_stats(
 ) -> Option<ScalarValue> {
     if let (Precision::Exact(min), Precision::Exact(max)) =
         (&column_stats.min_value, &column_stats.max_value)
+        // Float bounds exclude NaNs, so equal endpoints do not imply a constant.
+        && !min.data_type().is_floating()
         && min == max
         && !min.is_null()
         && matches!(column_stats.null_count, Precision::Exact(0))
@@ -1765,16 +2515,54 @@ pub(crate) fn build_pruning_predicates(
         .with_file_schema(Arc::clone(file_schema))
         .with_error_counter(predicate_creation_errors)
         .with_max_in_list_size(max_in_list_size)
+        .with_in_list_ranges(true)
         .build(Arc::clone(predicate))
 }
 
-/// Returns a `ArrowReaderMetadata` with the page index loaded, loading
-/// it from the underlying `AsyncFileReader` if necessary.
+/// The gap below which the page index ranges of a scan are read as one: `object_store`'s
+/// coalescing gap, at which reading the bytes between costs about as much as another request.
+/// Smaller gaps made more requests and, with tens of thousands of ranges, more work per
+/// range than the bytes saved; reading the page index's whole region read more of it for
+/// selective scans.
+const PAGE_INDEX_COALESCE_GAP: u64 = object_store::OBJECT_STORE_COALESCE_DEFAULT;
+
+/// `ranges`, sorted, with those less than `gap` bytes apart read as one.
+fn coalesce_index_ranges(
+    ranges: &[std::ops::Range<u64>],
+    gap: u64,
+) -> Vec<std::ops::Range<u64>> {
+    let mut sorted = ranges.to_vec();
+    sorted.sort_unstable_by_key(|range| range.start);
+    let mut coalesced: Vec<std::ops::Range<u64>> = Vec::with_capacity(sorted.len());
+    for range in sorted {
+        match coalesced.last_mut() {
+            Some(last) if range.start <= last.end.saturating_add(gap) => {
+                last.end = last.end.max(range.end)
+            }
+            _ => coalesced.push(range),
+        }
+    }
+    coalesced
+}
+
+/// The column chunks whose column and offset indexes a scan of a file loads.
+struct PageIndexMasks {
+    column_index: ColumnChunkMask,
+    offset_index: ColumnChunkMask,
+}
+
+/// Returns a `ArrowReaderMetadata` with the page index of the column chunks
+/// `masks` selects loaded, loading it from the underlying `AsyncFileReader`
+/// of a file of `file_size` bytes if necessary: only their byte ranges, read
+/// as the file's metadata, those within [`PAGE_INDEX_COALESCE_GAP`] of each
+/// other as one.
 async fn load_page_index<T: AsyncFileReader>(
     reader_metadata: ArrowReaderMetadata,
     input: &mut T,
     options: ArrowReaderOptions,
     column_index: PageIndexPolicy,
+    masks: PageIndexMasks,
+    file_size: u64,
 ) -> Result<ArrowReaderMetadata> {
     let parquet_metadata = reader_metadata.metadata();
     let missing_column_index = column_index != PageIndexPolicy::Skip
@@ -1786,13 +2574,29 @@ async fn load_page_index<T: AsyncFileReader>(
     // the page index even if you didn't ask for it (e.g. because it's cached)
     // so it's important to check that here to avoid extra work.
     if missing_column_index || missing_offset_index {
-        let m = Arc::try_unwrap(Arc::clone(parquet_metadata))
-            .unwrap_or_else(|e| e.as_ref().clone());
-        let mut reader = ParquetMetaDataReader::new_with_metadata(m)
-            .with_page_index_policy(PageIndexPolicy::Optional)
-            .with_column_index_policy(column_index);
-        reader.load_page_index(input).await?;
-        let new_parquet_metadata = reader.finish()?;
+        // Copies of the metadata share its column chunks.
+        let m = Arc::unwrap_or_clone(Arc::clone(parquet_metadata));
+        let mut decoder =
+            ParquetMetaDataPushDecoder::try_new_with_metadata(file_size, m)?
+                .with_page_index_policy(PageIndexPolicy::Optional)
+                .with_column_index_policy(column_index)
+                .with_column_index_mask(masks.column_index)
+                .with_offset_index_mask(masks.offset_index);
+        let new_parquet_metadata = loop {
+            match decoder.try_decode()? {
+                DecodeResult::NeedsData(ranges) => {
+                    let ranges = coalesce_index_ranges(&ranges, PAGE_INDEX_COALESCE_GAP);
+                    let data = input.get_metadata_ranges(ranges.clone()).await?;
+                    decoder.push_ranges(ranges, data)?;
+                }
+                DecodeResult::Data(metadata) => break metadata,
+                DecodeResult::Finished => {
+                    return internal_err!(
+                        "the page index decoder finished without metadata"
+                    );
+                }
+            }
+        };
         let new_arrow_reader =
             ArrowReaderMetadata::try_new(Arc::new(new_parquet_metadata), options)?;
         Ok(new_arrow_reader)
@@ -1812,7 +2616,7 @@ mod test {
     };
     use arrow::array::{RecordBatch, record_batch};
     use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
-    use bytes::{BufMut, BytesMut};
+    use bytes::{BufMut, Bytes, BytesMut};
     use datafusion_common::{
         ColumnStatistics, ScalarValue, Statistics, assert_contains, internal_err,
         stats::Precision,
@@ -1822,6 +2626,7 @@ mod test {
     use datafusion_execution::cache::cache_manager::{
         CachedFileMetadataEntry, FileMetadataCache,
     };
+    use datafusion_execution::cache::condition_cache::GRANULE_ROWS;
     use datafusion_execution::cache::default_cache::DefaultCache;
     use datafusion_expr::{Expr, col, lit};
     use datafusion_physical_expr::utils::conjunction;
@@ -1840,10 +2645,12 @@ mod test {
     use futures::stream::BoxStream;
     use object_store::{ObjectStore, ObjectStoreExt, memory::InMemory, path::Path};
     use parquet::arrow::{ArrowSchemaConverter, ArrowWriter};
+    use parquet::file::metadata::ParquetMetaDataReader;
     use parquet::file::metadata::{ColumnChunkMetaData, FileMetaData, ParquetMetaData};
     use parquet::file::properties::WriterProperties;
     use parquet::schema::types::SchemaDescPtr;
     use std::collections::VecDeque;
+    use std::ops::Range;
     use std::sync::Arc;
 
     /// Builder for creating [`ParquetMorselizer`] instances with sensible defaults for tests.
@@ -1870,8 +2677,11 @@ mod test {
         coerce_int96: Option<TimeUnit>,
         max_predicate_cache_size: Option<usize>,
         max_in_list_size: usize,
+        statistics_bounds: bool,
         reverse_row_groups: bool,
         preserve_order: bool,
+        condition_cache: Option<Arc<ConditionCache>>,
+        condition_scan: Option<u64>,
     }
 
     #[test]
@@ -2038,7 +2848,7 @@ mod test {
             .with_schema(Arc::clone(&arrow_schema))
             .build();
         let file = PartitionedFile::new("test.parquet".to_string(), 100);
-        let prepared = morselizer.prepare_open_file(file).unwrap();
+        let prepared = morselizer.prepare_open_file(file).unwrap().unwrap();
         let options = ArrowReaderOptions::new();
         let reader_metadata =
             ArrowReaderMetadata::try_new(Arc::new(metadata), options.clone()).unwrap();
@@ -2048,11 +2858,22 @@ mod test {
                     prepared,
                     reader_metadata,
                     options,
+                    deferred_row_selection: None,
+                    plan: None,
+                    file_in_parts: None,
                 },
-                pruning_predicate: None,
-                page_pruning_predicate,
+                pruning: Arc::new(FilePruning {
+                    bloom_sample: None,
+                    generation: 0,
+                    row_groups: None,
+                    pages: page_pruning_predicate,
+                    fully_matched: Default::default(),
+                }),
+                pruned_file: None,
             },
-            row_groups: RowGroupAccessPlanFilter::new(plan),
+            row_groups: RowGroupAccessPlanFilter::new(plan.clone()),
+            part: plan,
+            condition: None,
         };
         open.should_load_page_index()
     }
@@ -2082,9 +2903,25 @@ mod test {
                 coerce_int96: None,
                 max_predicate_cache_size: None,
                 max_in_list_size: MAX_IN_LIST_SIZE,
+                statistics_bounds: false,
                 reverse_row_groups: false,
                 preserve_order: false,
+                condition_cache: None,
+                condition_scan: None,
             }
+        }
+
+        /// Record the granules no row of which passes the scan's TopK filters
+        /// under `scan`, the hash of the scan's files.
+        fn with_condition_scan(mut self, scan: u64) -> Self {
+            self.condition_scan = Some(scan);
+            self
+        }
+
+        /// Skip and record the granules the filter matches no row of in `cache`.
+        fn with_condition_cache(mut self, cache: Arc<ConditionCache>) -> Self {
+            self.condition_cache = Some(cache);
+            self
         }
 
         /// Set the object store (required for building).
@@ -2232,11 +3069,28 @@ mod test {
                 self.predicate.as_ref(),
                 self.pushdown_filters,
             )?;
+            let condition_rows = self
+                .condition_cache
+                .as_ref()
+                .filter(|_| self.limit.is_none())
+                .map(|_| {
+                    ConditionRows::try_new(
+                        table_schema.virtual_columns(),
+                        table_schema.file_schema(),
+                        self.predicate.as_ref(),
+                        self.pushdown_filters,
+                    )
+                })
+                .transpose()?;
 
             Ok(ParquetMorselizer {
                 partition_index: self.partition_index,
+                output_schema: Arc::new(
+                    projection.project_schema(table_schema.table_schema())?,
+                ),
                 projection,
                 batch_size: self.batch_size,
+                late_reads: Arc::default(),
                 limit: self.limit,
                 preserve_order: self.preserve_order,
                 predicate: self.predicate,
@@ -2269,9 +3123,17 @@ mod test {
                 encryption_factory: None,
                 max_predicate_cache_size: self.max_predicate_cache_size,
                 max_in_list_size: self.max_in_list_size,
+                statistics_bounds: self.statistics_bounds,
                 reverse_row_groups: self.reverse_row_groups,
                 sort_order_for_reorder: None,
                 virtual_state,
+                file_plans: Arc::default(),
+                predicate_creation_errors: Count::new(),
+                pruned_file_metrics: OnceLock::new(),
+                files_in_parts: Arc::default(),
+                condition_cache: self.condition_cache,
+                condition_rows,
+                condition_scan: self.condition_scan,
             })
         }
     }
@@ -2529,6 +3391,227 @@ mod test {
         assert_eq!(num_rows, 10);
     }
 
+    /// The rows a scan of `file` keeps of `predicate` with the condition cache
+    /// `cache`, and those the cache left out.
+    async fn scan_with_condition_cache(
+        store: &Arc<dyn ObjectStore>,
+        file: &PartitionedFile,
+        schema: &SchemaRef,
+        predicate: &Arc<dyn PhysicalExpr>,
+        cache: &Arc<ConditionCache>,
+        limit: Option<usize>,
+        scan: Option<u64>,
+    ) -> (usize, usize) {
+        let metrics = ExecutionPlanMetricsSet::new();
+        let mut builder = ParquetMorselizerBuilder::new()
+            .with_store(Arc::clone(store))
+            .with_schema(Arc::clone(schema))
+            .with_projection_indices(&[0, 1])
+            .with_predicate(Arc::clone(predicate))
+            .with_adaptive_row_filters(true)
+            .with_metrics(metrics.clone())
+            .with_condition_cache(Arc::clone(cache));
+        if let Some(limit) = limit {
+            builder = builder.with_limit(limit);
+        }
+        if let Some(scan) = scan {
+            builder = builder.with_condition_scan(scan);
+        }
+        let stream = open_file(&builder.build(), file.clone()).await.unwrap();
+        let rows = count_batches_and_rows(stream).await.1;
+        (
+            rows,
+            counter_metric_value(&metrics, "condition_cache_rows_skipped"),
+        )
+    }
+
+    /// A file of ten granules of rows `0..` in `a` and `b`.
+    async fn ten_granules() -> (Arc<dyn ObjectStore>, PartitionedFile, SchemaRef) {
+        let rows = 10 * GRANULE_ROWS as i32;
+        let batch = record_batch!(
+            ("a", Int32, (0..rows).map(Some).collect::<Vec<_>>()),
+            ("b", Int32, (0..rows).map(Some).collect::<Vec<_>>())
+        )
+        .unwrap();
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let size =
+            write_parquet(Arc::clone(&store), "granules.parquet", batch.clone()).await;
+        let file = PartitionedFile::new("granules.parquet", u64::try_from(size).unwrap());
+        (store, file, batch.schema())
+    }
+
+    #[tokio::test]
+    async fn test_condition_cache_skips_granules_without_matches() {
+        let (store, file, schema) = ten_granules().await;
+        let granule = GRANULE_ROWS as i32;
+        // Five rows of the third granule.
+        let few = logical2physical(
+            &col("a")
+                .gt_eq(lit(2 * granule))
+                .and(col("a").lt(lit(2 * granule + 5))),
+            &schema,
+        );
+        let cache = Arc::new(ConditionCache::new(1 << 20));
+        // The first scan reads every row and records the other granules.
+        assert_eq!(
+            scan_with_condition_cache(&store, &file, &schema, &few, &cache, None, None)
+                .await,
+            (5, 0)
+        );
+        assert_eq!(
+            scan_with_condition_cache(&store, &file, &schema, &few, &cache, None, None)
+                .await,
+            (5, 9 * GRANULE_ROWS)
+        );
+        // Another filter has an entry of its own.
+        let other = logical2physical(&col("b").lt(lit(granule + 1)), &schema);
+        assert_eq!(
+            scan_with_condition_cache(&store, &file, &schema, &other, &cache, None, None)
+                .await,
+            (GRANULE_ROWS + 1, 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_condition_cache_records_the_static_filter_alone() {
+        let (store, file, schema) = ten_granules().await;
+        // A dynamic filter that rejects every row, which statistics cannot
+        // tell, beside a static one that keeps them all: only the static one
+        // is recorded.
+        let dynamic =
+            make_dynamic_expr(logical2physical(&(col("a") % lit(2)).eq(lit(5)), &schema));
+        let all = logical2physical(&col("b").gt_eq(lit(0)), &schema);
+        let predicate = conjunction([Arc::clone(&all), dynamic]);
+        let cache = Arc::new(ConditionCache::new(1 << 20));
+        assert_eq!(
+            scan_with_condition_cache(
+                &store, &file, &schema, &predicate, &cache, None, None
+            )
+            .await,
+            (0, 0)
+        );
+        assert_eq!(
+            scan_with_condition_cache(&store, &file, &schema, &all, &cache, None, None)
+                .await,
+            (10 * GRANULE_ROWS, 0)
+        );
+    }
+
+    /// A TopK filter of `salt` over `a`, which keeps the rows `current` keeps.
+    fn top_k_filter(
+        schema: &SchemaRef,
+        current: Arc<dyn PhysicalExpr>,
+        salt: u64,
+    ) -> Arc<dyn PhysicalExpr> {
+        let filter = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![logical2physical(&col("a"), schema)],
+            current,
+        ));
+        filter.set_condition_salt(salt);
+        filter
+    }
+
+    #[tokio::test]
+    async fn test_condition_cache_skips_granules_no_top_k_kept() {
+        let (store, file, schema) = ten_granules().await;
+        let fixed = logical2physical(&col("b").gt_eq(lit(0)), &schema);
+        // The bounds a TopK ended with: rows of the first and ninth granules,
+        // in a way statistics cannot tell.
+        let bounds = logical2physical(
+            &(col("a") % lit(8 * GRANULE_ROWS as i32)).lt(lit(5)),
+            &schema,
+        );
+        let predicate = |current, salt| {
+            conjunction([Arc::clone(&fixed), top_k_filter(&schema, current, salt)])
+        };
+        let cache = Arc::new(ConditionCache::new(1 << 20));
+        let scan = Some(1);
+        assert_eq!(
+            scan_with_condition_cache(
+                &store,
+                &file,
+                &schema,
+                &predicate(Arc::clone(&bounds), 7),
+                &cache,
+                None,
+                scan,
+            )
+            .await,
+            (10, 0)
+        );
+        // The same TopK, from the start: no bounds yet.
+        let start = || logical2physical(&lit(true), &schema);
+        assert_eq!(
+            scan_with_condition_cache(
+                &store,
+                &file,
+                &schema,
+                &predicate(start(), 7),
+                &cache,
+                None,
+                scan,
+            )
+            .await,
+            (2 * GRANULE_ROWS, 8 * GRANULE_ROWS)
+        );
+        // Another TopK, other files, and the static filter alone have nothing
+        // recorded.
+        for (predicate, scan) in [
+            (predicate(start(), 8), scan),
+            (predicate(start(), 7), Some(2)),
+            (Arc::clone(&fixed), scan),
+        ] {
+            assert_eq!(
+                scan_with_condition_cache(
+                    &store, &file, &schema, &predicate, &cache, None, scan,
+                )
+                .await
+                .1,
+                0
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_condition_cache_not_recorded_under_a_limit() {
+        let (store, file, schema) = ten_granules().await;
+        let first = logical2physical(&col("a").lt(lit(5)), &schema);
+        let cache = Arc::new(ConditionCache::new(1 << 20));
+        // A limit stops the scan before it has read every granule.
+        assert_eq!(
+            scan_with_condition_cache(
+                &store,
+                &file,
+                &schema,
+                &first,
+                &cache,
+                Some(3),
+                None
+            )
+            .await,
+            (3, 0)
+        );
+        assert!(cache.is_empty());
+        assert_eq!(
+            scan_with_condition_cache(&store, &file, &schema, &first, &cache, None, None)
+                .await,
+            (5, 0)
+        );
+        assert_eq!(
+            scan_with_condition_cache(
+                &store,
+                &file,
+                &schema,
+                &first,
+                &cache,
+                Some(3),
+                None
+            )
+            .await,
+            (3, 9 * GRANULE_ROWS)
+        );
+    }
+
     #[tokio::test]
     async fn test_adaptive_row_filters_apply_static_filters() {
         let rows = 100_000;
@@ -2556,6 +3639,212 @@ mod test {
     }
 
     #[tokio::test]
+    async fn test_filter_drops_rows_before_projection_expressions() {
+        let batch =
+            record_batch!(("a", Int32, (0..1000).map(Some).collect::<Vec<_>>())).unwrap();
+        // The cast to the table's type fails for the rows the filter rejects.
+        let table_schema =
+            Arc::new(Schema::new(vec![Field::new("a", DataType::Int8, true)]));
+        let predicate = logical2physical(&col("a").lt(lit(100i8)), &table_schema);
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let data_size = write_parquet(Arc::clone(&store), "test.parquet", batch).await;
+        let file = PartitionedFile::new(
+            "test.parquet".to_string(),
+            u64::try_from(data_size).unwrap(),
+        );
+        let morselizer = ParquetMorselizerBuilder::new()
+            .with_store(store)
+            .with_schema(table_schema)
+            .with_projection_indices(&[0])
+            .with_predicate(predicate)
+            .with_adaptive_row_filters(true)
+            .build();
+        let mut stream = open_file(&morselizer, file).await.unwrap();
+        let mut num_rows = 0;
+        while let Some(batch) = stream.next().await {
+            num_rows += batch.unwrap().num_rows();
+        }
+        assert_eq!(num_rows, 100);
+    }
+
+    /// A parquet file of a `UTF8` column `s`, whose second value is not valid
+    /// UTF-8, and a column `n` numbering the rows.
+    async fn write_invalid_utf8(store: &Arc<dyn ObjectStore>) -> PartitionedFile {
+        use parquet::data_type::{ByteArray, ByteArrayType, Int32Type};
+        use parquet::file::writer::SerializedFileWriter;
+        use parquet::schema::parser::parse_message_type;
+
+        let schema = Arc::new(
+            parse_message_type(
+                "message t { required binary s (UTF8); required int32 n; }",
+            )
+            .unwrap(),
+        );
+        let mut out = vec![];
+        let mut writer =
+            SerializedFileWriter::new(&mut out, schema, Default::default()).unwrap();
+        let mut row_group = writer.next_row_group().unwrap();
+        let strings = [b"a google b".to_vec(), vec![0xff, 0xfe], b"zzz".to_vec()]
+            .map(ByteArray::from);
+        let mut column = row_group.next_column().unwrap().unwrap();
+        column
+            .typed::<ByteArrayType>()
+            .write_batch(&strings, None, None)
+            .unwrap();
+        column.close().unwrap();
+        let mut column = row_group.next_column().unwrap().unwrap();
+        column
+            .typed::<Int32Type>()
+            .write_batch(&[0, 1, 2], None, None)
+            .unwrap();
+        column.close().unwrap();
+        row_group.close().unwrap();
+        writer.close().unwrap();
+        let size = out.len();
+        store
+            .put(&Path::from("invalid.parquet"), out.into())
+            .await
+            .unwrap();
+        PartitionedFile::new("invalid.parquet".to_string(), u64::try_from(size).unwrap())
+    }
+
+    /// The batches of a scan of [`write_invalid_utf8`]'s file with
+    /// `predicate`, evaluated by adaptive row filters or pushed down.
+    async fn scan_invalid_utf8(
+        predicate: Expr,
+        projection: &[usize],
+        adaptive: bool,
+    ) -> Result<Vec<RecordBatch>> {
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let file = write_invalid_utf8(&store).await;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("s", DataType::Utf8View, false),
+            Field::new("n", DataType::Int32, false),
+        ]));
+        let morselizer = ParquetMorselizerBuilder::new()
+            .with_store(store)
+            .with_schema(Arc::clone(&schema))
+            .with_projection_indices(projection)
+            .with_predicate(logical2physical(&predicate, &schema))
+            .with_adaptive_row_filters(adaptive)
+            .with_pushdown_filters(!adaptive)
+            .build();
+        let mut stream = open_file(&morselizer, file).await?;
+        let mut batches = vec![];
+        while let Some(batch) = stream.next().await {
+            batches.push(batch?);
+        }
+        Ok(batches)
+    }
+
+    fn text(value: &str) -> Expr {
+        lit(ScalarValue::Utf8View(Some(value.to_string())))
+    }
+
+    fn rows(batches: &[RecordBatch]) -> Vec<String> {
+        batches
+            .iter()
+            .flat_map(|batch| {
+                let formatted = arrow::util::pretty::pretty_format_batches(
+                    std::slice::from_ref(batch),
+                )
+                .unwrap()
+                .to_string();
+                formatted
+                    .lines()
+                    .skip(3)
+                    .filter(|line| line.starts_with('|'))
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn test_strings_compared_as_bytes_are_checked_only_where_kept() {
+        for adaptive in [true, false] {
+            // A column only the filter reads is never checked.
+            let batches =
+                scan_invalid_utf8(col("s").like(text("%google%")), &[1], adaptive)
+                    .await
+                    .unwrap();
+            assert_eq!(rows(&batches), ["| 0 |"]);
+            let batches = scan_invalid_utf8(col("s").not_eq(text("zzz")), &[1], adaptive)
+                .await
+                .unwrap();
+            assert_eq!(rows(&batches), ["| 0 |", "| 1 |"]);
+            // A kept value the scan returns is checked; a rejected one is not.
+            let batches =
+                scan_invalid_utf8(col("s").like(text("%google%")), &[0, 1], adaptive)
+                    .await
+                    .unwrap();
+            assert_eq!(rows(&batches), ["| a google b | 0 |"]);
+            let kept_invalid =
+                scan_invalid_utf8(col("s").not_eq(text("zzz")), &[0, 1], adaptive).await;
+            assert!(kept_invalid.is_err(), "adaptive: {adaptive}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_strings_matched_by_characters_are_checked() {
+        // `_` matches a character, not a byte: the column is read as strings.
+        let result = scan_invalid_utf8(col("s").like(text("%goo_le%")), &[1], true).await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_filtered_decimals_return_the_table_type() {
+        use arrow::array::{AsArray, Decimal128Array, Int32Array};
+        use arrow::datatypes::Decimal128Type;
+
+        let values =
+            Decimal128Array::from_iter((0..1000i128).map(|i| (i != 3).then_some(i)))
+                .with_precision_and_scale(15, 2)
+                .unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("d", DataType::Decimal128(15, 2), true),
+            Field::new("a", DataType::Int32, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(values),
+                Arc::new(Int32Array::from_iter_values(0..1000)),
+            ],
+        )
+        .unwrap();
+        let predicate = logical2physical(
+            &col("d").lt(lit(ScalarValue::Decimal128(Some(6), 15, 2))),
+            &schema,
+        );
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let data_size = write_parquet(Arc::clone(&store), "test.parquet", batch).await;
+        // The filter while decoding, then on the decoded batches.
+        for projection in [vec![0, 1], vec![0]] {
+            let file = PartitionedFile::new(
+                "test.parquet".to_string(),
+                u64::try_from(data_size).unwrap(),
+            );
+            let morselizer = ParquetMorselizerBuilder::new()
+                .with_store(Arc::clone(&store))
+                .with_schema(Arc::clone(&schema))
+                .with_projection_indices(&projection)
+                .with_predicate(Arc::clone(&predicate))
+                .with_adaptive_row_filters(true)
+                .build();
+            let mut stream = open_file(&morselizer, file).await.unwrap();
+            let mut kept = vec![];
+            while let Some(batch) = stream.next().await {
+                let batch = batch.unwrap();
+                let decimals = batch.column(0);
+                assert_eq!(decimals.data_type(), &DataType::Decimal128(15, 2));
+                kept.extend(decimals.as_primitive::<Decimal128Type>().iter().flatten());
+            }
+            assert_eq!(kept, vec![0, 1, 2, 4, 5]);
+        }
+    }
+
+    #[tokio::test]
     async fn test_adaptive_row_filters_dynamic_filters() {
         let batch = record_batch!(
             ("a", Int32, (1..=8).map(Some).collect::<Vec<_>>()),
@@ -2574,6 +3863,883 @@ mod test {
             make_dynamic_expr(Arc::new(Literal::new(ScalarValue::Boolean(Some(true)))));
         let num_rows = count_adaptive_scan_rows(&batch, &pending, &[0, 1], None).await;
         assert_eq!(num_rows, 8);
+    }
+
+    /// Counts the rows a filter checks, wherever the scan evaluates it.
+    #[derive(Debug)]
+    struct CountingExpr {
+        inner: Arc<dyn PhysicalExpr>,
+        rows: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl PartialEq for CountingExpr {
+        fn eq(&self, other: &Self) -> bool {
+            self.inner.eq(&other.inner) && Arc::ptr_eq(&self.rows, &other.rows)
+        }
+    }
+
+    impl Eq for CountingExpr {}
+
+    impl std::hash::Hash for CountingExpr {
+        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+            self.inner.hash(state);
+        }
+    }
+
+    impl fmt::Display for CountingExpr {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "{}", self.inner)
+        }
+    }
+
+    impl PhysicalExpr for CountingExpr {
+        fn data_type(&self, input_schema: &Schema) -> Result<DataType> {
+            self.inner.data_type(input_schema)
+        }
+
+        fn nullable(&self, input_schema: &Schema) -> Result<bool> {
+            self.inner.nullable(input_schema)
+        }
+
+        fn evaluate(
+            &self,
+            batch: &RecordBatch,
+        ) -> Result<datafusion_expr::ColumnarValue> {
+            self.rows
+                .fetch_add(batch.num_rows(), std::sync::atomic::Ordering::Relaxed);
+            self.inner.evaluate(batch)
+        }
+
+        fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> {
+            vec![&self.inner]
+        }
+
+        fn with_new_children(
+            self: Arc<Self>,
+            mut children: Vec<Arc<dyn PhysicalExpr>>,
+        ) -> Result<Arc<dyn PhysicalExpr>> {
+            Ok(Arc::new(Self {
+                inner: children.remove(0),
+                rows: Arc::clone(&self.rows),
+            }))
+        }
+
+        fn fmt_sql(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            self.inner.fmt_sql(f)
+        }
+    }
+
+    /// The rows a scan outputs of `file`.
+    async fn scanned_rows(
+        morselizer: &ParquetMorselizer,
+        file: &PartitionedFile,
+    ) -> usize {
+        let stream = open_file(morselizer, file.clone()).await.unwrap();
+        count_batches_and_rows(stream).await.1
+    }
+
+    /// A join's dynamic filter, an IN list of 50 keys, checks each row of a
+    /// scan once, wherever the scan evaluates it: after decoding in a file
+    /// opened while the filter is sampled, while decoding in a file opened
+    /// after, and while decoding when the scan pushes its whole predicate down.
+    /// A scan that leaves the filter to the operators after it checks no row.
+    #[tokio::test]
+    async fn dynamic_filter_checks_each_row_once() {
+        use std::sync::atomic::Ordering;
+        // More rows than a filter's sample.
+        let rows = 100_000;
+        let batch = record_batch!(
+            ("a", Int32, (0..rows).map(Some).collect::<Vec<_>>()),
+            ("b", Int32, (0..rows).map(Some).collect::<Vec<_>>())
+        )
+        .unwrap();
+        let schema = batch.schema();
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let mut files = vec![];
+        for name in ["first.parquet", "second.parquet"] {
+            let size = write_parquet(Arc::clone(&store), name, batch.clone()).await;
+            files.push(PartitionedFile::new(name.to_string(), size as u64));
+        }
+        let keys: Vec<Expr> = (0..rows).step_by(2_000).map(lit).collect();
+        let checked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted: Arc<dyn PhysicalExpr> = Arc::new(CountingExpr {
+            inner: logical2physical(&col("a").in_list(keys, false), &schema),
+            rows: Arc::clone(&checked),
+        });
+        let dynamic = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![Arc::new(Column::new("a", 0)) as Arc<dyn PhysicalExpr>],
+            counted,
+        ));
+        dynamic.mark_complete();
+        let predicate = dynamic as Arc<dyn PhysicalExpr>;
+        let scan = |adaptive: bool, pushdown: bool, metrics: &ExecutionPlanMetricsSet| {
+            ParquetMorselizerBuilder::new()
+                .with_store(Arc::clone(&store))
+                .with_schema(Arc::clone(&schema))
+                .with_projection_indices(&[0, 1])
+                .with_predicate(Arc::clone(&predicate))
+                .with_adaptive_row_filters(adaptive)
+                .with_pushdown_filters(pushdown)
+                .with_metrics(metrics.clone())
+                .build()
+        };
+        let rows = rows as usize;
+
+        let metrics = ExecutionPlanMetricsSet::new();
+        let adaptive = scan(true, false, &metrics);
+        // The first file evaluates the filter after decoding, as it samples it.
+        assert_eq!(scanned_rows(&adaptive, &files[0]).await, 50);
+        assert_eq!(checked.swap(0, Ordering::Relaxed), rows);
+        assert_eq!(counter_metric_value(&metrics, "pushdown_rows_pruned"), 0);
+        // The second, after a full sample, while decoding.
+        assert_eq!(scanned_rows(&adaptive, &files[1]).await, 50);
+        assert_eq!(checked.swap(0, Ordering::Relaxed), rows);
+        assert_eq!(
+            counter_metric_value(&metrics, "pushdown_rows_pruned"),
+            rows - 50
+        );
+
+        let metrics = ExecutionPlanMetricsSet::new();
+        let pushed_down = scan(false, true, &metrics);
+        assert_eq!(scanned_rows(&pushed_down, &files[0]).await, 50);
+        assert_eq!(checked.swap(0, Ordering::Relaxed), rows);
+        assert_eq!(
+            counter_metric_value(&metrics, "pushdown_rows_pruned"),
+            rows - 50
+        );
+
+        let metrics = ExecutionPlanMetricsSet::new();
+        let not_pushed_down = scan(false, false, &metrics);
+        assert_eq!(scanned_rows(&not_pushed_down, &files[0]).await, rows);
+        assert_eq!(checked.swap(0, Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn pending_rows_count_only_batches_emitted_before_publication() {
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let batch = record_batch!(("a", Int32, vec![Some(1), Some(2), Some(3)])).unwrap();
+        let size =
+            write_parquet(Arc::clone(&store), "pending.parquet", batch.clone()).await;
+        let filter =
+            make_dynamic_expr(Arc::new(Literal::new(ScalarValue::Boolean(Some(true)))));
+        let metrics = ExecutionPlanMetricsSet::new();
+        let mut builder = ParquetMorselizerBuilder::new()
+            .with_store(store)
+            .with_schema(batch.schema())
+            .with_projection_indices(&[0])
+            .with_predicate(Arc::clone(&filter))
+            .with_metrics(metrics.clone());
+        builder.batch_size = 1;
+        let file = PartitionedFile::new("pending.parquet".to_string(), size as u64);
+        let mut stream = open_file(&builder.build(), file).await.unwrap();
+        assert_eq!(stream.next().await.unwrap().unwrap().num_rows(), 1);
+        filter
+            .downcast_ref::<DynamicFilterPhysicalExpr>()
+            .unwrap()
+            .update(logical2physical(&col("a").gt(lit(0)), &batch.schema()))
+            .unwrap();
+        assert_eq!(count_batches_and_rows(stream).await.1, 2);
+        assert_eq!(
+            counter_metric_value(&metrics, "output_rows_with_pending_dynamic_filter"),
+            1
+        );
+    }
+
+    /// Skips the rows at the given positions of a file.
+    #[derive(Debug)]
+    struct SkipRows(Vec<usize>);
+
+    #[async_trait::async_trait]
+    impl crate::ParquetRowSelector for SkipRows {
+        async fn row_selection(
+            &self,
+            metadata: &ParquetMetaData,
+        ) -> Result<Option<RowSelection>> {
+            use parquet::arrow::arrow_reader::RowSelector;
+
+            let rows = usize::try_from(metadata.file_metadata().num_rows()).unwrap();
+            let selectors = (0..rows)
+                .map(|row| match self.0.contains(&row) {
+                    true => RowSelector::skip(1),
+                    false => RowSelector::select(1),
+                })
+                .collect::<Vec<_>>();
+            Ok(Some(RowSelection::from(selectors)))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_deferred_row_selection() {
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        // Three row groups of two rows.
+        let batches = vec![
+            record_batch!(("a", Int32, vec![Some(0), Some(1)])).unwrap(),
+            record_batch!(("a", Int32, vec![Some(2), Some(3)])).unwrap(),
+            record_batch!(("a", Int32, vec![Some(4), Some(5)])).unwrap(),
+        ];
+        let schema = batches[0].schema();
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(2))
+            .build();
+        let data_size = write_parquet_batches(
+            Arc::clone(&store),
+            "test.parquet",
+            batches,
+            Some(props),
+        )
+        .await;
+        let file = PartitionedFile::new(
+            "test.parquet".to_string(),
+            u64::try_from(data_size).unwrap(),
+        )
+        .with_extension(DeferredParquetRowSelection::new(Arc::new(SkipRows(vec![
+            1, 4,
+        ]))));
+        let make_opener = |predicate: Option<Arc<dyn PhysicalExpr>>| {
+            let mut builder = ParquetMorselizerBuilder::new()
+                .with_store(Arc::clone(&store))
+                .with_schema(Arc::clone(&schema))
+                .with_projection_indices(&[0])
+                .with_pushdown_filters(true);
+            if let Some(predicate) = predicate {
+                builder = builder.with_predicate(predicate);
+            }
+            builder.build()
+        };
+
+        let stream = open_file(&make_opener(None), file.clone()).await.unwrap();
+        assert_eq!(collect_int32_values(stream).await, vec![0, 2, 3, 5]);
+
+        // The selection applies in addition to the file's access plan.
+        let planned = file.clone().with_extension(ParquetAccessPlan::new(vec![
+            RowGroupAccess::Skip,
+            RowGroupAccess::Scan,
+            RowGroupAccess::Scan,
+        ]));
+        let stream = open_file(&make_opener(None), planned).await.unwrap();
+        assert_eq!(collect_int32_values(stream).await, vec![2, 3, 5]);
+
+        // Filters see only the selected rows.
+        let predicate = logical2physical(&col("a").gt_eq(lit(1)), &schema);
+        let stream = open_file(&make_opener(Some(predicate)), file)
+            .await
+            .unwrap();
+        assert_eq!(collect_int32_values(stream).await, vec![2, 3, 5]);
+    }
+
+    #[tokio::test]
+    async fn test_files_of_one_schema_open_by_one_plan() {
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let batch = |values: Vec<i32>| {
+            record_batch!(("a", Int32, values.into_iter().map(Some).collect::<Vec<_>>()))
+                .unwrap()
+        };
+        let schema = batch(vec![]).schema();
+        let mut files = vec![];
+        for (name, values) in [("1.parquet", vec![1, 2, 3]), ("2.parquet", vec![4, 5, 6])]
+        {
+            let size = write_parquet(Arc::clone(&store), name, batch(values)).await;
+            files.push(PartitionedFile::new(name.to_string(), size as u64));
+        }
+        // A file with a column more has another schema.
+        let wider = record_batch!(
+            ("a", Int32, vec![Some(7), Some(8)]),
+            ("b", Int32, vec![Some(0), Some(0)])
+        )
+        .unwrap();
+        let size = write_parquet(Arc::clone(&store), "wider.parquet", wider).await;
+        files.push(PartitionedFile::new(
+            "wider.parquet".to_string(),
+            size as u64,
+        ));
+
+        let morselizer = ParquetMorselizerBuilder::new()
+            .with_store(Arc::clone(&store))
+            .with_schema(Arc::clone(&schema))
+            .with_predicate(logical2physical(&col("a").gt(lit(3)), &schema))
+            .with_row_group_stats_pruning(true)
+            .build();
+        let mut rows = vec![];
+        let mut plans = vec![];
+        for file in files {
+            let stream = open_file(&morselizer, file).await.unwrap();
+            rows.push(count_batches_and_rows(stream).await.1);
+            plans.push(morselizer.file_plans.len());
+        }
+        // Statistics prune the first file whole.
+        assert_eq!(rows, vec![0, 3, 2]);
+        assert_eq!(plans, vec![1, 1, 2]);
+    }
+
+    #[tokio::test]
+    async fn test_files_with_one_partition_value_open_by_one_plan() {
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let batch = record_batch!(("a", Int32, vec![Some(1), Some(2)])).unwrap();
+        let mut files = vec![];
+        for (name, part) in [
+            ("part=1/1.parquet", 1),
+            ("part=1/2.parquet", 1),
+            ("part=2/3.parquet", 2),
+        ] {
+            let size = write_parquet(Arc::clone(&store), name, batch.clone()).await;
+            let mut file = PartitionedFile::new(name.to_string(), size as u64);
+            file.partition_values = vec![ScalarValue::Int32(Some(part))];
+            files.push(file);
+        }
+        let table_schema = TableSchemaBuilder::new(batch.schema())
+            .with_table_partition_cols(vec![Arc::new(Field::new(
+                "part",
+                DataType::Int32,
+                false,
+            ))])
+            .build();
+        let predicate =
+            logical2physical(&col("part").eq(lit(1)), table_schema.table_schema());
+
+        let morselizer = ParquetMorselizerBuilder::new()
+            .with_store(Arc::clone(&store))
+            .with_table_schema(table_schema)
+            .with_predicate(predicate)
+            .with_row_group_stats_pruning(true)
+            .build();
+        let mut rows = vec![];
+        let mut plans = vec![];
+        for file in files {
+            let stream = open_file(&morselizer, file).await.unwrap();
+            rows.push(count_batches_and_rows(stream).await.1);
+            plans.push(morselizer.file_plans.len());
+        }
+        // The filter of each plan holds its files' partition value.
+        assert_eq!(rows, vec![2, 2, 0]);
+        assert_eq!(plans, vec![1, 1, 2]);
+    }
+
+    /// A read or a prefetch of byte ranges.
+    #[derive(Debug, Clone, PartialEq)]
+    enum Access {
+        Read(Vec<Range<u64>>),
+        Prefetch(Vec<Range<u64>>),
+    }
+
+    /// A reader factory that records the byte ranges its readers read and prefetch.
+    #[derive(Debug)]
+    struct RecordingReaderFactory {
+        inner: DefaultParquetFileReaderFactory,
+        accesses: Arc<std::sync::Mutex<Vec<Access>>>,
+        reach: crate::PrefetchReach,
+    }
+
+    struct RecordingReader {
+        inner: Box<dyn AsyncFileReader + Send>,
+        accesses: Arc<std::sync::Mutex<Vec<Access>>>,
+    }
+
+    struct RecordingPrefetch(Arc<std::sync::Mutex<Vec<Access>>>, crate::PrefetchReach);
+
+    impl ParquetFileReaderFactory for RecordingReaderFactory {
+        fn create_reader(
+            &self,
+            partition_index: usize,
+            partitioned_file: PartitionedFile,
+            metadata_size_hint: Option<usize>,
+            metrics: &ExecutionPlanMetricsSet,
+        ) -> Result<Box<dyn AsyncFileReader + Send>> {
+            Ok(Box::new(RecordingReader {
+                inner: self.inner.create_reader(
+                    partition_index,
+                    partitioned_file,
+                    metadata_size_hint,
+                    metrics,
+                )?,
+                accesses: Arc::clone(&self.accesses),
+            }))
+        }
+
+        fn create_prefetch(
+            &self,
+            _partition_index: usize,
+            _partitioned_file: &PartitionedFile,
+        ) -> Option<Box<dyn crate::ParquetFilePrefetch>> {
+            Some(Box::new(RecordingPrefetch(
+                Arc::clone(&self.accesses),
+                self.reach,
+            )))
+        }
+    }
+
+    impl AsyncFileReader for RecordingReader {
+        fn get_bytes(
+            &mut self,
+            range: Range<u64>,
+        ) -> BoxFuture<'_, parquet::errors::Result<Bytes>> {
+            self.inner.get_bytes(range)
+        }
+
+        fn get_byte_ranges(
+            &mut self,
+            ranges: Vec<Range<u64>>,
+        ) -> BoxFuture<'_, parquet::errors::Result<Vec<Bytes>>> {
+            self.accesses
+                .lock()
+                .unwrap()
+                .push(Access::Read(ranges.clone()));
+            self.inner.get_byte_ranges(ranges)
+        }
+
+        fn get_metadata<'a>(
+            &'a mut self,
+            options: Option<&'a ArrowReaderOptions>,
+        ) -> BoxFuture<'a, parquet::errors::Result<Arc<ParquetMetaData>>> {
+            self.inner.get_metadata(options)
+        }
+    }
+
+    impl crate::ParquetFilePrefetch for RecordingPrefetch {
+        fn prefetch(&mut self, ranges: &[Range<u64>]) -> bool {
+            self.0
+                .lock()
+                .unwrap()
+                .push(Access::Prefetch(ranges.to_vec()));
+            true
+        }
+
+        fn reach(&self) -> crate::PrefetchReach {
+            self.1
+        }
+    }
+
+    /// Scans a file of four row groups of ten rows, returning the rows read, the
+    /// recorded accesses and the file's metadata.
+    async fn scan_recording(
+        configure: impl FnOnce(
+            ParquetMorselizerBuilder,
+            &SchemaRef,
+        ) -> ParquetMorselizerBuilder,
+    ) -> (usize, Vec<Access>, Arc<ParquetMetaData>) {
+        scan_recording_reaching(crate::PrefetchReach::default(), configure).await
+    }
+
+    /// [`scan_recording`] through a prefetch that reaches as far as `reach`.
+    async fn scan_recording_reaching(
+        reach: crate::PrefetchReach,
+        configure: impl FnOnce(
+            ParquetMorselizerBuilder,
+            &SchemaRef,
+        ) -> ParquetMorselizerBuilder,
+    ) -> (usize, Vec<Access>, Arc<ParquetMetaData>) {
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let values: Vec<_> = (0..40).map(Some).collect();
+        let batch = record_batch!(("a", Int32, values)).unwrap();
+        let schema = batch.schema();
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(10))
+            .build();
+        let size = write_parquet_batches(
+            Arc::clone(&store),
+            "test.parquet",
+            vec![batch],
+            Some(props),
+        )
+        .await;
+        let file = PartitionedFile::new("test.parquet".to_string(), size as u64);
+        let accesses = Arc::default();
+        let factory = RecordingReaderFactory {
+            inner: DefaultParquetFileReaderFactory::new(Arc::clone(&store)),
+            accesses: Arc::clone(&accesses),
+            reach,
+        };
+        let builder = ParquetMorselizerBuilder::new()
+            .with_store(Arc::clone(&store))
+            .with_schema(Arc::clone(&schema))
+            .with_parquet_file_reader_factory(Arc::new(factory));
+        let morselizer = configure(builder, &schema).build();
+        let stream = open_file(&morselizer, file).await.unwrap();
+        let rows = count_batches_and_rows(stream).await.1;
+        let bytes = store
+            .get(&Path::from("test.parquet"))
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let metadata = ParquetMetaDataReader::new()
+            .parse_and_finish(&bytes)
+            .unwrap();
+        let accesses = accesses.lock().unwrap().clone();
+        (rows, accesses, Arc::new(metadata))
+    }
+
+    /// A scan whose prefetch reaches beyond what the decoder asks for: of a file
+    /// of four row groups of ten rows of `a` and `b`, filtering on `a` while
+    /// decoding, it prefetches the row groups ahead and, once it has seen its
+    /// decoder read `b` after the filter, `b` with `a`.
+    #[tokio::test]
+    async fn test_prefetch_reach_takes_late_columns_and_row_groups_ahead() {
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let a: Vec<_> = (0..40).map(Some).collect();
+        let b: Vec<_> = (0..40).map(|v| Some(v * 3)).collect();
+        let batch = record_batch!(("a", Int32, a), ("b", Int32, b)).unwrap();
+        let schema = batch.schema();
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(10))
+            .build();
+        let size = write_parquet_batches(
+            Arc::clone(&store),
+            "test.parquet",
+            vec![batch],
+            Some(props),
+        )
+        .await;
+        let accesses: Arc<std::sync::Mutex<Vec<Access>>> = Arc::default();
+        let factory = RecordingReaderFactory {
+            inner: DefaultParquetFileReaderFactory::new(Arc::clone(&store)),
+            accesses: Arc::clone(&accesses),
+            reach: crate::PrefetchReach {
+                speculative_chunk_bytes: 8 << 20,
+                read_ahead_bytes: 64 << 20,
+            },
+        };
+        let morselizer = ParquetMorselizerBuilder::new()
+            .with_store(Arc::clone(&store))
+            .with_schema(Arc::clone(&schema))
+            .with_parquet_file_reader_factory(Arc::new(factory))
+            .with_predicate(logical2physical(&col("a").gt(lit(5)), &schema))
+            .with_pushdown_filters(true)
+            .build();
+        let file = PartitionedFile::new("test.parquet".to_string(), size as u64);
+        let stream = open_file(&morselizer, file).await.unwrap();
+        assert_eq!(count_batches_and_rows(stream).await.1, 34);
+        let bytes = store
+            .get(&Path::from("test.parquet"))
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let md = ParquetMetaDataReader::new()
+            .parse_and_finish(&bytes)
+            .unwrap();
+        let col = |rg: usize, c: usize| {
+            let (start, len) = md.row_group(rg).column(c).byte_range();
+            start..start + len
+        };
+        let accesses = accesses.lock().unwrap().clone();
+        // The decoder asks for the filter column of the first row group; the
+        // prefetch adds the filter column of the three row groups after it.
+        assert_eq!(accesses[0], Access::Prefetch(vec![col(0, 0)]));
+        assert_eq!(
+            accesses[1],
+            Access::Prefetch(vec![col(1, 0), col(2, 0), col(3, 0)])
+        );
+        // Once the decoder has read `b` of the first row group after its filter,
+        // every range it reads was prefetched before.
+        let b0 = col(0, 1);
+        for (i, access) in accesses.iter().enumerate() {
+            let Access::Read(ranges) = access else {
+                continue;
+            };
+            for r in ranges
+                .iter()
+                .filter(|r| r.end <= b0.start || b0.end <= r.start)
+            {
+                let before = accesses[..i].iter().any(|a| match a {
+                    Access::Prefetch(p) => {
+                        p.iter().any(|p| p.start <= r.start && r.end <= p.end)
+                    }
+                    Access::Read(_) => false,
+                });
+                assert!(before, "{r:?} was read without a prefetch: {accesses:?}");
+            }
+        }
+    }
+
+    /// The byte range of the only column chunk of `row_group`.
+    fn chunk(metadata: &ParquetMetaData, row_group: usize) -> Range<u64> {
+        let (start, length) = metadata.row_group(row_group).column(0).byte_range();
+        start..start + length
+    }
+
+    #[test]
+    fn test_parquet_scan_without_tokio_runtime() {
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        futures::executor::block_on(async {
+            let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+            let values: Vec<_> = (0..40).map(Some).collect();
+            let batch = record_batch!(("a", Int32, values)).unwrap();
+            let schema = batch.schema();
+            let props = WriterProperties::builder()
+                .set_max_row_group_row_count(Some(10))
+                .build();
+            let size = write_parquet_batches(
+                Arc::clone(&store),
+                "without_tokio.parquet",
+                vec![batch.clone()],
+                Some(props),
+            )
+            .await;
+            let morselizer = ParquetMorselizerBuilder::new()
+                .with_store(store)
+                .with_schema(Arc::clone(&schema))
+                .build();
+            let file = PartitionedFile::new("without_tokio.parquet", size as u64);
+            let stream = open_file(&morselizer, file).await.unwrap();
+            let batches: Vec<_> = stream.map(|batch| batch.unwrap()).collect().await;
+            assert_eq!(
+                arrow::compute::concat_batches(&schema, &batches).unwrap(),
+                batch
+            );
+        });
+    }
+
+    #[tokio::test]
+    async fn test_the_next_row_group_read_is_prefetched_while_one_decodes() {
+        // Statistics rule out the last two row groups.
+        let (rows, accesses, metadata) = scan_recording(|builder, schema| {
+            builder
+                .with_predicate(logical2physical(&col("a").lt(lit(20)), schema))
+                .with_row_group_stats_pruning(true)
+        })
+        .await;
+        assert_eq!(rows, 20);
+        let (first, second) = (vec![chunk(&metadata, 0)], vec![chunk(&metadata, 1)]);
+        assert_eq!(
+            accesses,
+            [
+                Access::Prefetch(first.clone()),
+                Access::Read(first),
+                Access::Prefetch(second.clone()),
+                Access::Read(second),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_nothing_beyond_a_limit_is_prefetched() {
+        let (rows, accesses, metadata) =
+            scan_recording(|builder, _| builder.with_limit(15)).await;
+        assert_eq!(rows, 15);
+        // Only the first two row groups are needed for the limit.
+        let (first, second) = (vec![chunk(&metadata, 0)], vec![chunk(&metadata, 1)]);
+        assert_eq!(
+            accesses,
+            [
+                Access::Prefetch(first.clone()),
+                Access::Read(first),
+                Access::Prefetch(second.clone()),
+                Access::Read(second),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_a_limit_reads_no_row_groups_ahead() {
+        let reach = crate::PrefetchReach {
+            speculative_chunk_bytes: 8 << 20,
+            read_ahead_bytes: 64 << 20,
+        };
+        let (rows, accesses, metadata) =
+            scan_recording_reaching(reach, |builder, _| builder.with_limit(15)).await;
+        assert_eq!(rows, 15);
+        let (first, second) = (vec![chunk(&metadata, 0)], vec![chunk(&metadata, 1)]);
+        assert_eq!(
+            accesses,
+            [
+                Access::Prefetch(first.clone()),
+                Access::Read(first),
+                Access::Prefetch(second.clone()),
+                Access::Read(second),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_parts_of_a_file_share_what_prunes_it() {
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let values: Vec<_> = (0..30).map(Some).collect();
+        let batch = record_batch!(("a", Int32, values)).unwrap();
+        let schema = batch.schema();
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(10))
+            .build();
+        let size = write_parquet_batches(
+            Arc::clone(&store),
+            "test.parquet",
+            vec![batch],
+            Some(props),
+        )
+        .await;
+        let file = PartitionedFile::new("test.parquet".to_string(), size as u64);
+        let part = |row_groups: [RowGroupAccess; 3]| {
+            file.clone()
+                .with_extension(ParquetAccessPlan::new(row_groups.to_vec()))
+        };
+
+        let metrics = ExecutionPlanMetricsSet::new();
+        let metadata_cache: Arc<FileMetadataCache> =
+            Arc::new(DefaultCache::<Path, CachedFileMetadataEntry>::new(
+                64 * 1024 * 1024,
+            ));
+        // Statistics rule out the last row group.
+        let morselizer = ParquetMorselizerBuilder::new()
+            .with_store(Arc::clone(&store))
+            .with_schema(Arc::clone(&schema))
+            .with_predicate(logical2physical(&col("a").lt(lit(20)), &schema))
+            .with_row_group_stats_pruning(true)
+            .with_metrics(metrics.clone())
+            .with_parquet_file_reader_factory(Arc::new(
+                CachedParquetFileReaderFactory::new(
+                    Arc::clone(&store),
+                    Arc::clone(&metadata_cache),
+                ),
+            ))
+            .build();
+        let mut rows = vec![];
+        for part in [
+            part([
+                RowGroupAccess::Scan,
+                RowGroupAccess::Skip,
+                RowGroupAccess::Skip,
+            ]),
+            part([
+                RowGroupAccess::Skip,
+                RowGroupAccess::Scan,
+                RowGroupAccess::Scan,
+            ]),
+        ] {
+            let stream = open_file(&morselizer, part).await.unwrap();
+            rows.push(count_batches_and_rows(stream).await.1);
+        }
+        assert_eq!(rows, vec![10, 10]);
+        assert_eq!(morselizer.file_plans.files_in_parts(), 1);
+        // Each part counts the row groups it reads of.
+        let pruned = metrics
+            .clone_inner()
+            .sum_by_name("row_groups_pruned_statistics")
+            .unwrap();
+        assert_contains!(pruned.to_string(), "3 total");
+        assert_contains!(pruned.to_string(), "2 matched");
+    }
+
+    #[tokio::test]
+    async fn test_parts_of_a_file_share_its_page_pruning() {
+        use parquet::arrow::arrow_reader::{RowSelection, RowSelector};
+
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let values: Vec<_> = (0..30).map(Some).collect();
+        let batch = record_batch!(("a", Int32, values)).unwrap();
+        let schema = batch.schema();
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(10))
+            .set_data_page_row_count_limit(5)
+            .set_write_batch_size(5)
+            .build();
+        let size = write_parquet_batches(
+            Arc::clone(&store),
+            "test.parquet",
+            vec![batch],
+            Some(props),
+        )
+        .await;
+        let file = PartitionedFile::new("test.parquet".to_string(), size as u64);
+        let half = |first: bool| {
+            let selectors = if first {
+                vec![RowSelector::select(5), RowSelector::skip(5)]
+            } else {
+                vec![RowSelector::skip(5), RowSelector::select(5)]
+            };
+            RowGroupAccess::Selection(RowSelection::from(selectors))
+        };
+        // Statistics prove the first row group fully matched and rule out the
+        // last; the page index rules out the second page of the second.
+        let morselizer = ParquetMorselizerBuilder::new()
+            .with_store(Arc::clone(&store))
+            .with_schema(Arc::clone(&schema))
+            .with_predicate(logical2physical(&col("a").lt(lit(13)), &schema))
+            .with_row_group_stats_pruning(true)
+            .with_enable_page_index(true)
+            .build();
+        let mut rows = vec![];
+        for row_groups in [
+            vec![RowGroupAccess::Scan, half(true), RowGroupAccess::Skip],
+            vec![RowGroupAccess::Skip, half(false), RowGroupAccess::Skip],
+            vec![
+                RowGroupAccess::Skip,
+                RowGroupAccess::Scan,
+                RowGroupAccess::Scan,
+            ],
+        ] {
+            let part = file
+                .clone()
+                .with_extension(ParquetAccessPlan::new(row_groups));
+            let stream = open_file(&morselizer, part).await.unwrap();
+            rows.push(count_batches_and_rows(stream).await.1);
+        }
+        assert_eq!(rows, vec![15, 0, 5]);
+        // The three parts opened by one record of the file.
+        assert_eq!(morselizer.file_plans.files_in_parts(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_a_range_of_the_whole_file_opens_it_whole() {
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let batch = record_batch!(("a", Int32, vec![Some(1), Some(2), Some(3)])).unwrap();
+        let schema = batch.schema();
+        let mut sizes = vec![];
+        for name in ["1.parquet", "2.parquet"] {
+            sizes.push(
+                write_parquet_batches(Arc::clone(&store), name, vec![batch.clone()], None)
+                    .await as u64,
+            );
+        }
+        let morselizer = ParquetMorselizerBuilder::new()
+            .with_store(Arc::clone(&store))
+            .with_schema(Arc::clone(&schema))
+            .build();
+        let whole = PartitionedFile::new("1.parquet".to_string(), sizes[0])
+            .with_range(4, sizes[0] as i64);
+        let stream = open_file(&morselizer, whole).await.unwrap();
+        assert_eq!(count_batches_and_rows(stream).await.1, 3);
+        assert_eq!(morselizer.file_plans.files_in_parts(), 0);
+
+        // A range that ends before the file does is a part of it.
+        let part = PartitionedFile::new("2.parquet".to_string(), sizes[1])
+            .with_range(0, sizes[1] as i64 - 1);
+        let stream = open_file(&morselizer, part).await.unwrap();
+        assert_eq!(count_batches_and_rows(stream).await.1, 3);
+        assert_eq!(morselizer.file_plans.files_in_parts(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_files_of_one_schema_prune_by_the_dynamic_filter_as_it_stands() {
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let batch = record_batch!(("a", Int32, vec![Some(1), Some(2), Some(3)])).unwrap();
+        let schema = batch.schema();
+        let mut files = vec![];
+        for name in ["1.parquet", "2.parquet"] {
+            let size = write_parquet(Arc::clone(&store), name, batch.clone()).await;
+            files.push(PartitionedFile::new(name.to_string(), size as u64));
+        }
+        let inner = logical2physical(&col("a").gt(lit(0)), &schema);
+        let dynamic = Arc::new(DynamicFilterPhysicalExpr::new(
+            inner.children().into_iter().map(Arc::clone).collect(),
+            inner,
+        ));
+        let morselizer = ParquetMorselizerBuilder::new()
+            .with_store(Arc::clone(&store))
+            .with_schema(Arc::clone(&schema))
+            .with_predicate(Arc::clone(&dynamic) as _)
+            .with_row_group_stats_pruning(true)
+            .build();
+
+        let stream = open_file(&morselizer, files[0].clone()).await.unwrap();
+        assert_eq!(count_batches_and_rows(stream).await.1, 3);
+        // The filter now rules out what the files hold.
+        dynamic
+            .update(logical2physical(&col("a").gt(lit(5)), &schema))
+            .unwrap();
+        let stream = open_file(&morselizer, files[1].clone()).await.unwrap();
+        assert_eq!(count_batches_and_rows(stream).await.1, 0);
+        assert_eq!(morselizer.file_plans.len(), 1);
     }
 
     #[tokio::test]
@@ -2692,6 +4858,61 @@ mod test {
         let (num_batches, num_rows) = count_batches_and_rows(stream).await;
         assert_eq!(num_batches, 0);
         assert_eq!(num_rows, 0);
+    }
+
+    #[tokio::test]
+    async fn test_file_ruled_out_by_its_statistics_is_not_prepared() {
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let batch = record_batch!(("a", Int32, vec![Some(1), Some(2), Some(3)])).unwrap();
+        let data_size =
+            write_parquet(Arc::clone(&store), "file.parquet", batch.clone()).await;
+        let schema = batch.schema();
+        let mut file = PartitionedFile::new(
+            "file.parquet".to_string(),
+            u64::try_from(data_size).unwrap(),
+        );
+        file.statistics = Some(Arc::new(
+            Statistics::new_unknown(&Schema::empty())
+                .with_num_rows(Precision::Exact(3))
+                .add_column_statistics(
+                    ColumnStatistics::new_unknown()
+                        .with_min_value(Precision::Exact(ScalarValue::Int32(Some(1))))
+                        .with_max_value(Precision::Exact(ScalarValue::Int32(Some(3)))),
+                ),
+        ));
+
+        for (bound, rows, pruning, file_metrics) in [
+            (5, 0, "2 total → 0 matched", 1),
+            // An opened file's reader registers metrics of the file too.
+            (0, 3, "2 total → 2 matched", 4),
+        ] {
+            let metrics = ExecutionPlanMetricsSet::new();
+            let expr = col("a").gt(lit(bound));
+            let morselizer = ParquetMorselizerBuilder::new()
+                .with_store(Arc::clone(&store))
+                .with_schema(Arc::clone(&schema))
+                .with_projection_indices(&[0])
+                .with_predicate(make_dynamic_expr(logical2physical(&expr, &schema)))
+                .with_metrics(metrics.clone())
+                .build();
+            for _ in 0..2 {
+                let stream = open_file(&morselizer, file.clone()).await.unwrap();
+                assert_eq!(count_batches_and_rows(stream).await.1, rows);
+            }
+            let metrics = metrics.clone_inner();
+            let pruned = metrics
+                .sum_by_name("files_ranges_pruned_statistics")
+                .unwrap();
+            assert_contains!(pruned.to_string(), pruning);
+            // The files ruled out share the metrics of one file, which still
+            // show how they were pruned.
+            let bytes_scanned = metrics
+                .iter()
+                .filter(|metric| metric.value().name() == "bytes_scanned")
+                .count();
+            assert_eq!(bytes_scanned, file_metrics);
+            assert!(metrics.sum_by_name("predicate_evaluation_errors").is_some());
+        }
     }
 
     #[tokio::test]
@@ -3660,6 +5881,230 @@ mod test {
             bytes_scanned(selection(), Some(pruned.clone())).await,
             bytes_scanned(RowGroupAccess::Scan, Some(pruned)).await
         );
+    }
+
+    /// A scan of two columns of a wide file loads the page index of the columns it reads and
+    /// filters on, of the row groups it reads, rather than all of the file's.
+    #[tokio::test]
+    async fn test_page_index_loaded_for_the_scan_columns_alone() {
+        use arrow::array::{ArrayRef, Int32Array};
+        use parquet::file::properties::WriterProperties;
+
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let columns: Vec<(String, ArrayRef)> = (0..200)
+            .map(|i| {
+                let values =
+                    Int32Array::from_iter_values((0..4_000).map(|r| r * (i + 1)));
+                (format!("c{i}"), Arc::new(values) as ArrayRef)
+            })
+            .collect();
+        let batch = RecordBatch::try_from_iter(columns).unwrap();
+        let props = WriterProperties::builder()
+            .set_dictionary_enabled(false)
+            .set_max_row_group_row_count(Some(500))
+            .set_data_page_row_count_limit(50)
+            .set_write_batch_size(50)
+            .build();
+        let schema = batch.schema();
+        let data_len = write_parquet_batches(
+            Arc::clone(&store),
+            "test.parquet",
+            vec![batch],
+            Some(props),
+        )
+        .await;
+        let file_bytes = store
+            .get(&Path::from("test.parquet"))
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let metadata = ParquetMetaDataReader::new()
+            .parse_and_finish(&file_bytes)
+            .unwrap();
+        let index = (metadata.row_groups().iter())
+            .flat_map(|group| group.columns())
+            .flat_map(|chunk| {
+                [
+                    (chunk.column_index_offset(), chunk.column_index_length()),
+                    (chunk.offset_index_offset(), chunk.offset_index_length()),
+                ]
+            })
+            .filter_map(|(offset, length)| {
+                let offset = u64::try_from(offset?).unwrap();
+                Some(offset..offset + u64::try_from(length?).unwrap())
+            })
+            .reduce(|a, b| a.start.min(b.start)..a.end.max(b.end))
+            .unwrap();
+        // The bytes a scan of `c0` and `c1` reads besides the page index: their chunks, and
+        // the footer.
+        let others: u64 = (metadata.row_groups().iter())
+            .flat_map(|group| &group.columns()[..2])
+            .map(|chunk| chunk.byte_range().1)
+            .sum::<u64>()
+            + (u64::try_from(data_len).unwrap() - index.end);
+
+        let metrics = ExecutionPlanMetricsSet::new();
+        let morselizer = ParquetMorselizerBuilder::new()
+            .with_store(Arc::clone(&store))
+            .with_schema(Arc::clone(&schema))
+            .with_projection_indices(&[0, 1])
+            .with_predicate(logical2physical(
+                &col("c0").gt_eq(lit(2_210)).and(col("c0").lt(lit(2_230))),
+                &schema,
+            ))
+            .with_enable_page_index(true)
+            .with_row_group_stats_pruning(true)
+            .with_metrics(metrics.clone())
+            .build();
+        let file = PartitionedFile::new(
+            "test.parquet".to_string(),
+            u64::try_from(data_len).unwrap(),
+        );
+        let stream = open_file(&morselizer, file).await.unwrap();
+        let values = collect_int32_values(stream).await;
+        // The page of 50 rows that holds them.
+        assert_eq!(values, (2_200..2_250).collect::<Vec<_>>());
+        let scanned = counter_metric_value(&metrics, "bytes_scanned");
+        let index_bytes = index.end - index.start;
+        assert!(
+            (scanned as u64) < others + index_bytes / 50,
+            "read {scanned} bytes, {others} of data and footer, {index_bytes} of page index"
+        );
+    }
+
+    #[test]
+    fn page_index_ranges_coalesce_within_the_gap() {
+        assert_eq!(
+            coalesce_index_ranges(&[30..40, 0..10, 12..20, 100..110, 105..130], 2),
+            vec![0..20, 30..40, 100..130]
+        );
+        assert_eq!(coalesce_index_ranges(&[0..10, 25..30], 15), vec![0..30]);
+        assert_eq!(
+            coalesce_index_ranges(&[0..10, 25..30], 0),
+            vec![0..10, 25..30]
+        );
+        assert!(coalesce_index_ranges(&[], 10).is_empty());
+    }
+
+    /// Readers of `store` whose metadata has the column indexes of every column but the
+    /// offset index of column 1 alone, as a page index loaded for other columns would.
+    #[derive(Debug)]
+    struct PartialPageIndexFactory {
+        store: Arc<dyn ObjectStore>,
+    }
+
+    struct PartialPageIndexReader {
+        inner: Box<dyn AsyncFileReader + Send>,
+        file: Bytes,
+    }
+
+    impl ParquetFileReaderFactory for PartialPageIndexFactory {
+        fn create_reader(
+            &self,
+            partition_index: usize,
+            partitioned_file: PartitionedFile,
+            metadata_size_hint: Option<usize>,
+            metrics: &ExecutionPlanMetricsSet,
+        ) -> Result<Box<dyn AsyncFileReader + Send>> {
+            let file = futures::executor::block_on(async {
+                self.store
+                    .get(&partitioned_file.object_meta.location)
+                    .await?
+                    .bytes()
+                    .await
+            })?;
+            let inner = DefaultParquetFileReaderFactory::new(Arc::clone(&self.store))
+                .create_reader(
+                    partition_index,
+                    partitioned_file,
+                    metadata_size_hint,
+                    metrics,
+                )?;
+            Ok(Box::new(PartialPageIndexReader { inner, file }))
+        }
+    }
+
+    impl AsyncFileReader for PartialPageIndexReader {
+        fn get_bytes(
+            &mut self,
+            range: Range<u64>,
+        ) -> BoxFuture<'_, parquet::errors::Result<Bytes>> {
+            self.inner.get_bytes(range)
+        }
+
+        fn get_metadata<'a>(
+            &'a mut self,
+            _options: Option<&'a ArrowReaderOptions>,
+        ) -> BoxFuture<'a, parquet::errors::Result<Arc<ParquetMetaData>>> {
+            let metadata = ParquetMetaDataReader::new()
+                .with_page_index_policy(PageIndexPolicy::Required)
+                .with_offset_index_mask(ColumnChunkMask::columns([1]))
+                .parse_and_finish(&self.file)
+                .map(Arc::new);
+            async move { metadata }.boxed()
+        }
+    }
+
+    /// Page pruning by a column whose column index came without its offset index, as from
+    /// a page index loaded for other columns, leaves the column's pages unpruned: by null
+    /// counts, row counts and bounds, the scan returns the rows it should.
+    #[tokio::test]
+    async fn test_page_pruning_without_the_filtered_column_offset_index() {
+        use parquet::file::properties::WriterProperties;
+
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let a: Vec<Option<i32>> = (0..2_000).map(|i| (i % 7 != 0).then_some(i)).collect();
+        let b: Vec<Option<i32>> = (0..2_000).map(Some).collect();
+        let batch = record_batch!(("a", Int32, a), ("b", Int32, b)).unwrap();
+        let props = WriterProperties::builder()
+            .set_dictionary_enabled(false)
+            .set_max_row_group_row_count(Some(500))
+            .set_data_page_row_count_limit(50)
+            .set_write_batch_size(50)
+            .build();
+        let schema = batch.schema();
+        let data_len = write_parquet_batches(
+            Arc::clone(&store),
+            "test.parquet",
+            vec![batch],
+            Some(props),
+        )
+        .await;
+        for (predicate, expected) in [
+            (
+                col("a").is_null().and(col("b").lt(lit(30))),
+                vec![0, 7, 14, 21, 28],
+            ),
+            (
+                col("a").is_not_null().and(col("b").lt(lit(16))),
+                vec![1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 15],
+            ),
+            (
+                col("a").gt_eq(lit(1_200)).and(col("a").lt(lit(1_204))),
+                vec![1_200, 1_201, 1_202, 1_203],
+            ),
+        ] {
+            let morselizer = ParquetMorselizerBuilder::new()
+                .with_store(Arc::clone(&store))
+                .with_schema(Arc::clone(&schema))
+                .with_projection_indices(&[1])
+                .with_predicate(logical2physical(&predicate, &schema))
+                .with_pushdown_filters(true)
+                .with_enable_page_index(true)
+                .with_row_group_stats_pruning(true)
+                .with_parquet_file_reader_factory(Arc::new(PartialPageIndexFactory {
+                    store: Arc::clone(&store),
+                }))
+                .build();
+            let file = PartitionedFile::new(
+                "test.parquet".to_string(),
+                u64::try_from(data_len).unwrap(),
+            );
+            let stream = open_file(&morselizer, file).await.unwrap();
+            assert_eq!(collect_int32_values(stream).await, expected, "{predicate}");
+        }
     }
 
     async fn fully_matched_split_test_file(

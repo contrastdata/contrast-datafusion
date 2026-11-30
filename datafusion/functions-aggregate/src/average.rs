@@ -32,6 +32,7 @@ use arrow::datatypes::{
     DurationSecondType, Field, FieldRef, Float64Type, TimeUnit, UInt64Type,
 };
 use datafusion_common::types::{NativeType, logical_float64};
+use datafusion_common::utils::memory::estimate_peak_capacity;
 use datafusion_common::{
     Result, ScalarValue, exec_datafusion_err, exec_err, internal_err, not_impl_err,
 };
@@ -47,7 +48,7 @@ use datafusion_functions_aggregate_common::aggregate::avg_distinct::{
 };
 use datafusion_functions_aggregate_common::aggregate::groups_accumulator::accumulate::NullState;
 use datafusion_functions_aggregate_common::aggregate::groups_accumulator::lanes::{
-    LANES, can_use_lanes, update_lanes,
+    LANES, can_use_lanes, lanes_for, update_lanes,
 };
 use datafusion_functions_aggregate_common::aggregate::groups_accumulator::nulls::{
     filtered_null_mask, set_nulls,
@@ -1202,6 +1203,19 @@ where
         + size_of::<Vec<S::Native>>()
         // Null tracking buffers
         + self.null_state.size()
+    }
+
+    fn size_for_groups(&self, total_num_groups: usize) -> usize {
+        let lanes = lanes_for(total_num_groups);
+        (estimate_peak_capacity(self.counts.capacity(), total_num_groups)
+            + estimate_peak_capacity(self.count_lanes.capacity(), lanes))
+            * size_of::<u64>()
+            + (estimate_peak_capacity(self.sums.capacity(), total_num_groups)
+                + estimate_peak_capacity(self.sum_lanes.capacity(), lanes))
+                * size_of::<S::Native>()
+            + size_of::<Vec<u64>>()
+            + size_of::<Vec<S::Native>>()
+            + self.null_state.size_for_groups(total_num_groups)
     }
 }
 

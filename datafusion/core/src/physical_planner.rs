@@ -104,6 +104,7 @@ use datafusion_physical_expr::{
 use datafusion_physical_plan::empty::EmptyExec;
 use datafusion_physical_plan::execution_plan::InvariantLevel;
 use datafusion_physical_plan::joins::PiecewiseMergeJoinExec;
+use datafusion_physical_plan::operator_statistics::StatisticsRegistry;
 use datafusion_physical_plan::placeholder_row::PlaceholderRowExec;
 use datafusion_physical_plan::recursive_query::RecursiveQueryExec;
 use datafusion_physical_plan::scalar_subquery::{ScalarSubqueryExec, ScalarSubqueryLink};
@@ -130,9 +131,7 @@ impl PhysicalOptimizerContext for SessionOptimizerContext<'_> {
         self.session.config_options()
     }
 
-    fn statistics_registry(
-        &self,
-    ) -> Option<&datafusion_physical_plan::operator_statistics::StatisticsRegistry> {
+    fn statistics_registry(&self) -> Option<&StatisticsRegistry> {
         self.session.statistics_registry()
     }
 }
@@ -2638,6 +2637,17 @@ impl DefaultPhysicalPlanner {
         let explain_format = &e.explain_format;
         // Statement-level override wins over session config for show_statistics.
         let show_statistics = e.show_statistics.unwrap_or(config.show_statistics);
+        // The statistics that the optimizer rules using the statistics registry plan with.
+        let default_registry = StatisticsRegistry::default_with_builtin_providers();
+        let statistics_registry = session_state
+            .config_options()
+            .optimizer
+            .use_statistics_registry
+            .then(|| {
+                session_state
+                    .statistics_registry()
+                    .unwrap_or(&default_registry)
+            });
 
         if !e.logical_optimization_succeeded {
             return Ok(Arc::new(ExplainExec::new(
@@ -2711,6 +2721,7 @@ impl DefaultPhysicalPlanner {
                         InitialPhysicalPlan,
                         displayable(input.as_ref())
                             .set_show_statistics(show_statistics)
+                            .set_statistics_registry(statistics_registry)
                             .set_show_schema(config.show_schema)
                             .indent(e.verbose)
                             .to_string(),
@@ -2724,6 +2735,7 @@ impl DefaultPhysicalPlanner {
                                 InitialPhysicalPlanWithStats,
                                 displayable(input.as_ref())
                                     .set_show_statistics(true)
+                                    .set_statistics_registry(statistics_registry)
                                     .indent(e.verbose)
                                     .to_string(),
                             ));
@@ -2749,6 +2761,7 @@ impl DefaultPhysicalPlanner {
                                 plan_type,
                                 displayable(plan)
                                     .set_show_statistics(show_statistics)
+                                    .set_statistics_registry(statistics_registry)
                                     .set_show_schema(config.show_schema)
                                     .indent(e.verbose)
                                     .to_string(),
@@ -2762,6 +2775,7 @@ impl DefaultPhysicalPlanner {
                                 FinalPhysicalPlan,
                                 displayable(input.as_ref())
                                     .set_show_statistics(show_statistics)
+                                    .set_statistics_registry(statistics_registry)
                                     .set_show_schema(config.show_schema)
                                     .indent(e.verbose)
                                     .to_string(),
@@ -2775,6 +2789,7 @@ impl DefaultPhysicalPlanner {
                                         FinalPhysicalPlanWithStats,
                                         displayable(input.as_ref())
                                             .set_show_statistics(true)
+                                            .set_statistics_registry(statistics_registry)
                                             .indent(e.verbose)
                                             .to_string(),
                                     ));
@@ -3409,10 +3424,7 @@ mod tests {
             self.inner.physical_optimizers()
         }
 
-        fn statistics_registry(
-            &self,
-        ) -> Option<&datafusion_physical_plan::operator_statistics::StatisticsRegistry>
-        {
+        fn statistics_registry(&self) -> Option<&StatisticsRegistry> {
             self.inner.statistics_registry()
         }
 
@@ -3587,9 +3599,7 @@ mod tests {
             .with_physical_optimizer_rules(vec![Arc::new(ContextCheckingRule {
                 invoked: Arc::clone(&invoked),
             })])
-            .with_statistics_registry(
-                datafusion_physical_plan::operator_statistics::StatisticsRegistry::new(),
-            )
+            .with_statistics_registry(StatisticsRegistry::new())
             .build();
         let query_planner_invoked = Arc::new(AtomicBool::new(false));
         let session = TestSession {

@@ -132,6 +132,10 @@ struct NumRowsEvaluator {
 }
 
 impl PartitionEvaluator for NumRowsEvaluator {
+    fn partition_summary(&self) -> Option<datafusion_expr::PartitionSummary> {
+        Some(datafusion_expr::PartitionSummary::RowNumber)
+    }
+
     fn is_causal(&self) -> bool {
         // The row_number function doesn't need "future" values to emit results:
         true
@@ -154,6 +158,19 @@ impl PartitionEvaluator for NumRowsEvaluator {
     ) -> Result<ScalarValue> {
         self.n_rows += 1;
         Ok(ScalarValue::UInt64(Some(self.n_rows as u64)))
+    }
+
+    fn evaluate_segments(
+        &mut self,
+        _values: &[ArrayRef],
+        segments: &[Range<usize>],
+    ) -> Result<Option<ArrayRef>> {
+        let num_rows = segments.last().map_or(0, |s| s.end);
+        let mut numbers = Vec::with_capacity(num_rows);
+        for segment in segments {
+            numbers.extend(1..=segment.len() as u64);
+        }
+        Ok(Some(Arc::new(UInt64Array::from(numbers))))
     }
 
     fn supports_bounded_execution(&self) -> bool {

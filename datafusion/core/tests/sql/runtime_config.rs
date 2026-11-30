@@ -133,7 +133,8 @@ async fn test_memory_limit_enforcement() {
     let query = "select * from generate_series(1,100000) as t1(v1) order by v1 desc;";
     let result = ctx.sql(query).await.unwrap().collect().await;
 
-    assert!(result.is_err(), "Should fail due to memory limit");
+    // Within the limit the sort spills, down to a batch at a time, rather than fail.
+    assert!(result.is_ok(), "Should spill within the memory limit");
 
     ctx.sql("SET datafusion.runtime.memory_limit = '100M'")
         .await

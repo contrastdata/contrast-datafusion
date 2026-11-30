@@ -1271,6 +1271,8 @@ message ParquetScanExecNode {
   PhysicalExprNode predicate = 3;
 
   datafusion_common.TableParquetOptions parquet_options = 4;
+  // Advisory timestamp order for a scalar MIN/MAX. Older plans have no hint.
+  PhysicalSortExprNode preferred_extremum = 5;
 }
 
 message CsvScanExecNode {
@@ -1523,6 +1525,9 @@ message NestedLoopJoinExecNode {
   datafusion_common.JoinType join_type = 3;
   JoinFilter filter = 4;
   repeated uint32 projection = 5;
+  // Optional row limit pushed into the join by the `limit_pushdown` rule;
+  // presence-tracked so that a message predating it decodes to no limit.
+  optional uint64 fetch = 6;
 }
 
 message CoalesceBatchesExecNode {
@@ -1546,6 +1551,14 @@ message PhysicalRangePartitioning {
   repeated PhysicalRangeSplitPoint split_point = 2;
 }
 
+// Rows grouped by a source-declared function of their keys: the scheme of each
+// key is an opaque identity of that function, such as `iceberg.bucket(long)[16]`.
+message PhysicalKeyGroupedPartitioning {
+  repeated PhysicalExprNode expr = 1;
+  repeated string scheme = 2;
+  uint64 partition_count = 3;
+}
+
 message PhysicalRangeSplitPoint {
   repeated datafusion_common.ScalarValue value = 1;
 }
@@ -1567,6 +1580,7 @@ message Partitioning {
     PhysicalHashRepartition hash = 2;
     uint64 unknown = 3;
     PhysicalRangePartitioning range = 4;
+    PhysicalKeyGroupedPartitioning key_grouped = 5;
   }
 }
 

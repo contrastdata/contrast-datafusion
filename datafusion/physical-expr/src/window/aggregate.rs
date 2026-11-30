@@ -78,6 +78,14 @@ impl PlainAggregateWindowExpr {
         &self.aggregate
     }
 
+    /// The aggregate and optional filter when every row uses the entire partition.
+    pub fn whole_partition_aggregate(
+        &self,
+    ) -> Option<(&AggregateFunctionExpr, Option<&Arc<dyn PhysicalExpr>>)> {
+        self.is_constant_in_partition
+            .then_some((&self.aggregate, self.filter.as_ref()))
+    }
+
     pub fn add_equal_orderings(
         &self,
         eq_properties: &mut EquivalenceProperties,
@@ -130,6 +138,37 @@ impl WindowExpr for PlainAggregateWindowExpr {
         self
     }
 
+    fn fingerprint(
+        &self,
+        state: &mut datafusion_physical_expr_common::fingerprint::Fingerprinter,
+    ) -> std::result::Result<
+        (),
+        datafusion_physical_expr_common::fingerprint::NoFingerprint,
+    > {
+        let Self {
+            aggregate,
+            partition_by,
+            order_by,
+            window_frame,
+            // Follows from the frame and the order.
+            is_constant_in_partition: _,
+            filter,
+        } = self;
+        // Whether the values are those of every valid result is the node's to
+        // say, for all of its window expressions.
+        aggregate.fingerprint(state)?;
+        state.write_bool(filter.is_some());
+        if let Some(filter) = filter {
+            state.write_expr(filter)?;
+        }
+        state.write_usize(partition_by.len());
+        for expr in partition_by {
+            state.write_expr(expr)?;
+        }
+        state.write_sort_exprs(order_by)?;
+        crate::window::window_expr::fingerprint_frame(window_frame, state)
+    }
+
     fn field(&self) -> Result<FieldRef> {
         Ok(self.aggregate.field())
     }
@@ -144,6 +183,15 @@ impl WindowExpr for PlainAggregateWindowExpr {
 
     fn evaluate(&self, batch: &RecordBatch) -> Result<ArrayRef> {
         self.aggregate_evaluate(batch)
+    }
+
+    fn evaluate_partitions(
+        &self,
+        batch: &RecordBatch,
+        partitions: &[Range<usize>],
+    ) -> Result<Option<ArrayRef>> {
+        self.aggregate_evaluate_partitions(batch, partitions)
+            .map(Some)
     }
 
     fn evaluate_stateful(

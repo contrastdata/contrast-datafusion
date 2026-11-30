@@ -132,6 +132,44 @@ macro_rules! primitive_max_accumulator {
     }};
 }
 
+/// Creates a [`PrimitiveGroupsAccumulator`] for computing `MAX` of floats, in which NaN is
+/// greater than any other value, as in the accumulator without groups and in Spark. Each group
+/// starts at negative infinity, so that a group of negative infinities keeps it.
+macro_rules! float_max_accumulator {
+    ($DATA_TYPE:ident, $NATIVE:ident, $PRIMTYPE:ident) => {{
+        Ok(Box::new(
+            PrimitiveGroupsAccumulator::<$PRIMTYPE, _>::new($DATA_TYPE, |cur, new| {
+                match new.partial_cmp(cur) {
+                    Some(Ordering::Greater) => *cur = new,
+                    // One is NaN: a NaN `new` is the greater.
+                    None if new.partial_cmp(&new).is_none() => *cur = new,
+                    _ => {}
+                }
+            })
+            .with_starting_value($NATIVE::NEG_INFINITY),
+        ))
+    }};
+}
+
+/// Creates a [`PrimitiveGroupsAccumulator`] for computing `MIN` of floats, in which NaN is
+/// greater than any other value. Each group starts at NaN, which any other value replaces, so
+/// that a group of infinities or of NaNs keeps them.
+macro_rules! float_min_accumulator {
+    ($DATA_TYPE:ident, $NATIVE:ident, $PRIMTYPE:ident) => {{
+        Ok(Box::new(
+            PrimitiveGroupsAccumulator::<$PRIMTYPE, _>::new(&$DATA_TYPE, |cur, new| {
+                match new.partial_cmp(cur) {
+                    Some(Ordering::Less) => *cur = new,
+                    // One is NaN: a NaN `cur` is the greater.
+                    None if (*cur).partial_cmp(&*cur).is_none() => *cur = new,
+                    _ => {}
+                }
+            })
+            .with_starting_value($NATIVE::NAN),
+        ))
+    }};
+}
+
 /// Creates a [`PrimitiveGroupsAccumulator`] for computing `MIN`
 /// the specified [`ArrowPrimitiveType`].
 ///
@@ -272,13 +310,13 @@ impl AggregateUDFImpl for Max {
             UInt32 => primitive_max_accumulator!(data_type, u32, UInt32Type),
             UInt64 => primitive_max_accumulator!(data_type, u64, UInt64Type),
             Float16 => {
-                primitive_max_accumulator!(data_type, f16, Float16Type)
+                float_max_accumulator!(data_type, f16, Float16Type)
             }
             Float32 => {
-                primitive_max_accumulator!(data_type, f32, Float32Type)
+                float_max_accumulator!(data_type, f32, Float32Type)
             }
             Float64 => {
-                primitive_max_accumulator!(data_type, f64, Float64Type)
+                float_max_accumulator!(data_type, f64, Float64Type)
             }
             Date32 => primitive_max_accumulator!(data_type, i32, Date32Type),
             Date64 => primitive_max_accumulator!(data_type, i64, Date64Type),
@@ -566,13 +604,13 @@ impl AggregateUDFImpl for Min {
             UInt32 => primitive_min_accumulator!(data_type, u32, UInt32Type),
             UInt64 => primitive_min_accumulator!(data_type, u64, UInt64Type),
             Float16 => {
-                primitive_min_accumulator!(data_type, f16, Float16Type)
+                float_min_accumulator!(data_type, f16, Float16Type)
             }
             Float32 => {
-                primitive_min_accumulator!(data_type, f32, Float32Type)
+                float_min_accumulator!(data_type, f32, Float32Type)
             }
             Float64 => {
-                primitive_min_accumulator!(data_type, f64, Float64Type)
+                float_min_accumulator!(data_type, f64, Float64Type)
             }
             Date32 => primitive_min_accumulator!(data_type, i32, Date32Type),
             Date64 => primitive_min_accumulator!(data_type, i64, Date64Type),
@@ -1024,6 +1062,48 @@ mod tests {
         },
     };
     use std::sync::Arc;
+
+    /// Grouped MIN and MAX of floats order NaN above every other value, whatever the order of
+    /// the rows, and keep the infinities of groups that hold only them.
+    #[test]
+    fn grouped_float_min_max_order_nan_above_all() -> Result<()> {
+        use arrow::array::{AsArray, Float64Array};
+        use arrow::datatypes::Float64Type;
+        use datafusion_expr::{EmitTo, GroupsAccumulator};
+
+        let data_type = &DataType::Float64;
+        let values: ArrayRef = Arc::new(Float64Array::from(vec![
+            f64::NAN,
+            -0.5,
+            1.5,
+            2.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NAN,
+            f64::NEG_INFINITY,
+        ]));
+        let groups = [0, 0, 0, 1, 1, 2, 3, 4];
+        let run = |mut accumulator: Box<dyn GroupsAccumulator>| -> Result<Vec<f64>> {
+            accumulator.update_batch(&[Arc::clone(&values)], &groups, None, 5)?;
+            Ok(accumulator
+                .evaluate(EmitTo::All)?
+                .as_primitive::<Float64Type>()
+                .values()
+                .to_vec())
+        };
+        let max: Result<Box<dyn GroupsAccumulator>> =
+            float_max_accumulator!(data_type, f64, Float64Type);
+        let max = run(max?)?;
+        assert!(max[0].is_nan() && max[1].is_nan() && max[3].is_nan());
+        assert_eq!((max[2], max[4]), (f64::INFINITY, f64::NEG_INFINITY));
+        let min: Result<Box<dyn GroupsAccumulator>> =
+            float_min_accumulator!(data_type, f64, Float64Type);
+        let min = run(min?)?;
+        assert_eq!((min[0], min[1]), (-0.5, 2.0));
+        assert_eq!((min[2], min[4]), (f64::INFINITY, f64::NEG_INFINITY));
+        assert!(min[3].is_nan());
+        Ok(())
+    }
 
     #[test]
     fn interval_min_max() {

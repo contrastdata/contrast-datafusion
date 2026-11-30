@@ -52,7 +52,7 @@ use datafusion_expr::expr::{
     AggregateFunction, AggregateFunctionParams, NullTreatment, physical_name,
 };
 use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
-use datafusion_expr::{AggregateUDF, Expr, ReversedUDAF, SetMonotonicity};
+use datafusion_expr::{AggregateUDF, Expr, ReversedUDAF, SetMonotonicity, Volatility};
 use datafusion_expr_common::accumulator::Accumulator;
 use datafusion_expr_common::groups_accumulator::GroupsAccumulator;
 use datafusion_expr_common::type_coercion::aggregates::check_arg_count;
@@ -60,6 +60,7 @@ use datafusion_functions_aggregate_common::accumulator::{
     AccumulatorArgs, StateFieldsArgs,
 };
 use datafusion_functions_aggregate_common::order::AggregateOrderSensitivity;
+use datafusion_physical_expr_common::fingerprint::{Fingerprinter, NoFingerprint};
 use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
 use datafusion_physical_expr_common::sort_expr::PhysicalSortExpr;
 
@@ -666,7 +667,99 @@ pub struct AggregateFunctionExpr {
     is_nullable: bool,
 }
 
+/// Whether values of `data_type` hold floating-point numbers.
+fn holds_floats(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::List(field)
+        | DataType::LargeList(field)
+        | DataType::ListView(field)
+        | DataType::LargeListView(field)
+        | DataType::FixedSizeList(field, _)
+        | DataType::Map(field, _) => holds_floats(field.data_type()),
+        DataType::Struct(fields) => {
+            fields.iter().any(|field| holds_floats(field.data_type()))
+        }
+        DataType::Union(fields, _) => fields
+            .iter()
+            .any(|(_, field)| holds_floats(field.data_type())),
+        DataType::Dictionary(_, values) => holds_floats(values),
+        DataType::RunEndEncoded(_, values) => holds_floats(values.data_type()),
+        data_type => data_type.is_floating(),
+    }
+}
+
 impl AggregateFunctionExpr {
+    /// Writes to `state` what tells the values of this aggregate from those
+    /// of any other aggregate of the same rows, and returns whether the
+    /// values follow from the bag of the rows. The values of an aggregate
+    /// that says its value is one of several (see
+    /// [`AggregateUDF::any_valid`]) are one of several valid results, and
+    /// so are those of one that depends on the order of its rows or computes
+    /// with floating-point numbers, in whatever order its rows reach it,
+    /// unless it says that its value follows from its rows all the same (see
+    /// [`AggregateUDF::follows_from_rows`]).
+    pub fn fingerprint(&self, state: &mut Fingerprinter) -> Result<bool, NoFingerprint> {
+        let Self {
+            fun,
+            args,
+            // Follow from the arguments and the rows.
+            arg_fields: _,
+            return_field,
+            name,
+            human_display: _,
+            schema: _,
+            order_bys,
+            ignore_nulls,
+            ordering_fields: _,
+            is_distinct,
+            is_reversed,
+            input_fields: _,
+            is_nullable,
+        } = self;
+        // A stable function returns the same values within one query only.
+        if fun.signature().volatility != Volatility::Immutable {
+            return Err(NoFingerprint::new(format!(
+                "{name} is not an immutable function"
+            )));
+        }
+        // A function made of a closure is told from another by the address
+        // of the closure, which another closure has once this one is freed.
+        if fun.is_closure_backed() {
+            return Err(NoFingerprint::new(format!(
+                "{name} is a closure, which nothing tells from another"
+            )));
+        }
+        state.write_str(name);
+        state.write_str(fun.name());
+        fun.fingerprint_registration(state);
+        state.write_hash(fun);
+        state.write_hash(return_field.as_ref());
+        state.write_usize(args.len());
+        for arg in args {
+            state.write_expr(arg)?;
+        }
+        state.write_sort_exprs(order_bys)?;
+        state.write_bool(*ignore_nulls);
+        state.write_bool(*is_distinct);
+        state.write_bool(*is_reversed);
+        state.write_bool(*is_nullable);
+        let Ok(fields) = self.state_fields() else {
+            return Err(NoFingerprint::new(format!(
+                "{name} does not tell the fields of its state"
+            )));
+        };
+        // A sum of floating-point numbers depends in its last digits on the
+        // order they are added in.
+        let floats = fields
+            .iter()
+            .chain([return_field])
+            .any(|field| holds_floats(field.data_type()));
+        // A function that does not say that the order of its rows leaves it
+        // indifferent is taken to depend on it.
+        let ordered = fun.order_sensitivity() != AggregateOrderSensitivity::Insensitive;
+        Ok(!fun.any_valid() && (fun.follows_from_rows() || (!floats && !ordered)))
+    }
+
     /// Return the `AggregateUDF` used by this `AggregateFunctionExpr`
     pub fn fun(&self) -> &AggregateUDF {
         &self.fun

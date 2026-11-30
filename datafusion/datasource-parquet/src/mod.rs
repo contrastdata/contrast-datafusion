@@ -28,6 +28,7 @@ pub mod access_plan;
 mod adaptive_row_filter;
 mod bloom_filter;
 mod bloom_filter_probe;
+mod byte_strings;
 mod decoder_projection;
 pub mod file_format;
 pub mod metadata;
@@ -35,6 +36,7 @@ mod metrics;
 mod nested_schema_pruning;
 mod opener;
 mod page_filter;
+mod prefetch_plan;
 mod projection_read_plan;
 mod push_decoder;
 mod reader;
@@ -50,7 +52,10 @@ mod test_util;
 mod virtual_column;
 mod writer;
 
-pub use access_plan::{ParquetAccessPlan, ParquetRowSelection, RowGroupAccess};
+pub use access_plan::{
+    DeferredParquetRowSelection, ParquetAccessPlan, ParquetRowSelection,
+    ParquetRowSelector, RowGroupAccess,
+};
 pub use bloom_filter::BloomFilterStatistics;
 pub use bloom_filter_probe::bloom_filters_rule_out_file;
 pub use file_format::*;

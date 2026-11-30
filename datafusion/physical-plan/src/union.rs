@@ -21,6 +21,7 @@
 
 //! The Union operator combines multiple inputs with the same schema
 
+use crate::fingerprint::{Fingerprinter, NoFingerprint, NodeFingerprint};
 use std::borrow::Borrow;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -273,6 +274,18 @@ impl DisplayAs for UnionExec {
 }
 
 impl ExecutionPlan for UnionExec {
+    fn fingerprint(
+        &self,
+        _state: &mut Fingerprinter,
+    ) -> Result<NodeFingerprint, NoFingerprint> {
+        let Self {
+            inputs: _,
+            metrics: _,
+            cache: _,
+        } = self;
+        Ok(NodeFingerprint::Deterministic)
+    }
+
     fn name(&self) -> &'static str {
         "UnionExec"
     }
@@ -709,6 +722,18 @@ impl DisplayAs for InterleaveExec {
 }
 
 impl ExecutionPlan for InterleaveExec {
+    fn fingerprint(
+        &self,
+        _state: &mut Fingerprinter,
+    ) -> Result<NodeFingerprint, NoFingerprint> {
+        let Self {
+            inputs: _,
+            metrics: _,
+            cache: _,
+        } = self;
+        Ok(NodeFingerprint::Deterministic)
+    }
+
     fn name(&self) -> &'static str {
         "InterleaveExec"
     }
@@ -886,9 +911,10 @@ impl InterleaveExec {
     }
 }
 
-/// Returns true if all inputs have the same [`Partitioning::Hash`] or [`Partitioning::Range`]
-/// spec, making them safe to interleave. Two inputs are interleave-compatible when partition
-/// `k` covers the identical key range or hash bucket across every input.
+/// Returns true if all inputs have the same [`Partitioning::Hash`], [`Partitioning::Range`] or
+/// [`Partitioning::KeyGrouped`] spec, making them safe to interleave. Two inputs are
+/// interleave-compatible when partition `k` covers the identical key range, hash bucket or key
+/// groups across every input.
 ///
 /// Note: compatibility is checked sequentially against the first input, so
 /// `InputDistributionRequirements::co_partitioned` is not needed here.
@@ -904,10 +930,12 @@ pub fn can_interleave<T: Borrow<Arc<dyn ExecutionPlan>>>(
     };
 
     let reference = first.borrow().output_partitioning();
-    matches!(reference, Partitioning::Hash(_, _) | Partitioning::Range(_))
-        && inputs
-            .map(|plan| plan.borrow().output_partitioning().clone())
-            .all(|partition| partition == *reference)
+    matches!(
+        reference,
+        Partitioning::Hash(_, _) | Partitioning::Range(_) | Partitioning::KeyGrouped(_)
+    ) && inputs
+        .map(|plan| plan.borrow().output_partitioning().clone())
+        .all(|partition| partition == *reference)
 }
 
 fn union_schema(inputs: &[Arc<dyn ExecutionPlan>]) -> Result<SchemaRef> {

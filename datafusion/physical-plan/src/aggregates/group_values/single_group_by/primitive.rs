@@ -24,6 +24,7 @@ use arrow::array::{
 use arrow::datatypes::{DataType, i256};
 use datafusion_common::Result;
 use datafusion_common::hash_utils::RandomState;
+use datafusion_common::utils::memory::{estimate_memory_size, estimate_peak_capacity};
 use datafusion_common::utils::split_vec_min_alloc;
 use datafusion_execution::memory_pool::proxy::VecAllocExt;
 use datafusion_expr::EmitTo;
@@ -40,9 +41,12 @@ pub trait HashValue {
 
     /// Return a canonical representative whose bit pattern is identical for
     /// all values that should be grouped together. Default is the identity;
-    /// floats override this to fold `-0.0` into `+0.0` so the bit-equal
-    /// `is_eq` check used during insertion treats them as the same group.
-    /// NaN payload bits are preserved.
+    /// floats override this to fold `-0.0` into `+0.0` and every NaN into the
+    /// canonical NaN ([`canonical_float`]), so the bit-equal `is_eq` check
+    /// used during insertion treats them as the same group, as `DISTINCT`
+    /// aggregates and hashing do.
+    ///
+    /// [`canonical_float`]: datafusion_common::utils::canonical_float
     #[inline]
     fn canonicalize(self) -> Self
     where
@@ -86,6 +90,9 @@ macro_rules! hash_float {
 
             #[inline]
             fn canonicalize(self) -> Self {
+                if self.is_nan() {
+                    return <$t>::NAN;
+                }
                 let bits = self.to_bits();
                 let bits = if bits << 1 == 0 { 0 } else { bits };
                 Self::from_bits(bits)
@@ -179,6 +186,27 @@ where
 
     fn size(&self) -> usize {
         self.map.capacity() * size_of::<(usize, u64)>() + self.values.allocated_size()
+    }
+
+    fn size_to_intern(&self, num_rows: usize) -> usize {
+        let groups = self.values.len().saturating_add(num_rows);
+        estimate_peak_capacity(self.map.capacity(), groups) * size_of::<(usize, u64)>()
+            + estimate_peak_capacity(self.values.capacity(), groups)
+                * size_of::<T::Native>()
+    }
+
+    fn size_to_reserve(&self, groups: usize) -> usize {
+        if !self.values.is_empty() {
+            return 0;
+        }
+        estimate_memory_size::<(usize, u64)>(groups, groups * size_of::<T::Native>())
+            .unwrap_or(usize::MAX)
+    }
+
+    fn reserve_groups(&mut self, groups: usize) {
+        if self.values.is_empty() && self.values.try_reserve(groups).is_ok() {
+            self.map.reserve(groups, |&(_, hash)| hash);
+        }
     }
 
     fn is_empty(&self) -> bool {
