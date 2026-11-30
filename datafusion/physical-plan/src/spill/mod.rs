@@ -90,7 +90,16 @@ impl SpillReaderStream {
         spill_file: Arc<dyn SpillFile>,
         max_record_batch_memory: Option<usize>,
     ) -> Result<Self> {
-        let byte_stream = spill_file.read_stream()?;
+        let bytes = spill_file.read_stream()?;
+        Self::with_stream(schema, spill_file, max_record_batch_memory, bytes)
+    }
+
+    fn with_stream(
+        schema: SchemaRef,
+        spill_file: Arc<dyn SpillFile>,
+        max_record_batch_memory: Option<usize>,
+        byte_stream: Pin<Box<dyn Stream<Item = Result<bytes::Bytes>> + Send>>,
+    ) -> Result<Self> {
         // DataFusion controls what it writes so it can trust its own IPC output,
         // matching the behavior of the previous StreamReader-based implementation.
         let decoder = unsafe { StreamDecoder::new().with_skip_validation(true) };
@@ -878,15 +887,15 @@ mod tests {
         // After appending each batch, spilled_rows and spilled_bytes should increase incrementally,
         // while spill_file_count remains 1 (since we're writing to the same file)
         in_progress_file.append_batch(&batch1)?;
-        verify_metrics(&in_progress_file, 1, 440, 3)?;
+        verify_metrics(&in_progress_file, 1, 424, 3)?;
 
         in_progress_file.append_batch(&batch2)?;
-        verify_metrics(&in_progress_file, 1, 704, 6)?;
+        verify_metrics(&in_progress_file, 1, 672, 6)?;
 
         let completed_file = in_progress_file.finish()?;
         assert!(completed_file.is_some());
         assert!(completed_file.unwrap().path().unwrap().exists());
-        verify_metrics(&in_progress_file, 1, 712, 6)?;
+        verify_metrics(&in_progress_file, 1, 680, 6)?;
         // Double finish produce error
         let result = in_progress_file.finish();
         assert!(result.is_err());
@@ -1021,7 +1030,7 @@ mod tests {
 
         // Metrics should be updated immediately (at least schema and first batch)
         let bytes_after_batch1 = metrics.spilled_bytes.value();
-        assert_eq!(bytes_after_batch1, 440);
+        assert_eq!(bytes_after_batch1, 424);
         assert_eq!(metrics.spill_file_count.value(), 1);
 
         // Check global progress

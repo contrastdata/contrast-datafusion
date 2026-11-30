@@ -1949,6 +1949,9 @@ pub struct ParquetScanExecNode {
     pub parquet_options: ::core::option::Option<
         super::datafusion_common::TableParquetOptions,
     >,
+    /// Advisory timestamp order for a scalar MIN/MAX. Older plans have no hint.
+    #[prost(message, optional, tag = "5")]
+    pub preferred_extremum: ::core::option::Option<PhysicalSortExprNode>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CsvScanExecNode {
@@ -2306,6 +2309,10 @@ pub struct NestedLoopJoinExecNode {
     pub filter: ::core::option::Option<JoinFilter>,
     #[prost(uint32, repeated, tag = "5")]
     pub projection: ::prost::alloc::vec::Vec<u32>,
+    /// Optional row limit pushed into the join by the `limit_pushdown` rule;
+    /// presence-tracked so that a message predating it decodes to no limit.
+    #[prost(uint64, optional, tag = "6")]
+    pub fetch: ::core::option::Option<u64>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CoalesceBatchesExecNode {
@@ -2337,6 +2344,17 @@ pub struct PhysicalRangePartitioning {
     #[prost(message, repeated, tag = "2")]
     pub split_point: ::prost::alloc::vec::Vec<PhysicalRangeSplitPoint>,
 }
+/// Rows grouped by a source-declared function of their keys: the scheme of each
+/// key is an opaque identity of that function, such as `iceberg.bucket(long)\[16\]`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PhysicalKeyGroupedPartitioning {
+    #[prost(message, repeated, tag = "1")]
+    pub expr: ::prost::alloc::vec::Vec<PhysicalExprNode>,
+    #[prost(string, repeated, tag = "2")]
+    pub scheme: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(uint64, tag = "3")]
+    pub partition_count: u64,
+}
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PhysicalRangeSplitPoint {
     #[prost(message, repeated, tag = "1")]
@@ -2358,7 +2376,7 @@ pub struct RepartitionExecNode {
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Partitioning {
-    #[prost(oneof = "partitioning::PartitionMethod", tags = "1, 2, 3, 4")]
+    #[prost(oneof = "partitioning::PartitionMethod", tags = "1, 2, 3, 4, 5")]
     pub partition_method: ::core::option::Option<partitioning::PartitionMethod>,
 }
 /// Nested message and enum types in `Partitioning`.
@@ -2373,6 +2391,8 @@ pub mod partitioning {
         Unknown(u64),
         #[prost(message, tag = "4")]
         Range(super::PhysicalRangePartitioning),
+        #[prost(message, tag = "5")]
+        KeyGrouped(super::PhysicalKeyGroupedPartitioning),
     }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]

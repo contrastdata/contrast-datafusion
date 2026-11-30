@@ -125,11 +125,16 @@ impl LimitedBatchCoalescer {
         self.inner.is_empty()
     }
 
+    /// Complete the buffered batch while allowing more batches to be pushed.
+    pub(crate) fn flush_buffered_batch(&mut self) -> Result<()> {
+        Ok(self.inner.finish_buffered_batch()?)
+    }
+
     /// Complete the current buffered batch and finish the coalescer
     ///
     /// Any subsequent calls to `push_batch()` will return an Err
     pub fn finish(&mut self) -> Result<()> {
-        self.inner.finish_buffered_batch()?;
+        self.flush_buffered_batch()?;
         self.finished = true;
         Ok(())
     }

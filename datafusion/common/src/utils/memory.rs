@@ -102,6 +102,17 @@ pub fn estimate_memory_size<T>(num_elements: usize, fixed_size: usize) -> Result
         })
 }
 
+/// Estimates the most elements a growable buffer, such as a [`Vec`] or a hash
+/// table, of `capacity` elements holds at once while it grows to hold `len`: its
+/// old allocation and a new one of less than twice `len`.
+pub fn estimate_peak_capacity(capacity: usize, len: usize) -> usize {
+    if len <= capacity {
+        capacity
+    } else {
+        len.saturating_mul(3)
+    }
+}
+
 /// Calculate total used memory of this batch.
 ///
 /// This function is used to estimate the physical memory usage of the `RecordBatch`.
@@ -164,19 +175,23 @@ impl RecordBatchMemoryCounter {
     /// Count `batch`, returning the memory used by its buffers that have not
     /// been counted before.
     pub fn count_batch(&mut self, batch: &RecordBatch) -> usize {
-        let mut total_size = 0;
+        batch
+            .columns()
+            .iter()
+            .map(|array| self.count_array(array.as_ref()))
+            .sum()
+    }
 
-        for array in batch.columns() {
-            let array_data = array.to_data();
-            count_array_data_memory_size(
-                &array_data,
-                &mut self.counted_buffers,
-                &mut total_size,
-            );
-        }
-
-        self.memory_usage += total_size;
-        total_size
+    /// Count the buffers of an array, excluding buffers already counted.
+    pub fn count_array(&mut self, array: &dyn arrow::array::Array) -> usize {
+        let mut bytes = 0;
+        count_array_data_memory_size(
+            &array.to_data(),
+            &mut self.counted_buffers,
+            &mut bytes,
+        );
+        self.memory_usage += bytes;
+        bytes
     }
 
     /// Total memory of the unique buffers of all batches counted so far.
@@ -214,7 +229,7 @@ fn count_array_data_memory_size(
 mod tests {
     use std::{collections::HashSet, mem::size_of};
 
-    use super::estimate_memory_size;
+    use super::{estimate_memory_size, estimate_peak_capacity};
 
     #[test]
     fn test_estimate_memory() {
@@ -232,6 +247,28 @@ mod tests {
         // size (bytes): 368 = 64 * 4 + 64 + 48
         let estimated = estimate_memory_size::<u32>(num_elements, fixed_size).unwrap();
         assert_eq!(estimated, 368);
+    }
+
+    #[test]
+    fn test_estimate_peak_capacity() {
+        // A vector that fits stays as it is.
+        assert_eq!(estimate_peak_capacity(16, 16), 16);
+        // One that grows holds its old and new allocations at once.
+        let mut values = vec![0_u64; 16];
+        let old = values.capacity();
+        values.push(0);
+        assert!(old + values.capacity() <= estimate_peak_capacity(old, 17));
+        // Pushed one at a time far past its capacity, the last two allocations.
+        let mut values = Vec::<u64>::with_capacity(1);
+        let mut peak = 0;
+        for i in 0..1000 {
+            let old = values.capacity();
+            values.push(i);
+            if values.capacity() > old {
+                peak = peak.max(old + values.capacity());
+            }
+        }
+        assert!(peak <= estimate_peak_capacity(1, 1000));
     }
 
     #[test]

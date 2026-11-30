@@ -17,14 +17,23 @@
 
 //! [`HashJoinExec`] Partitioned Hash Join Operator
 
-pub use exec::{HashJoinExec, HashJoinExecBuilder};
+pub use bloom::{BloomLookupExpr, JoinBloomFilter};
+pub use build_lookup::BuildLookup;
+pub(crate) use exec::artifact_kind;
+pub use exec::{
+    HASH_JOIN_SEED, HashJoinExec, HashJoinExecBuilder, JoinBuildHistory, PartitionBuild,
+};
 pub use partitioned_hash_eval::{HashExpr, HashTableLookupExpr, SeededRandomState};
 
 mod bloom;
+mod build_concat;
+mod build_lookup;
 mod exec;
 mod inlist_builder;
 mod null_aware;
+mod parallel_build;
 mod partitioned_hash_eval;
 mod partitioned_lookup;
 mod shared_bounds;
+mod spill;
 mod stream;

@@ -103,6 +103,12 @@ impl EmitTo {
 /// [`Accumulator`]: crate::accumulator::Accumulator
 /// [Aggregating Millions of Groups Fast blog]: https://arrow.apache.org/blog/2023/08/05/datafusion_fast_grouping/
 pub trait GroupsAccumulator: Send + std::any::Any {
+    /// Whether merging non-null Int64 row counts is equivalent to updating
+    /// with non-null input rows and no filter. Only row-count accumulators opt in.
+    fn supports_grouped_row_counts(&self) -> bool {
+        false
+    }
+
     /// Updates the accumulator's state from its arguments, encoded as
     /// a vector of [`ArrayRef`]s.
     ///
@@ -243,6 +249,19 @@ pub trait GroupsAccumulator: Send + std::any::Any {
     ///
     /// May be expensive; check the implementation before calling on hot paths.
     fn size(&self) -> usize;
+
+    /// Returns the most memory, in bytes, this accumulator holds while it grows
+    /// to `total_num_groups` groups, so that the memory can be reserved before
+    /// it grows. Defaults to [`Self::size`].
+    fn size_for_groups(&self, _total_num_groups: usize) -> usize {
+        self.size()
+    }
+
+    /// Returns the most memory held while merging states into `total_num_groups`
+    /// groups. Defaults to the growth estimate for updating groups.
+    fn size_for_merge(&self, total_num_groups: usize) -> usize {
+        self.size_for_groups(total_num_groups)
+    }
 }
 
 #[cfg(test)]

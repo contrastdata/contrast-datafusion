@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use datafusion_physical_expr_common::fingerprint::{Fingerprinter, NoFingerprint};
 use std::collections::HashMap;
 use std::fmt;
 use std::hash::Hash;
@@ -313,6 +314,19 @@ impl fmt::Display for CastExpr {
 }
 
 impl PhysicalExpr for CastExpr {
+    fn fingerprint(&self, state: &mut Fingerprinter) -> Result<(), NoFingerprint> {
+        let Self {
+            expr: _,
+            target_field,
+            explicit_target,
+            cast_options,
+        } = self;
+        state.write_hash(target_field.as_ref());
+        state.write_bool(*explicit_target);
+        state.write_hash(cast_options);
+        Ok(())
+    }
+
     fn data_type(&self, _input_schema: &Schema) -> Result<DataType> {
         Ok(self.cast_type().clone())
     }

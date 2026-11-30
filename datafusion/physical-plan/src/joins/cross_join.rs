@@ -150,13 +150,15 @@ impl CrossJoinExec {
         right: &Arc<dyn ExecutionPlan>,
         schema: SchemaRef,
     ) -> Result<PlanProperties> {
-        // Calculate equivalence properties
+        // Calculate equivalence properties. A cross join is an inner join
+        // without keys: no side is padded with NULLs, so the constants of
+        // both sides still hold.
         // TODO: Check equivalence properties of cross join, it may preserve
         //       ordering in some cases.
         let eq_properties = join_equivalence_properties(
             left.equivalence_properties().clone(),
             right.equivalence_properties().clone(),
-            &JoinType::Full,
+            &JoinType::Inner,
             schema,
             &[false, false],
             None,
@@ -253,6 +255,23 @@ impl DisplayAs for CrossJoinExec {
 }
 
 impl ExecutionPlan for CrossJoinExec {
+    fn fingerprint(
+        &self,
+        _state: &mut crate::fingerprint::Fingerprinter,
+    ) -> Result<crate::fingerprint::NodeFingerprint, crate::fingerprint::NoFingerprint>
+    {
+        // Every row of the left side with every row of the right side.
+        let Self {
+            left: _,
+            right: _,
+            schema: _,
+            left_fut: _,
+            metrics: _,
+            cache: _,
+        } = self;
+        Ok(crate::fingerprint::NodeFingerprint::Deterministic)
+    }
+
     fn name(&self) -> &'static str {
         "CrossJoinExec"
     }

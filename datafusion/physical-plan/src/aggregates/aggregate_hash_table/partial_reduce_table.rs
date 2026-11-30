@@ -61,7 +61,7 @@ impl AggregateHashTable<PartialReduceMarker> {
         &mut self,
         batch: &RecordBatch,
     ) -> Result<()> {
-        self.aggregate_batch_inner(batch, HashAggregateAccumulator::merge_batch)
+        self.aggregate_batch_inner::<false>(batch, HashAggregateAccumulator::merge_batch)
     }
 
     pub(in crate::aggregates) fn start_output(&mut self) -> Result<()> {

@@ -17,13 +17,15 @@
 
 use std::sync::Arc;
 
-use crate::physical_optimizer::test_utils::{parquet_exec, schema, sort_exec, sort_expr};
+use crate::physical_optimizer::test_utils::{
+    parquet_exec, projection_exec, schema, sort_exec, sort_expr,
+};
 
 use arrow::array::{cast::AsArray, record_batch, types::Int32Type};
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::prelude::SessionContext;
-use datafusion_common::config::ConfigOptions;
+use datafusion_common::config::{ConfigNonZeroUsize, ConfigOptions};
 use datafusion_expr::physical_planning_context::{ScalarSubqueryResults, SubqueryIndex};
 use datafusion_physical_expr_common::sort_expr::LexOrdering;
 use datafusion_physical_optimizer::PhysicalOptimizerRule;
@@ -206,4 +208,33 @@ async fn scalar_subquery_root_preserves_global_ordering_end_to_end() {
         })
         .collect();
     assert_eq!(values, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+}
+
+#[test]
+fn computed_projection_above_global_sort_keeps_one_output_partition() {
+    use arrow::datatypes::DataType;
+    use datafusion_physical_expr::expressions::{CastExpr, Column};
+    use datafusion_physical_plan::ExecutionPlanProperties;
+
+    let batch = record_batch!(("k", Int32, [5, 2, 1, 6, 4, 3])).unwrap();
+    let schema = batch.schema();
+    let input =
+        MemorySourceConfig::try_new_exec(&[vec![batch]], Arc::clone(&schema), None)
+            .unwrap();
+    let ordered = sort_exec([sort_expr("k", &schema)].into(), input);
+    let expr = CastExpr::new(Arc::new(Column::new("k", 0)), DataType::Utf8, None);
+    let mut plan =
+        projection_exec(vec![(Arc::new(expr), "text".into())], ordered).unwrap();
+    let mut config = ConfigOptions::new();
+    config.execution.target_partitions = 4;
+    config.execution.batch_size = ConfigNonZeroUsize::try_new(2).unwrap();
+    for rule in PhysicalOptimizer::new().rules {
+        plan = rule.optimize(plan, &config).unwrap();
+    }
+    assert_eq!(
+        plan.output_partitioning().partition_count(),
+        1,
+        "{}",
+        displayable(plan.as_ref()).indent(true)
+    );
 }

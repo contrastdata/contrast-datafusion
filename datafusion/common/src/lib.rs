@@ -50,6 +50,7 @@ pub mod format;
 pub mod hash_utils;
 pub mod heap_size;
 pub mod instant;
+pub mod key_summary;
 pub mod metadata;
 pub mod nested_struct;
 mod null_equality;

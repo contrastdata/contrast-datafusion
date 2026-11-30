@@ -19,16 +19,21 @@ use crate::aggregates::group_values::multi_group_by::{
     GroupColumn, Nulls, nulls_equal_to,
 };
 use crate::aggregates::group_values::null_builder::MaybeNullBufferBuilder;
+use crate::common::prefetch;
 use arrow::array::{
     Array, ArrayRef, AsArray, BooleanBufferBuilder, BufferBuilder, GenericBinaryArray,
     GenericByteArray, GenericStringArray, OffsetSizeTrait, types::GenericStringType,
 };
 use arrow::buffer::{OffsetBuffer, ScalarBuffer};
 use arrow::datatypes::{ByteArrayType, DataType, GenericBinaryType};
+use datafusion_common::utils::memory::estimate_peak_capacity;
 use datafusion_common::utils::proxy::VecAllocExt;
 use datafusion_common::utils::split_vec_min_alloc;
 use datafusion_common::{Result, exec_datafusion_err};
 use datafusion_physical_expr_common::binary_map::{INITIAL_BUFFER_CAPACITY, OutputType};
+use datafusion_physical_expr_common::group_hash_table::{
+    PREFETCH_ABOVE_BYTES, PREFETCH_DISTANCE,
+};
 use std::mem::size_of;
 use std::sync::Arc;
 use std::vec;
@@ -111,10 +116,45 @@ where
         B: ByteArrayType,
     {
         let array = array.as_bytes::<B>();
+        // The groups' offsets and bytes are read at random, the bytes at the
+        // offsets: past the cache, prefetching overlaps their loads.
+        if size_of_val(self.offsets.as_slice()) + self.buffer.len() > PREFETCH_ABOVE_BYTES
+        {
+            self.compare_rows::<B, true>(lhs_rows, array, rhs_rows, equal_to_results);
+        } else {
+            self.compare_rows::<B, false>(lhs_rows, array, rhs_rows, equal_to_results);
+        }
+    }
 
+    /// With `PREFETCH`, the offsets of the rows far ahead load while these
+    /// compare, and the bytes of the rows half as far ahead, whose offsets
+    /// loaded meanwhile.
+    fn compare_rows<B, const PREFETCH: bool>(
+        &self,
+        lhs_rows: &[usize],
+        array: &GenericByteArray<B>,
+        rhs_rows: &[usize],
+        equal_to_results: &mut BooleanBufferBuilder,
+    ) where
+        B: ByteArrayType,
+    {
+        let bytes = self.buffer.as_slice();
         for (idx, (&lhs_row, &rhs_row)) in
             lhs_rows.iter().zip(rhs_rows.iter()).enumerate()
         {
+            if PREFETCH {
+                if let Some(&ahead) = lhs_rows.get(idx + PREFETCH_DISTANCE)
+                    && let Some(offset) = self.offsets.get(ahead)
+                {
+                    prefetch(offset);
+                }
+                if let Some(&near) = lhs_rows.get(idx + PREFETCH_DISTANCE / 2)
+                    && let Some(offset) = self.offsets.get(near)
+                    && let Some(byte) = bytes.get(offset.as_usize())
+                {
+                    prefetch(byte);
+                }
+            }
             if !equal_to_results.get_bit(idx) {
                 continue;
             }
@@ -334,6 +374,17 @@ where
         self.buffer.capacity() * size_of::<u8>()
             + self.offsets.allocated_size()
             + self.nulls.allocated_size()
+    }
+
+    fn size_to_append(&self, num_rows: usize) -> usize {
+        let len = self.len().saturating_add(num_rows);
+        // New values are taken to be as long as the stored ones on average.
+        let bytes = self.buffer.len().saturating_add(
+            (self.buffer.len() / self.len().max(1)).saturating_mul(num_rows),
+        );
+        estimate_peak_capacity(self.buffer.capacity(), bytes)
+            + estimate_peak_capacity(self.offsets.capacity(), len + 1) * size_of::<O>()
+            + self.nulls.allocated_size_to_hold(len)
     }
 
     fn build(self: Box<Self>) -> ArrayRef {
