@@ -6322,6 +6322,24 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn test_pre_selection_scatter_of_a_sliced_right_side() {
+        // The right side starts at an offset into its buffers and holds a null.
+        let right =
+            BooleanArray::from(vec![Some(true), None, Some(false), Some(true), None])
+                .slice(1, 3);
+        let mask = BooleanArray::from(vec![true, false, true, true, false]);
+        let result = pre_selection_scatter(&mask, Some(&right), false).unwrap();
+        let expected = BooleanArray::from(vec![
+            None,
+            Some(false),
+            Some(false),
+            Some(true),
+            Some(false),
+        ]);
+        assert_eq!(result.into_array(5).unwrap().as_boolean(), &expected);
+    }
+
     /// Tests [`pre_selection_scatter`] with non-empty, null-free, mixed masks.
     #[test]
     fn test_pre_selection_scatter() {
