@@ -6525,6 +6525,99 @@ mod tests {
         Ok(())
     }
 
+    /// The groups an ordering proves complete, and every group left at EOF, are
+    /// materialized once and emitted as `batch_size` slices of that one batch,
+    /// instead of being removed from the table `batch_size` groups at a time,
+    /// which shifts every remaining group on each removal.
+    #[tokio::test]
+    async fn ordered_partial_aggregate_materializes_completed_groups_once() -> Result<()>
+    {
+        use arrow::array::AsArray;
+        use arrow::datatypes::Int64Type;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("sort_col", DataType::Int32, false),
+            Field::new("group_col", DataType::Int32, false),
+            Field::new("value_col", DataType::Int64, false),
+        ]));
+        let groups_per_key = 1000;
+        let batch_size = 64;
+        let key_batch = |key: i32| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int32Array::from(vec![key; groups_per_key])),
+                    Arc::new(Int32Array::from_iter_values(
+                        (0..groups_per_key as i32).rev(),
+                    )),
+                    Arc::new(Int64Array::from(vec![1; groups_per_key])),
+                ],
+            )
+        };
+        let ordering = LexOrdering::new([PhysicalSortExpr::new_default(Arc::new(
+            Column::new("sort_col", 0),
+        ))])
+        .unwrap();
+        let input = TestMemoryExec::try_new(
+            &[vec![key_batch(1)?, key_batch(2)?]],
+            Arc::clone(&schema),
+            None,
+        )?
+        .try_with_sort_information(vec![ordering])?;
+        let input = Arc::new(TestMemoryExec::update_cache(&Arc::new(input)));
+
+        let aggregate = AggregateExec::try_new(
+            AggregateMode::Partial,
+            PhysicalGroupBy::new_single(vec![
+                (col("sort_col", &schema)?, "sort_col".to_string()),
+                (col("group_col", &schema)?, "group_col".to_string()),
+            ]),
+            vec![Arc::new(
+                AggregateExprBuilder::new(count_udaf(), vec![col("value_col", &schema)?])
+                    .schema(Arc::clone(&schema))
+                    .alias("count_value")
+                    .build()?,
+            )],
+            vec![None],
+            input,
+            Arc::clone(&schema),
+        )?;
+        assert!(matches!(
+            aggregate.group_clustering_mode(),
+            GroupClusteringMode::Partial(_)
+        ));
+
+        let task_ctx = new_migrated_hash_ctx(batch_size);
+        let stream = aggregate.execute_typed(0, &task_ctx)?;
+        assert!(matches!(stream, StreamType::ClusteredPartialAggregate(_)));
+        let stream: SendableRecordBatchStream = stream.into();
+        let output = collect(stream).await?;
+
+        assert!(output.iter().all(|batch| batch.num_rows() <= batch_size));
+        let total_rows: usize = output.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(total_rows, 2 * groups_per_key);
+        for batch in &output {
+            let counts = batch.column(2).as_primitive::<Int64Type>();
+            assert!(counts.values().iter().all(|count| *count == 1));
+        }
+
+        // Slices of one materialized batch are adjacent views of the same
+        // values buffer; each separate materialization starts a new buffer.
+        let mut materializations = 0;
+        let mut next_ptr = None;
+        for batch in &output {
+            let values = batch.column(1).as_primitive::<Int32Type>().values();
+            if next_ptr != Some(values.as_ptr()) {
+                materializations += 1;
+            }
+            next_ptr = Some(values.as_ptr().wrapping_add(values.len()));
+        }
+        // One for the completed `sort_col = 1` groups, one for the groups at EOF.
+        assert_eq!(materializations, 2);
+
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_drop_cancel_without_groups() -> Result<()> {
         let task_ctx = Arc::new(TaskContext::default());
