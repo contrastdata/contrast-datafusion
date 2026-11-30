@@ -4831,6 +4831,153 @@ mod test {
         assert_eq!(num_rows, 8);
     }
 
+    /// Counts the rows a filter checks, wherever the scan evaluates it.
+    #[derive(Debug)]
+    struct CountingExpr {
+        inner: Arc<dyn PhysicalExpr>,
+        rows: Arc<AtomicUsize>,
+    }
+
+    impl PartialEq for CountingExpr {
+        fn eq(&self, other: &Self) -> bool {
+            self.inner.eq(&other.inner) && Arc::ptr_eq(&self.rows, &other.rows)
+        }
+    }
+
+    impl Eq for CountingExpr {}
+
+    impl std::hash::Hash for CountingExpr {
+        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+            self.inner.hash(state);
+        }
+    }
+
+    impl fmt::Display for CountingExpr {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "{}", self.inner)
+        }
+    }
+
+    impl PhysicalExpr for CountingExpr {
+        fn data_type(&self, input_schema: &Schema) -> Result<DataType> {
+            self.inner.data_type(input_schema)
+        }
+
+        fn nullable(&self, input_schema: &Schema) -> Result<bool> {
+            self.inner.nullable(input_schema)
+        }
+
+        fn evaluate(
+            &self,
+            batch: &RecordBatch,
+        ) -> Result<datafusion_expr::ColumnarValue> {
+            self.rows.fetch_add(batch.num_rows(), Ordering::Relaxed);
+            self.inner.evaluate(batch)
+        }
+
+        fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> {
+            vec![&self.inner]
+        }
+
+        fn with_new_children(
+            self: Arc<Self>,
+            mut children: Vec<Arc<dyn PhysicalExpr>>,
+        ) -> Result<Arc<dyn PhysicalExpr>> {
+            Ok(Arc::new(Self {
+                inner: children.remove(0),
+                rows: Arc::clone(&self.rows),
+            }))
+        }
+
+        fn fmt_sql(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            self.inner.fmt_sql(f)
+        }
+    }
+
+    /// The rows a scan outputs of `file`.
+    async fn scanned_rows(
+        morselizer: &ParquetMorselizer,
+        file: &PartitionedFile,
+    ) -> usize {
+        let stream = open_file(morselizer, file.clone()).await.unwrap();
+        count_batches_and_rows(stream).await.1
+    }
+
+    /// A join's dynamic filter, an IN list of 50 keys, checks each row of a
+    /// scan once, wherever the scan evaluates it: after decoding in a file
+    /// opened while the filter is sampled, while decoding in a file opened
+    /// after, and while decoding when the scan pushes its whole predicate down.
+    /// A scan that leaves the filter to the operators after it checks no row.
+    #[tokio::test]
+    async fn dynamic_filter_checks_each_row_once() {
+        // More rows than a filter's sample.
+        let rows = 100_000;
+        let batch = record_batch!(
+            ("a", Int32, (0..rows).map(Some).collect::<Vec<_>>()),
+            ("b", Int32, (0..rows).map(Some).collect::<Vec<_>>())
+        )
+        .unwrap();
+        let schema = batch.schema();
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let mut files = vec![];
+        for name in ["first.parquet", "second.parquet"] {
+            let size = write_parquet(Arc::clone(&store), name, batch.clone()).await;
+            files.push(PartitionedFile::new(name.to_string(), size as u64));
+        }
+        let keys: Vec<Expr> = (0..rows).step_by(2_000).map(lit).collect();
+        let checked = Arc::new(AtomicUsize::new(0));
+        let counted: Arc<dyn PhysicalExpr> = Arc::new(CountingExpr {
+            inner: logical2physical(&col("a").in_list(keys, false), &schema),
+            rows: Arc::clone(&checked),
+        });
+        let dynamic = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![Arc::new(Column::new("a", 0)) as Arc<dyn PhysicalExpr>],
+            counted,
+        ));
+        dynamic.mark_complete();
+        let predicate = dynamic as Arc<dyn PhysicalExpr>;
+        let scan = |adaptive: bool, pushdown: bool, metrics: &ExecutionPlanMetricsSet| {
+            ParquetMorselizerBuilder::new()
+                .with_store(Arc::clone(&store))
+                .with_schema(Arc::clone(&schema))
+                .with_projection_indices(&[0, 1])
+                .with_predicate(Arc::clone(&predicate))
+                .with_adaptive_row_filters(adaptive)
+                .with_pushdown_filters(pushdown)
+                .with_metrics(metrics.clone())
+                .build()
+        };
+        let rows = rows as usize;
+
+        let metrics = ExecutionPlanMetricsSet::new();
+        let adaptive = scan(true, false, &metrics);
+        // The first file evaluates the filter after decoding, as it samples it.
+        assert_eq!(scanned_rows(&adaptive, &files[0]).await, 50);
+        assert_eq!(checked.swap(0, Ordering::Relaxed), rows);
+        assert_eq!(counter_metric_value(&metrics, "pushdown_rows_pruned"), 0);
+        // The second, after a full sample, while decoding.
+        assert_eq!(scanned_rows(&adaptive, &files[1]).await, 50);
+        assert_eq!(checked.swap(0, Ordering::Relaxed), rows);
+        assert_eq!(
+            counter_metric_value(&metrics, "pushdown_rows_pruned"),
+            rows - 50
+        );
+
+        let metrics = ExecutionPlanMetricsSet::new();
+        let pushed_down = scan(false, true, &metrics);
+        assert_eq!(scanned_rows(&pushed_down, &files[0]).await, 50);
+        assert_eq!(checked.swap(0, Ordering::Relaxed), rows);
+        assert_eq!(
+            counter_metric_value(&metrics, "pushdown_rows_pruned"),
+            rows - 50
+        );
+
+        let metrics = ExecutionPlanMetricsSet::new();
+        let not_pushed_down = scan(false, false, &metrics);
+        assert_eq!(scanned_rows(&not_pushed_down, &files[0]).await, rows);
+        assert_eq!(checked.swap(0, Ordering::Relaxed), 0);
+    }
+
     #[tokio::test]
     async fn pending_rows_count_only_batches_emitted_before_publication() {
         let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;

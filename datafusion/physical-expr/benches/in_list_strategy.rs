@@ -24,6 +24,7 @@
 //! | Narrow integer cases | Int16, Float16 | larger value domain | 4, 64, 256 |
 //! | 32-bit primitive cases | Int32, Float32 | small and large lists | 4, 32, 64, 256 |
 //! | 64-bit primitive cases | Int64, TimestampNs | small and large lists | 4, 16, 32, 128 |
+//! | Dense key cases | Int32, Int64 | keys within 1..=204,000 | 51, 1000 |
 //! | 128-bit interval cases | IntervalMonthDayNano | small lists | 4 |
 //! | Decimal128 cases | Decimal128 | larger lists | 5, 64 |
 //! | Utf8 short-string cases | Utf8 | 8-byte strings | 4, 64, 256 |
@@ -469,6 +470,35 @@ fn bench_primitive(c: &mut Criterion) {
                     match_pct as f64 / 100.0,
                     |rng| i128::from(rng.random::<i64>()),
                     |v| ScalarValue::Decimal128(Some(v), 38, 10),
+                ),
+            );
+        }
+    }
+
+    // Keys of a dimension's surrogate key range, as a join's dynamic filter
+    // pushes them into a fact table scan.
+    for list_size in [51, 1000] {
+        for match_pct in MATCH_RATES {
+            bench_numeric::<i32, Int32Array>(
+                c,
+                "primitive",
+                &format!("i32/dense_keys/list={list_size}/match={match_pct}%"),
+                &NumericBenchConfig::new(
+                    list_size,
+                    match_pct as f64 / 100.0,
+                    |rng| rng.random_range(1..=204_000),
+                    |v| ScalarValue::Int32(Some(v)),
+                ),
+            );
+            bench_numeric::<i64, Int64Array>(
+                c,
+                "primitive",
+                &format!("i64/dense_keys/list={list_size}/match={match_pct}%"),
+                &NumericBenchConfig::new(
+                    list_size,
+                    match_pct as f64 / 100.0,
+                    |rng| rng.random_range(1..=204_000),
+                    |v| ScalarValue::Int64(Some(v)),
                 ),
             );
         }

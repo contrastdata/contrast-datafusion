@@ -38,18 +38,10 @@ pub(super) fn instantiate_primitive_filter(
         DataType::Int16 => Arc::new(BitmapFilter::<Int16Type>::try_new(in_array)?),
         DataType::UInt16 => Arc::new(BitmapFilter::<UInt16Type>::try_new(in_array)?),
         DataType::Float16 => Arc::new(BitmapFilter::<Float16Type>::try_new(in_array)?),
-        DataType::Int32 => {
-            Arc::new(PrimitiveHashSetFilter::<Int32Type>::try_new(in_array)?)
-        }
-        DataType::Int64 => {
-            Arc::new(PrimitiveHashSetFilter::<Int64Type>::try_new(in_array)?)
-        }
-        DataType::UInt32 => {
-            Arc::new(PrimitiveHashSetFilter::<UInt32Type>::try_new(in_array)?)
-        }
-        DataType::UInt64 => {
-            Arc::new(PrimitiveHashSetFilter::<UInt64Type>::try_new(in_array)?)
-        }
+        DataType::Int32 => range_bitmap_or_hash_set::<Int32Type>(in_array)?,
+        DataType::Int64 => range_bitmap_or_hash_set::<Int64Type>(in_array)?,
+        DataType::UInt32 => range_bitmap_or_hash_set::<UInt32Type>(in_array)?,
+        DataType::UInt64 => range_bitmap_or_hash_set::<UInt64Type>(in_array)?,
         DataType::Decimal128(_, _) => {
             Arc::new(PrimitiveHashSetFilter::<Decimal128Type>::try_new(in_array)?)
         }
@@ -66,6 +58,19 @@ pub(super) fn instantiate_primitive_filter(
     };
 
     Ok(Some(filter))
+}
+
+/// A [`RangeBitmapFilter`] if the list's values span a short enough range,
+/// else a hash set.
+fn range_bitmap_or_hash_set<T>(in_array: &ArrayRef) -> Result<StaticFilterRef>
+where
+    T: RangeBitmapType,
+    T::Native: Hash + Eq,
+{
+    Ok(match RangeBitmapFilter::<T>::try_new(in_array)? {
+        Some(filter) => Arc::new(filter),
+        None => Arc::new(PrimitiveHashSetFilter::<T>::try_new(in_array)?),
+    })
 }
 
 fn instantiate_branchless_filter(in_array: &ArrayRef) -> Result<Option<StaticFilterRef>> {
@@ -319,6 +324,127 @@ where
     }
 }
 
+/// Integer Arrow types supported by [`RangeBitmapFilter`]: 4- and 8-byte
+/// integers, whose values are offsets from the list's minimum.
+pub(super) trait RangeBitmapType:
+    ArrowPrimitiveType + Send + Sync + 'static
+{
+    /// `value - min` as an unsigned distance, wrapping for values below `min`.
+    fn offset(value: Self::Native, min: Self::Native) -> u64;
+}
+
+macro_rules! range_bitmap_type {
+    ($arrow_type:ty, $unsigned:ty) => {
+        impl RangeBitmapType for $arrow_type {
+            #[inline(always)]
+            fn offset(value: Self::Native, min: Self::Native) -> u64 {
+                (value as $unsigned).wrapping_sub(min as $unsigned) as u64
+            }
+        }
+    };
+}
+
+range_bitmap_type!(Int32Type, u32);
+range_bitmap_type!(UInt32Type, u32);
+range_bitmap_type!(Int64Type, u64);
+range_bitmap_type!(UInt64Type, u64);
+
+/// A bitmap of any range up to this many bits is used, whatever the list
+/// length: 256 KiB, which stays in the L2 cache of current server cores.
+const RANGE_BITMAP_MIN_BITS: u64 = 1 << 21;
+/// Bits a longer list may spend per value: 8 bytes, about what a hash set
+/// spends on one.
+const RANGE_BITMAP_BITS_PER_VALUE: u64 = 64;
+/// No bitmap is larger than this: 2 MiB. Past it, random probes miss the
+/// cache and a hash set is faster.
+const RANGE_BITMAP_MAX_BITS: u64 = 1 << 24;
+
+/// `IN` filter for integer lists whose values span a short range: one bit per
+/// value from the list's minimum to its maximum.
+///
+/// A value is checked by its offset from the minimum, clamped to a bit past
+/// the maximum that is never set, so the check takes no branch. Measured on
+/// Graviton4 cores, it takes about 1 ns a value while the bitmap fits in L2,
+/// where a hash set takes 2–12 ns.
+pub(super) struct RangeBitmapFilter<T: RangeBitmapType> {
+    null_count: usize,
+    min: T::Native,
+    /// The offset of a bit past the maximum, which is never set.
+    past_max: u64,
+    bits: Box<[u64]>,
+}
+
+impl<T: RangeBitmapType> RangeBitmapFilter<T> {
+    /// The filter for `in_array`, or `None` if it has no non-null values or
+    /// they span too wide a range for a bitmap.
+    pub(super) fn try_new(in_array: &ArrayRef) -> Result<Option<Self>> {
+        let in_array = in_array.as_primitive_opt::<T>().ok_or_else(|| {
+            exec_datafusion_err!("RangeBitmapFilter: expected {} array", T::DATA_TYPE)
+        })?;
+        let values = || in_array.iter().flatten();
+        let (Some(min), Some(max)) = (
+            values().reduce(|a, b| if b < a { b } else { a }),
+            values().reduce(|a, b| if b > a { b } else { a }),
+        ) else {
+            return Ok(None);
+        };
+        let non_null_count = (in_array.len() - in_array.null_count()) as u64;
+        let budget = RANGE_BITMAP_MIN_BITS
+            .max(non_null_count.saturating_mul(RANGE_BITMAP_BITS_PER_VALUE))
+            .min(RANGE_BITMAP_MAX_BITS);
+        let span = T::offset(max, min);
+        if span >= budget {
+            return Ok(None);
+        }
+        let past_max = span + 1;
+        let mut bits = vec![0u64; past_max as usize / 64 + 1].into_boxed_slice();
+        for value in values() {
+            let offset = T::offset(value, min);
+            bits[(offset / 64) as usize] |= 1 << (offset % 64);
+        }
+        Ok(Some(Self {
+            null_count: in_array.null_count(),
+            min,
+            past_max,
+            bits,
+        }))
+    }
+
+    #[inline(always)]
+    fn check(&self, needle: T::Native) -> bool {
+        let offset = T::offset(needle, self.min).min(self.past_max);
+        // SAFETY: `offset <= past_max`, and `bits` holds `past_max / 64 + 1` words.
+        let word = unsafe { *self.bits.get_unchecked((offset / 64) as usize) };
+        (word >> (offset % 64)) & 1 != 0
+    }
+}
+
+impl<T: RangeBitmapType> StaticFilter for RangeBitmapFilter<T> {
+    fn null_count(&self) -> usize {
+        self.null_count
+    }
+
+    fn contains(&self, v: &dyn Array, negated: bool) -> Result<BooleanArray> {
+        let v = v.as_primitive_opt::<T>().ok_or_else(|| {
+            exec_datafusion_err!("RangeBitmapFilter: expected {} array", T::DATA_TYPE)
+        })?;
+        let input_values = v.values();
+        Ok(build_in_list_result(
+            v.len(),
+            v.nulls(),
+            self.null_count > 0,
+            negated,
+            #[inline(always)]
+            |i| {
+                // SAFETY: `build_in_list_result` invokes this closure for
+                // indices in `0..v.len()`, which matches `input_values.len()`.
+                let needle = unsafe { *input_values.get_unchecked(i) };
+                self.check(needle)
+            },
+        ))
+    }
+}
+
 /// Wrapper for f32 that implements Hash and Eq using bit comparison.
 /// This treats NaN values as equal to each other when they have the same bit pattern.
 #[derive(Clone, Copy)]
@@ -446,7 +572,7 @@ mod tests {
 
     use arrow::array::{
         DictionaryArray, Float16Array, Float32Array, Float64Array, Int8Array, Int16Array,
-        UInt8Array, UInt16Array, UInt32Array,
+        Int32Array, Int64Array, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
     };
     use half::f16;
 
@@ -664,6 +790,183 @@ mod tests {
             BooleanArray::from(vec![Some(false), Some(false), None, None])
         );
 
+        Ok(())
+    }
+
+    /// The bitmap's answers to `needles`, `IN` and `NOT IN`, match the hash
+    /// set's.
+    fn assert_matches_hash_set<T>(
+        haystack: ArrayRef,
+        needles: &dyn Array,
+        hash_set: &dyn StaticFilter,
+    ) -> Result<()>
+    where
+        T: RangeBitmapType,
+    {
+        let bitmap = RangeBitmapFilter::<T>::try_new(&haystack)?
+            .expect("the list spans a short range");
+        for negated in [false, true] {
+            assert_eq!(
+                bitmap.contains(needles, negated)?,
+                hash_set.contains(needles, negated)?,
+                "negated: {negated}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn range_bitmap_filter_i64_matches_hash_set_with_nulls() -> Result<()> {
+        // 51 keys over 1..=204_000, as a join on item keys pushes down.
+        let mut keys: Vec<Option<i64>> = (0..51).map(|i| Some(1 + i * 3_997)).collect();
+        for haystack_nulls in [false, true] {
+            if haystack_nulls {
+                keys.push(None);
+            }
+            let haystack: ArrayRef = Arc::new(Int64Array::from(keys.clone()));
+            let mut needles: Vec<Option<i64>> =
+                (-10..210_000).step_by(7).map(Some).collect();
+            needles.extend(keys.iter().copied());
+            needles.extend([
+                None,
+                Some(i64::MIN),
+                Some(i64::MAX),
+                Some(0),
+                Some(204_000),
+            ]);
+            let needles = Int64Array::from(needles);
+            let hash_set = PrimitiveHashSetFilter::<Int64Type>::try_new(&haystack)?;
+            assert_matches_hash_set::<Int64Type>(haystack, &needles, &hash_set)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn range_bitmap_filter_i32_spans_zero() -> Result<()> {
+        let haystack: ArrayRef = Arc::new(Int32Array::from(vec![
+            Some(-40),
+            Some(-1),
+            Some(0),
+            None,
+            Some(17),
+            Some(4_000),
+        ]));
+        let needles = Int32Array::from(vec![
+            Some(i32::MIN),
+            Some(-41),
+            Some(-40),
+            Some(-1),
+            Some(0),
+            Some(1),
+            None,
+            Some(17),
+            Some(4_000),
+            Some(4_001),
+            Some(i32::MAX),
+        ]);
+        let hash_set = PrimitiveHashSetFilter::<Int32Type>::try_new(&haystack)?;
+        assert_matches_hash_set::<Int32Type>(Arc::clone(&haystack), &needles, &hash_set)?;
+        assert_contains(
+            &RangeBitmapFilter::<Int32Type>::try_new(&haystack)?.unwrap(),
+            &needles,
+            vec![
+                None,
+                None,
+                Some(true),
+                Some(true),
+                Some(true),
+                None,
+                None,
+                Some(true),
+                Some(true),
+                None,
+                None,
+            ],
+        )
+    }
+
+    #[test]
+    fn range_bitmap_filter_u64_at_the_top_of_the_domain() -> Result<()> {
+        let haystack: ArrayRef = Arc::new(UInt64Array::from(vec![
+            u64::MAX - 70,
+            u64::MAX - 3,
+            u64::MAX,
+        ]));
+        let needles = UInt64Array::from(vec![
+            0,
+            1,
+            u64::MAX - 71,
+            u64::MAX - 70,
+            u64::MAX - 4,
+            u64::MAX - 3,
+            u64::MAX,
+        ]);
+        let hash_set = PrimitiveHashSetFilter::<UInt64Type>::try_new(&haystack)?;
+        assert_matches_hash_set::<UInt64Type>(haystack, &needles, &hash_set)
+    }
+
+    #[test]
+    fn range_bitmap_filter_handles_dictionary_and_sliced_needles() -> Result<()> {
+        let haystack: ArrayRef = Arc::new(Int64Array::from(vec![5, 9, 300]));
+        let filter = RangeBitmapFilter::<Int64Type>::try_new(&haystack)?.unwrap();
+        let filter = DictionaryFilter::new(Arc::new(filter));
+        let keys = Int8Array::from(vec![Some(0), Some(1), None, Some(2)]);
+        let values = Arc::new(Int64Array::from(vec![Some(9), Some(10), Some(300)]));
+        let needles = DictionaryArray::try_new(keys, values)?;
+        assert_contains(
+            &filter,
+            &needles,
+            vec![Some(true), Some(false), None, Some(true)],
+        )?;
+        let needles = Int64Array::from(vec![1, 5, 6, 300, 301]).slice(1, 3);
+        assert_contains(&filter, &needles, vec![Some(true), Some(false), Some(true)])
+    }
+
+    #[test]
+    fn range_bitmap_filter_declines_empty_and_wide_lists() -> Result<()> {
+        let empty: ArrayRef = Arc::new(Int64Array::from(Vec::<i64>::new()));
+        assert!(RangeBitmapFilter::<Int64Type>::try_new(&empty)?.is_none());
+        let nulls: ArrayRef = Arc::new(Int64Array::from(vec![None, None]));
+        assert!(RangeBitmapFilter::<Int64Type>::try_new(&nulls)?.is_none());
+
+        // A short list may span the minimum budget, and no more.
+        let span = |width: i64| -> ArrayRef {
+            Arc::new(Int64Array::from(vec![7, 7 + width - 1]))
+        };
+        let min_bits = RANGE_BITMAP_MIN_BITS as i64;
+        assert!(RangeBitmapFilter::<Int64Type>::try_new(&span(min_bits))?.is_some());
+        assert!(RangeBitmapFilter::<Int64Type>::try_new(&span(min_bits + 1))?.is_none());
+        let wide: ArrayRef = Arc::new(Int64Array::from(vec![i64::MIN, i64::MAX]));
+        assert!(RangeBitmapFilter::<Int64Type>::try_new(&wide)?.is_none());
+
+        // A longer list may spend its bits per value, up to the maximum.
+        let long = |values: i64, width: i64| -> ArrayRef {
+            Arc::new(Int64Array::from_iter_values(
+                (0..values - 1).chain([width - 1]),
+            ))
+        };
+        let per_value = RANGE_BITMAP_BITS_PER_VALUE as i64;
+        let values = 2 * min_bits / per_value;
+        assert!(
+            RangeBitmapFilter::<Int64Type>::try_new(&long(values, values * per_value))?
+                .is_some()
+        );
+        assert!(
+            RangeBitmapFilter::<Int64Type>::try_new(&long(
+                values,
+                values * per_value + 1
+            ))?
+            .is_none()
+        );
+        let max_bits = RANGE_BITMAP_MAX_BITS as i64;
+        let values = 2 * max_bits / per_value;
+        assert!(
+            RangeBitmapFilter::<Int64Type>::try_new(&long(values, max_bits))?.is_some()
+        );
+        assert!(
+            RangeBitmapFilter::<Int64Type>::try_new(&long(values, max_bits + 1))?
+                .is_none()
+        );
         Ok(())
     }
 }
