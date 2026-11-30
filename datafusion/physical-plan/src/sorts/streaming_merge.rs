@@ -88,6 +88,7 @@ impl std::fmt::Debug for SortedSpillFile {
 pub struct StreamingMergeBuilder<'a> {
     streams: Vec<SendableRecordBatchStream>,
     sorted_spill_files: Vec<SortedSpillFile>,
+    spill_read_budget: Option<usize>,
     spill_manager: Option<SpillManager>,
     schema: Option<SchemaRef>,
     expressions: Option<&'a LexOrdering>,
@@ -116,6 +117,11 @@ impl<'a> StreamingMergeBuilder<'a> {
         sorted_spill_files: Vec<SortedSpillFile>,
     ) -> Self {
         self.sorted_spill_files = sorted_spill_files;
+        self
+    }
+
+    pub(crate) fn with_spill_read_budget(mut self, bytes: usize) -> Self {
+        self.spill_read_budget = Some(bytes);
         self
     }
 
@@ -181,6 +187,7 @@ impl<'a> StreamingMergeBuilder<'a> {
         let Self {
             streams,
             sorted_spill_files,
+            spill_read_budget,
             spill_manager,
             schema,
             metrics,
@@ -225,6 +232,7 @@ impl<'a> StreamingMergeBuilder<'a> {
                 reservation,
                 fetch,
                 enable_round_robin_tie_breaker,
+                spill_read_budget.unwrap_or(usize::MAX),
             )
             .create_spillable_merge_stream());
         }

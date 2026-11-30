@@ -178,7 +178,7 @@ mod tests {
     };
     use crate::source::DataSource;
     use crate::tests::make_partition;
-    use crate::{PartitionedFile, TableSchema};
+    use crate::{PartitionedFile, ScanCost, TableSchema};
     use arrow::array::{AsArray, RecordBatch};
     use arrow::datatypes::{DataType, Field, Int32Type, Schema};
     use datafusion_common::DataFusionError;
@@ -1017,6 +1017,185 @@ mod tests {
         Ok(())
     }
 
+    /// `count` files of one morsel of two batches each, whose planning first waits on
+    /// I/O for a few polls.
+    fn files_that_wait(count: usize) -> FileStreamMorselTest {
+        let mut test = FileStreamMorselTest::new();
+        for i in 0..count {
+            let batch = 41 + 2 * i as i32;
+            test =
+                test.with_file(
+                    MockPlanner::builder(format!("file{}.parquet", i + 1))
+                        .add_plan(
+                            PendingPlannerBuilder::new(IoFutureId(i + 1))
+                                .with_polls_to_resolve(PollsToResolve(3)),
+                        )
+                        .add_plan(MockPlanBuilder::new().with_morsel_batches(
+                            MorselId(10 + i),
+                            vec![batch, batch + 1],
+                        ))
+                        .return_none(),
+                );
+        }
+        test.with_max_lookahead(16)
+    }
+
+    /// Three files of one morsel of two batches each.
+    fn three_files_of_two_batches() -> FileStreamMorselTest {
+        let mut test = FileStreamMorselTest::new();
+        for (i, morsel) in [10, 11, 12].into_iter().enumerate() {
+            let batch = 41 + 2 * i as i32;
+            test =
+                test.with_file(
+                    MockPlanner::builder(format!("file{}.parquet", i + 1))
+                        .add_plan(MockPlanBuilder::new().with_morsel_batches(
+                            MorselId(morsel),
+                            vec![batch, batch + 1],
+                        ))
+                        .return_none(),
+                );
+        }
+        test.with_max_lookahead(16)
+    }
+
+    /// The position of `line` among the lines of `run`.
+    fn line_of(run: &str, line: &str) -> usize {
+        run.lines()
+            .position(|l| l.trim() == line)
+            .unwrap_or_else(|| panic!("no line {line:?} in\n{run}"))
+    }
+
+    /// Verifies that a morselizer that plans two files with data ahead has the
+    /// third file planned while the first is read, its batches in order.
+    #[tokio::test]
+    async fn morsel_files_ahead_planned_while_reading() -> Result<()> {
+        // Files at hand, as cached ones are: the stream never waits, and plans one ahead.
+        let mut test = three_files_of_two_batches();
+        test.morselizer = test.morselizer.with_files_ahead(2);
+        let run = test.run().await.unwrap();
+        assert!(run.starts_with(
+            "----- Output Stream -----\nBatch: 41\nBatch: 42\nBatch: 43\nBatch: 44\nBatch: 45\nBatch: 46\nDone"
+        ));
+        assert!(
+            line_of(&run, "morsel_stream_finished: MorselId(10)")
+                < line_of(&run, "morselize_file: file3.parquet"),
+            "{run}"
+        );
+        Ok(())
+    }
+
+    /// Verifies that a stream that waits for its next file plans twice as many
+    /// ahead, up to the morselizer's files ahead: files that wait on I/O are
+    /// planned further and further ahead.
+    #[tokio::test]
+    async fn morsel_files_ahead_grow_while_the_stream_waits() -> Result<()> {
+        let mut test = files_that_wait(6);
+        test.morselizer = test.morselizer.with_files_ahead(4);
+        let run = test.run().await.unwrap();
+        assert!(run.starts_with(
+            "----- Output Stream -----\nBatch: 41\nBatch: 42\nBatch: 43\nBatch: 44"
+        ));
+        // The stream reads its first file with one planned ahead; waiting for the
+        // second, it plans more: the fourth is planned before the second is read.
+        assert!(
+            line_of(&run, "morsel_stream_finished: MorselId(10)")
+                < line_of(&run, "morselize_file: file3.parquet"),
+            "{run}"
+        );
+        assert!(
+            line_of(&run, "morselize_file: file4.parquet")
+                < line_of(&run, "morsel_stream_finished: MorselId(11)"),
+            "{run}"
+        );
+        Ok(())
+    }
+
+    /// Verifies that a stream whose waits are shorter than a remote read, as reads
+    /// of a local cache are, plans one file ahead however far it may plan.
+    #[tokio::test]
+    async fn morsel_files_ahead_stay_while_waits_are_short() -> Result<()> {
+        let mut test = files_that_wait(6)
+            .with_wait_for_more_ahead(std::time::Duration::from_secs(3600));
+        test.morselizer = test.morselizer.with_files_ahead(4);
+        let run = test.run().await.unwrap();
+        assert!(
+            line_of(&run, "morsel_stream_finished: MorselId(11)")
+                < line_of(&run, "morselize_file: file4.parquet"),
+            "{run}"
+        );
+        Ok(())
+    }
+
+    /// Verifies that by default one file with data is planned ahead, however
+    /// far `max_lookahead` reaches.
+    #[tokio::test]
+    async fn morsel_one_file_with_data_planned_ahead_by_default() -> Result<()> {
+        let run = three_files_of_two_batches().run().await.unwrap();
+        assert!(
+            line_of(&run, "morselize_file: file3.parquet")
+                > line_of(&run, "morsel_stream_finished: MorselId(10)"),
+            "{run}"
+        );
+        Ok(())
+    }
+
+    /// Verifies that `max_lookahead` bounds the files planned ahead.
+    #[tokio::test]
+    async fn morsel_files_ahead_bounded_by_max_lookahead() -> Result<()> {
+        let mut test = three_files_of_two_batches().with_max_lookahead(1);
+        test.morselizer = test.morselizer.with_files_ahead(2);
+        let run = test.run().await.unwrap();
+        assert!(
+            line_of(&run, "morselize_file: file3.parquet")
+                > line_of(&run, "morsel_stream_finished: MorselId(10)"),
+            "{run}"
+        );
+        Ok(())
+    }
+
+    /// Verifies that a morselizer that would plan a file differently later
+    /// has the next file planned once the current one is read.
+    #[tokio::test]
+    async fn morsel_next_file_not_planned_ahead_of_its_morselizer() -> Result<()> {
+        let mut test = FileStreamMorselTest::new()
+            .with_file(
+                MockPlanner::builder("file1.parquet")
+                    .add_plan(MockPlanBuilder::new().with_morsel(MorselId(10), 41))
+                    .return_none(),
+            )
+            .with_file(
+                MockPlanner::builder("file2.parquet")
+                    .add_plan(MockPlanBuilder::new().with_morsel(MorselId(11), 42))
+                    .return_none(),
+            )
+            .with_max_lookahead(1);
+        test.morselizer = test.morselizer.with_nothing_planned_ahead();
+
+        insta::assert_snapshot!(test.run().await.unwrap(), @r"
+        ----- Output Stream -----
+        Batch: 41
+        Batch: 42
+        Done
+        ----- File Stream Events -----
+        morselize_file: file1.parquet
+        planner_created: file1.parquet
+        planner_called: file1.parquet
+        morsel_produced: file1.parquet, MorselId(10)
+        morsel_stream_started: MorselId(10)
+        morsel_stream_batch_produced: MorselId(10), BatchId(41)
+        morsel_stream_finished: MorselId(10)
+        morselize_file: file2.parquet
+        planner_created: file2.parquet
+        planner_called: file2.parquet
+        morsel_produced: file2.parquet, MorselId(11)
+        morsel_stream_started: MorselId(11)
+        morsel_stream_batch_produced: MorselId(11), BatchId(42)
+        morsel_stream_finished: MorselId(11)
+        ");
+
+        Ok(())
+    }
+
     /// Verifies that files pruned in planning are planned further ahead: their
     /// planner I/O overlaps, up to one file ahead again once a file has data.
     #[tokio::test]
@@ -1175,6 +1354,79 @@ mod tests {
         Ok(())
     }
 
+    /// Files of one morsel each, under a row limit and free to plan ahead: the first
+    /// `empty` files yield no rows, the next one a row each.
+    fn limited_files(empty: usize, total: usize) -> FileStreamMorselTest {
+        let mut test = FileStreamMorselTest::new();
+        for i in 0..total {
+            let batches = if i < empty {
+                vec![]
+            } else {
+                vec![41 + i as i32]
+            };
+            // Each file waits on I/O before its rows, as a file of an object store does.
+            test = test.with_file(
+                MockPlanner::builder(format!("file{}.parquet", i + 1))
+                    .add_plan(
+                        PendingPlannerBuilder::new(IoFutureId(i + 1))
+                            .with_polls_to_resolve(PollsToResolve(3)),
+                    )
+                    .add_plan(
+                        MockPlanBuilder::new()
+                            .with_morsel_batches(MorselId(10 + i), batches),
+                    )
+                    .return_none(),
+            );
+        }
+        test.morselizer = test.morselizer.with_files_ahead(16);
+        test.with_max_lookahead(16).with_limit(1)
+    }
+
+    /// Verifies that under a row limit a stream free to plan ahead holds one file
+    /// while its files meet the limit: a limit the first file meets opens no other.
+    #[tokio::test]
+    async fn morsel_limit_met_by_the_first_file_plans_nothing_ahead() -> Result<()> {
+        let run = limited_files(0, 4).run().await.unwrap();
+        assert!(
+            run.starts_with("----- Output Stream -----\nBatch: 41\nDone"),
+            "{run}"
+        );
+        assert!(!run.contains("morselize_file: file2.parquet"), "{run}");
+        Ok(())
+    }
+
+    /// Verifies that under a row limit a stream plans files ahead once its files
+    /// come up short, in growing waves: one file, then as many as its lookahead,
+    /// which waiting for its files grew, allows.
+    #[tokio::test]
+    async fn morsel_limit_plans_ahead_in_waves_once_files_come_up_short() -> Result<()> {
+        let run = limited_files(6, 8).run().await.unwrap();
+        assert!(
+            run.starts_with("----- Output Stream -----\nBatch: 47\nDone"),
+            "{run}"
+        );
+        // The first file alone, until it comes up short.
+        assert!(
+            line_of(&run, "morsel_stream_finished: MorselId(10)")
+                < line_of(&run, "morselize_file: file2.parquet"),
+            "{run}"
+        );
+        // Then, having waited for it, more than one at once: the third is planned
+        // before the second is read.
+        assert!(
+            line_of(&run, "morselize_file: file3.parquet")
+                < line_of(&run, "morsel_stream_finished: MorselId(11)"),
+            "{run}"
+        );
+        // But not the fourth, which waits for the stream to read one of them.
+        assert!(
+            line_of(&run, "morsel_stream_finished: MorselId(11)")
+                < line_of(&run, "morselize_file: file4.parquet"),
+            "{run}"
+        );
+        Ok(())
+    }
+
     /// Return a morsel test with two partitions:
     /// Partition 0: file1, file2, file3
     /// Partition 1: file4
@@ -1234,6 +1486,31 @@ mod tests {
         Batch: 102
         Batch: 103
         Batch: 201
+        Done
+        ----- File Stream Events -----
+        (omitted due to with_file_stream_events(false))
+        ");
+
+        Ok(())
+    }
+
+    /// Verifies that sibling streams take the costliest shared files first.
+    #[tokio::test]
+    async fn morsel_shared_files_costliest_first() -> Result<()> {
+        let test = two_partition_morsel_test()
+            .with_scan_cost("file3.parquet", 30)
+            .with_scan_cost("file4.parquet", 20)
+            .with_file_stream_events(false);
+
+        // The other files cost their size, less than either.
+        insta::assert_snapshot!(test.run().await.unwrap(), @r"
+        ----- Partition 0 -----
+        Done
+        ----- Partition 1 -----
+        Batch: 103
+        Batch: 201
+        Batch: 101
+        Batch: 102
         Done
         ----- File Stream Events -----
         (omitted due to with_file_stream_events(false))
@@ -1356,6 +1633,41 @@ mod tests {
         Done
         ----- Partition 1 -----
         Batch: 101
+        Batch: 102
+        Done
+        ----- File Stream Events -----
+        (omitted due to with_file_stream_events(false))
+        ");
+
+        Ok(())
+    }
+
+    /// Verifies that a stream does not plan ahead the last shared files, which
+    /// its siblings would read next.
+    #[tokio::test]
+    async fn morsel_planning_ahead_leaves_siblings_a_file() -> Result<()> {
+        let test = FileStreamMorselTest::new()
+            .with_file_in_partition(
+                PartitionId(0),
+                MockPlanner::builder("file1.parquet")
+                    .add_plan(MockPlanBuilder::new().with_morsel(MorselId(10), 101))
+                    .return_none(),
+            )
+            .with_file_in_partition(
+                PartitionId(0),
+                MockPlanner::builder("file2.parquet")
+                    .add_plan(MockPlanBuilder::new().with_morsel(MorselId(11), 102))
+                    .return_none(),
+            )
+            .with_max_lookahead(1)
+            .with_reads(vec![PartitionId(0), PartitionId(1), PartitionId(0)])
+            .with_file_stream_events(false);
+
+        insta::assert_snapshot!(test.run().await.unwrap(), @r"
+        ----- Partition 0 -----
+        Batch: 101
+        Done
+        ----- Partition 1 -----
         Batch: 102
         Done
         ----- File Stream Events -----
@@ -1529,10 +1841,12 @@ mod tests {
     struct FileStreamMorselTest {
         morselizer: MockMorselizer,
         partition_files: BTreeMap<PartitionId, Vec<String>>,
+        scan_costs: BTreeMap<String, u64>,
         preserve_order: bool,
         declared_output_partitioning: bool,
         enable_file_stream_work_stealing: bool,
         max_lookahead: usize,
+        wait_for_more_ahead: std::time::Duration,
         file_stream_events: bool,
         build_streams_on_first_read: bool,
         reads: Vec<PartitionId>,
@@ -1545,15 +1859,23 @@ mod tests {
             Self {
                 morselizer: MockMorselizer::new(),
                 partition_files: BTreeMap::new(),
+                scan_costs: BTreeMap::new(),
                 preserve_order: false,
                 declared_output_partitioning: false,
                 enable_file_stream_work_stealing: true,
                 max_lookahead: 0,
+                wait_for_more_ahead: std::time::Duration::ZERO,
                 file_stream_events: true,
                 build_streams_on_first_read: false,
                 reads: vec![],
                 limit: None,
             }
+        }
+
+        /// Sets what reading the file `name` is expected to cost.
+        fn with_scan_cost(mut self, name: &str, cost: u64) -> Self {
+            self.scan_costs.insert(name.to_string(), cost);
+            self
         }
 
         /// Adds one file and its root planner to partition 0.
@@ -1603,6 +1925,12 @@ mod tests {
         }
 
         /// Sets how many files each stream may plan ahead of the one it reads.
+        /// How long the stream waits for a file before it plans more ahead.
+        fn with_wait_for_more_ahead(mut self, wait: std::time::Duration) -> Self {
+            self.wait_for_more_ahead = wait;
+            self
+        }
+
         fn with_max_lookahead(mut self, max_lookahead: usize) -> Self {
             self.max_lookahead = max_lookahead;
             self
@@ -1698,6 +2026,7 @@ mod tests {
                         .with_partition(partition)
                         .with_shared_work_source(shared_work_source.clone())
                         .with_max_lookahead(self.max_lookahead)
+                        .with_wait_for_more_ahead(self.wait_for_more_ahead)
                         .with_morselizer(Box::new(self.morselizer.clone()))
                         .with_metrics(&metrics_set)
                         .build()?;
@@ -1726,6 +2055,7 @@ mod tests {
                         .with_partition(partition)
                         .with_shared_work_source(shared_work_source.clone())
                         .with_max_lookahead(self.max_lookahead)
+                        .with_wait_for_more_ahead(self.wait_for_more_ahead)
                         .with_morselizer(Box::new(self.morselizer.clone()))
                         .with_metrics(&metrics_set)
                         .build()?;
@@ -1792,7 +2122,13 @@ mod tests {
                         .get(&PartitionId(partition))
                         .into_iter()
                         .flat_map(|files| files.iter())
-                        .map(|name| PartitionedFile::new(name, 10))
+                        .map(|name| {
+                            let file = PartitionedFile::new(name, 10);
+                            match self.scan_costs.get(name) {
+                                Some(&cost) => file.with_extension(ScanCost(cost)),
+                                None => file,
+                            }
+                        })
                         .collect::<Vec<_>>()
                         .into()
                 })

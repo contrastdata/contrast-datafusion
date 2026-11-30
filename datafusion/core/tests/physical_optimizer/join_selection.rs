@@ -210,6 +210,118 @@ fn create_nested_with_min_max() -> (
     (big, medium, small)
 }
 
+/// A side whose byte size is below what its rows take in their fixed-width columns has a
+/// compressed size, such as a file's, and is collected only if its rows are few enough.
+#[tokio::test]
+async fn test_compressed_byte_size_does_not_collect_many_rows() {
+    let (threshold_num_rows, threshold_byte_size) = get_thresholds();
+    // A million Int32 rows take 4 MB, not the 128 KB the statistics give.
+    let compressed = Arc::new(StatisticsExec::new(
+        Statistics {
+            num_rows: Precision::Inexact(threshold_num_rows * 8),
+            total_byte_size: Precision::Inexact(threshold_byte_size / 8),
+            column_statistics: vec![ColumnStatistics::new_unknown()],
+        },
+        Schema::new(vec![Field::new("compressed_col", DataType::Int32, false)]),
+    ));
+    let big = Arc::new(StatisticsExec::new(
+        big_statistics(),
+        Schema::new(vec![Field::new("big_col", DataType::Int32, false)]),
+    ));
+    let join = Arc::new(
+        HashJoinExec::try_new(
+            Arc::clone(&compressed) as Arc<dyn ExecutionPlan>,
+            Arc::clone(&big) as Arc<dyn ExecutionPlan>,
+            vec![(
+                Arc::new(
+                    Column::new_with_schema("compressed_col", &compressed.schema())
+                        .unwrap(),
+                ),
+                Arc::new(Column::new_with_schema("big_col", &big.schema()).unwrap()),
+            )],
+            None,
+            &JoinType::Inner,
+            None,
+            PartitionMode::Auto,
+            NullEquality::NullEqualsNothing,
+            false,
+        )
+        .unwrap(),
+    );
+    let optimized = JoinSelection::new()
+        .optimize(join, &ConfigOptions::new())
+        .unwrap();
+    let join = match optimized.downcast_ref::<ProjectionExec>() {
+        Some(projection) => projection.input().downcast_ref::<HashJoinExec>(),
+        None => optimized.downcast_ref::<HashJoinExec>(),
+    }
+    .expect("a hash join");
+    assert_eq!(*join.partition_mode(), PartitionMode::Partitioned);
+}
+
+#[rstest]
+#[case(8, 32, 300_000, false, PartitionMode::CollectLeft)]
+#[case(128, 32, 300_000, false, PartitionMode::Partitioned)]
+#[case(8, 4, 300_000, false, PartitionMode::Partitioned)]
+#[case(8, 32, 2_000_000, false, PartitionMode::Partitioned)]
+#[case(8, 32, 300_000, true, PartitionMode::Partitioned)]
+fn shared_build_for_repeated_keys(
+    #[case] keys: u64,
+    #[case] streams: usize,
+    #[case] rows: usize,
+    #[case] disable_collect: bool,
+    #[case] expected: PartitionMode,
+) -> Result<()> {
+    let schema = Schema::new(vec![Field::new("k", DataType::UInt64, false)]);
+    let build = StatisticsExec::new(
+        Statistics {
+            num_rows: Precision::Inexact(rows),
+            total_byte_size: Precision::Inexact(rows * 8),
+            column_statistics: create_column_stats(Some(1), Some(keys), None),
+        },
+        schema.clone(),
+    );
+    let mut probe = StatisticsExec::new(
+        Statistics {
+            num_rows: Precision::Inexact(5_000_000),
+            total_byte_size: Precision::Inexact(40_000_000),
+            ..empty_statistics()
+        },
+        schema,
+    );
+    probe.cache = Arc::new(
+        Arc::unwrap_or_clone(probe.cache)
+            .with_partitioning(Partitioning::UnknownPartitioning(streams)),
+    );
+    let key = col("k", &build.schema())?;
+    let join = HashJoinExec::try_new(
+        Arc::new(build),
+        Arc::new(probe),
+        vec![(Arc::clone(&key), key)],
+        None,
+        &JoinType::Inner,
+        None,
+        PartitionMode::Auto,
+        NullEquality::NullEqualsNothing,
+        false,
+    )?;
+    let mut config = ConfigOptions::new();
+    config.execution.target_partitions = 64;
+    if disable_collect {
+        config.optimizer.hash_join_single_partition_threshold = 0;
+        config.optimizer.hash_join_single_partition_threshold_rows = 0;
+    }
+    let optimized = JoinSelection::new().optimize(Arc::new(join), &config)?;
+    assert_eq!(
+        optimized
+            .downcast_ref::<HashJoinExec>()
+            .unwrap()
+            .partition_mode(),
+        &expected
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_join_with_swap() {
     let (big, small) = create_big_and_small();
@@ -617,6 +729,52 @@ async fn test_join_no_swap() {
             .total_byte_size,
         Precision::Inexact(2097152)
     );
+}
+
+/// A narrow side of many rows takes more as the build side than a wider one of
+/// fewer, by the hash table's entries for its rows, and is probed instead.
+#[tokio::test]
+async fn test_join_builds_the_side_with_fewer_rows_and_entries() {
+    let side = |name: &str, rows: usize, row_bytes: usize| {
+        Arc::new(StatisticsExec::new(
+            Statistics {
+                num_rows: Precision::Inexact(rows),
+                total_byte_size: Precision::Inexact(rows * row_bytes),
+                column_statistics: vec![ColumnStatistics::new_unknown()],
+            },
+            Schema::new(vec![Field::new(name, DataType::Int64, false)]),
+        ))
+    };
+    let narrow = side("narrow", 10_000_000, 12);
+    let wide = side("wide", 2_000_000, 80);
+    let join = Arc::new(
+        HashJoinExec::try_new(
+            Arc::clone(&narrow) as _,
+            Arc::clone(&wide) as _,
+            vec![(
+                Arc::new(Column::new_with_schema("narrow", &narrow.schema()).unwrap()),
+                Arc::new(Column::new_with_schema("wide", &wide.schema()).unwrap()),
+            )],
+            None,
+            &JoinType::Inner,
+            None,
+            PartitionMode::Partitioned,
+            NullEquality::NullEqualsNothing,
+            false,
+        )
+        .unwrap(),
+    );
+
+    let optimized = JoinSelection::new()
+        .optimize(join, &ConfigOptions::new())
+        .unwrap();
+    let join = optimized
+        .downcast_ref::<ProjectionExec>()
+        .expect("A swapped join is projected back to its columns' order")
+        .input()
+        .downcast_ref::<HashJoinExec>()
+        .expect("The join stays a hash join");
+    assert_eq!(join.left().schema().field(0).name(), "wide");
 }
 
 #[rstest(

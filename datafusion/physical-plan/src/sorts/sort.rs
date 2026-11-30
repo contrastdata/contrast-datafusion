@@ -19,13 +19,17 @@
 //! It will do in-memory sorting if it has enough memory budget
 //! but spills to disk if needed.
 
+use std::collections::hash_map::DefaultHasher;
 use std::fmt;
 use std::fmt::{Debug, Formatter};
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use parking_lot::RwLock;
 
+use crate::coalesce_partitions::CoalescePartitionsExec;
 use crate::common::spawn_buffered;
+use crate::coop::CooperativeExec;
 use crate::execution_plan::{
     Boundedness, CardinalityEffect, EmissionType, has_same_children_properties,
     replace_children_if_necessary,
@@ -41,6 +45,7 @@ use crate::metrics::{
     BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet, SpillMetrics,
 };
 use crate::projection::{ProjectionExec, make_with_child, update_ordering};
+use crate::repartition::RepartitionExec;
 use crate::sorts::IncrementalSortIterator;
 use crate::sorts::streaming_merge::{SortedSpillFile, StreamingMergeBuilder};
 use crate::spill::get_record_batch_memory_size;
@@ -61,17 +66,21 @@ use arrow::array::{RecordBatch, RecordBatchOptions};
 use arrow::compute::{concat_batches, lexsort_to_indices, take_arrays};
 use arrow::datatypes::SchemaRef;
 use datafusion_common::config::SpillCompression;
-use datafusion_common::tree_node::TreeNodeRecursion;
+use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{
     DataFusionError, Result, assert_or_internal_err, internal_datafusion_err,
     unwrap_or_internal_err,
 };
+use datafusion_common_runtime::SpawnedTask;
 use datafusion_execution::TaskContext;
-use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
+use datafusion_execution::memory_pool::{
+    MemoryConsumer, MemoryLimit, MemoryReclaimer, MemoryReservation,
+};
 use datafusion_execution::runtime_env::RuntimeEnv;
 use datafusion_physical_expr::LexOrdering;
 use datafusion_physical_expr::PhysicalExpr;
 use datafusion_physical_expr::expressions::{DynamicFilterPhysicalExpr, lit};
+use datafusion_physical_expr_common::physical_expr::is_volatile;
 
 use futures::{StreamExt, TryStreamExt};
 use log::{debug, trace};
@@ -264,6 +273,76 @@ struct ExternalSorter {
     /// How much memory to reserve for performing in-memory sort/merges
     /// prior to spilling.
     sort_spill_reservation_bytes: usize,
+
+    /// Lets the memory pool take `in_mem_batches` while the sorter waits for input.
+    reclaimer: Arc<SortReclaimer>,
+    /// Writes what the pool takes, if the sorter runs on a runtime.
+    run_writer: Option<RunWriter>,
+    /// The runs the pool's reclaims are writing, which the final merge reads.
+    reclaimed: Vec<tokio::sync::oneshot::Receiver<Result<Option<SortedSpillFile>>>>,
+}
+
+/// A run to write, the batches it sorts, what they held in the sorter, and where it goes.
+type RunJob = (
+    SortedRun,
+    Vec<RecordBatch>,
+    MemoryReservation,
+    tokio::sync::oneshot::Sender<Result<Option<SortedSpillFile>>>,
+);
+
+/// Writes the runs that reclaims take from a sorter, on a task the sorter's own work started.
+/// A reclaim runs on whichever thread asks for memory, which may work for another query or for
+/// none; what sorting and writing the run allocates and frees counts toward the sorter's query
+/// this way, as the task inherits what spawned it.
+struct RunWriter {
+    jobs: tokio::sync::mpsc::UnboundedSender<RunJob>,
+    _task: SpawnedTask<()>,
+}
+
+impl RunWriter {
+    /// A writer on the current runtime, if there is one.
+    fn start() -> Option<Self> {
+        tokio::runtime::Handle::try_current().ok()?;
+        let (jobs, mut queue) = tokio::sync::mpsc::unbounded_channel::<RunJob>();
+        let task = SpawnedTask::spawn(async move {
+            while let Some((run, batches, reservation, done)) = queue.recv().await {
+                let _ = done.send(run.write(batches, reservation).await);
+            }
+        });
+        Some(Self { jobs, _task: task })
+    }
+}
+
+/// Lets the memory pool take the buffered batches of a sorter that waits for input, and write
+/// them as a sorted run on a task of their own: see [`MemoryReclaimer`].
+#[derive(Debug, Default)]
+struct SortReclaimer {
+    sorter: std::sync::OnceLock<std::sync::Weak<tokio::sync::Mutex<ExternalSorter>>>,
+}
+
+impl SortReclaimer {
+    fn sorter(&self) -> Option<Arc<tokio::sync::Mutex<ExternalSorter>>> {
+        self.sorter.get().and_then(std::sync::Weak::upgrade)
+    }
+}
+
+impl MemoryReclaimer for SortReclaimer {
+    fn reclaimable(&self) -> usize {
+        self.sorter()
+            .and_then(|sorter| sorter.try_lock().ok().map(|sorter| sorter.used()))
+            .unwrap_or(0)
+    }
+
+    fn reclaim(&self, _bytes: usize) -> usize {
+        let Some(sorter) = self.sorter() else {
+            return 0;
+        };
+        // A sorter at work, inserting or sorting, keeps its batches.
+        let Ok(mut sorter) = sorter.try_lock() else {
+            return 0;
+        };
+        sorter.reclaim_in_mem_batches()
+    }
 }
 
 impl ExternalSorter {
@@ -283,8 +362,9 @@ impl ExternalSorter {
         runtime: Arc<RuntimeEnv>,
     ) -> Result<Self> {
         let metrics = ExternalSorterMetrics::new(metrics, partition_id);
+        let reclaimer = Arc::new(SortReclaimer::default());
         let reservation = MemoryConsumer::new(format!("ExternalSorter[{partition_id}]"))
-            .with_can_spill(true)
+            .with_reclaimer(Arc::clone(&reclaimer) as Arc<dyn MemoryReclaimer>)
             .register(&runtime.memory_pool);
 
         let merge_reservation =
@@ -312,7 +392,60 @@ impl ExternalSorter {
             batch_size,
             sort_spill_reservation_bytes,
             sort_in_place_threshold_bytes,
+            reclaimer,
+            run_writer: RunWriter::start(),
+            reclaimed: vec![],
         })
+    }
+
+    /// The sorter, shared with the memory pool, which may take its buffered batches while it
+    /// waits for input.
+    fn into_shared(self) -> Arc<tokio::sync::Mutex<Self>> {
+        let reclaimer = Arc::clone(&self.reclaimer);
+        let sorter = Arc::new(tokio::sync::Mutex::new(self));
+        let _ = reclaimer.sorter.set(Arc::downgrade(&sorter));
+        sorter
+    }
+
+    /// Hands the buffered batches, and their reservation, to a task that sorts and writes them as
+    /// a run; returns the bytes that leave the pool once it has.
+    fn reclaim_in_mem_batches(&mut self) -> usize {
+        let Some(writer) = &self.run_writer else {
+            return 0;
+        };
+        if self.in_mem_batches.is_empty() {
+            return 0;
+        }
+        let batches = std::mem::take(&mut self.in_mem_batches);
+        let reservation = self.reservation.take();
+        let bytes = reservation.size();
+        let run = SortedRun {
+            schema: Arc::clone(&self.schema),
+            expr: self.expr.clone(),
+            batch_size: self.batch_size,
+            spill_manager: self.spill_manager.clone(),
+            metrics: self.metrics.baseline.intermediate(),
+        };
+        let (done, written) = tokio::sync::oneshot::channel();
+        if writer.jobs.send((run, batches, reservation, done)).is_err() {
+            // The writer is gone with its runtime: what was taken is freed.
+            return bytes;
+        }
+        self.reclaimed.push(written);
+        bytes
+    }
+
+    /// Waits for the runs that reclaims are writing, and counts them with the sorter's own.
+    async fn collect_reclaimed(&mut self) -> Result<()> {
+        for written in std::mem::take(&mut self.reclaimed) {
+            let run = written.await.map_err(|_| {
+                internal_datafusion_err!("the writer of a reclaimed sort run stopped")
+            })??;
+            if let Some(run) = run {
+                self.finished_spill_files.push(run);
+            }
+        }
+        Ok(())
     }
 
     /// Appends an unsorted [`RecordBatch`] to `in_mem_batches`
@@ -344,7 +477,8 @@ impl ExternalSorter {
     ///
     /// 2. A combined streaming merge incorporating both in-memory
     ///    batches and data from spill files on disk.
-    async fn sort(&mut self) -> Result<SendableRecordBatchStream> {
+    async fn sort(&mut self, partitions: usize) -> Result<SendableRecordBatchStream> {
+        self.collect_reclaimed().await?;
         if self.spilled_before() {
             // Sort `in_mem_batches` and spill it first. If there are many
             // `in_mem_batches` and the memory limit is almost reached, merging
@@ -360,7 +494,16 @@ impl ExternalSorter {
             // compete for pool memory. `take()` moves the bytes atomically
             // without releasing them back to the pool, so other partitions
             // cannot race to consume the freed memory.
+            // Run readers stay allocated until this merge finishes. Give parallel sorts
+            // equal shares and leave room for the operators consuming their output.
+            let spill_read_budget = match self.runtime.memory_pool.memory_limit() {
+                MemoryLimit::Finite(bytes) if partitions > 1 => {
+                    (bytes / partitions / 2).max(self.merge_reservation.size())
+                }
+                _ => usize::MAX,
+            };
             StreamingMergeBuilder::new()
+                .with_spill_read_budget(spill_read_budget)
                 .with_sorted_spill_files(std::mem::take(&mut self.finished_spill_files))
                 .with_spill_manager(self.spill_manager.clone())
                 .with_schema(Arc::clone(&self.schema))
@@ -624,8 +767,7 @@ impl ExternalSorter {
             let batch = concat_batches(&self.schema, &self.in_mem_batches)?;
             self.in_mem_batches.clear();
             self.reservation
-                .try_resize(get_reserved_bytes_for_record_batch(&batch)?)
-                .map_err(Self::err_with_oom_context)?;
+                .resize(get_reserved_bytes_for_record_batch(&batch)?);
             let reservation = self.reservation.take();
             let sorted_stream = self.sort_batch_stream(batch, reservation)?;
             return Ok(self.observe_if_output(sorted_stream, is_output_stream));
@@ -714,9 +856,7 @@ impl ExternalSorter {
             .iter()
             .map(get_reserved_bytes_for_record_batch)
             .sum::<Result<usize>>()?;
-        self.reservation
-            .try_resize(total)
-            .map_err(Self::err_with_oom_context)?;
+        self.reservation.resize(total);
 
         Ok(runs)
     }
@@ -758,9 +898,7 @@ impl ExternalSorter {
                 .iter()
                 .map(get_record_batch_memory_size)
                 .sum();
-            reservation
-                .try_resize(total_sorted_size)
-                .map_err(Self::err_with_oom_context)?;
+            reservation.resize(total_sorted_size);
 
             // Wrap in ReservationStream to hold the reservation
             Result::<_, DataFusionError>::Ok(Box::pin(ReservationStream::new(
@@ -784,10 +922,10 @@ impl ExternalSorter {
         // Reserve headroom for next merge sort
         if self.runtime.disk_manager.tmp_files_enabled() {
             let size = self.sort_spill_reservation_bytes;
+            // The merge's working memory is a fixed few megabytes that every sort needs to
+            // finish: it is counted, not refused.
             if self.merge_reservation.size() != size {
-                self.merge_reservation
-                    .try_resize(size)
-                    .map_err(Self::err_with_oom_context)?;
+                self.merge_reservation.resize(size);
             }
         }
 
@@ -802,34 +940,20 @@ impl ExternalSorter {
     ) -> Result<()> {
         let size = get_reserved_bytes_for_record_batch(input)?;
 
-        match self.reservation.try_grow(size) {
-            Ok(_) => Ok(()),
-            Err(e) => {
-                if self.in_mem_batches.is_empty() {
-                    return Err(Self::err_with_oom_context(e));
-                }
-
-                // Spill and try again.
-                self.sort_and_spill_in_mem_batches().await?;
-                self.reservation
-                    .try_grow(size)
-                    .map_err(Self::err_with_oom_context)
+        if self.reservation.try_grow(size).is_ok() {
+            return Ok(());
+        }
+        // Spill and try again.
+        if !self.in_mem_batches.is_empty() {
+            self.sort_and_spill_in_mem_batches().await?;
+            if self.reservation.try_grow(size).is_ok() {
+                return Ok(());
             }
         }
-    }
-
-    /// Wraps the error with a context message suggesting settings to tweak.
-    /// This is meant to be used with DataFusionError::ResourcesExhausted only.
-    fn err_with_oom_context(e: DataFusionError) -> DataFusionError {
-        match e {
-            DataFusionError::ResourcesExhausted(_) => e.context(
-                "Not enough memory to continue external sort. \
-                    Consider increasing the memory limit config: 'datafusion.runtime.memory_limit', \
-                    or decreasing the config: 'datafusion.execution.sort_spill_reservation_bytes'."
-            ),
-            // This is not an OOM error, so just return it as is.
-            _ => e,
-        }
+        // With nothing left to spill, the batch, which is in memory already, is counted: the
+        // next batch refused writes it out as a run of its own.
+        self.reservation.grow(size);
+        Ok(())
     }
 
     fn observe_if_output(
@@ -889,6 +1013,59 @@ impl Debug for ExternalSorter {
             .field("spilled_rows", &self.spilled_rows())
             .field("spill_count", &self.spill_count())
             .finish()
+    }
+}
+
+/// What a reclaim needs to write a sorter's batches as a sorted run.
+struct SortedRun {
+    schema: SchemaRef,
+    expr: LexOrdering,
+    batch_size: usize,
+    spill_manager: SpillManager,
+    metrics: BaselineMetrics,
+}
+
+impl SortedRun {
+    /// Sorts `batches` and writes them as one run, holding `reservation`, which is what they
+    /// held in the sorter, until written.
+    async fn write(
+        self,
+        batches: Vec<RecordBatch>,
+        reservation: MemoryReservation,
+    ) -> Result<Option<SortedSpillFile>> {
+        // Each batch is sorted and its unsorted copy dropped in turn, so that sorting holds at
+        // most one batch more than the sorter did.
+        let mut sorted = Vec::with_capacity(batches.len());
+        for batch in batches {
+            sorted.push(sort_batch(&batch, &self.expr, None)?);
+        }
+        let streams = sorted
+            .into_iter()
+            .map(|batch| {
+                Box::pin(RecordBatchStreamAdapter::new(
+                    Arc::clone(&self.schema),
+                    futures::stream::iter([Ok(batch)]),
+                )) as SendableRecordBatchStream
+            })
+            .collect();
+        let mut merged = StreamingMergeBuilder::new()
+            .with_streams(streams)
+            .with_schema(Arc::clone(&self.schema))
+            .with_expressions(&self.expr)
+            .with_metrics(self.metrics)
+            .with_batch_size(self.batch_size)
+            // The batches it merges are what `reservation` holds until the run is written.
+            .with_bypass_mempool()
+            .build()?;
+        let run = self
+            .spill_manager
+            .spill_record_batch_stream_and_return_max_batch_memory(&mut merged, "Sorting")
+            .await?;
+        drop(reservation);
+        Ok(run.map(|(file, max_record_batch_memory)| SortedSpillFile {
+            file,
+            max_record_batch_memory,
+        }))
     }
 }
 
@@ -1250,6 +1427,44 @@ impl DisplayAs for SortExec {
 }
 
 impl ExecutionPlan for SortExec {
+    fn fingerprint(
+        &self,
+        state: &mut crate::fingerprint::Fingerprinter,
+    ) -> Result<crate::fingerprint::NodeFingerprint, crate::fingerprint::NoFingerprint>
+    {
+        use crate::fingerprint::{NoFingerprint, NodeFingerprint};
+        let Self {
+            input: _,
+            expr,
+            metrics_set: _,
+            preserve_partitioning,
+            fetch,
+            // Follows from the order of the input and of the sort.
+            common_sort_prefix: _,
+            cache: _,
+            filter,
+        } = self;
+        state.write_sort_exprs(expr.iter())?;
+        state.write_hash(fetch);
+        if let Some(filter) = filter {
+            let Some(id) = filter.read().expr().expression_id() else {
+                return Err(NoFingerprint::new(
+                    "the dynamic filter of the sort has no expression id",
+                ));
+            };
+            state.produce_dynamic(id);
+        }
+        Ok(match fetch {
+            // The first rows of each partition, or of all of them: rows that
+            // sort alike stand in for one another.
+            Some(_) => {
+                state.write_bool(*preserve_partitioning);
+                NodeFingerprint::AnyValid
+            }
+            None => NodeFingerprint::Deterministic,
+        })
+    }
+
     fn name(&self) -> &'static str {
         match self.fetch {
             Some(_) => "SortExec(TopK)",
@@ -1376,6 +1591,13 @@ impl ExecutionPlan for SortExec {
             context.task_id()
         );
 
+        // Before the input opens its files, so that its scans know the salt.
+        if let (Some(filter), Some(fetch)) = (&self.filter, self.fetch)
+            && let Some(salt) = topk_condition_salt(&self.expr, fetch, &self.input)
+        {
+            filter.read().expr().set_condition_salt(salt);
+        }
+
         let mut input = self.input.execute(partition, Arc::clone(&context))?;
 
         let execution_options = &context.session_config().options().execution;
@@ -1425,7 +1647,8 @@ impl ExecutionPlan for SortExec {
                 )))
             }
             (false, None) => {
-                let mut sorter = ExternalSorter::new(
+                let partitions = self.cache.output_partitioning().partition_count();
+                let sorter = ExternalSorter::new(
                     partition,
                     input.schema(),
                     self.expr.clone(),
@@ -1435,16 +1658,20 @@ impl ExecutionPlan for SortExec {
                     context.session_config().spill_compression(),
                     &self.metrics_set,
                     context.runtime_env(),
-                )?;
+                )?
+                .into_shared();
                 Ok(Box::pin(RecordBatchStreamAdapter::new(
                     self.schema(),
                     futures::stream::once(async move {
+                        // The sorter is locked only while it works on a batch, so that the
+                        // memory pool may take what it buffers while it waits for input.
                         while let Some(batch) = input.next().await {
                             let batch = batch?;
-                            sorter.insert_batch(batch).await?;
+                            sorter.lock().await.insert_batch(batch).await?;
                         }
                         drop(input);
-                        sorter.sort().await
+                        let mut sorter = sorter.lock().await;
+                        sorter.sort(partitions).await
                     })
                     .try_flatten(),
                 )))
@@ -1713,6 +1940,66 @@ impl SortExec {
     }
 }
 
+/// The condition salt (see [`DynamicFilterPhysicalExpr::set_condition_salt`])
+/// of the dynamic filter of a TopK that keeps the `fetch` rows first by `expr`
+/// of `input`: if the rows that reach it are those the one scan below keeps,
+/// through only projections, deterministic filters and repartitions, their
+/// expressions, with the TopK's own, are all its bounds depend on but the
+/// scan's rows.
+fn topk_condition_salt(
+    expr: &LexOrdering,
+    fetch: usize,
+    input: &Arc<dyn ExecutionPlan>,
+) -> Option<u64> {
+    let mut hasher = DefaultHasher::new();
+    fetch.hash(&mut hasher);
+    for sort in expr.iter() {
+        sort.expr.to_string().hash(&mut hasher);
+        sort.options.descending.hash(&mut hasher);
+        sort.options.nulls_first.hash(&mut hasher);
+    }
+    let fixed = |expr: &Arc<dyn PhysicalExpr>| {
+        !is_volatile(expr)
+            && !expr
+                .exists(|node| {
+                    Ok(node.downcast_ref::<DynamicFilterPhysicalExpr>().is_some())
+                })
+                .unwrap_or(true)
+    };
+    let mut node = Arc::clone(input);
+    loop {
+        let child = match node.children().as_slice() {
+            // The scan's own key covers its predicate and files.
+            [] => return Some(hasher.finish()),
+            // A limit below the TopK keeps whichever rows come first.
+            [child] if node.fetch().is_none() => Arc::clone(child),
+            _ => return None,
+        };
+        if let Some(projection) = node.downcast_ref::<ProjectionExec>() {
+            for projected in projection.expr() {
+                if !fixed(&projected.expr) {
+                    return None;
+                }
+                projected.expr.to_string().hash(&mut hasher);
+                projected.alias.hash(&mut hasher);
+            }
+        } else if let Some(filter) = node.downcast_ref::<FilterExec>() {
+            if !fixed(filter.predicate()) {
+                return None;
+            }
+            filter.predicate().to_string().hash(&mut hasher);
+            format!("{:?}", filter.projection()).hash(&mut hasher);
+        } else if node.downcast_ref::<RepartitionExec>().is_none()
+            && node.downcast_ref::<CoalescePartitionsExec>().is_none()
+            && node.downcast_ref::<CooperativeExec>().is_none()
+        {
+            return None;
+        }
+        node.name().hash(&mut hasher);
+        node = child;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -1726,10 +2013,14 @@ mod tests {
     use crate::execution_plan::Boundedness;
     use crate::expressions::col;
     use crate::filter_pushdown::{FilterPushdownPhase, PushedDown};
+    use crate::limit::GlobalLimitExec;
     use crate::test;
     use crate::test::TestMemoryExec;
     use crate::test::exec::{BlockingExec, assert_strong_count_converges_to_zero};
     use crate::test::{assert_is_pending, make_partition};
+    use crate::union::UnionExec;
+    use datafusion_expr::Operator;
+    use datafusion_physical_expr::expressions::BinaryExpr;
 
     use arrow::array::*;
     use arrow::compute::SortOptions;
@@ -2008,6 +2299,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_pool_takes_an_idle_sorters_batches_and_the_output_stays_sorted()
+    -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, false)]));
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_limit(64 << 20, 1.0)
+            .build_arc()?;
+        let metrics_set = ExecutionPlanMetricsSet::new();
+        let sorter = ExternalSorter::new(
+            0,
+            Arc::clone(&schema),
+            [PhysicalSortExpr::new_default(Arc::new(Column::new("x", 0)))].into(),
+            128,
+            1 << 20,
+            usize::MAX,
+            SpillCompression::Uncompressed,
+            &metrics_set,
+            Arc::clone(&runtime),
+        )?
+        .into_shared();
+        let reclaimer = Arc::clone(&sorter.lock().await.reclaimer);
+        let batch = |i: i32| {
+            let values: Vec<i32> =
+                (0..100).map(|v| (v * 7919 + i * 31) % 10_000).collect();
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(Int32Array::from(values))],
+            )
+        };
+        // Two rounds: batches buffered, then taken while the sorter waits.
+        for round in 0..2 {
+            for i in 0..20 {
+                sorter
+                    .lock()
+                    .await
+                    .insert_batch(batch(round * 20 + i)?)
+                    .await?;
+            }
+            let held = reclaimer.reclaimable();
+            assert!(held > 0);
+            assert_eq!(reclaimer.reclaim(1), held);
+            assert_eq!(reclaimer.reclaimable(), 0);
+        }
+        // A sorter at work keeps its batches.
+        {
+            let mut working = sorter.lock().await;
+            working.insert_batch(batch(99)?).await?;
+            assert_eq!(reclaimer.reclaim(1), 0);
+        }
+        let stream = sorter.lock().await.sort(1).await?;
+        let sorted = crate::common::collect(stream).await?;
+        let values: Vec<i32> = sorted
+            .iter()
+            .flat_map(|b| b.column(0).as_primitive::<Int32Type>().values().to_vec())
+            .collect();
+        assert_eq!(values.len(), 41 * 100);
+        assert!(values.is_sorted());
+        assert!(metrics_set.clone_inner().spill_count().unwrap_or(0) >= 2);
+        // Every byte the sorter and its runs held went back to the pool.
+        drop(sorter);
+        assert_eq!(runtime.memory_pool.reserved(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_sort_spill() -> Result<()> {
         // trigger spill w/ 100 batches
         let session_config = SessionConfig::new();
@@ -2079,7 +2434,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_batch_reservation_error() -> Result<()> {
+    async fn a_batch_the_pool_cannot_hold_is_sorted() -> Result<()> {
         // Pick a memory limit and sort_spill_reservation that make the first batch reservation fail.
         let merge_reservation: usize = 0; // Set to 0 for simplicity
 
@@ -2123,35 +2478,21 @@ mod tests {
             plan,
         ));
 
-        let result = collect(Arc::clone(&sort_exec) as _, Arc::clone(&task_ctx)).await;
-
-        let err = result.unwrap_err();
-        assert!(
-            matches!(err, DataFusionError::Context(..)),
-            "Assertion failed: expected a Context error, but got: {err:?}"
-        );
-
-        // Assert that the context error is wrapping a resources exhausted error.
-        assert!(
-            matches!(err.find_root(), DataFusionError::ResourcesExhausted(_)),
-            "Assertion failed: expected a ResourcesExhausted error, but got: {err:?}"
-        );
-
-        // Verify external sorter error message when resource is exhausted
-        let config_vector = vec![
-            "datafusion.runtime.memory_limit",
-            "datafusion.execution.sort_spill_reservation_bytes",
-        ];
-        let error_message = err.message().to_string();
-        for config in config_vector.into_iter() {
-            assert!(
-                error_message.as_str().contains(config),
-                "Config: '{}' should be contained in error message: {}.",
-                config,
-                error_message.as_str()
-            );
-        }
-
+        // A batch that the pool cannot hold, with nothing buffered to spill, is counted and
+        // sorted rather than failing the query.
+        let sorted = collect(Arc::clone(&sort_exec) as _, Arc::clone(&task_ctx)).await?;
+        let values: Vec<i32> = sorted
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_primitive::<Int32Type>()
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        assert!(!values.is_empty());
+        assert!(values.is_sorted());
         Ok(())
     }
 
@@ -3504,7 +3845,7 @@ mod tests {
         // stream. Without the fix (free() + new_empty()), the bytes
         // are released back to the pool and the merge stream starts
         // with 0 bytes.
-        let merge_stream = sorter.sort().await?;
+        let merge_stream = sorter.sort(1).await?;
 
         // THE KEY ASSERTION: after sort(), merge_reservation must be 0.
         // This proves take() transferred the bytes to the merge stream,
@@ -3622,6 +3963,55 @@ mod tests {
         ));
         // But the TopK self-filter should be pushed down.
         assert_eq!(desc.self_filters()[0].len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn top_k_salts_cover_the_top_k_and_what_its_input_computes() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, true)]));
+        let scan = || -> Arc<dyn ExecutionPlan> {
+            Arc::new(EmptyExec::new(Arc::clone(&schema)))
+        };
+        let order = |descending| {
+            LexOrdering::new(vec![PhysicalSortExpr {
+                expr: col("a", &schema).unwrap(),
+                options: SortOptions {
+                    descending,
+                    nulls_first: false,
+                },
+            }])
+            .unwrap()
+        };
+        let filter = |value: i64, input| -> Result<Arc<dyn ExecutionPlan>> {
+            let predicate = Arc::new(BinaryExpr::new(
+                col("a", &schema)?,
+                Operator::Gt,
+                Arc::new(Literal::new(ScalarValue::Int64(Some(value)))),
+            ));
+            Ok(Arc::new(FilterExec::try_new(predicate, input)?))
+        };
+        let salt = |order, fetch, input| topk_condition_salt(&order, fetch, &input);
+        let base = salt(order(false), 10, scan()).unwrap();
+        assert_eq!(salt(order(false), 10, scan()), Some(base));
+        assert_ne!(salt(order(true), 10, scan()), Some(base));
+        assert_ne!(salt(order(false), 11, scan()), Some(base));
+        let filtered = salt(order(false), 10, filter(1, scan())?).unwrap();
+        assert_ne!(filtered, base);
+        assert_ne!(salt(order(false), 10, filter(2, scan())?), Some(filtered));
+        let coalesced: Arc<dyn ExecutionPlan> =
+            Arc::new(CoalescePartitionsExec::new(scan()));
+        assert!(salt(order(false), 10, coalesced).is_some());
+        // Rows of another input, or whichever come first, reach the TopK too.
+        assert_eq!(
+            salt(order(false), 10, UnionExec::try_new(vec![scan(), scan()])?),
+            None
+        );
+        let limited: Arc<dyn ExecutionPlan> =
+            Arc::new(CoalescePartitionsExec::new(scan()).with_fetch(Some(5)));
+        assert_eq!(salt(order(false), 10, limited), None);
+        let limit: Arc<dyn ExecutionPlan> =
+            Arc::new(GlobalLimitExec::new(scan(), 0, Some(5)));
+        assert_eq!(salt(order(false), 10, limit), None);
         Ok(())
     }
 }

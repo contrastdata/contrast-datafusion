@@ -21,12 +21,15 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fmt::Formatter;
+use std::hash::Hasher;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Serialize;
 
 use arrow::datatypes::SchemaRef;
 
+use datafusion_common::Statistics;
 use datafusion_common::display::{GraphvizBuilder, PlanType, StringifiedPlan};
 use datafusion_expr::display_schema;
 use datafusion_physical_expr::LexOrdering;
@@ -34,6 +37,7 @@ use datafusion_physical_expr::LexOrdering;
 use crate::metrics::{MetricCategory, MetricType, MetricValue};
 use crate::render_tree::RenderTree;
 
+use crate::operator_statistics::StatisticsRegistry;
 use crate::statistics::{StatisticsArgs, StatisticsContext};
 
 use super::{ExecutionPlan, ExecutionPlanVisitor, accept};
@@ -124,6 +128,8 @@ pub struct DisplayableExecutionPlan<'a> {
     show_metrics: ShowMetrics,
     /// If statistics should be displayed
     show_statistics: bool,
+    /// Where displayed statistics come from. See [`Self::set_statistics_registry`]
+    statistics_registry: Option<&'a StatisticsRegistry>,
     /// If schema should be displayed. See [`Self::set_show_schema`]
     show_schema: bool,
     /// Which metric categories should be included when rendering
@@ -161,6 +167,7 @@ impl<'a> DisplayableExecutionPlan<'a> {
             inner,
             show_metrics: ShowMetrics::None,
             show_statistics: false,
+            statistics_registry: None,
             show_schema: false,
             metric_types: Self::default_metric_types(),
             metric_categories: None,
@@ -178,6 +185,7 @@ impl<'a> DisplayableExecutionPlan<'a> {
             inner,
             show_metrics: ShowMetrics::Aggregated,
             show_statistics: false,
+            statistics_registry: None,
             show_schema: false,
             metric_types: Self::default_metric_types(),
             metric_categories: None,
@@ -195,6 +203,7 @@ impl<'a> DisplayableExecutionPlan<'a> {
             inner,
             show_metrics: ShowMetrics::Full,
             show_statistics: false,
+            statistics_registry: None,
             show_schema: false,
             metric_types: Self::default_metric_types(),
             metric_categories: None,
@@ -216,6 +225,17 @@ impl<'a> DisplayableExecutionPlan<'a> {
     /// Enable display of statistics
     pub fn set_show_statistics(mut self, show_statistics: bool) -> Self {
         self.show_statistics = show_statistics;
+        self
+    }
+
+    /// Display the statistics `registry` computes rather than each plan node's own, so
+    /// that a plan shows the estimates of the optimizer rules that plan with the registry
+    /// (`datafusion.optimizer.use_statistics_registry`).
+    pub fn set_statistics_registry(
+        mut self,
+        registry: Option<&'a StatisticsRegistry>,
+    ) -> Self {
+        self.statistics_registry = registry;
         self
     }
 
@@ -296,6 +316,7 @@ impl<'a> DisplayableExecutionPlan<'a> {
             plan: &'a dyn ExecutionPlan,
             show_metrics: ShowMetrics,
             show_statistics: bool,
+            statistics_registry: Option<&'a StatisticsRegistry>,
             show_schema: bool,
             metric_types: Vec<MetricType>,
             metric_categories: Option<Vec<MetricCategory>>,
@@ -309,6 +330,7 @@ impl<'a> DisplayableExecutionPlan<'a> {
                     indent: 0,
                     show_metrics: self.show_metrics,
                     show_statistics: self.show_statistics,
+                    statistics_registry: self.statistics_registry,
                     show_schema: self.show_schema,
                     metric_types: &self.metric_types,
                     metric_categories: self.metric_categories.as_deref(),
@@ -322,6 +344,7 @@ impl<'a> DisplayableExecutionPlan<'a> {
             plan: self.inner,
             show_metrics: self.show_metrics,
             show_statistics: self.show_statistics,
+            statistics_registry: self.statistics_registry,
             show_schema: self.show_schema,
             metric_types: self.metric_types.clone(),
             metric_categories: self.metric_categories.clone(),
@@ -345,6 +368,7 @@ impl<'a> DisplayableExecutionPlan<'a> {
             plan: &'a dyn ExecutionPlan,
             show_metrics: ShowMetrics,
             show_statistics: bool,
+            statistics_registry: Option<&'a StatisticsRegistry>,
             metric_types: Vec<MetricType>,
             metric_categories: Option<Vec<MetricCategory>>,
             metric_names: Option<Vec<String>>,
@@ -358,6 +382,7 @@ impl<'a> DisplayableExecutionPlan<'a> {
                     t,
                     show_metrics: self.show_metrics,
                     show_statistics: self.show_statistics,
+                    statistics_registry: self.statistics_registry,
                     metric_types: &self.metric_types,
                     metric_categories: self.metric_categories.as_deref(),
                     metric_names: self.metric_names.as_deref(),
@@ -378,6 +403,7 @@ impl<'a> DisplayableExecutionPlan<'a> {
             plan: self.inner,
             show_metrics: self.show_metrics,
             show_statistics: self.show_statistics,
+            statistics_registry: self.statistics_registry,
             metric_types: self.metric_types.clone(),
             metric_categories: self.metric_categories.clone(),
             metric_names: self.metric_names.clone(),
@@ -483,6 +509,7 @@ impl<'a> DisplayableExecutionPlan<'a> {
             plan: &'a dyn ExecutionPlan,
             show_metrics: ShowMetrics,
             show_statistics: bool,
+            statistics_registry: Option<&'a StatisticsRegistry>,
             show_schema: bool,
             metric_types: Vec<MetricType>,
             metric_categories: Option<Vec<MetricCategory>>,
@@ -497,6 +524,7 @@ impl<'a> DisplayableExecutionPlan<'a> {
                     indent: 0,
                     show_metrics: self.show_metrics,
                     show_statistics: self.show_statistics,
+                    statistics_registry: self.statistics_registry,
                     show_schema: self.show_schema,
                     metric_types: &self.metric_types,
                     metric_categories: self.metric_categories.as_deref(),
@@ -511,6 +539,7 @@ impl<'a> DisplayableExecutionPlan<'a> {
             plan: self.inner,
             show_metrics: self.show_metrics,
             show_statistics: self.show_statistics,
+            statistics_registry: self.statistics_registry,
             show_schema: self.show_schema,
             metric_types: self.metric_types.clone(),
             metric_categories: self.metric_categories.clone(),
@@ -556,6 +585,17 @@ enum ShowMetrics {
 ///   FilterExec: column1@0 = 5
 ///     ValuesExec
 /// ```
+/// The statistics of `plan` to display: those `registry` computes, if given, else its own.
+fn plan_statistics(
+    plan: &dyn ExecutionPlan,
+    registry: Option<&StatisticsRegistry>,
+) -> datafusion_common::Result<Arc<Statistics>> {
+    match registry {
+        Some(registry) => Ok(Arc::clone(registry.compute(plan)?.base_arc())),
+        None => StatisticsContext::new().compute(plan, &StatisticsArgs::new()),
+    }
+}
+
 struct IndentVisitor<'a, 'b> {
     /// How to format each node
     t: DisplayFormatType,
@@ -567,6 +607,8 @@ struct IndentVisitor<'a, 'b> {
     show_metrics: ShowMetrics,
     /// If statistics should be displayed
     show_statistics: bool,
+    /// Where displayed statistics come from
+    statistics_registry: Option<&'a StatisticsRegistry>,
     /// If schema should be displayed
     show_schema: bool,
     /// Which metric types should be rendered
@@ -618,8 +660,7 @@ impl ExecutionPlanVisitor for IndentVisitor<'_, '_> {
             }
         }
         if self.show_statistics {
-            let stats = StatisticsContext::new()
-                .compute(plan, &StatisticsArgs::new())
+            let stats = plan_statistics(plan, self.statistics_registry)
                 .map_err(|_e| fmt::Error)?;
             write!(self.f, ", statistics=[{stats}]")?;
         }
@@ -649,6 +690,8 @@ struct GraphvizVisitor<'a, 'b> {
     show_metrics: ShowMetrics,
     /// If statistics should be displayed
     show_statistics: bool,
+    /// Where displayed statistics come from
+    statistics_registry: Option<&'a StatisticsRegistry>,
     /// Which metric types should be rendered
     metric_types: &'a [MetricType],
     /// Optional filter by semantic category
@@ -724,8 +767,7 @@ impl ExecutionPlanVisitor for GraphvizVisitor<'_, '_> {
         };
 
         let statistics = if self.show_statistics {
-            let stats = StatisticsContext::new()
-                .compute(plan, &StatisticsArgs::new())
+            let stats = plan_statistics(plan, self.statistics_registry)
                 .map_err(|_e| fmt::Error)?;
             format!("statistics=[{stats}]")
         } else {
@@ -1513,6 +1555,30 @@ impl<T: DisplayAs> fmt::Display for VerboseDisplay<T> {
     }
 }
 
+/// Feeds `state` what `plan` displays in [`DisplayFormatType::Verbose`],
+/// without collecting it into a string.
+pub fn hash_verbose_display<T: DisplayAs + ?Sized>(plan: &T, state: &mut dyn Hasher) {
+    struct Verbose<'a, T: ?Sized>(&'a T);
+
+    impl<T: DisplayAs + ?Sized> fmt::Display for Verbose<'_, T> {
+        fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+            self.0.fmt_as(DisplayFormatType::Verbose, f)
+        }
+    }
+
+    struct HashWriter<'a>(&'a mut dyn Hasher);
+
+    impl fmt::Write for HashWriter<'_> {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            self.0.write(s.as_bytes());
+            Ok(())
+        }
+    }
+
+    let _ =
+        fmt::Write::write_fmt(&mut HashWriter(state), format_args!("{}", Verbose(plan)));
+}
+
 /// A wrapper to customize partitioned file display
 #[derive(Debug)]
 pub struct ProjectSchemaDisplay<'a>(pub &'a SchemaRef);
@@ -1560,6 +1626,14 @@ mod tests {
     use datafusion_execution::{SendableRecordBatchStream, TaskContext};
     use datafusion_physical_expr::PhysicalExpr;
 
+    use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion_common::stats::Precision;
+
+    use crate::empty::EmptyExec;
+    use crate::operator_statistics::{
+        ClosureStatisticsProvider, ExtendedStatistics, StatisticsRegistry,
+        StatisticsResult,
+    };
     use crate::statistics::StatisticsArgs;
     use crate::{
         ChildrenPropertiesMode, DisplayAs, ExecutionPlan, PlanProperties,
@@ -1687,6 +1761,30 @@ mod tests {
     #[test]
     fn test_display_when_stats_ok_with_show_stats() {
         test_stats_display(TestStatsExecPlan::Ok, false);
+    }
+
+    #[test]
+    fn test_display_shows_the_statistics_of_a_registry() {
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+        let plan = EmptyExec::new(schema);
+        let registry = StatisticsRegistry::with_providers(vec![Arc::new(
+            ClosureStatisticsProvider::new(|plan, _| {
+                Ok(StatisticsResult::Computed(ExtendedStatistics::from(
+                    Statistics {
+                        num_rows: Precision::Inexact(42),
+                        ..Statistics::new_unknown(plan.schema().as_ref())
+                    },
+                )))
+            }),
+        )]);
+        let display = DisplayableExecutionPlan::new(&plan).set_show_statistics(true);
+        let own = display.one_line().to_string();
+        assert!(own.contains("Rows=Exact(0)"), "{own}");
+        let estimated = display
+            .set_statistics_registry(Some(&registry))
+            .indent(false)
+            .to_string();
+        assert!(estimated.contains("Rows=Inexact(42)"), "{estimated}");
     }
 
     mod pgjson {

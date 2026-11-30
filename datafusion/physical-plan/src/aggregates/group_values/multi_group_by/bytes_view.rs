@@ -19,13 +19,18 @@ use crate::aggregates::group_values::multi_group_by::{
     GroupColumn, Nulls, nulls_equal_to,
 };
 use crate::aggregates::group_values::null_builder::MaybeNullBufferBuilder;
+use crate::common::prefetch;
 use arrow::array::{
     Array, ArrayRef, AsArray, BooleanBufferBuilder, ByteView, GenericByteViewArray,
 };
 use arrow::buffer::{Buffer, ScalarBuffer};
 use arrow::datatypes::ByteViewType;
 use datafusion_common::Result;
+use datafusion_common::utils::memory::estimate_peak_capacity;
 use datafusion_common::utils::split_vec_min_alloc;
+use datafusion_physical_expr_common::group_hash_table::{
+    PREFETCH_ABOVE_BYTES, PREFETCH_DISTANCE,
+};
 use std::marker::PhantomData;
 use std::mem::{replace, size_of};
 use std::sync::Arc;
@@ -120,10 +125,42 @@ impl<B: ByteViewType> ByteViewGroupValueBuilder<B> {
         self.do_append_val_inner(arr, row);
     }
 
+    fn vectorized_equal_to_inner<const HAS_NULLS: bool, const HAS_BUFFERS: bool>(
+        &self,
+        lhs_rows: &[usize],
+        array: &GenericByteViewArray<B>,
+        rhs_rows: &[usize],
+        equal_to_results: &mut BooleanBufferBuilder,
+    ) {
+        // The groups' views are read at random, and the bytes of the long ones
+        // at the views: past the cache, prefetching overlaps their loads.
+        if size_of_val(self.views.as_slice()) > PREFETCH_ABOVE_BYTES {
+            self.compare_rows::<HAS_NULLS, HAS_BUFFERS, true>(
+                lhs_rows,
+                array,
+                rhs_rows,
+                equal_to_results,
+            );
+        } else {
+            self.compare_rows::<HAS_NULLS, HAS_BUFFERS, false>(
+                lhs_rows,
+                array,
+                rhs_rows,
+                equal_to_results,
+            );
+        }
+    }
+
+    /// With `PREFETCH`, the views of the rows far ahead load while these
+    /// compare, and the bytes of the rows half as far ahead.
     // Don't inline to keep the code small and give LLVM the best chance of
     // vectorizing the inner loop
     #[inline(never)]
-    fn vectorized_equal_to_inner<const HAS_NULLS: bool, const HAS_BUFFERS: bool>(
+    fn compare_rows<
+        const HAS_NULLS: bool,
+        const HAS_BUFFERS: bool,
+        const PREFETCH: bool,
+    >(
         &self,
         lhs_rows: &[usize],
         array: &GenericByteViewArray<B>,
@@ -133,6 +170,18 @@ impl<B: ByteViewType> ByteViewGroupValueBuilder<B> {
         for (idx, (&lhs_row, &rhs_row)) in
             lhs_rows.iter().zip(rhs_rows.iter()).enumerate()
         {
+            if PREFETCH {
+                if let Some(&ahead) = lhs_rows.get(idx + PREFETCH_DISTANCE)
+                    && let Some(view) = self.views.get(ahead)
+                {
+                    prefetch(view);
+                }
+                if let Some(&near) = lhs_rows.get(idx + PREFETCH_DISTANCE / 2)
+                    && let Some(&view) = self.views.get(near)
+                {
+                    self.prefetch_bytes(view);
+                }
+            }
             if !equal_to_results.get_bit(idx) {
                 continue;
             }
@@ -244,6 +293,22 @@ impl<B: ByteViewType> ByteViewGroupValueBuilder<B> {
             );
             let buffer = Buffer::from_vec(flushed_block);
             self.completed.push(buffer);
+        }
+    }
+
+    /// Hints the CPU to load the first bytes of a value stored outside its view.
+    #[inline]
+    fn prefetch_bytes(&self, view: u128) {
+        if view as u32 <= 12 {
+            return;
+        }
+        let view = ByteView::from(view);
+        let block = match self.completed.get(view.buffer_index as usize) {
+            Some(block) => block.as_slice(),
+            None => self.in_progress.as_slice(),
+        };
+        if let Some(byte) = block.get(view.offset as usize) {
+            prefetch(byte);
         }
     }
 
@@ -595,6 +660,25 @@ impl<B: ByteViewType> GroupColumn for ByteViewGroupValueBuilder<B> {
             + self.in_progress.capacity() * size_of::<u8>()
             + buffers_size
             + size_of::<Self>()
+    }
+
+    fn size_to_append(&self, num_rows: usize) -> usize {
+        let len = self.len().saturating_add(num_rows);
+        // Values longer than a view holds are taken to be as long as the stored
+        // ones on average; each block they fill is kept and a new one started.
+        let stored = self.completed.iter().map(Buffer::len).sum::<usize>()
+            + self.in_progress.len();
+        let appended = (stored / self.len().max(1)).saturating_mul(num_rows);
+        let room = self.in_progress.capacity() - self.in_progress.len();
+        let blocks = appended
+            .saturating_sub(room)
+            .div_ceil(self.max_block_size)
+            .saturating_mul(self.max_block_size);
+        self.size() - self.views.capacity() * size_of::<u128>()
+            + estimate_peak_capacity(self.views.capacity(), len) * size_of::<u128>()
+            - self.nulls.allocated_size()
+            + self.nulls.allocated_size_to_hold(len)
+            + blocks
     }
 
     fn build(self: Box<Self>) -> ArrayRef {

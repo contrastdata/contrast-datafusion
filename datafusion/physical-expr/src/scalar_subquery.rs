@@ -23,7 +23,7 @@ use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field, FieldRef, Schema};
 use arrow::record_batch::RecordBatch;
-use datafusion_common::{Result, internal_datafusion_err};
+use datafusion_common::{Result, ScalarValue, internal_datafusion_err};
 use datafusion_expr::physical_planning_context::{ScalarSubqueryResults, SubqueryIndex};
 use datafusion_expr_common::columnar_value::ColumnarValue;
 use datafusion_expr_common::sort_properties::{ExprProperties, SortProperties};
@@ -61,6 +61,14 @@ impl ScalarSubqueryExpr {
 
     pub fn results(&self) -> &ScalarSubqueryResults {
         &self.results
+    }
+
+    /// Returns the value of the subquery if it has run, or else the estimate
+    /// of its value that planning made, for statistics.
+    pub fn value_or_estimate(&self) -> Option<ScalarValue> {
+        self.results
+            .get(self.index)
+            .or_else(|| self.results.estimate(self.index))
     }
 
     #[deprecated(
@@ -116,6 +124,43 @@ impl PartialEq for ScalarSubqueryExpr {
 impl Eq for ScalarSubqueryExpr {}
 
 impl PhysicalExpr for ScalarSubqueryExpr {
+    fn fingerprint(
+        &self,
+        state: &mut datafusion_physical_expr_common::fingerprint::Fingerprinter,
+    ) -> std::result::Result<
+        (),
+        datafusion_physical_expr_common::fingerprint::NoFingerprint,
+    > {
+        let Self {
+            data_type,
+            nullable,
+            index,
+            results,
+        } = self;
+        state.write_hash(data_type);
+        state.write_bool(*nullable);
+        // Once the subquery has returned, the expression is its value,
+        // wherever a plan reads it.
+        if let Some(value) = results.get(*index) {
+            state.write_bool(true);
+            return state.write_scalar(&value);
+        }
+        state.write_bool(false);
+        state.pending();
+        // Until then, the value is that of the subquery which the node that
+        // evaluates it has at this place: the expression is told, as a
+        // dynamic filter is, by where the plan reads it under that node.
+        let Some(id) = results.slot_id(*index) else {
+            return Err(
+                datafusion_physical_expr_common::fingerprint::NoFingerprint::new(
+                    "the scalar subquery has no place for its result",
+                ),
+            );
+        };
+        state.write_dynamic(id);
+        Ok(())
+    }
+
     fn return_field(&self, _input_schema: &Schema) -> Result<FieldRef> {
         Ok(Arc::new(Field::new(
             "scalar_subquery",

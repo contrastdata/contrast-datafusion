@@ -15,22 +15,24 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::collections::HashMap;
 use std::marker::PhantomData;
+use std::ops::Range;
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, BooleanArray, new_null_array};
+use arrow::array::{ArrayRef, UInt64Array};
+use arrow::compute::{partition, take};
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use datafusion_common::{Result, assert_eq_or_internal_err};
+use datafusion_expr::EmitTo;
 
+use crate::aggregates::AggregateExec;
 use crate::aggregates::group_values::new_group_values;
 use crate::aggregates::order::GroupOrdering;
-use crate::aggregates::{AggregateExec, group_id_array, max_duplicate_ordinal};
 
 use super::common::{
     AggregateHashTable, AggregateHashTableBuffer, AggregateHashTableState,
-    EvaluatedAccumulatorArgs, HashAggregateAccumulator, PartialMarker, PartialSkipMarker,
+    HashAggregateAccumulator, PartialMarker, PartialSkipMarker,
 };
 
 /// Implementation specific to partial aggregation, where the table stores
@@ -94,6 +96,8 @@ impl AggregateHashTable<PartialMarker> {
                 group_by: Arc::clone(&state.group_by),
                 group_values,
                 batch_group_indices: Default::default(),
+                batch_group_counts: Default::default(),
+                count_rows: false,
                 accumulators,
             }),
             _mode: PhantomData,
@@ -106,80 +110,12 @@ impl AggregateHashTable<PartialMarker> {
         &mut self,
         batch: &RecordBatch,
     ) -> Result<()> {
-        self.aggregate_batch_inner(batch, HashAggregateAccumulator::update_batch)
+        self.aggregate_batch_inner::<true>(batch, HashAggregateAccumulator::update_batch)
     }
 
     pub(in crate::aggregates) fn start_output(&mut self) -> Result<()> {
         self.init_empty_grouping_sets()?;
         self.start_outputting();
-        Ok(())
-    }
-
-    /// Creates the required empty grouping-set rows when the input is empty.
-    ///
-    /// For example, this query must still produce one grand-total group even if
-    /// `t` has no rows:
-    ///
-    /// ```sql
-    /// SELECT COUNT(v)
-    /// FROM t
-    /// GROUP BY GROUPING SETS (());
-    /// ```
-    ///
-    /// The synthetic row is filtered out before accumulator update so aggregates
-    /// see the same state they would see for an empty input, rather than a real
-    /// null-valued row.
-    fn init_empty_grouping_sets(&mut self) -> Result<()> {
-        let state = self.state.building_mut();
-        if !state.group_by.has_grouping_set() || !state.group_values.is_empty() {
-            return Ok(());
-        }
-
-        let max_ordinal = max_duplicate_ordinal(state.group_by.groups());
-        let mut ordinals: HashMap<&[bool], usize> = HashMap::new();
-        let group_schema = state.group_by.group_schema(&self.input_schema)?;
-        let n_expr = state.group_by.expr().len();
-        let mut any_interned = false;
-
-        for group in state.group_by.groups() {
-            let ordinal = {
-                let entry = ordinals.entry(group.as_slice()).or_insert(0);
-                let ordinal = *entry;
-                *entry += 1;
-                ordinal
-            };
-
-            if !group.iter().all(|&is_null| is_null) {
-                continue;
-            }
-
-            let mut cols: Vec<ArrayRef> = group_schema
-                .fields()
-                .iter()
-                .take(n_expr)
-                .map(|field| new_null_array(field.data_type(), 1))
-                .collect();
-            cols.push(group_id_array(group, ordinal, max_ordinal, 1)?);
-
-            state
-                .group_values
-                .intern(&cols, &mut state.batch_group_indices)?;
-            any_interned = true;
-        }
-
-        if any_interned {
-            let total_groups = state.group_values.len();
-            let false_filter = BooleanArray::from(vec![false]);
-            for acc in state.accumulators.iter_mut() {
-                let null_args = acc.null_arguments(&self.input_schema)?;
-                let values = EvaluatedAccumulatorArgs {
-                    arguments: null_args,
-                    filter: Some(Arc::new(false_filter.clone())),
-                };
-                acc.update_batch(&values, &[0], total_groups)?;
-            }
-        }
-
         Ok(())
     }
 }
@@ -203,6 +139,33 @@ impl AggregateHashTable<PartialSkipMarker> {
             .unwrap_or_default();
 
         let state = self.state.building_mut();
+        if let Some(runs) = runs_of_equal_keys(&output, batch.num_rows()) {
+            let groups = runs
+                .iter()
+                .enumerate()
+                .flat_map(|(group, run)| std::iter::repeat_n(group, run.len()))
+                .collect::<Vec<_>>();
+            let starts = runs
+                .iter()
+                .map(|run| run.start as u64)
+                .collect::<UInt64Array>();
+            let mut output = output
+                .iter()
+                .map(|keys| take(keys.as_ref(), &starts, None))
+                .collect::<Result<Vec<_>, _>>()?;
+            for (acc, values) in state
+                .accumulators
+                .iter_mut()
+                .zip(evaluated_batch.accumulator_args.iter())
+            {
+                acc.update_batch(values, &groups, runs.len())?;
+                output.extend(acc.state(EmitTo::All)?);
+            }
+            return Ok(RecordBatch::try_new(
+                Arc::clone(&self.output_schema),
+                output,
+            )?);
+        }
         for (acc, values) in state
             .accumulators
             .iter_mut()
@@ -216,4 +179,16 @@ impl AggregateHashTable<PartialSkipMarker> {
             output,
         )?)
     }
+}
+
+/// The runs of consecutive rows with equal group keys among `rows` rows, when
+/// there are rows and merging each run into one state leaves at most three
+/// quarters of them: the rows of a group then come together, as in input
+/// clustered by its keys.
+fn runs_of_equal_keys(keys: &[ArrayRef], rows: usize) -> Option<Vec<Range<usize>>> {
+    if rows == 0 {
+        return None;
+    }
+    let runs = partition(keys).ok()?.ranges();
+    (runs.len() * 4 <= rows * 3).then_some(runs)
 }

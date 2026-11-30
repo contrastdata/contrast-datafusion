@@ -18,16 +18,17 @@
 use std::mem::size_of;
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, AsArray, BooleanArray, PrimitiveArray};
+use arrow::array::{Array, ArrayRef, AsArray, BooleanArray, PrimitiveArray};
 use arrow::buffer::NullBuffer;
 use arrow::compute;
 use arrow::datatypes::ArrowPrimitiveType;
 use arrow::datatypes::DataType;
+use datafusion_common::utils::memory::estimate_peak_capacity;
 use datafusion_common::{DataFusionError, Result, internal_datafusion_err};
 use datafusion_expr_common::groups_accumulator::{EmitTo, GroupsAccumulator};
 
 use super::accumulate::NullState;
-use super::lanes::{LANES, can_use_lanes, update_lanes};
+use super::lanes::{LANES, can_use_lanes, lanes_for, update_lanes};
 
 /// An accumulator that implements a single operation over
 /// [`ArrowPrimitiveType`] where the accumulated state is the same as
@@ -118,6 +119,37 @@ where
             }
         }
     }
+
+    /// Updates the groups of a batch without nulls a run of rows of one group at
+    /// a time, so that the rows of a run, as sorted or clustered input has,
+    /// combine in a register rather than each with the value the one before
+    /// stored.
+    fn update_batch_in_runs(
+        &mut self,
+        values: &PrimitiveArray<T>,
+        group_indices: &[usize],
+        total_num_groups: usize,
+    ) {
+        self.null_state.accumulate(
+            group_indices,
+            values,
+            None,
+            total_num_groups,
+            |_, _| {},
+        );
+        let Some(&first) = group_indices.first() else {
+            return;
+        };
+        let (mut group, mut value) = (first, self.values[first]);
+        for (&next, &new_value) in group_indices.iter().zip(values.values()) {
+            if next != group {
+                self.values[group] = value;
+                (group, value) = (next, self.values[next]);
+            }
+            (self.prim_fn)(&mut value, new_value);
+        }
+        self.values[group] = value;
+    }
 }
 
 impl<T, F> GroupsAccumulator for PrimitiveGroupsAccumulator<T, F>
@@ -140,6 +172,10 @@ where
 
         if can_use_lanes(values, opt_filter, total_num_groups, &T::DATA_TYPE) {
             self.update_batch_in_lanes(values, group_indices, total_num_groups);
+            return Ok(());
+        }
+        if opt_filter.is_none() && values.null_count() == 0 {
+            self.update_batch_in_runs(values, group_indices, total_num_groups);
             return Ok(());
         }
 
@@ -237,6 +273,14 @@ where
         (self.values.capacity() + self.lanes.capacity()) * size_of::<T::Native>()
             + self.null_state.size()
     }
+
+    fn size_for_groups(&self, total_num_groups: usize) -> usize {
+        let values = estimate_peak_capacity(self.values.capacity(), total_num_groups);
+        let lanes =
+            estimate_peak_capacity(self.lanes.capacity(), lanes_for(total_num_groups));
+        (values + lanes) * size_of::<T::Native>()
+            + self.null_state.size_for_groups(total_num_groups)
+    }
 }
 
 #[cfg(test)]
@@ -302,7 +346,7 @@ mod tests {
 
     #[test]
     fn test_update_batch_in_lanes() {
-        // Few groups use lanes; many do not.
+        // Few groups use lanes; many combine the rows of a run of one group.
         for groups in [3, MAX_LANED_GROUPS, MAX_LANED_GROUPS + 40] {
             let sum = |a: &mut i64, b: i64| *a = a.wrapping_add(b);
             let (actual, expected) = run(
@@ -319,5 +363,37 @@ mod tests {
             let (actual, expected) = run(accumulator, groups, i64::MAX, min);
             assert_eq!(actual, expected, "min over {groups} groups");
         }
+    }
+
+    #[test]
+    fn size_for_groups_covers_growth() {
+        let mut accumulator =
+            PrimitiveGroupsAccumulator::<Int64Type, _>::new(&DataType::Int64, |x, y| {
+                *x = x.wrapping_add(y)
+            });
+        let mut groups = 0;
+        for _ in 0..100 {
+            let indices: Vec<usize> = (groups..groups + 1000).collect();
+            let values: ArrayRef = Arc::new(Int64Array::from_iter_values(0..1000));
+            groups += 1000;
+            let (before, estimate) =
+                (accumulator.size(), accumulator.size_for_groups(groups));
+            accumulator
+                .update_batch(&[values], &indices, None, groups)
+                .unwrap();
+            let after = accumulator.size();
+            // Growing, it holds its old and new values at once.
+            let peak = if after > before {
+                before + after
+            } else {
+                before
+            };
+            assert!(peak <= estimate, "{peak} > {estimate} at {groups} groups");
+        }
+        // With room for the groups, only the buffer that a null would allocate.
+        assert_eq!(
+            accumulator.size_for_groups(groups),
+            accumulator.size() + groups.div_ceil(8)
+        );
     }
 }

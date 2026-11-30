@@ -247,6 +247,10 @@ impl AggregateUDFImpl for BitwiseOperation {
         &self.signature
     }
 
+    fn follows_from_rows(&self) -> bool {
+        true
+    }
+
     fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
         Ok(arg_types[0].clone())
     }

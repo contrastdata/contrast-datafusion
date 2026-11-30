@@ -28,31 +28,53 @@
 //!   not carry.
 //!
 //! The transform also drops the rows that the filter the scan evaluates after
-//! decoding rejects.
+//! decoding rejects, before the projection evaluates its expressions, and
+//! checks the values of the kept rows of the columns read as bytes (see
+//! [`ByteStrings`]) as the strings they are.
 //!
 //! The opener constructs one [`DecoderProjection`] per file via
 //! [`DecoderProjection::try_new`] and hands it to the push-decoder stream,
 //! which calls [`map`](DecoderProjection::map) on every decoded batch.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use arrow::array::{RecordBatch, RecordBatchOptions};
+use arrow::array::{AsArray, BooleanArray, RecordBatch, RecordBatchOptions};
+use arrow::compute::and;
 use arrow::compute::filter_record_batch;
 use arrow::datatypes::SchemaRef;
 
 use datafusion_common::cast::as_boolean_array;
-use datafusion_common::{Result, ScalarValue};
+use datafusion_common::{DataFusionError, Result, ScalarValue};
 use datafusion_expr::ColumnarValue;
 use datafusion_physical_expr::PhysicalExpr;
 use datafusion_physical_expr::projection::{ProjectionExprs, Projector};
-use datafusion_physical_expr::utils::reassign_expr_columns;
+use datafusion_physical_expr::utils::{collect_columns, reassign_expr_columns};
 use datafusion_physical_expr_adapter::replace_columns_with_literals;
 
 use parquet::arrow::ProjectionMask;
 use parquet::schema::types::SchemaDescriptor;
 
+use crate::byte_strings::{ByteStrings, validated_strings};
+use crate::opener::condition::ConditionRecorder;
 use crate::opener::{VirtualColumnsState, append_fields};
 use crate::projection_read_plan::build_projection_read_plan;
+
+/// The filters a [`DecoderProjection`] evaluates on each decoded batch.
+#[derive(Clone, Copy)]
+pub(crate) struct BatchFilters<'a> {
+    /// Drops the rows it rejects.
+    pub filter: Option<&'a Arc<dyn PhysicalExpr>>,
+    /// Drops the rows it rejects of those `filter` keeps.
+    pub dynamic_filter: Option<&'a Arc<dyn PhysicalExpr>>,
+    /// Notes the rows `filter` keeps, before `dynamic_filter` sees them, or
+    /// those both and `observed` keep if it observes the output, by the
+    /// virtual column of row numbers it names.
+    pub recorder: Option<(&'a Arc<ConditionRecorder>, &'a str)>,
+    /// Evaluated for the recorder alone: the operators after the scan apply
+    /// it to the rows it does not drop.
+    pub observed: Option<&'a Arc<dyn PhysicalExpr>>,
+}
 
 /// Per-file decoder projection: the [`ProjectionMask`] installed on the
 /// parquet decoder, plus the per-batch transform that maps the decoder's
@@ -67,6 +89,21 @@ pub(crate) struct DecoderProjection {
     /// The filter evaluated on each decoded batch before it is projected,
     /// over the decoder's stream schema.
     filter: Option<Arc<dyn PhysicalExpr>>,
+    /// Evaluated on the rows `filter` keeps, after the recorder notes them.
+    dynamic_filter: Option<Arc<dyn PhysicalExpr>>,
+    /// Notes the rows `filter` keeps, by the row numbers of the stream
+    /// schema's column at the index.
+    recorder: Option<(Arc<ConditionRecorder>, usize)>,
+    /// Evaluated for the recorder alone, on the rows the filters keep.
+    observed: Option<Arc<dyn PhysicalExpr>>,
+    /// The columns of the decoder's stream schema that the projection reads.
+    projection_inputs: Vec<usize>,
+    /// The positions in `projection_inputs` of the columns read as bytes,
+    /// which the projection takes as strings.
+    byte_strings: Vec<usize>,
+    /// The schema of the `projection_inputs`, with those columns as strings.
+    input_schema: SchemaRef,
+    /// Projects the `projection_inputs` of a batch.
     projector: Projector,
     output_schema: SchemaRef,
     /// `true` when the projector's output schema differs from `output_schema`
@@ -83,23 +120,33 @@ impl DecoderProjection {
     /// corresponding parquet [`SchemaDescriptor`]. `output_schema` is what
     /// consumers of the scan stream expect.
     ///
-    /// `filter`, over `physical_file_schema` too, is evaluated on each decoded
-    /// batch, and the rows it rejects are dropped from the projected batch; the
-    /// decoder reads its columns as well.
+    /// `filters`, over `physical_file_schema` too, are evaluated on each
+    /// decoded batch, and the rows they reject are dropped from the projected
+    /// batch; the decoder reads their columns as well.
     ///
     /// `virtual_state`, when present, describes virtual columns the reader
     /// will append to each decoded batch (e.g. parquet `row_number`). Virtual
     /// columns are stripped from the projection fed into
     /// `build_projection_read_plan` (which only understands file columns) and
     /// appended to the stream schema so the projector can resolve them.
+    ///
+    /// `byte_strings`, when present, are the columns the decoder produces as
+    /// bytes, which `filters` compare as such.
     pub(crate) fn try_new(
         projection: &ProjectionExprs,
         physical_file_schema: &SchemaRef,
         parquet_schema: &SchemaDescriptor,
         output_schema: &SchemaRef,
         virtual_state: Option<&VirtualColumnsState>,
-        filter: Option<&Arc<dyn PhysicalExpr>>,
+        filters: BatchFilters<'_>,
+        byte_strings: Option<&ByteStrings>,
     ) -> Result<Self> {
+        let BatchFilters {
+            filter,
+            dynamic_filter,
+            recorder,
+            observed,
+        } = filters;
         // Virtual columns are produced by the reader separately from the
         // projection mask, so strip them from the expressions we feed into
         // `build_projection_read_plan`. We substitute each virtual column
@@ -112,7 +159,10 @@ impl DecoderProjection {
                 replace_columns_with_literals(expr, state.null_replacements())
             })?,
         };
-        let filter_for_read_plan = filter
+        let filters_for_read_plan = filter
+            .into_iter()
+            .chain(dynamic_filter)
+            .chain(observed)
             .map(|filter| match virtual_state {
                 None => Ok(Arc::clone(filter)),
                 Some(state) => replace_columns_with_literals(
@@ -120,11 +170,11 @@ impl DecoderProjection {
                     state.null_replacements(),
                 ),
             })
-            .transpose()?;
+            .collect::<Result<Vec<_>>>()?;
         let read_plan = build_projection_read_plan(
             projection_for_read_plan
                 .expr_iter()
-                .chain(filter_for_read_plan),
+                .chain(filters_for_read_plan),
             physical_file_schema,
             parquet_schema,
         );
@@ -139,14 +189,47 @@ impl DecoderProjection {
             None => Arc::clone(&read_plan.projected_schema),
         };
 
-        // Rebase the projection onto the decoder's stream schema (column
-        // indices change because the decoder yields only the masked columns).
+        // Rebase the projection onto the columns it reads of the decoder's
+        // stream schema (column indices change because the decoder yields only
+        // the masked columns, and the filter's rows are dropped from these
+        // columns before the projection evaluates its expressions).
+        let projection_inputs = projection
+            .expr_iter()
+            .flat_map(|expr| collect_columns(&expr))
+            .map(|column| stream_schema.index_of(column.name()))
+            .collect::<Result<BTreeSet<_>, _>>()?
+            .into_iter()
+            .collect::<Vec<_>>();
+        let input_schema = Arc::new(stream_schema.project(&projection_inputs)?);
+        let byte_strings = input_schema
+            .fields()
+            .iter()
+            .enumerate()
+            .filter(|(_, field)| {
+                byte_strings.is_some_and(|columns| columns.contains(field.name()))
+            })
+            .map(|(position, _)| position)
+            .collect();
         let rebased_projection = projection
             .clone()
-            .try_map_exprs(|expr| reassign_expr_columns(expr, &stream_schema))?;
-        let projector = rebased_projection.make_projector(&stream_schema)?;
+            .try_map_exprs(|expr| reassign_expr_columns(expr, &input_schema))?;
+        let projector = rebased_projection.make_projector(&input_schema)?;
         let filter = filter
             .map(|filter| reassign_expr_columns(Arc::clone(filter), &stream_schema))
+            .transpose()?;
+        let dynamic_filter = dynamic_filter
+            .map(|filter| reassign_expr_columns(Arc::clone(filter), &stream_schema))
+            .transpose()?;
+        let observed = observed
+            .map(|filter| reassign_expr_columns(Arc::clone(filter), &stream_schema))
+            .transpose()?;
+        let recorder = recorder
+            .map(|(recorder, row_number)| {
+                Ok::<_, DataFusionError>((
+                    Arc::clone(recorder),
+                    stream_schema.index_of(row_number)?,
+                ))
+            })
             .transpose()?;
 
         // Compare against the projector's *output* schema rather than the
@@ -157,6 +240,12 @@ impl DecoderProjection {
         Ok(Self {
             projection_mask: read_plan.projection_mask,
             filter,
+            dynamic_filter,
+            recorder,
+            observed,
+            projection_inputs,
+            byte_strings,
+            input_schema,
             projector,
             output_schema: Arc::clone(output_schema),
             replace_schema,
@@ -176,19 +265,71 @@ impl DecoderProjection {
     /// the data has no nulls; some logical schemas carry field-level metadata
     /// the file schema does not).
     pub(crate) fn map(&self, batch: &RecordBatch) -> Result<RecordBatch> {
-        let mut projected = self.projector.project_batch(batch)?;
-        if let Some(filter) = &self.filter {
-            // Evaluated over the decoded columns, then applied to the projected
-            // ones only.
-            let kept = filter.evaluate(batch)?;
-            if !matches!(
-                kept,
-                ColumnarValue::Scalar(ScalarValue::Boolean(Some(true)))
-            ) {
-                let kept = kept.into_array(batch.num_rows())?;
-                projected = filter_record_batch(&projected, as_boolean_array(&kept)?)?;
+        let mut inputs = batch.project(&self.projection_inputs)?;
+        // Evaluated over the decoded columns, then applied to the ones the
+        // projection reads only, before it evaluates its expressions.
+        let mut kept = self
+            .filter
+            .as_ref()
+            .map(|filter| kept_rows(filter, batch))
+            .transpose()?
+            .flatten();
+        let observe = |kept: Option<&BooleanArray>| {
+            if let Some((recorder, row_numbers)) = &self.recorder {
+                recorder.observe(batch.column(*row_numbers).as_primitive(), kept);
+            }
+        };
+        let observes_output = self
+            .recorder
+            .as_ref()
+            .is_some_and(|(recorder, _)| recorder.observes_output());
+        if !observes_output {
+            observe(kept.as_ref());
+        }
+        if let Some(dynamic) = self
+            .dynamic_filter
+            .as_ref()
+            .map(|filter| kept_rows(filter, batch))
+            .transpose()?
+            .flatten()
+        {
+            kept = Some(match kept {
+                Some(kept) => and(&kept, &dynamic)?,
+                None => dynamic,
+            });
+        }
+        if observes_output {
+            match self
+                .observed
+                .as_ref()
+                .map(|filter| kept_rows(filter, batch))
+                .transpose()?
+                .flatten()
+            {
+                Some(observed) => observe(Some(&match &kept {
+                    Some(kept) => and(kept, &observed)?,
+                    None => observed,
+                })),
+                None => observe(kept.as_ref()),
             }
         }
+        if let Some(kept) = kept {
+            inputs = filter_record_batch(&inputs, &kept)?;
+        }
+        if !self.byte_strings.is_empty() {
+            let num_rows = inputs.num_rows();
+            let mut columns = inputs.columns().to_vec();
+            for &position in &self.byte_strings {
+                columns[position] = validated_strings(&columns[position])?;
+            }
+            let options = RecordBatchOptions::new().with_row_count(Some(num_rows));
+            inputs = RecordBatch::try_new_with_options(
+                Arc::clone(&self.input_schema),
+                columns,
+                &options,
+            )?;
+        }
+        let projected = self.projector.project_batch(&inputs)?;
         if !self.replace_schema {
             return Ok(projected);
         }
@@ -199,5 +340,18 @@ impl DecoderProjection {
             arrays,
             &options,
         )?)
+    }
+}
+
+/// The rows of `batch` that `filter` keeps; `None` if it keeps them all.
+fn kept_rows(
+    filter: &Arc<dyn PhysicalExpr>,
+    batch: &RecordBatch,
+) -> Result<Option<BooleanArray>> {
+    match filter.evaluate(batch)? {
+        ColumnarValue::Scalar(ScalarValue::Boolean(Some(true))) => Ok(None),
+        kept => Ok(Some(
+            as_boolean_array(&kept.into_array(batch.num_rows())?)?.clone(),
+        )),
     }
 }

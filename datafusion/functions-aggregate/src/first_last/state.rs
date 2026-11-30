@@ -354,7 +354,7 @@ impl ValueState for GenericValueState {
         if scalars.is_empty() {
             return Ok(arrow::array::new_empty_array(&self.data_type));
         }
-        ScalarValue::iter_to_array(scalars)
+        ScalarValue::iter_to_array(scalars).map(ScalarValue::compact_view_buffers)
     }
 
     fn size(&self) -> usize {

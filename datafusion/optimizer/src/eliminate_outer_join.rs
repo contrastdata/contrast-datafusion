@@ -20,7 +20,7 @@
 //! and `FULL` to `LEFT`/`RIGHT`/`INNER`).
 use crate::push_down_filter::replace_cols_by_name;
 use crate::{OptimizerConfig, OptimizerRule};
-use datafusion_common::{Column, DFSchema, Result, qualified_name};
+use datafusion_common::{Column, DFSchema, NullEquality, Result, qualified_name};
 use datafusion_expr::logical_plan::{Join, JoinType, LogicalPlan, Projection};
 use datafusion_expr::{Expr, Filter, Operator};
 
@@ -104,6 +104,11 @@ impl OptimizerRule for EliminateOuterJoin {
         plan: LogicalPlan,
         _config: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>> {
+        if let LogicalPlan::Join(semi) = &plan
+            && let Some(rewritten) = push_semi_into_padded_input(semi)?
+        {
+            return Ok(Transformed::yes(rewritten));
+        }
         let LogicalPlan::Filter(filter) = plan else {
             return Ok(Transformed::no(plan));
         };
@@ -144,6 +149,67 @@ impl OptimizerRule for EliminateOuterJoin {
         Filter::try_new(filter.predicate, Arc::new(rebuilt_inner))
             .map(|f| Transformed::yes(LogicalPlan::Filter(f)))
     }
+}
+
+/// (a LEFT JOIN b) SEMI c on keys of b is a INNER JOIN (b SEMI c).
+/// The semi join rejects the NULL-extended rows and its result for a given
+/// b row is independent of the number of a rows that matched it.
+fn push_semi_into_padded_input(semi: &Join) -> Result<Option<LogicalPlan>> {
+    if semi.join_type != JoinType::LeftSemi
+        || semi.on.is_empty()
+        || semi.filter.is_some()
+        || semi.null_aware
+        || semi.null_equality != NullEquality::NullEqualsNothing
+    {
+        return Ok(None);
+    }
+
+    let mut input = semi.left.as_ref();
+    let mut projections = Vec::new();
+    while let LogicalPlan::Projection(p) = input {
+        if !p.expr.iter().all(|e| matches!(e, Expr::Column(_))) {
+            return Ok(None);
+        }
+        projections.push(p.clone());
+        input = &p.input;
+    }
+    let LogicalPlan::Join(outer) = input else {
+        return Ok(None);
+    };
+    let padded = match outer.join_type {
+        JoinType::Left => &outer.right,
+        JoinType::Right => &outer.left,
+        _ => return Ok(None),
+    };
+    if outer.filter.is_some()
+        || !outer.on.iter().all(|(l,r)| matches!((l,r), (Expr::Column(_), Expr::Column(_))))
+        || !semi.on.iter().all(|(l,r)| {
+            matches!((l,r), (Expr::Column(c), Expr::Column(_)) if c.relation.is_some() && padded.schema().has_column(c))
+        })
+    {
+        return Ok(None);
+    }
+    let filtered = Arc::new(LogicalPlan::Join(Join::try_new(
+        Arc::clone(padded),
+        Arc::clone(&semi.right),
+        semi.on.clone(),
+        None,
+        JoinType::LeftSemi,
+        semi.join_constraint,
+        semi.null_equality,
+        false,
+    )?));
+    let mut joined = outer.clone();
+    if outer.join_type == JoinType::Left {
+        joined.right = filtered;
+    } else {
+        joined.left = filtered;
+    }
+    joined.join_type = JoinType::Inner;
+    Ok(Some(rewrap_projections(
+        LogicalPlan::Join(joined),
+        projections,
+    )))
 }
 
 /// Attempt to simplify an outer join by analyzing `predicate` for
@@ -511,6 +577,39 @@ mod tests {
 
     fn non_strict_udf(arg: Expr) -> Expr {
         ScalarUDF::from(TestUdf::new("non_strict_test", false)).call(vec![arg])
+    }
+
+    #[test]
+    fn semi_join_on_null_extended_keys_filters_before_fanout() -> Result<()> {
+        let plan = LogicalPlanBuilder::from(test_table_scan_with_name("x")?)
+            .join(
+                test_table_scan_with_name("y")?,
+                JoinType::Left,
+                (vec!["x.a"], vec!["y.a"]),
+                None,
+            )?
+            .join(
+                test_table_scan_with_name("z")?,
+                JoinType::LeftSemi,
+                (vec!["y.b"], vec!["z.b"]),
+                None,
+            )?
+            .build()?;
+        let LogicalPlan::Join(mut semi) = plan.clone() else {
+            unreachable!()
+        };
+        semi.null_equality = NullEquality::NullEqualsNull;
+        assert!(push_semi_into_padded_input(&semi)?.is_none());
+        semi.null_equality = NullEquality::NullEqualsNothing;
+        semi.on[0].0 = col("x.b");
+        assert!(push_semi_into_padded_input(&semi)?.is_none());
+        assert_optimized_plan_equal!(plan, @r"
+        Inner Join: x.a = y.a
+          TableScan: x
+          LeftSemi Join: y.b = z.b
+            TableScan: y
+            TableScan: z
+        ")
     }
 
     #[test]

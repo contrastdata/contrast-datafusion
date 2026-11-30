@@ -24,8 +24,8 @@ use arrow::{
     datatypes::DataType,
 };
 use datafusion_common::{
-    Result, internal_err,
-    scalar::{copy_array_data, partial_cmp_struct},
+    Result, ScalarValue, internal_err,
+    scalar::{compact_struct, partial_cmp_struct},
 };
 use datafusion_expr::{EmitTo, GroupsAccumulator};
 use datafusion_functions_aggregate_common::aggregate::groups_accumulator::nulls::apply_filter_as_nulls;
@@ -101,7 +101,7 @@ impl GroupsAccumulator for MinMaxStructAccumulator {
     }
 
     fn evaluate(&mut self, emit_to: EmitTo) -> Result<ArrayRef> {
-        let (_, min_maxes) = self.inner.emit_to(emit_to);
+        let min_maxes = self.inner.emit_to(emit_to);
         let fields = match &self.inner.data_type {
             DataType::Struct(fields) => fields,
             _ => return internal_err!("Data type is not a struct"),
@@ -122,7 +122,9 @@ impl GroupsAccumulator for MinMaxStructAccumulator {
         }
         let result = copy.freeze();
         assert_eq!(&self.inner.data_type, result.data_type());
-        Ok(Arc::new(StructArray::from(result)))
+        Ok(ScalarValue::compact_view_buffers(Arc::new(
+            StructArray::from(result),
+        )))
     }
 
     fn state(&mut self, emit_to: EmitTo) -> Result<Vec<ArrayRef>> {
@@ -191,7 +193,7 @@ impl MinMaxStructState {
 
     /// Set the specified group to the given value, updating memory usage appropriately
     fn set_value(&mut self, group_index: usize, new_val: &StructArray) {
-        let new_val = StructArray::from(copy_array_data(&new_val.to_data()));
+        let new_val = compact_struct(new_val);
         match self.min_max[group_index].as_mut() {
             None => {
                 self.total_data_bytes += new_val.get_array_memory_size();
@@ -263,34 +265,26 @@ impl MinMaxStructState {
         Ok(())
     }
 
-    /// Emits the specified min_max values
-    ///
-    /// Returns (data_capacity, min_maxes), updating the current value of total_data_bytes
-    ///
-    /// - `data_capacity`: the total length of all strings and their contents,
-    /// - `min_maxes`: the actual min/max values for each group
-    fn emit_to(&mut self, emit_to: EmitTo) -> (usize, Vec<Option<StructArray>>) {
+    fn emit_to(&mut self, emit_to: EmitTo) -> Vec<Option<StructArray>> {
         match emit_to {
             EmitTo::All => {
-                (
-                    std::mem::take(&mut self.total_data_bytes), // reset total bytes and min_max
-                    std::mem::take(&mut self.min_max),
-                )
+                self.total_data_bytes = 0;
+                std::mem::take(&mut self.min_max)
             }
             EmitTo::First(n) => {
-                let first_min_maxes = split_vec_min_alloc(&mut self.min_max, n);
-                let first_data_capacity: usize = first_min_maxes
+                let emitted = split_vec_min_alloc(&mut self.min_max, n);
+                self.total_data_bytes -= emitted
                     .iter()
-                    .map(|opt| opt.as_ref().map(|s| s.len()).unwrap_or(0))
-                    .sum();
-                self.total_data_bytes -= first_data_capacity;
-                (first_data_capacity, first_min_maxes)
+                    .flatten()
+                    .map(Array::get_array_memory_size)
+                    .sum::<usize>();
+                emitted
             }
         }
     }
 
     fn size(&self) -> usize {
-        self.total_data_bytes + self.min_max.len() * size_of::<Option<StructArray>>()
+        self.total_data_bytes + self.min_max.capacity() * size_of::<Option<StructArray>>()
     }
 }
 
@@ -336,6 +330,81 @@ mod tests {
             vec![Arc::new(inner_struct) as ArrayRef],
             None,
         )
+    }
+
+    #[test]
+    fn grouped_struct_extremes_own_only_the_winning_view() -> Result<()> {
+        use arrow::array::StringViewArray;
+
+        fn state_size(rows: usize, min: bool) -> Result<usize> {
+            let strings = StringViewArray::from_iter_values(
+                (0..rows).map(|_| "a string stored outside the inline view"),
+            );
+            let field = Arc::new(Field::new("text", DataType::Utf8View, false));
+            let array = StructArray::from(vec![(field, Arc::new(strings) as ArrayRef)]);
+            let mut acc = if min {
+                MinMaxStructAccumulator::new_min(array.data_type().clone())
+            } else {
+                MinMaxStructAccumulator::new_max(array.data_type().clone())
+            };
+            let row: ArrayRef = Arc::new(array.slice(0, 1));
+            acc.merge_batch(&[Arc::clone(&row)], &[0], 1)?;
+            let size = acc.size();
+            assert_eq!(&row, &acc.evaluate(EmitTo::All)?);
+            Ok(size)
+        }
+
+        for min in [false, true] {
+            assert_eq!(state_size(1, min)?, state_size(1024, min)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn struct_extreme_state_packs_view_buffers_for_merge() -> Result<()> {
+        use arrow::array::StringViewArray;
+
+        let values = StringViewArray::from_iter_values(
+            (0..128).map(|i| format!("long string for group {i}")),
+        );
+        let field = Arc::new(Field::new("text", DataType::Utf8View, false));
+        let input: ArrayRef = Arc::new(StructArray::from(vec![(
+            field,
+            Arc::new(values) as ArrayRef,
+        )]));
+        let groups: Vec<_> = (0..input.len()).collect();
+        let mut acc = MinMaxStructAccumulator::new_min(input.data_type().clone());
+        acc.update_batch(std::slice::from_ref(&input), &groups, None, groups.len())?;
+        let state = acc.state(EmitTo::All)?;
+        assert_eq!(&state[0], &input);
+        assert_eq!(
+            state[0]
+                .as_struct()
+                .column(0)
+                .as_string_view()
+                .data_buffers()
+                .len(),
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn partial_struct_emission_releases_retained_bytes() -> Result<()> {
+        let array =
+            create_test_struct_array(vec![Some(1), Some(2)], vec![Some("a"), Some("b")]);
+        let mut acc = MinMaxStructAccumulator::new_min(array.data_type().clone());
+        // Group 1 has no winner.
+        acc.update_batch(&[Arc::new(array)], &[0, 2], None, 3)?;
+        let remaining_size = acc.inner.min_max[2]
+            .as_ref()
+            .unwrap()
+            .get_array_memory_size();
+        acc.state(EmitTo::First(2))?;
+        assert_eq!(acc.inner.total_data_bytes, remaining_size);
+        acc.evaluate(EmitTo::First(1))?;
+        assert_eq!(acc.inner.total_data_bytes, 0);
+        Ok(())
     }
 
     #[test]
