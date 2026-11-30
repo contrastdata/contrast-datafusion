@@ -32,6 +32,7 @@ pub mod multi_group_by;
 
 mod row;
 pub use row::GroupValuesRows;
+mod packed;
 mod single_group_by;
 use datafusion_physical_expr::binary_map::OutputType;
 use multi_group_by::GroupValuesColumn;
@@ -99,10 +100,41 @@ pub trait GroupValues: Send {
     /// assigned.
     fn intern(&mut self, cols: &[ArrayRef], groups: &mut Vec<usize>) -> Result<()>;
 
+    /// Interns rows, optionally returning compact groups and their multiplicities.
+    /// False means `groups` contains the ordinary per-row indices instead.
+    fn intern_counted(
+        &mut self,
+        cols: &[ArrayRef],
+        groups: &mut Vec<usize>,
+        counts: &mut Vec<i64>,
+    ) -> Result<bool> {
+        counts.clear();
+        self.intern(cols, groups)?;
+        Ok(false)
+    }
+
     /// Returns the number of bytes of memory used by this [`GroupValues`].
     ///
     /// May be expensive; check the implementation before calling on hot paths.
     fn size(&self) -> usize;
+
+    /// Returns the most memory, in bytes, this [`GroupValues`] holds while it
+    /// interns `num_rows` more rows, so that the memory can be reserved before
+    /// it grows. Defaults to [`Self::size`].
+    fn size_to_intern(&self, _num_rows: usize) -> usize {
+        self.size()
+    }
+
+    /// The bytes [`Self::reserve_groups`] allocates for `groups` groups, to
+    /// reserve before it does; 0 if it allocates nothing, as by default.
+    fn size_to_reserve(&self, _groups: usize) -> usize {
+        0
+    }
+
+    /// Makes room for `groups` groups before they are interned, so that a
+    /// table whose final size is known ahead does not grow to it step by step.
+    /// Does nothing by default.
+    fn reserve_groups(&mut self, _groups: usize) {}
 
     /// Returns true if this [`GroupValues`] is empty
     fn is_empty(&self) -> bool;
@@ -124,6 +156,11 @@ pub trait GroupValues: Send {
 ///   - If group by single column, and type of this column has
 ///     the specific [`GroupValues`] implementation, such implementation
 ///     will be chosen.
+///
+///   - If group by multiple columns of integers, dates, times or decimals of at
+///     most 8 bytes, in no order, whose values fit in 128 bits with a null bit
+///     for each column that holds a null, `GroupValuesPacked` groups their
+///     packed keys.
 ///
 ///   - If group by multiple columns, and all column types have the specific
 ///     `GroupColumn` implementations, `GroupValuesColumn` will be chosen.
@@ -204,6 +241,12 @@ pub fn new_group_values(
         }
     }
 
+    if matches!(group_ordering, GroupOrdering::None)
+        && let Some(packed) = packed::packed_group_values(schema.as_ref())
+    {
+        return Ok(packed);
+    }
+
     if multi_group_by::supported_schema(schema.as_ref()) {
         if matches!(group_ordering, GroupOrdering::None) {
             Ok(Box::new(GroupValuesColumn::<false>::try_new(schema)?))
@@ -212,5 +255,43 @@ pub fn new_group_values(
         }
     } else {
         Ok(Box::new(GroupValuesRows::try_new(schema)?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow::datatypes::{DataType, Field, Schema};
+
+    use super::*;
+
+    #[test]
+    fn reserving_groups_allocates_no_more_than_was_reserved() {
+        let groups = 1 << 20;
+        for fields in [
+            vec![Field::new("a", DataType::Int64, false)],
+            vec![Field::new("a", DataType::Utf8View, false)],
+            vec![
+                Field::new("a", DataType::Int32, true),
+                Field::new("b", DataType::Int64, false),
+            ],
+            vec![
+                Field::new("a", DataType::Utf8View, true),
+                Field::new("b", DataType::Int64, false),
+            ],
+        ] {
+            let schema = Arc::new(Schema::new(fields));
+            let mut values =
+                new_group_values(Arc::clone(&schema), &GroupOrdering::None).unwrap();
+            let before = values.size();
+            let reserved = values.size_to_reserve(groups);
+            values.reserve_groups(groups);
+            assert!(
+                values.size() <= before + reserved,
+                "{schema:?}: {} bytes after reserving {reserved} over {before}",
+                values.size()
+            );
+        }
     }
 }

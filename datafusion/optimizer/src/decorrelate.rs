@@ -225,8 +225,12 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
                         let new_plan =
                             LogicalPlanBuilder::from((*plan_filter.input).clone())
                                 .build()?;
+                        // Filters pulled up from one above another leave the same plan:
+                        // it keeps the correlated columns of both.
                         self.correlated_subquery_cols_map
-                            .insert(new_plan.clone(), correlated_subquery_cols);
+                            .entry(new_plan.clone())
+                            .or_default()
+                            .extend(correlated_subquery_cols);
                         Ok(Transformed::yes(new_plan))
                     }
                     (None, _) => {
@@ -237,8 +241,12 @@ impl TreeNodeRewriter for PullUpCorrelatedExpr {
                             plan = plan.filter(expr)?
                         }
                         let new_plan = plan.build()?;
+                        // Filters pulled up from one above another leave the same plan:
+                        // it keeps the correlated columns of both.
                         self.correlated_subquery_cols_map
-                            .insert(new_plan.clone(), correlated_subquery_cols);
+                            .entry(new_plan.clone())
+                            .or_default()
+                            .extend(correlated_subquery_cols);
                         Ok(Transformed::yes(new_plan))
                     }
                 }

@@ -91,6 +91,11 @@ use crate::window_state::WindowAggState;
 ///
 /// [User defined Window Functions in DataFusion blog]: https://datafusion.apache.org/blog/2025/04/19/user-defined-window-functions
 pub trait PartitionEvaluator: Debug + Send + std::any::Any {
+    /// Describes how to evaluate this function on batches replayed from a spill file.
+    fn partition_summary(&self) -> Option<PartitionSummary> {
+        None
+    }
+
     /// When the window frame has a fixed beginning (e.g UNBOUNDED
     /// PRECEDING), some functions such as FIRST_VALUE, LAST_VALUE and
     /// NTH_VALUE do not need the (unbounded) input once they have
@@ -235,6 +240,28 @@ pub trait PartitionEvaluator: Debug + Send + std::any::Any {
         not_impl_err!("evaluate_partition_with_rank is not implemented by default")
     }
 
+    /// Evaluates several whole partitions in one call, for a function that
+    /// does not [use the window frame](Self::uses_window_frame).
+    ///
+    /// This evaluator is new. `segments` are consecutive row ranges that
+    /// cover `values` (the arguments of the function and, for a function
+    /// that [includes the rank](Self::include_rank), the ORDER BY columns
+    /// after them), and each one is a complete partition. `Ok(Some(array))`
+    /// holds one result per row of `values`, equal to what a new evaluator
+    /// returns for each partition evaluated on its own. The state of the
+    /// evaluator afterwards is unspecified. `Ok(None)`, the default, makes
+    /// the caller evaluate the partitions one at a time as before.
+    ///
+    /// Window operators call this for runs of small partitions, so that they
+    /// cost per row rather than per partition.
+    fn evaluate_segments(
+        &mut self,
+        _values: &[ArrayRef],
+        _segments: &[Range<usize>],
+    ) -> Result<Option<ArrayRef>> {
+        Ok(None)
+    }
+
     /// Can the window function be incrementally computed using
     /// bounded memory?
     ///
@@ -257,4 +284,21 @@ pub trait PartitionEvaluator: Debug + Send + std::any::Any {
     fn include_rank(&self) -> bool {
         false
     }
+}
+
+/// The partition-wide information a positional window needs during spill replay.
+#[derive(Clone, Copy, Debug)]
+pub enum PartitionSummary {
+    /// One-based position in the partition.
+    RowNumber,
+    /// Bucket number for the given positive number of buckets.
+    Ntile(std::num::NonZeroU64),
+    /// One-based position of the first peer.
+    Rank,
+    /// One-based peer group number.
+    DenseRank,
+    /// Fraction of rows preceding the first peer, normalized by partition length minus one.
+    PercentRank,
+    /// Fraction of rows through the last peer.
+    CumeDist,
 }

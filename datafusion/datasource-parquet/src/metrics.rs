@@ -65,6 +65,9 @@ pub struct ParquetFileMetrics {
     pub bytes_scanned: Count,
     /// Total rows filtered out by predicates pushed into parquet scan
     pub pushdown_rows_pruned: Count,
+    /// Rows left out because the condition cache knows that the scan's
+    /// static filter matches none of them
+    pub condition_cache_rows_skipped: Count,
     /// Total rows passed predicates pushed into parquet scan
     pub pushdown_rows_matched: Count,
     /// Total time spent evaluating row-level pushdown filters
@@ -110,10 +113,13 @@ impl ParquetFileMetrics {
         filename: &str,
         metrics: &ExecutionPlanMetricsSet,
     ) -> Self {
+        // A scan of many files creates these for every file: they register
+        // together, taking the lock of the scan's metrics once.
+        let file_metrics = &ExecutionPlanMetricsSet::new();
         // Share the filename label across all per-file metrics to avoid
         // allocating the same filename string for each metric.
         let filename_label = Label::new("filename", Arc::<str>::from(filename));
-        let builder = MetricBuilder::new(metrics).with_label(filename_label);
+        let builder = MetricBuilder::new(file_metrics).with_label(filename_label);
 
         // -----------------------
         // 'summary' level metrics
@@ -149,7 +155,7 @@ impl ParquetFileMetrics {
             .with_type(MetricType::Summary)
             .subset_time("metadata_load_time", partition);
 
-        let files_ranges_pruned_statistics = MetricBuilder::new(metrics)
+        let files_ranges_pruned_statistics = MetricBuilder::new(file_metrics)
             .with_type(MetricType::Summary)
             .pruning_metrics("files_ranges_pruned_statistics", partition);
 
@@ -174,6 +180,10 @@ impl ParquetFileMetrics {
             .clone()
             .with_category(MetricCategory::Rows)
             .counter("pushdown_rows_pruned", partition);
+        let condition_cache_rows_skipped = builder
+            .clone()
+            .with_category(MetricCategory::Rows)
+            .counter("condition_cache_rows_skipped", partition);
         let pushdown_rows_matched = builder
             .clone()
             .with_category(MetricCategory::Rows)
@@ -206,10 +216,11 @@ impl ParquetFileMetrics {
             .with_category(MetricCategory::Rows)
             .gauge("predicate_cache_records", partition);
 
-        let row_groups_pruned_dynamic_filter = MetricBuilder::new(metrics)
+        let row_groups_pruned_dynamic_filter = MetricBuilder::new(file_metrics)
             .with_new_label("filename", filename.to_string())
             .with_type(MetricType::Summary)
             .counter("row_groups_pruned_dynamic_filter", partition);
+        metrics.extend(file_metrics);
 
         Self {
             files_ranges_pruned_statistics,
@@ -219,6 +230,7 @@ impl ParquetFileMetrics {
             limit_pruned_row_groups,
             bytes_scanned,
             pushdown_rows_pruned,
+            condition_cache_rows_skipped,
             pushdown_rows_matched,
             row_pushdown_eval_time,
             page_index_rows_pruned,

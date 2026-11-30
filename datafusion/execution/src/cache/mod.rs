@@ -16,6 +16,7 @@
 // under the License.
 
 pub mod cache_manager;
+pub mod condition_cache;
 pub mod lru_queue;
 
 pub mod default_cache;

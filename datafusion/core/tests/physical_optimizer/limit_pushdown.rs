@@ -40,6 +40,34 @@ use datafusion_physical_plan::projection::ProjectionExec;
 use datafusion_physical_plan::repartition::RepartitionExec;
 use datafusion_physical_plan::{ExecutionPlan, get_plan_string};
 
+#[test]
+fn merge_with_embedded_fetch_preserves_scan_order() -> Result<()> {
+    use crate::physical_optimizer::test_utils::{
+        parquet_exec_with_sort, sort_preserving_merge_exec_with_fetch,
+    };
+    use datafusion::datasource::source::DataSourceExec;
+    use datafusion_datasource::file_scan_config::FileScanConfig;
+
+    let schema = create_schema();
+    let ordering = LexOrdering::new([PhysicalSortExpr {
+        expr: col("c1", &schema)?,
+        options: SortOptions::default(),
+    }])
+    .unwrap();
+    let scan = parquet_exec_with_sort(schema, vec![ordering.clone()]);
+    let plan = sort_preserving_merge_exec_with_fetch(ordering, scan, 10);
+    let optimized = LimitPushdown::new().optimize(plan, &ConfigOptions::new())?;
+    let scan = optimized.children()[0]
+        .downcast_ref::<DataSourceExec>()
+        .unwrap()
+        .data_source()
+        .downcast_ref::<FileScanConfig>()
+        .unwrap();
+    assert_eq!(scan.limit, Some(10));
+    assert!(scan.preserve_order);
+    Ok(())
+}
+
 fn create_schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
         Field::new("c1", DataType::Int32, true),
@@ -620,10 +648,10 @@ fn preserves_nested_global_limit() -> Result<()> {
         optimized,
         @r"
     GlobalLimitExec: skip=1, fetch=1
-      NestedLoopJoinExec: join_type=Left
+      NestedLoopJoinExec: join_type=Left, fetch=2
         EmptyExec
         GlobalLimitExec: skip=2, fetch=1
-          NestedLoopJoinExec: join_type=Right
+          NestedLoopJoinExec: join_type=Right, fetch=3
             EmptyExec
             EmptyExec
     "

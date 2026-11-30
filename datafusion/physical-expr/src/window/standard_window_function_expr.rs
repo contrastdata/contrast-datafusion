@@ -40,6 +40,22 @@ pub trait StandardWindowFunctionExpr: Send + Sync + std::fmt::Debug {
     /// downcast to a specific implementation.
     fn as_any(&self) -> &dyn Any;
 
+    /// Writes to `state` what tells the values of this window function from
+    /// those of any other over the same partitions and frames. A function
+    /// without a rule has no fingerprint, which is the default.
+    fn fingerprint(
+        &self,
+        _state: &mut datafusion_physical_expr_common::fingerprint::Fingerprinter,
+    ) -> std::result::Result<
+        (),
+        datafusion_physical_expr_common::fingerprint::NoFingerprint,
+    > {
+        Err(
+            datafusion_physical_expr_common::fingerprint::NoFingerprint::no_rule::<Self>(
+            ),
+        )
+    }
+
     /// The field of the final result of evaluating this window function.
     fn field(&self) -> Result<FieldRef>;
 

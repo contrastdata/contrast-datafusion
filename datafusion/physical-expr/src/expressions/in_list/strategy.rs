@@ -119,10 +119,18 @@ fn instantiate_standard_filter(in_array: ArrayRef) -> Result<StaticFilterRef> {
         DataType::Int16 => bitmap_filter::<Int16Type>(&in_array),
         DataType::UInt16 => bitmap_filter::<UInt16Type>(&in_array),
         DataType::Float16 => bitmap_filter::<Float16Type>(&in_array),
-        DataType::Int32 => Ok(Arc::new(Int32StaticFilter::try_new(&in_array)?)),
-        DataType::Int64 => Ok(Arc::new(Int64StaticFilter::try_new(&in_array)?)),
-        DataType::UInt32 => Ok(Arc::new(UInt32StaticFilter::try_new(&in_array)?)),
-        DataType::UInt64 => Ok(Arc::new(UInt64StaticFilter::try_new(&in_array)?)),
+        DataType::Int32 => range_bitmap_filter::<Int32Type>(&in_array, |in_array| {
+            Ok(Arc::new(Int32StaticFilter::try_new(in_array)?))
+        }),
+        DataType::Int64 => range_bitmap_filter::<Int64Type>(&in_array, |in_array| {
+            Ok(Arc::new(Int64StaticFilter::try_new(in_array)?))
+        }),
+        DataType::UInt32 => range_bitmap_filter::<UInt32Type>(&in_array, |in_array| {
+            Ok(Arc::new(UInt32StaticFilter::try_new(in_array)?))
+        }),
+        DataType::UInt64 => range_bitmap_filter::<UInt64Type>(&in_array, |in_array| {
+            Ok(Arc::new(UInt64StaticFilter::try_new(in_array)?))
+        }),
         // Float primitive types (use ordered wrappers for Hash/Eq)
         DataType::Float32 => Ok(Arc::new(Float32StaticFilter::try_new(&in_array)?)),
         DataType::Float64 => Ok(Arc::new(Float64StaticFilter::try_new(&in_array)?)),
@@ -139,6 +147,21 @@ where
     T: BitmapFilterType,
 {
     Ok(Arc::new(BitmapFilter::<T>::try_new(in_array)?))
+}
+
+/// A [`RangeBitmapFilter`] if the list's values span a short enough range,
+/// else the filter `otherwise` builds.
+fn range_bitmap_filter<T>(
+    in_array: &ArrayRef,
+    otherwise: impl FnOnce(&ArrayRef) -> Result<StaticFilterRef>,
+) -> Result<StaticFilterRef>
+where
+    T: RangeBitmapType,
+{
+    match RangeBitmapFilter::<T>::try_new(in_array)? {
+        Some(filter) => Ok(Arc::new(filter)),
+        None => otherwise(in_array),
+    }
 }
 
 fn branchless_filter<T>(

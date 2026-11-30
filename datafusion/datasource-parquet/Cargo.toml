@@ -55,6 +55,7 @@ log = { workspace = true }
 object_store = { workspace = true }
 parking_lot = { workspace = true }
 parquet = { workspace = true }
+simdutf8 = "0.1.5"
 tokio = { workspace = true }
 twox-hash = { version = "2.1", default-features = false, features = ["xxhash64"] }
 
@@ -76,6 +77,8 @@ name = "datafusion_datasource_parquet"
 path = "src/mod.rs"
 
 [features]
+# Verify single-key join candidates before decoding Parquet payload columns.
+experimental-verified-parquet-probe = ["datafusion-physical-plan/experimental-verified-parquet-probe"]
 proto = [
     "dep:datafusion-proto-models",
     "datafusion-datasource/proto",
