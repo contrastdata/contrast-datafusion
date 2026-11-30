@@ -66,6 +66,23 @@ pub trait Morselizer: Send + Sync + Debug {
     /// work, such as reading from the file. Any needed I/O should be done using
     /// [`MorselPlan::with_pending_planner`].
     fn plan_file(&self, file: PartitionedFile) -> Result<Box<dyn MorselPlanner>>;
+
+    /// Whether a file planned now, ahead of the one being read, is planned as
+    /// it would be once read: not while what the scan knows of its rows may
+    /// still grow, as a filter that has yet to check anything.
+    fn plans_ahead(&self) -> bool {
+        true
+    }
+
+    /// How many files with data a stream plans ahead of the one it reads, at
+    /// most `datafusion.execution.file_stream_max_lookahead`. Planning a file
+    /// may start fetching its first data, which it holds until it is read, so
+    /// by default one: more for morselizers whose fetches hold no memory of
+    /// their own, as a cache's prefetches do, as Velox preloads a driver's
+    /// next splits.
+    fn files_ahead(&self) -> usize {
+        1
+    }
 }
 
 /// A Morsel Planner is responsible for creating morsels for a given scan.

@@ -1014,9 +1014,11 @@ config_namespace! {
         /// disable planning ahead.
         pub file_stream_max_lookahead: usize, default = 16
 
-        /// Aggregation ratio (number of distinct groups / number of input rows)
-        /// threshold for skipping partial aggregation. If the value is greater
-        /// then partial aggregation will skip aggregation for further input
+        /// Aggregation ratio (number of groups the partial aggregation creates /
+        /// number of input rows) threshold for skipping partial aggregation. A key
+        /// that returns after an early emit under memory pressure counts again.
+        /// If the value is greater then partial aggregation will skip aggregation
+        /// for further input
         pub skip_partial_aggregation_probe_ratio_threshold: f64, default = 0.8
 
         /// Number of input rows partial aggregation partition should process, before
@@ -1251,6 +1253,29 @@ config_namespace! {
         /// decoded batches.
         pub adaptive_row_filters: bool, default = false
 
+        /// (reading) If true, a scan that applies its filters itself
+        /// (`adaptive_row_filters`) skips the granules of 8192 rows of a file in
+        /// which an earlier scan found no row its static filter keeps, and
+        /// records them, in the runtime's condition cache, if it has one. As
+        /// ClickHouse's `use_query_condition_cache`.
+        pub condition_cache: bool, default = true
+
+        /// (reading) If true, a scan with the dynamic filters of TopK sorts also
+        /// skips, and records, the granules no row of which reached the TopKs,
+        /// under the TopKs' plans and the files the scan reads. Has no effect
+        /// unless `condition_cache` is true. As ClickHouse's
+        /// `use_query_condition_cache_for_top_k`.
+        pub condition_cache_top_k: bool, default = true
+
+        /// (reading) If true, a scan that applies its filters itself
+        /// (`adaptive_row_filters`) may evaluate a completed join filter's exact
+        /// build-side membership check while decoding, behind its Bloom test, so
+        /// that the reader skips the pages of the other columns whose rows the
+        /// join drops; it does so only where the check is measured to reject
+        /// whole batches. Has effect only in builds where joins attach that check
+        /// to their Bloom filters.
+        pub verified_join_probe: bool, default = true
+
         /// (reading) If true, parquet reader will read columns of `Utf8/Utf8Large` with `Utf8View`,
         /// and `Binary/BinaryLarge` with `BinaryView`.
         pub schema_force_view_types: bool, default = true
@@ -1482,6 +1507,16 @@ config_namespace! {
         /// grouped aggregations which have no aggregate expressions, as a soft limit,
         /// emitting groups once the limit is reached, before all rows in the group are read.
         pub enable_distinct_aggregation_soft_limit: bool, default = true
+
+        /// When set to true, an aggregate whose distinct aggregates share one argument,
+        /// such as `count(DISTINCT x)` alone or beside `count(*)`, `sum`, `min` or `max`,
+        /// is rewritten to an aggregate on the group keys and the argument, which finds
+        /// the distinct values, below an aggregate on the group keys. All partitions
+        /// share evenly in finding the distinct values, however few groups there are.
+        /// When set to false, the distinct values of each group are kept in the
+        /// accumulator of the distinct aggregate, as for the aggregates that are not
+        /// rewritten.
+        pub enable_single_distinct_to_group_by: bool, default = true
 
         /// When set to true, the physical plan optimizer will try to add round robin
         /// repartitioning to increase parallelism to leverage more CPU cores
@@ -1738,7 +1773,20 @@ config_namespace! {
         /// Maximum size in bytes of a bloom filter over the build side's join keys to
         /// push down for dynamic filtering instead of hash table lookups. Set to 0 to
         /// always use hash table lookups.
-        pub hash_join_bloom_filter_pushdown_max_size: usize, default = 8 * 1024 * 1024
+        pub hash_join_bloom_filter_pushdown_max_size: usize, default = 32 * 1024 * 1024
+
+        /// When true, the dynamic filter a hash join pushes to its probe side carries a summary
+        /// of each build key: the exact set of keys as runs of consecutive values while there are
+        /// at most `hash_join_key_summary_max_intervals` runs, and beyond that the runs joined
+        /// across all but the largest gaps between them. Row-group, page-index and file
+        /// statistics are tested against it, so that units holding no key are skipped for any
+        /// number of keys, not only within the keys' overall range. Rows are still tested by the
+        /// filter's IN list, hash table or Bloom filter.
+        pub hash_join_key_summary_pushdown: bool, default = false
+
+        /// The most intervals a hash join's summary of each build key keeps. See
+        /// `hash_join_key_summary_pushdown`.
+        pub hash_join_key_summary_max_intervals: usize, default = 16384
 
         /// The default filter selectivity used by Filter Statistics
         /// when an exact selectivity cannot be determined. Valid values are

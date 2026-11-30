@@ -18,9 +18,11 @@
 #![cfg_attr(test, allow(clippy::needless_pass_by_value))]
 
 mod file_pruner;
+mod in_list_range;
+mod key_set_range;
 mod pruning_predicate;
 
-pub use file_pruner::FilePruner;
+pub use file_pruner::{FilePruner, SharedPruningPredicate};
 pub use pruning_predicate::{
     MAX_IN_LIST_SIZE, PredicateRewriter, PruningPredicate, PruningPredicateBuilder,
     PruningStatistics, RequiredColumns, UnhandledPredicateHook, build_pruning_predicate,

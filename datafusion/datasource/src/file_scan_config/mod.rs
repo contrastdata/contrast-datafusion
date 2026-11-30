@@ -45,6 +45,9 @@ use datafusion_execution::{
     SendableRecordBatchStream, TaskContext, object_store::ObjectStoreUrl,
 };
 use datafusion_expr::Operator;
+use datafusion_physical_plan::fingerprint::{
+    Fingerprint, Fingerprinter, NoFingerprint, NodeFingerprint,
+};
 
 use crate::source::OpenArgs;
 use datafusion_common::stats::Precision;
@@ -70,7 +73,10 @@ use datafusion_physical_plan::{
     metrics::ExecutionPlanMetricsSet,
 };
 use log::{debug, warn};
+use object_store::ObjectMeta;
 use std::any::Any;
+use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{Hash, Hasher};
 use std::{fmt::Debug, fmt::Formatter, fmt::Result as FmtResult, sync::Arc};
 
 /// [`FileScanConfig`] represents scanning data from a group of files
@@ -635,6 +641,7 @@ fn project_output_partitioning(
                 .unwrap_or_else(|| Partitioning::UnknownPartitioning(partition_count))
         }
         Partitioning::Range(_)
+        | Partitioning::KeyGrouped(_)
         | Partitioning::RoundRobinBatch(_)
         | Partitioning::UnknownPartitioning(_) => {
             partitioning.project(mapping, &input_eq_properties)
@@ -705,6 +712,27 @@ fn is_static_conjunct(conjunct: &Arc<dyn PhysicalExpr>) -> bool {
 }
 
 impl DataSource for FileScanConfig {
+    fn fingerprint(
+        &self,
+        state: &mut Fingerprinter,
+    ) -> Result<NodeFingerprint, NoFingerprint> {
+        self.fingerprint_with(state, &|file, _state| {
+            if !file.extensions.is_empty() {
+                return Err(NoFingerprint::new(
+                    "no rule for what the scan carries with its files",
+                ));
+            }
+            // Modification times can be preserved on replacement or rounded by a store.
+            // Callers with immutable paths can opt in through fingerprint_with.
+            if file.object_meta.e_tag.is_none() && file.object_meta.version.is_none() {
+                return Err(NoFingerprint::new(
+                    "nothing tells a file of the scan from one written in its place",
+                ));
+            }
+            Ok(FileRead::Range)
+        })
+    }
+
     fn open(
         &self,
         partition: usize,
@@ -1208,10 +1236,7 @@ impl DataSource for FileScanConfig {
         &self,
         config: &ConfigOptions,
     ) -> Option<Arc<dyn Any + Send + Sync>> {
-        if self.preserve_order
-            || self.output_partitioning.is_some()
-            || !config.execution.enable_file_stream_work_stealing
-        {
+        if !self.shares_files(config) {
             return None;
         }
 
@@ -1231,7 +1256,249 @@ impl DataSource for FileScanConfig {
     }
 }
 
+/// What tells the files of a scan apart beyond what the scan knows of them:
+/// see [`FileScanConfig::fingerprint_with`].
+pub type FileExtensionsRule<'a> =
+    dyn Fn(&PartitionedFile, &mut Fingerprinter) -> Result<FileRead, NoFingerprint> + 'a;
+
+/// What an entry of a file in a scan reads of the file, as a
+/// [`FileExtensionsRule`] tells it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileRead {
+    /// The range of the entry, or the file if it has none.
+    Range,
+    /// The parts of the file with these indices, such as the row groups of a
+    /// Parquet file: those that the range of the entry reads.
+    Parts(Vec<usize>),
+    /// Nothing but what another entry of the file is told to read: the entry
+    /// reads some of that, and the other entry and those like this one read
+    /// the rest of it.
+    Shared,
+}
+
 impl FileScanConfig {
+    fn shares_files(&self, config: &ConfigOptions) -> bool {
+        !self.preserve_order
+            && self.output_partitioning.is_none()
+            && config.execution.enable_file_stream_work_stealing
+    }
+
+    /// Writes the scan to `state`, as [`DataSource::fingerprint`] does, with
+    /// what `extensions` writes for a file standing for the extensions of the
+    /// file: only the user of the scan can tell what they hold.
+    ///
+    /// The files are written whatever their order and their groups, and a
+    /// file read in ranges that follow one another as the file read over the
+    /// range they make. If `extensions` returns the parts of a file that the
+    /// range of the file reads, such as the row groups of a Parquet file, by
+    /// their indices, the file is written as the parts that its ranges read,
+    /// wherever the ranges begin and end.
+    pub fn fingerprint_with(
+        &self,
+        state: &mut Fingerprinter,
+        extensions: &FileExtensionsRule<'_>,
+    ) -> Result<NodeFingerprint, NoFingerprint> {
+        let Self {
+            object_store_url,
+            file_groups,
+            // What is known of the rows.
+            constraints: _,
+            preserve_order,
+            output_ordering,
+            limit,
+            file_compression_type,
+            file_source,
+            batch_size: _,
+            expr_adapter_factory,
+            statistics: _,
+            output_partitioning: _,
+        } = self;
+        state.write_str(object_store_url.as_str());
+
+        // How each file is read, by what else tells the file.
+        struct Read {
+            size: u64,
+            /// The ranges the file is read in, the whole file being no range.
+            ranges: Vec<Option<(i64, i64)>>,
+            /// The parts of the file that the ranges read, if they are known
+            /// for each range.
+            parts: Option<Vec<usize>>,
+        }
+        let mut files: BTreeMap<Fingerprint, Read> = BTreeMap::new();
+        let mut shared = BTreeSet::new();
+        if limit.is_some() {
+            state.write_usize(file_groups.len());
+            for group in file_groups {
+                state.write_usize(group.len());
+            }
+        }
+        for file in file_groups.iter().flat_map(FileGroup::iter) {
+            let PartitionedFile {
+                object_meta:
+                    ObjectMeta {
+                        location,
+                        last_modified,
+                        size,
+                        e_tag,
+                        version,
+                    },
+                partition_values,
+                range,
+                statistics: _,
+                ordering: _,
+                extensions: _,
+                metadata_size_hint: _,
+                // The table the file is read for, for whoever accounts for
+                // the read.
+                table_reference: _,
+                arrow_schema,
+            } = file;
+            let mut part = Fingerprinter::part();
+            part.write_str(location.as_ref());
+            part.write_hash(last_modified);
+            part.write_u64(*size);
+            part.write_hash(e_tag);
+            part.write_hash(version);
+            part.write_usize(partition_values.len());
+            partition_values
+                .iter()
+                .try_for_each(|value| part.write_scalar(value))?;
+            // What the file is read as, in place of what it says of itself.
+            part.write_bool(arrow_schema.is_some());
+            if let Some(schema) = arrow_schema {
+                part.write_schema(schema);
+            }
+            let read = extensions(file, &mut part)?;
+            let identity = part.finish();
+            if limit.is_some() {
+                // Fetch applies per partition. Group boundaries and the order of
+                // ranges within a group determine which rows reach the limit.
+                state.write_fingerprint(&identity);
+                state.write_hash(&range.as_ref().map(|r| (r.start, r.end)));
+                match &read {
+                    FileRead::Range => state.write_usize(0),
+                    FileRead::Parts(parts) => {
+                        state.write_usize(1);
+                        state.write_hash(parts);
+                    }
+                    FileRead::Shared => state.write_usize(2),
+                }
+            }
+            let parts = match read {
+                FileRead::Range => None,
+                FileRead::Parts(parts) => Some(parts),
+                // What another entry of the file is written as reading.
+                FileRead::Shared => {
+                    shared.insert(identity);
+                    continue;
+                }
+            };
+            let read = files.entry(identity).or_insert(Read {
+                size: *size,
+                ranges: vec![],
+                parts: Some(vec![]),
+            });
+            read.ranges
+                .push(range.as_ref().map(|range| (range.start, range.end)));
+            read.parts = match (read.parts.take(), parts) {
+                (Some(mut read), Some(parts)) => {
+                    read.extend(parts);
+                    Some(read)
+                }
+                _ => None,
+            };
+        }
+        // An entry that shares what another reads has another that reads it.
+        if !shared.iter().all(|file| files.contains_key(file)) {
+            return Err(NoFingerprint::new(
+                "the scan reads some of what it reads of a file, and not the rest",
+            ));
+        }
+        state.write_usize(files.len());
+        for (file, read) in files {
+            let Read {
+                size,
+                mut ranges,
+                parts,
+            } = read;
+            state.write_fingerprint(&file);
+            state.write_bool(parts.is_some());
+            if let Some(mut parts) = parts {
+                parts.sort_unstable();
+                state.write_hash(&parts);
+                continue;
+            }
+            ranges.sort_unstable();
+            let mut merged: Vec<Option<(i64, i64)>> = vec![];
+            for range in ranges {
+                match (merged.last_mut(), range) {
+                    (Some(Some(last)), Some((start, end))) if last.1 == start => {
+                        last.1 = end;
+                    }
+                    _ => merged.push(range),
+                }
+            }
+            for range in &mut merged {
+                if *range == Some((0, size as i64)) {
+                    *range = None;
+                }
+            }
+            merged.sort_unstable();
+            state.write_usize(merged.len());
+            for range in merged {
+                state.write_hash(&range);
+            }
+        }
+
+        state.write_hash(limit);
+        // With a limit, the scan returns the first rows it reads: those of
+        // its files in their order if it keeps to it, and otherwise those of
+        // the file, and of the part of it, that it comes to first.
+        if limit.is_some() {
+            state.write_bool(*preserve_order);
+            if *preserve_order {
+                state.write_usize(output_ordering.len());
+                for ordering in output_ordering {
+                    state.write_sort_exprs(ordering.iter())?;
+                }
+            }
+        }
+        // Without one it returns the same rows either way, in an order that
+        // a node above it cannot count on.
+        if !preserve_order {
+            state.no_order();
+        }
+        state.write_hash(file_compression_type.get_variant());
+        state.write_hash(&(file_source.as_ref() as &dyn Any).type_id());
+        file_source.fingerprint(state)?;
+        state.write_bool(expr_adapter_factory.is_some());
+        if let Some(factory) = expr_adapter_factory {
+            // Two kinds of factory never share a fingerprint, whatever
+            // their rules write.
+            state.write_hash(&(factory.as_ref() as &dyn Any).type_id());
+            factory.fingerprint(state)?;
+        }
+        Ok(match limit {
+            Some(_) => NodeFingerprint::AnyValid,
+            None => NodeFingerprint::Deterministic,
+        })
+    }
+
+    /// Feeds `state` the files this scan reads and their ranges, by group.
+    pub fn hash_files(&self, mut state: &mut dyn Hasher) {
+        self.object_store_url.as_str().hash(&mut state);
+        for group in &self.file_groups {
+            group.len().hash(&mut state);
+            for file in group.iter() {
+                file.object_meta.location.as_ref().hash(&mut state);
+                file.range
+                    .as_ref()
+                    .map(|range| (range.start, range.end))
+                    .hash(&mut state);
+            }
+        }
+    }
+
     /// Returns only the output orderings that are validated against actual
     /// file group statistics.
     ///
@@ -2205,6 +2472,37 @@ mod tests {
     }
 
     #[test]
+    fn scans_hash_by_their_files_and_ranges() {
+        let hash = |files: Vec<PartitionedFile>| {
+            let config = FileScanConfigBuilder::new(
+                ObjectStoreUrl::parse("test:///").unwrap(),
+                Arc::new(MockSource::new(aggr_test_schema())),
+            )
+            .with_file_groups(vec![FileGroup::new(files)])
+            .build();
+            let mut hasher = std::hash::DefaultHasher::new();
+            config.hash_files(&mut hasher);
+            hasher.finish()
+        };
+        let file = |path: &str, start, end| {
+            PartitionedFile::new_with_range(path.to_string(), 100, start, end)
+        };
+        let scanned = hash(vec![file("a.parquet", 0, 100), file("b.parquet", 0, 50)]);
+        assert_eq!(
+            scanned,
+            hash(vec![file("a.parquet", 0, 100), file("b.parquet", 0, 50)])
+        );
+        assert_ne!(
+            scanned,
+            hash(vec![file("a.parquet", 0, 100), file("c.parquet", 0, 50)])
+        );
+        assert_ne!(
+            scanned,
+            hash(vec![file("a.parquet", 0, 100), file("b.parquet", 50, 100)])
+        );
+    }
+
+    #[test]
     fn test_file_scan_config_builder() {
         let file_schema = aggr_test_schema();
         let object_store_url = ObjectStoreUrl::parse("test:///").unwrap();
@@ -3077,6 +3375,60 @@ mod tests {
         assert_eq!(pushed_files[1].object_meta.location.as_ref(), "file1");
 
         Ok(())
+    }
+
+    #[test]
+    fn extremum_uses_the_first_scheduled_files_bounds() {
+        let schema =
+            Arc::new(Schema::new(vec![Field::new("a", DataType::Float64, true)]));
+        let source = Arc::new(InexactSortPushdownSource::new(TableSchema::from(&schema)));
+        let early = make_file_with_stats("early", 0., 9.);
+        let late =
+            make_file_with_stats("late", 20., 29.).with_extension(crate::ScanCost(2048));
+        let mut config =
+            FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), source)
+                .with_file_group(FileGroup::new(vec![early.clone(), late]))
+                .build();
+        let mut options = ConfigOptions::default();
+        assert!(config.has_better_file_for_extremum(0, false, false, &options));
+        assert!(!config.has_better_file_for_extremum(0, true, false, &options));
+
+        options.execution.enable_file_stream_work_stealing = false;
+        assert!(!config.has_better_file_for_extremum(0, false, false, &options));
+        assert!(config.has_better_file_for_extremum(0, true, false, &options));
+        let late = make_file_with_stats("inherited", 20., 29.);
+        let inherited =
+            Arc::new(late.statistics.as_deref().unwrap().clone().to_inexact());
+        let late = late.with_range(0, 512).with_statistics(inherited);
+        config.file_groups = vec![FileGroup::new(vec![early.clone(), late])];
+        assert!(config.has_better_file_for_extremum(0, true, false, &options));
+        assert!(!config.has_better_file_for_extremum(0, true, true, &options));
+        config.file_groups = vec![FileGroup::new(vec![
+            early,
+            make_file_with_stats("overlap", 4., 32.),
+            PartitionedFile::new("unknown", 123),
+        ])];
+        for descending in [false, true] {
+            assert!(!config.has_better_file_for_extremum(0, descending, false, &options));
+        }
+    }
+
+    #[test]
+    fn extremum_accepts_inherited_bounds_only_for_ranges() {
+        let file = make_file_with_stats("split", 0., 9.);
+        let bounds = Arc::new(file.statistics.as_deref().unwrap().clone().to_inexact());
+        let file = file.with_statistics(bounds);
+        assert!(file.bound_for_ordering(0, true).is_none());
+        let range = file.with_range(0, 512);
+        assert_eq!(
+            range.bound_for_ordering(0, true),
+            Some(&ScalarValue::Float64(Some(9.)))
+        );
+        assert_eq!(
+            range.bound_for_ordering(0, false),
+            Some(&ScalarValue::Float64(Some(0.)))
+        );
+        assert!(range.bound_for_ordering(1, true).is_none());
     }
 
     fn make_file_with_stats(name: &str, min: f64, max: f64) -> PartitionedFile {

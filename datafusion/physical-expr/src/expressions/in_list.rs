@@ -17,6 +17,7 @@
 
 //! Implementation of `InList` expressions: [`InListExpr`]
 
+use datafusion_physical_expr_common::fingerprint::{Fingerprinter, NoFingerprint};
 use std::fmt::Debug;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -294,6 +295,21 @@ impl std::fmt::Display for InListExpr {
 }
 
 impl PhysicalExpr for InListExpr {
+    fn fingerprint(&self, state: &mut Fingerprinter) -> Result<(), NoFingerprint> {
+        let Self {
+            expr: _,
+            list: _,
+            negated,
+            // What a list of constants compiles to. `with_new_children`
+            // keeps it under a new list, on the word of whoever rewrites the
+            // expression that the list holds the same values: the rows
+            // follow from the filter, and the fingerprint from the list.
+            static_filter: _,
+        } = self;
+        state.write_bool(*negated);
+        Ok(())
+    }
+
     fn data_type(&self, _input_schema: &Schema) -> Result<DataType> {
         Ok(DataType::Boolean)
     }

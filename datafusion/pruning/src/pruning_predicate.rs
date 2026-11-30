@@ -50,6 +50,9 @@ use datafusion_physical_expr::{PhysicalExprRef, expressions as phys_expr};
 use datafusion_physical_expr_common::physical_expr::snapshot_physical_expr_opt;
 use datafusion_physical_plan::{ColumnarValue, PhysicalExpr};
 
+use crate::in_list_range::InListRangeExpr;
+use crate::key_set_range::KeySetRangeExpr;
+
 /// Used to prove that arbitrary predicates (boolean expression) can not
 /// possibly evaluate to `true` given information about a column provided by
 /// [`PruningStatistics`].
@@ -414,6 +417,7 @@ pub struct PruningPredicateBuilder<'a> {
     file_schema: Option<SchemaRef>,
     error_counter: Option<&'a Count>,
     max_in_list_size: usize,
+    in_list_ranges: bool,
 }
 
 impl<'a> PruningPredicateBuilder<'a> {
@@ -423,6 +427,7 @@ impl<'a> PruningPredicateBuilder<'a> {
             file_schema: None,
             error_counter: None,
             max_in_list_size: MAX_IN_LIST_SIZE,
+            in_list_ranges: false,
         }
     }
 
@@ -449,6 +454,14 @@ impl<'a> PruningPredicateBuilder<'a> {
     /// `datafusion.execution.parquet.max_in_list_size` here.
     pub fn with_max_in_list_size(mut self, max_in_list_size: usize) -> Self {
         self.max_in_list_size = max_in_list_size;
+        self
+    }
+
+    /// Whether an `IN (...)` list of literals on a column longer than the cap
+    /// keeps only the containers whose min/max range holds one of its values,
+    /// instead of every container.
+    pub fn with_in_list_ranges(mut self, in_list_ranges: bool) -> Self {
+        self.in_list_ranges = in_list_ranges;
         self
     }
 
@@ -516,6 +529,7 @@ impl<'a> PruningPredicateBuilder<'a> {
             &mut required_columns,
             &unhandled_hook,
             self.max_in_list_size,
+            self.in_list_ranges,
         );
         let predicate_schema = required_columns.schema();
         // Simplify the newly created predicate to get rid of redundant casts, comparisons, etc.
@@ -1418,6 +1432,26 @@ fn build_is_null_column_expr(
     required_columns: &mut RequiredColumns,
     with_not: bool,
 ) -> Option<Arc<dyn PhysicalExpr>> {
+    if let Some(cast) = expr.downcast_ref::<phys_expr::CastExpr>() {
+        let column = cast.expr().downcast_ref::<phys_expr::Column>()?;
+        let field = schema.fields().get(column.index())?;
+        if field.name() != column.name() {
+            return None;
+        }
+        let from = field.data_type();
+        // A required scalar file column has no nulls. An identity or lossless
+        // widening cast preserves this even if its target field is nullable.
+        // Use the schema proof: some Parquet readers report absent null counts
+        // as zero, which cannot prove IS NULL false for an optional file column.
+        let scalar = from.is_primitive()
+            || from.is_string()
+            || from.is_binary()
+            || *from == DataType::Boolean;
+        if scalar && !field.is_nullable() && cast.is_bigger_cast(from) {
+            return Some(phys_expr::lit(with_not));
+        }
+        return None;
+    }
     if let Some(col) = expr.downcast_ref::<phys_expr::Column>() {
         let field = schema.field_with_name(col.name()).ok()?;
 
@@ -1532,6 +1566,7 @@ impl PredicateRewriter {
             &mut required_columns,
             &self.unhandled_hook,
             self.max_in_list_size,
+            false,
         )
     }
 }
@@ -1553,6 +1588,7 @@ fn build_predicate_expression(
     required_columns: &mut RequiredColumns,
     unhandled_hook: &Arc<dyn UnhandledPredicateHook>,
     max_in_list_size: usize,
+    in_list_ranges: bool,
 ) -> Arc<dyn PhysicalExpr> {
     if is_always_false(expr) {
         // Shouldn't return `unhandled_hook.handle(expr)`
@@ -1586,6 +1622,23 @@ fn build_predicate_expression(
             return unhandled_hook.handle(expr);
         }
     }
+    if let Some(key_set) = expr.downcast_ref::<phys_expr::KeySetExpr>() {
+        return match build_key_set_expr(key_set, schema, required_columns) {
+            Some(range) => range,
+            // Without a summary to test, the join's own test of its keys may still prune.
+            None => match key_set.inner() {
+                Some(inner) => build_predicate_expression(
+                    inner,
+                    schema,
+                    required_columns,
+                    unhandled_hook,
+                    max_in_list_size,
+                    in_list_ranges,
+                ),
+                None => unhandled_hook.handle(expr),
+            },
+        };
+    }
     if let Some(in_list) = expr.downcast_ref::<phys_expr::InListExpr>() {
         if !in_list.list().is_empty() && in_list.list().len() <= max_in_list_size {
             let eq_op = if in_list.negated() {
@@ -1616,7 +1669,14 @@ fn build_predicate_expression(
                 required_columns,
                 unhandled_hook,
                 max_in_list_size,
+                in_list_ranges,
             );
+        } else if in_list_ranges
+            && !in_list.negated()
+            && let Some(range) =
+                build_in_list_range_expr(in_list, schema, required_columns)
+        {
+            return range;
         } else {
             return unhandled_hook.handle(expr);
         }
@@ -1656,6 +1716,7 @@ fn build_predicate_expression(
             required_columns,
             unhandled_hook,
             max_in_list_size,
+            in_list_ranges,
         );
         let right_expr = build_predicate_expression(
             &right,
@@ -1663,6 +1724,7 @@ fn build_predicate_expression(
             required_columns,
             unhandled_hook,
             max_in_list_size,
+            in_list_ranges,
         );
         // simplify boolean expression if applicable
         let expr = match (&left_expr, op, &right_expr) {
@@ -1709,6 +1771,160 @@ fn build_predicate_expression(
 
     build_statistics_expr(&mut expr_builder)
         .unwrap_or_else(|_| unhandled_hook.handle(expr))
+}
+
+/// Prunes the containers of a column by a list of literals too long to check
+/// value by value: those whose range holds none of the values.
+fn build_in_list_range_expr(
+    in_list: &phys_expr::InListExpr,
+    schema: &SchemaRef,
+    required_columns: &mut RequiredColumns,
+) -> Option<Arc<dyn PhysicalExpr>> {
+    let column = in_list.expr().downcast_ref::<phys_expr::Column>()?;
+    let field = schema.field_with_name(column.name()).ok()?;
+    let values = ScalarValue::iter_to_array(
+        in_list
+            .list()
+            .iter()
+            .map(|item| {
+                item.downcast_ref::<phys_expr::Literal>()
+                    .map(|literal| literal.value().clone())
+            })
+            .collect::<Option<Vec<_>>>()?,
+    )
+    .ok()?;
+    if values.data_type() != field.data_type() {
+        return None;
+    }
+    let min = required_columns
+        .min_column_expr(column, in_list.expr(), field)
+        .ok()?;
+    let max = required_columns
+        .max_column_expr(column, in_list.expr(), field)
+        .ok()?;
+    let range = InListRangeExpr::try_new(min, max, &values).ok()?;
+    Some(Arc::new(range))
+}
+
+/// Prunes the containers of a join's probe side whose range of some key meets no interval of
+/// the summary of the build's values of it; `None` if no key with a summary is a column (or a
+/// cast of one) of `schema`. A key folded to a literal, as the constant columns of a file are,
+/// prunes every container if the summary does not hold it.
+fn build_key_set_expr(
+    key_set: &phys_expr::KeySetExpr,
+    schema: &SchemaRef,
+    required_columns: &mut RequiredColumns,
+) -> Option<Arc<dyn PhysicalExpr>> {
+    let mut tests: Vec<Arc<dyn PhysicalExpr>> = vec![];
+    for (key, summary) in key_set.keys().iter().zip(key_set.summaries()) {
+        let Some(summary) = summary else {
+            continue;
+        };
+        if let Some(literal) = key.downcast_ref::<phys_expr::Literal>() {
+            let Ok(value) = literal.value().to_array() else {
+                continue;
+            };
+            if !summary.contains(&value).value(0) {
+                return Some(Arc::new(phys_expr::Literal::new(ScalarValue::Boolean(
+                    Some(false),
+                ))));
+            }
+            continue;
+        }
+        let ColumnReferenceCount::One(column) =
+            ColumnReferenceCount::from_expression(key)
+        else {
+            continue;
+        };
+        if !prunable_key(key, schema) {
+            continue;
+        }
+        let Some((_, field)) = schema.column_with_name(column.name()) else {
+            continue;
+        };
+        let (Ok(min), Ok(max)) = (
+            required_columns.min_column_expr(&column, key, field),
+            required_columns.max_column_expr(&column, key, field),
+        ) else {
+            continue;
+        };
+        tests.push(Arc::new(KeySetRangeExpr::new(
+            min,
+            max,
+            Arc::clone(summary),
+        )));
+    }
+    tests.into_iter().reduce(and_expr)
+}
+
+/// Whether `key` is a column, or casts of one that keep the order of its values, so that the
+/// key of the bounds of the column bounds the key of the column's values.
+fn prunable_key(key: &Arc<dyn PhysicalExpr>, schema: &SchemaRef) -> bool {
+    if key.downcast_ref::<phys_expr::Column>().is_some() {
+        return true;
+    }
+    let (child, to_type) = if let Some(cast) = key.downcast_ref::<phys_expr::CastExpr>() {
+        (cast.expr(), cast.cast_type())
+    } else if let Some(cast) = key.downcast_ref::<phys_expr::TryCastExpr>() {
+        (cast.expr(), cast.cast_type())
+    } else {
+        return false;
+    };
+    let Ok(from_type) = child.data_type(schema) else {
+        return false;
+    };
+    verify_support_type_for_prune(&from_type, to_type).is_ok()
+        && order_preserving_cast(&from_type, to_type)
+        && prunable_key(child, schema)
+}
+
+/// Whether casting from `from` to `to` keeps the order of values that it does not make null:
+/// between integers, from an integer or date to a wider integer-backed type, between strings,
+/// and to the same type.
+fn order_preserving_cast(from: &DataType, to: &DataType) -> bool {
+    let unpack = |t: &DataType| match t {
+        DataType::Dictionary(_, value) => value.as_ref().clone(),
+        t => t.clone(),
+    };
+    let (from, to) = (unpack(from), unpack(to));
+    if from == to || (from.is_integer() && to.is_integer()) {
+        return true;
+    }
+    // Strings and binary order by their bytes alike.
+    let bytes = |t: &DataType| {
+        matches!(
+            t,
+            DataType::Utf8
+                | DataType::LargeUtf8
+                | DataType::Utf8View
+                | DataType::Binary
+                | DataType::LargeBinary
+                | DataType::BinaryView
+        )
+    };
+    if bytes(&from) && bytes(&to) {
+        return true;
+    }
+    let decimal = |t: &DataType| {
+        matches!(
+            t,
+            DataType::Decimal32(_, _)
+                | DataType::Decimal64(_, _)
+                | DataType::Decimal128(_, _)
+                | DataType::Decimal256(_, _)
+        )
+    };
+    if (decimal(&from) || from.is_integer()) && decimal(&to) {
+        return true;
+    }
+    matches!(
+        (&from, &to),
+        (DataType::Date32, DataType::Date64)
+            | (
+                DataType::Timestamp(_, _) | DataType::Date32 | DataType::Date64,
+                DataType::Timestamp(_, _)
+            )
+    )
 }
 
 /// Count of distinct column references in an expression.
@@ -1841,6 +2057,22 @@ fn or_expr(
 fn build_eq_statistics_expr(
     expr_builder: &mut PruningExpressionBuilder,
 ) -> Result<Arc<dyn PhysicalExpr>> {
+    // Parquet bounds may omit NaNs. Even bounds that include a NaN can
+    // represent a different sign or payload from an equal NaN literal.
+    if let Some(literal) = expr_builder
+        .scalar_expr()
+        .downcast_ref::<phys_expr::Literal>()
+        && match literal.value() {
+            ScalarValue::Float16(Some(v)) => v.is_nan(),
+            ScalarValue::Float32(Some(v)) => v.is_nan(),
+            ScalarValue::Float64(Some(v)) => v.is_nan(),
+            _ => false,
+        }
+    {
+        return Ok(Arc::new(phys_expr::Literal::new(ScalarValue::Boolean(
+            Some(true),
+        ))));
+    }
     let min_column_expr = expr_builder.min_column_expr()?;
     let max_column_expr = expr_builder.max_column_expr()?;
     Ok(and_expr(
@@ -4251,6 +4483,163 @@ mod tests {
     }
 
     #[test]
+    fn prune_by_ranges_of_a_long_in_list() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("i", DataType::Int32, true)]));
+        let statistics = TestStatistics::new().with(
+            "i",
+            ContainerStats::new_i32(
+                vec![Some(1), Some(11), Some(21), None, Some(31)],
+                vec![Some(10), Some(20), Some(30), None, Some(40)],
+            ),
+        );
+        let values = [15, 12, 15]
+            .into_iter()
+            .chain(50..73)
+            .map(lit)
+            .collect::<Vec<_>>();
+        let expr = logical2physical(&col("i").in_list(values, false), &schema);
+        let ranges = PruningPredicateBuilder::new()
+            .with_file_schema(Arc::clone(&schema))
+            .with_in_list_ranges(true)
+            .try_build(Arc::clone(&expr))?;
+        assert_eq!(
+            ranges.prune(&statistics)?,
+            vec![false, true, false, true, false]
+        );
+        let unchecked = PruningPredicateBuilder::new()
+            .with_file_schema(schema)
+            .try_build(expr)?;
+        assert_eq!(unchecked.prune(&statistics)?, vec![true; 5]);
+        Ok(())
+    }
+
+    /// A key set of the build keys `keys` over the probe key `key`, which rows test by `inner`.
+    fn key_set(
+        key: Arc<dyn PhysicalExpr>,
+        keys: Vec<i64>,
+        max: usize,
+        inner: Option<Arc<dyn PhysicalExpr>>,
+    ) -> Arc<dyn PhysicalExpr> {
+        let keys: ArrayRef = Arc::new(Int64Array::from(keys));
+        let summary = datafusion_common::key_summary::KeySummary::try_new(&[keys], max)
+            .unwrap()
+            .map(Arc::new);
+        Arc::new(phys_expr::KeySetExpr::try_new(vec![key], vec![summary], inner).unwrap())
+    }
+
+    #[test]
+    fn prune_by_a_summary_of_join_keys() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("i", DataType::Int64, true),
+            Field::new("j", DataType::Int32, true),
+        ]));
+        let statistics = TestStatistics::new()
+            .with(
+                "i",
+                ContainerStats::new_i64(
+                    vec![Some(1), Some(11), Some(21), None, Some(31), Some(500)],
+                    vec![Some(10), Some(20), Some(30), None, Some(40), Some(600)],
+                ),
+            )
+            .with(
+                "j",
+                ContainerStats::new_i32(
+                    vec![Some(0), Some(0), Some(100), Some(0), Some(0), Some(0)],
+                    vec![Some(5), Some(5), Some(200), Some(5), Some(5), Some(5)],
+                ),
+            );
+        let i: Arc<dyn PhysicalExpr> = Arc::new(phys_expr::Column::new("i", 0));
+        let j: Arc<dyn PhysicalExpr> = Arc::new(phys_expr::Column::new("j", 1));
+        // 300 keys, more than any IN list prunes by: 15, 22 and 500..797, every other one.
+        let keys: Vec<i64> = [15, 22].into_iter().chain((500..1100).step_by(2)).collect();
+        let prune = |expr: Arc<dyn PhysicalExpr>| -> Result<Vec<bool>> {
+            PruningPredicateBuilder::new()
+                .with_file_schema(Arc::clone(&schema))
+                .try_build(expr)?
+                .prune(&statistics)
+        };
+        let expected = vec![false, true, true, true, false, true];
+        // The rows' own test is not what prunes: `true` here.
+        assert_eq!(
+            prune(key_set(
+                Arc::clone(&i),
+                keys.clone(),
+                1024,
+                Some(phys_expr::lit(true))
+            ))?,
+            expected
+        );
+        assert_eq!(
+            prune(key_set(Arc::clone(&i), keys.clone(), 1024, None))?,
+            expected
+        );
+        // A cover of two intervals: [15, 22] and [500, 1098].
+        assert_eq!(
+            prune(key_set(Arc::clone(&i), keys.clone(), 2, None))?,
+            expected
+        );
+        // One interval: the keys' range, which prunes only the first container.
+        assert_eq!(
+            prune(key_set(Arc::clone(&i), keys.clone(), 1, None))?,
+            vec![false, true, true, true, true, true]
+        );
+        // Through a dynamic filter, a widening cast and a conjunction.
+        let cast_j: Arc<dyn PhysicalExpr> = Arc::new(phys_expr::CastExpr::new(
+            Arc::clone(&j),
+            DataType::Int64,
+            None,
+        ));
+        let filter = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![Arc::clone(&i), Arc::clone(&cast_j)],
+            phys_expr::lit(true),
+        ));
+        filter.update(Arc::new(phys_expr::BinaryExpr::new(
+            key_set(
+                Arc::clone(&i),
+                keys.clone(),
+                1024,
+                Some(phys_expr::lit(true)),
+            ),
+            Operator::And,
+            key_set(cast_j, vec![150], 1024, Some(phys_expr::lit(true))),
+        )))?;
+        assert_eq!(
+            prune(filter)?,
+            vec![false, false, true, false, false, false]
+        );
+        // A key folded to a literal, as a file's constant column is.
+        assert_eq!(
+            prune(key_set(phys_expr::lit(16i64), keys.clone(), 1024, None))?,
+            vec![false; 6]
+        );
+        assert_eq!(
+            prune(key_set(phys_expr::lit(15i64), keys.clone(), 1024, None))?,
+            vec![true; 6]
+        );
+        // A key that is not a plain column or an order-keeping cast of one prunes nothing,
+        // unless the rows' own test does.
+        let not_prunable: Arc<dyn PhysicalExpr> = Arc::new(phys_expr::BinaryExpr::new(
+            Arc::clone(&i),
+            Operator::Plus,
+            phys_expr::lit(1i64),
+        ));
+        assert_eq!(
+            prune(key_set(not_prunable.clone(), keys.clone(), 1024, None))?,
+            vec![true; 6]
+        );
+        let inner = Arc::new(phys_expr::BinaryExpr::new(
+            Arc::clone(&i),
+            Operator::Lt,
+            phys_expr::lit(11i64),
+        ));
+        assert_eq!(
+            prune(key_set(not_prunable, keys, 1024, Some(inner)))?,
+            vec![true, false, false, true, false, false]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn prune_int32_col_lte_zero() {
         let (schema, statistics) = int32_setup();
 
@@ -4545,6 +4934,124 @@ mod tests {
             &statistics,
             expected_ret,
         );
+    }
+
+    /// `v` cast to a nullable field of its own type, which is what the schema
+    /// adapter builds for a nullable table column over a REQUIRED file column.
+    fn nullable_cast_of_required_column() -> (SchemaRef, Arc<dyn PhysicalExpr>) {
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+        let column: Arc<dyn PhysicalExpr> = Arc::new(phys_expr::Column::new("v", 0));
+        let cast: Arc<dyn PhysicalExpr> =
+            Arc::new(phys_expr::CastExpr::new_with_target_field(
+                column,
+                Arc::new(Field::new("v", DataType::Int64, true)),
+                None,
+            ));
+        (schema, cast)
+    }
+
+    #[test]
+    fn prune_is_null_through_nullability_only_cast() -> Result<()> {
+        let (schema, cast) = nullable_cast_of_required_column();
+        // The source schema proves non-nullability, including when a file
+        // supplies no null counts. There is no need to read those statistics.
+        let statistics = TestStatistics::new().with(
+            "v",
+            ContainerStats::new().with_row_counts(vec![Some(10), Some(10)]),
+        );
+        let is_null: Arc<dyn PhysicalExpr> =
+            Arc::new(phys_expr::IsNullExpr::new(Arc::clone(&cast)));
+        let predicate = PruningPredicateBuilder::new()
+            .with_file_schema(Arc::clone(&schema))
+            .try_build(is_null)?;
+        assert_eq!(predicate.prune(&statistics)?, vec![false, false]);
+
+        let is_not_null: Arc<dyn PhysicalExpr> =
+            Arc::new(phys_expr::IsNotNullExpr::new(cast));
+        let predicate = PruningPredicateBuilder::new()
+            .with_file_schema(schema)
+            .try_build(is_not_null)?;
+        assert_eq!(predicate.prune(&statistics)?, vec![true, true]);
+        Ok(())
+    }
+
+    /// The shape of a TopK dynamic filter, `v IS NULL OR v < threshold`, over a
+    /// nullable table column whose file column is REQUIRED.
+    #[test]
+    fn prune_topk_filter_through_nullability_only_cast() -> Result<()> {
+        let (schema, cast) = nullable_cast_of_required_column();
+        let is_null: Arc<dyn PhysicalExpr> =
+            Arc::new(phys_expr::IsNullExpr::new(Arc::clone(&cast)));
+        let below_threshold: Arc<dyn PhysicalExpr> =
+            Arc::new(phys_expr::BinaryExpr::new(
+                cast,
+                Operator::Lt,
+                Arc::new(phys_expr::Literal::new(ScalarValue::Int64(Some(100)))),
+            ));
+        let topk: Arc<dyn PhysicalExpr> = Arc::new(phys_expr::BinaryExpr::new(
+            is_null,
+            Operator::Or,
+            below_threshold,
+        ));
+
+        let predicate = PruningPredicateBuilder::new()
+            .with_file_schema(schema)
+            .try_build(topk)?;
+
+        // Containers hold [500, 600], [10, 20] and [50, 150], none with nulls.
+        // Only the first lies entirely above the threshold.
+        let statistics = TestStatistics::new().with(
+            "v",
+            ContainerStats::new_i64(
+                vec![Some(500), Some(10), Some(50)],
+                vec![Some(600), Some(20), Some(150)],
+            )
+            .with_null_counts(vec![Some(0), Some(0), Some(0)])
+            .with_row_counts(vec![Some(10), Some(10), Some(10)]),
+        );
+        assert_eq!(predicate.prune(&statistics)?, vec![false, true, true]);
+        Ok(())
+    }
+
+    #[test]
+    fn optional_widened_column_keeps_groups_with_unknown_null_counts() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int32, true)]));
+        let column: Arc<dyn PhysicalExpr> = Arc::new(phys_expr::Column::new("v", 0));
+        let cast: Arc<dyn PhysicalExpr> =
+            Arc::new(phys_expr::CastExpr::new(column, DataType::Int64, None));
+        let is_null: Arc<dyn PhysicalExpr> = Arc::new(phys_expr::IsNullExpr::new(cast));
+        let predicate = PruningPredicateBuilder::new()
+            .with_file_schema(schema)
+            .try_build(is_null)?;
+        // A Parquet reader can supply zero for an omitted null_count even
+        // when the group contains nulls. The cast must stay conservative.
+        let statistics = TestStatistics::new().with(
+            "v",
+            ContainerStats::new().with_null_counts(vec![Some(0), None]),
+        );
+        assert_eq!(predicate.prune(&statistics)?, vec![true, true]);
+        Ok(())
+    }
+
+    #[test]
+    fn prune_is_null_through_null_introducing_cast_is_not_pruned() -> Result<()> {
+        // A string that does not parse becomes NULL, so a container with no
+        // null strings can still yield nulls after the cast.
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Utf8, false)]));
+        let column: Arc<dyn PhysicalExpr> = Arc::new(phys_expr::Column::new("v", 0));
+        let cast: Arc<dyn PhysicalExpr> =
+            Arc::new(phys_expr::CastExpr::new(column, DataType::Int64, None));
+        let is_null: Arc<dyn PhysicalExpr> = Arc::new(phys_expr::IsNullExpr::new(cast));
+
+        let predicate = PruningPredicateBuilder::new()
+            .with_file_schema(schema)
+            .try_build(is_null)?;
+        let statistics = TestStatistics::new().with(
+            "v",
+            ContainerStats::new().with_null_counts(vec![Some(0), Some(0)]),
+        );
+        assert_eq!(predicate.prune(&statistics)?, vec![true, true]);
+        Ok(())
     }
 
     #[test]
@@ -6021,6 +6528,7 @@ mod tests {
             required_columns,
             &unhandled_hook,
             MAX_IN_LIST_SIZE,
+            false,
         )
     }
 

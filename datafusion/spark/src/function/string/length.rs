@@ -16,7 +16,9 @@
 // under the License.
 
 use arrow::array::{
-    Array, ArrayRef, AsArray, BinaryArrayType, PrimitiveArray, StringArrayType,
+    Array, ArrayRef, AsArray, BinaryArrayType, ByteView, GenericStringArray,
+    MAX_INLINE_VIEW_LEN, OffsetSizeTrait, PrimitiveArray, StringArrayType,
+    StringViewArray,
 };
 use arrow::datatypes::{DataType, Field, FieldRef, Int32Type};
 use datafusion_common::exec_err;
@@ -103,18 +105,9 @@ impl ScalarUDFImpl for SparkLengthFunc {
 
 fn spark_length(args: &[ArrayRef]) -> datafusion_common::Result<ArrayRef> {
     match args[0].data_type() {
-        DataType::Utf8 => {
-            let string_array = args[0].as_string::<i32>();
-            character_length::<_>(&string_array)
-        }
-        DataType::LargeUtf8 => {
-            let string_array = args[0].as_string::<i64>();
-            character_length::<_>(&string_array)
-        }
-        DataType::Utf8View => {
-            let string_array = args[0].as_string_view();
-            character_length::<_>(&string_array)
-        }
+        DataType::Utf8 => offset_character_length(args[0].as_string::<i32>()),
+        DataType::LargeUtf8 => offset_character_length(args[0].as_string::<i64>()),
+        DataType::Utf8View => view_character_length(args[0].as_string_view()),
         DataType::Binary => {
             let binary_array = args[0].as_binary::<i32>();
             byte_length::<_>(&binary_array)
@@ -131,49 +124,167 @@ fn spark_length(args: &[ArrayRef]) -> datafusion_common::Result<ArrayRef> {
     }
 }
 
+/// The number of characters of each value of `array`, counted value by value.
 fn character_length<'a, V>(array: &V) -> datafusion_common::Result<ArrayRef>
 where
     V: StringArrayType<'a>,
 {
-    // String characters are variable length encoded in UTF-8, counting the
-    // number of chars requires expensive decoding, however checking if the
-    // string is ASCII only is relatively cheap.
-    // If strings are ASCII only, count bytes instead.
-    let is_array_ascii_only = array.is_ascii();
-    let nulls = array.nulls().cloned();
-    let array = {
-        if is_array_ascii_only {
-            let values: Vec<_> = (0..array.len())
-                .map(|i| {
-                    // Safety: we are iterating with array.len() so the index is always valid
-                    let value = unsafe { array.value_unchecked(i) };
-                    value.len() as i32
-                })
-                .collect();
-            PrimitiveArray::<Int32Type>::new(values.into(), nulls)
-        } else {
-            let values: Vec<_> = (0..array.len())
-                .map(|i| {
-                    // Safety: we are iterating with array.len() so the index is always valid
-                    if array.is_null(i) {
-                        i32::default()
-                    } else {
-                        let value = unsafe { array.value_unchecked(i) };
-                        if value.is_empty() {
-                            i32::default()
-                        } else if value.is_ascii() {
-                            value.len() as i32
-                        } else {
-                            value.chars().count() as i32
-                        }
-                    }
-                })
-                .collect();
-            PrimitiveArray::<Int32Type>::new(values.into(), nulls)
-        }
-    };
+    let values: Vec<i32> = (0..array.len())
+        .map(|i| {
+            // Safety: `i` is below `array.len()`.
+            let value = unsafe { array.value_unchecked(i) }.as_bytes();
+            (value.len() - continuation_bytes(value)) as i32
+        })
+        .collect();
+    Ok(Arc::new(PrimitiveArray::<Int32Type>::new(
+        values.into(),
+        array.nulls().cloned(),
+    )))
+}
 
-    Ok(Arc::new(array))
+/// The number of characters of each value of `array`, whose values share one
+/// buffer: checking that buffer for ASCII, where a value's characters are its
+/// bytes, costs little next to counting them.
+fn view_character_length(array: &StringViewArray) -> datafusion_common::Result<ArrayRef> {
+    let buffers = array.data_buffers();
+    let length = |view: u128| {
+        let len = view as u32 as usize;
+        let continuation = if len <= MAX_INLINE_VIEW_LEN as usize {
+            word_continuation_bytes((view >> 32) as u64)
+                + word_continuation_bytes((view >> 96) as u64)
+        } else {
+            let view = ByteView::from(view);
+            let start = view.offset as usize;
+            // SAFETY: the view of a valid slot of a valid array addresses bytes of its data
+            // buffers; null slots never reach here.
+            let value = unsafe {
+                buffers
+                    .get_unchecked(view.buffer_index as usize)
+                    .get_unchecked(start..start + len)
+            };
+            continuation_bytes(value)
+        };
+        (len - continuation) as i32
+    };
+    let views = array.views();
+    // The view of a null slot may hold anything, so it is never read.
+    let values: Vec<i32> = match array.nulls().filter(|nulls| nulls.null_count() > 0) {
+        None => views.iter().map(|&view| length(view)).collect(),
+        Some(nulls) => views
+            .iter()
+            .zip(nulls.iter())
+            .map(|(&view, valid)| if valid { length(view) } else { 0 })
+            .collect(),
+    };
+    Ok(Arc::new(PrimitiveArray::<Int32Type>::new(
+        values.into(),
+        array.nulls().cloned(),
+    )))
+}
+
+fn offset_character_length<O: OffsetSizeTrait>(
+    array: &GenericStringArray<O>,
+) -> datafusion_common::Result<ArrayRef> {
+    if !array.is_ascii() {
+        return character_length(&array);
+    }
+    let values: Vec<i32> = array
+        .offsets()
+        .windows(2)
+        .map(|window| (window[1] - window[0]).as_usize() as i32)
+        .collect();
+    Ok(Arc::new(PrimitiveArray::<Int32Type>::new(
+        values.into(),
+        array.nulls().cloned(),
+    )))
+}
+
+/// The continuation bytes of the UTF-8 `bytes` (`0b10xx_xxxx`), which follow
+/// the first byte of every character that takes more than one: their number
+/// subtracted from the bytes' is the number of characters. Counted in 16-byte
+/// chunks the compiler vectorizes, then in words, the last one ending with the
+/// bytes, so that no byte is counted one at a time past the first eight.
+fn continuation_bytes(bytes: &[u8]) -> usize {
+    #[cfg(target_arch = "aarch64")]
+    if bytes.len() >= 16 {
+        return neon_continuation_bytes(bytes);
+    }
+    let is_continuation = |byte: &u8| (*byte as i8) < -0x40;
+    if bytes.len() < 8 {
+        return bytes.iter().filter(|byte| is_continuation(byte)).count();
+    }
+    let mut chunks = bytes.chunks_exact(16);
+    let mut count = 0;
+    for chunk in &mut chunks {
+        // At most 16, so a byte holds the sum.
+        count += chunk
+            .iter()
+            .map(|byte| is_continuation(byte) as u8)
+            .sum::<u8>() as usize;
+    }
+    let mut rest = chunks.remainder();
+    if rest.len() >= 8 {
+        count += word_continuation_bytes(word(&rest[..8]));
+        rest = &rest[8..];
+    }
+    if !rest.is_empty() {
+        // The word that ends with the bytes, of which the last `rest.len()` are left.
+        let last = word(&bytes[bytes.len() - 8..]);
+        count += word_continuation_bytes(last >> (8 * (8 - rest.len())));
+    }
+    count
+}
+
+/// The 8 `bytes` as a little-endian word.
+/// Counts continuation bytes 16 at a time in per-lane counters, summed once at the end, and
+/// covers a partial last block with an overlapping load whose already counted lanes are masked.
+#[cfg(target_arch = "aarch64")]
+fn neon_continuation_bytes(bytes: &[u8]) -> usize {
+    use std::arch::aarch64::*;
+    const LANES: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+    debug_assert!(bytes.len() >= 16);
+    // SAFETY: NEON is part of the aarch64 baseline, and each load reads 16 bytes that lie
+    // within `bytes`, which holds at least 16.
+    unsafe {
+        let p = bytes.as_ptr();
+        let threshold = vdupq_n_s8(-0x40);
+        let mut count = 0;
+        let mut counts = vdupq_n_u8(0);
+        let mut blocks = 0;
+        let mut i = 0;
+        while i + 16 <= bytes.len() {
+            let is_continuation = vcltq_s8(vld1q_s8(p.add(i).cast()), threshold);
+            counts = vsubq_u8(counts, is_continuation);
+            i += 16;
+            blocks += 1;
+            if blocks == u8::MAX {
+                count += vaddlvq_u8(counts) as usize;
+                counts = vdupq_n_u8(0);
+                blocks = 0;
+            }
+        }
+        if i < bytes.len() {
+            let new = vcgeq_u8(
+                vld1q_u8(LANES.as_ptr()),
+                vdupq_n_u8((16 - (bytes.len() - i)) as u8),
+            );
+            let last = vld1q_s8(p.add(bytes.len() - 16).cast());
+            counts = vsubq_u8(counts, vandq_u8(vcltq_s8(last, threshold), new));
+        }
+        count + vaddlvq_u8(counts) as usize
+    }
+}
+
+fn word(bytes: &[u8]) -> u64 {
+    let mut word = [0; 8];
+    word.copy_from_slice(bytes);
+    u64::from_le_bytes(word)
+}
+
+/// The continuation bytes among the 8 bytes of `word`: those whose top bits are 10.
+fn word_continuation_bytes(word: u64) -> usize {
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    ((word & HIGH) & !((word << 1) & HIGH)).count_ones() as usize
 }
 
 fn byte_length<'a, V>(array: &V) -> datafusion_common::Result<ArrayRef>
@@ -198,7 +309,7 @@ where
 mod tests {
     use super::*;
     use crate::function::utils::test::test_scalar_function;
-    use arrow::array::Int32Array;
+    use arrow::array::{Int32Array, LargeStringArray, StringArray, StringViewArray};
     use arrow::datatypes::DataType::Int32;
     use datafusion_common::{Result, ScalarValue};
 
@@ -283,6 +394,70 @@ mod tests {
         test_spark_length_binary!(Some(String::from("").into_bytes()), Ok(Some(0)));
         test_spark_length_binary!(None, Ok(None));
 
+        Ok(())
+    }
+
+    #[test]
+    fn character_lengths_match_chars() -> Result<()> {
+        // Characters of one to four bytes, in values from empty to longer than
+        // two chunks, so that every way a value's tail is counted is reached.
+        let characters = ["a", "é", "€", "😀"];
+        let values: Vec<String> = (0..=40)
+            .flat_map(|len| {
+                (0..characters.len()).map(move |shift| {
+                    (0..len)
+                        .map(|i| characters[(i * 7 + shift) % characters.len()])
+                        .collect::<String>()
+                })
+            })
+            .chain(["a".repeat(40), "é".repeat(3000) + "a"])
+            .collect();
+        let expected: Vec<i32> =
+            values.iter().map(|v| v.chars().count() as i32).collect();
+        let arrays: Vec<ArrayRef> = vec![
+            Arc::new(StringArray::from_iter_values(&values)),
+            Arc::new(LargeStringArray::from_iter_values(&values)),
+            Arc::new(StringViewArray::from_iter_values(&values)),
+            Arc::new(StringArray::from_iter_values(["ascii", "only"])),
+        ];
+        for array in arrays {
+            let lengths = spark_length(&[Arc::clone(&array)])?;
+            let lengths = lengths.as_primitive::<Int32Type>();
+            let expected = if array.len() == 2 {
+                vec![5, 4]
+            } else {
+                expected.clone()
+            };
+            assert_eq!(lengths.values().to_vec(), expected, "{}", array.data_type());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn view_lengths_ignore_null_views() -> Result<()> {
+        let valid =
+            StringViewArray::from(vec!["héllo", "a value longer than twelve bytes, é"]);
+        let mut views = valid.views().to_vec();
+        // A null slot whose view claims a long value in a buffer that does not exist.
+        views.insert(1, u128::from_le_bytes([0xff; 16]));
+        let nulls = arrow::buffer::NullBuffer::from(vec![true, false, true]);
+        // SAFETY: the valid slots' views address the array's buffer; the null slot's view is
+        // garbage on purpose, which Arrow allows.
+        let array = unsafe {
+            StringViewArray::new_unchecked(
+                views.into(),
+                valid.data_buffers().to_vec(),
+                Some(nulls),
+            )
+        };
+        let lengths = spark_length(&[Arc::new(array)])?;
+        assert_eq!(
+            lengths
+                .as_primitive::<Int32Type>()
+                .iter()
+                .collect::<Vec<_>>(),
+            vec![Some(5), None, Some(35)]
+        );
         Ok(())
     }
 

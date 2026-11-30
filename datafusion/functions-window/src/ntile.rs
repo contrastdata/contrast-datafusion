@@ -162,6 +162,12 @@ struct NtileEvaluator {
 }
 
 impl PartitionEvaluator for NtileEvaluator {
+    fn partition_summary(&self) -> Option<datafusion_expr::PartitionSummary> {
+        Some(datafusion_expr::PartitionSummary::Ntile(
+            std::num::NonZeroU64::new(self.n)?,
+        ))
+    }
+
     fn evaluate_all(
         &mut self,
         _values: &[ArrayRef],

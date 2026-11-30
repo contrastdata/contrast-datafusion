@@ -22,6 +22,7 @@ use std::task::{Context, Poll};
 use std::vec;
 
 use super::order::GroupOrdering;
+use super::pool_share::PoolShare;
 use super::skip_partial::SkipAggregationProbe;
 use super::{AggregateExec, format_human_display};
 use crate::aggregates::group_values::{GroupByMetrics, GroupValues, new_group_values};
@@ -55,7 +56,9 @@ use datafusion_physical_expr_common::sort_expr::LexOrdering;
 
 use crate::sorts::IncrementalSortIterator;
 use datafusion_common::instant::Instant;
-use datafusion_common::utils::memory::get_record_batch_memory_size;
+use datafusion_common::utils::memory::{
+    estimate_peak_capacity, get_record_batch_memory_size,
+};
 use futures::ready;
 use futures::stream::{Stream, StreamExt};
 use log::debug;
@@ -363,6 +366,9 @@ pub(crate) struct GroupedHashAggregateStream {
     /// The memory reservation for this grouping
     reservation: MemoryReservation,
 
+    /// Limits the memory reserved ahead for the groups' growth.
+    pool_share: PoolShare,
+
     /// The behavior to trigger when out of memory occurs
     oom_mode: OutOfMemoryMode,
 
@@ -446,13 +452,18 @@ impl GroupedHashAggregateStream {
             AggregateMode::Partial,
         )?);
 
-        // Need to update the GROUP BY expressions to point to the correct column after schema change
-        let merging_group_by_expr = agg_group_by
-            .expr
+        // Need to update the GROUP BY expressions to point to the correct column after schema change.
+        // Spilled state is merged on every group column, the grouping ID of grouping sets among
+        // them, which tells apart the groups of two sets that hold the same values.
+        let merging_group_by_expr = group_schema
+            .fields()
             .iter()
             .enumerate()
-            .map(|(idx, (_, name))| {
-                (Arc::new(Column::new(name.as_str(), idx)) as _, name.clone())
+            .map(|(idx, field)| {
+                (
+                    Arc::new(Column::new(field.name(), idx)) as _,
+                    field.name().clone(),
+                )
             })
             .collect();
 
@@ -592,6 +603,10 @@ impl GroupedHashAggregateStream {
             filter_expressions,
             group_by: agg_group_by,
             reservation,
+            pool_share: PoolShare::new(
+                context.memory_pool(),
+                agg.cache.output_partitioning().partition_count(),
+            ),
             oom_mode,
             group_values,
             current_group_indices: Default::default(),
@@ -658,6 +673,7 @@ impl Stream for GroupedHashAggregateStream {
                             // `group_aggregate_batch` will _not_ have updated the memory reservation yet.
                             // The rest of the code will first try to reduce memory usage by
                             // already emitting results.
+                            let groups_before = self.group_values.len();
                             self.group_aggregate_batch(&batch)?;
 
                             assert!(!self.input_done);
@@ -694,7 +710,10 @@ impl Stream for GroupedHashAggregateStream {
                                 // Check if we should switch to skip aggregation mode
                                 // It's important that we do this before we early emit since we've
                                 // already updated the probe.
-                                self.update_skip_aggregation_probe(input_rows);
+                                let new_groups = self.group_values.len() - groups_before;
+                                self.update_skip_aggregation_probe(
+                                    input_rows, new_groups,
+                                );
                                 if let Some(new_state) =
                                     self.switch_to_skip_aggregation()?
                                 {
@@ -945,18 +964,18 @@ impl GroupedHashAggregateStream {
     ///
     /// Returns `Ok(Some(ExecutionState))` if the state should be changed, `Ok(None)` otherwise.
     fn try_update_memory_reservation(&mut self) -> Result<Option<ExecutionState>> {
-        let oom = match self.update_memory_reservation() {
-            Err(e @ DataFusionError::ResourcesExhausted(_)) => e,
+        match self.update_memory_reservation() {
+            Err(DataFusionError::ResourcesExhausted(_)) => {}
             Err(e) => return Err(e),
             Ok(_) => return Ok(None),
-        };
+        }
 
         match self.oom_mode {
             OutOfMemoryMode::Spill if !self.group_values.is_empty() => {
                 self.spill()?;
                 self.clear_shrink(self.batch_size);
                 self.update_memory_reservation()?;
-                Ok(None)
+                return Ok(None);
             }
             OutOfMemoryMode::EmitEarly if self.group_values.len() > 1 => {
                 let n = if self.group_values.len() >= self.batch_size {
@@ -972,20 +991,56 @@ impl GroupedHashAggregateStream {
                 {
                     return Ok(Some(ExecutionState::ProducingOutput(batch)));
                 }
-                Err(oom)
             }
             OutOfMemoryMode::EmitEarly
             | OutOfMemoryMode::Spill
-            | OutOfMemoryMode::ReportError => Err(oom),
+            | OutOfMemoryMode::ReportError => {}
         }
+
+        // Nothing can be spilled or emitted: reserve only what the groups hold,
+        // which runs out of memory if that does not fit either.
+        self.resize_reservation(false)?;
+        Ok(None)
+    }
+
+    /// The most memory the groups hold while the next input batch is aggregated:
+    /// what to reserve before the batch may grow them.
+    fn groups_size_for_next_batch(&self) -> usize {
+        // Each grouping set interns every row.
+        let num_rows = self.batch_size.saturating_mul(self.group_by.groups().len());
+        let groups = self.group_values.len().saturating_add(num_rows);
+        self.accumulators
+            .iter()
+            .map(|acc| acc.size_for_groups(groups))
+            .sum::<usize>()
+            + self.group_values.size_to_intern(num_rows)
+            + estimate_peak_capacity(
+                self.current_group_indices.capacity(),
+                self.batch_size,
+            ) * size_of::<usize>()
     }
 
     fn update_memory_reservation(&mut self) -> Result<()> {
+        // Reserve the groups' growth over the next batch when running short of
+        // memory can spill or emit them first, and they are more than a batch
+        // has rows: fewer grow by about as much as the batch.
+        self.resize_reservation(
+            self.group_values.len() >= self.batch_size
+                && self.oom_mode != OutOfMemoryMode::ReportError,
+        )
+    }
+
+    /// Resizes the reservation to the groups, with their growth over the next
+    /// batch if `ahead`, plus the headroom to sort them for a spill.
+    fn resize_reservation(&mut self, ahead: bool) -> Result<()> {
         let acc = self.accumulators.iter().map(|x| x.size()).sum::<usize>();
-        let groups_and_acc_size = acc
-            + self.group_values.size()
-            + self.group_ordering.size()
-            + self.current_group_indices.allocated_size();
+        let groups_size =
+            acc + self.group_values.size() + self.current_group_indices.allocated_size();
+        let groups_size_ahead = if ahead {
+            self.groups_size_for_next_batch()
+        } else {
+            groups_size
+        };
 
         // Reserve extra headroom for sorting during potential spill.
         // When OOM triggers, group_aggregate_batch has already processed the
@@ -1002,8 +1057,12 @@ impl GroupedHashAggregateStream {
                 0
             };
 
-        let new_size = groups_and_acc_size + sort_headroom;
-        let reservation_result = self.reservation.try_resize(new_size);
+        let new_size = groups_size_ahead + self.group_ordering.size() + sort_headroom;
+        let reservation_result = self.pool_share.try_reserve_ahead(
+            &self.reservation,
+            new_size,
+            groups_size_ahead.saturating_sub(groups_size),
+        );
 
         if reservation_result.is_ok() {
             self.spill_state
@@ -1329,12 +1388,12 @@ impl GroupedHashAggregateStream {
     /// Updates skip aggregation probe state.
     ///
     /// Notice: It should only be called in Partial aggregation
-    fn update_skip_aggregation_probe(&mut self, input_rows: usize) {
+    fn update_skip_aggregation_probe(&mut self, input_rows: usize, new_groups: usize) {
         if let Some(probe) = self.skip_aggregation_probe.as_mut() {
             // Skip aggregation probe is not supported if stream has any spills,
             // currently spilling is not supported for Partial aggregation
             assert!(self.spill_state.spills.is_empty());
-            probe.update_state(input_rows, self.group_values.len());
+            probe.update_state(input_rows, new_groups);
         };
     }
 

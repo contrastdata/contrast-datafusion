@@ -17,6 +17,7 @@
 
 //! Defines the LIMIT plan
 
+use crate::fingerprint::{Fingerprinter, NoFingerprint, NodeFingerprint};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -139,6 +140,30 @@ impl DisplayAs for GlobalLimitExec {
 }
 
 impl ExecutionPlan for GlobalLimitExec {
+    fn fingerprint(
+        &self,
+        state: &mut Fingerprinter,
+    ) -> Result<NodeFingerprint, NoFingerprint> {
+        let Self {
+            input: _,
+            skip,
+            fetch,
+            metrics: _,
+            required_ordering,
+            cache: _,
+        } = self;
+        state.write_usize(*skip);
+        state.write_hash(fetch);
+        // The order that tells which rows the limit returns. The input has
+        // it, and need not have written it: a scan has the order of its
+        // files.
+        state.write_sort_exprs(required_ordering.iter().flatten())?;
+        Ok(match (skip, fetch) {
+            (0, None) => NodeFingerprint::Deterministic,
+            _ => NodeFingerprint::AnyValid,
+        })
+    }
+
     fn name(&self) -> &'static str {
         "GlobalLimitExec"
     }
@@ -412,6 +437,24 @@ impl DisplayAs for LocalLimitExec {
 }
 
 impl ExecutionPlan for LocalLimitExec {
+    fn fingerprint(
+        &self,
+        state: &mut Fingerprinter,
+    ) -> Result<NodeFingerprint, NoFingerprint> {
+        let Self {
+            input: _,
+            fetch,
+            metrics: _,
+            required_ordering,
+            cache: _,
+        } = self;
+        state.write_usize(*fetch);
+        // As for a global limit, the order that tells which rows of each
+        // partition the limit returns.
+        state.write_sort_exprs(required_ordering.iter().flatten())?;
+        Ok(NodeFingerprint::AnyValid)
+    }
+
     fn name(&self) -> &'static str {
         "LocalLimitExec"
     }

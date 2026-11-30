@@ -16,9 +16,10 @@
 // under the License.
 
 //! ParquetSource implementation for reading parquet files
+use datafusion_physical_expr_common::fingerprint::{Fingerprinter, NoFingerprint};
 use std::fmt::Debug;
 use std::fmt::Formatter;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::DefaultParquetFileReaderFactory;
 use crate::ParquetFileReaderFactory;
@@ -26,6 +27,8 @@ use crate::adaptive_row_filter::AdaptiveRowFilters;
 use crate::opener::ParquetMorselizer;
 use crate::opener::build_pruning_predicates;
 use crate::opener::build_virtual_columns_state;
+use crate::opener::condition::{ConditionRows, scan_hash};
+use crate::opener::{FileSchemaPlans, ScanInputs};
 use crate::row_filter::can_expr_be_pushed_down_with_schemas;
 use arrow_schema::Fields;
 use arrow_schema::extension::ExtensionType;
@@ -40,7 +43,7 @@ use datafusion_datasource::morsel::Morselizer;
 use arrow::array::timezone::Tz;
 use arrow::datatypes::TimeUnit;
 use datafusion_common::DataFusionError;
-use datafusion_common::config::TableParquetOptions;
+use datafusion_common::config::{ConfigField, TableParquetOptions, Visit};
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_datasource::TableSchema;
 use datafusion_datasource::file::FileSource;
@@ -63,6 +66,7 @@ use datafusion_physical_plan::filter_pushdown::{
 };
 use datafusion_physical_plan::metrics::Count;
 use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
+use datafusion_physical_plan::metrics::{MetricBuilder, MetricCategory};
 use log::warn;
 
 #[cfg(feature = "parquet_encryption")]
@@ -225,6 +229,13 @@ use parquet::encryption::decrypt::FileDecryptionProperties;
 /// extension. DataFusion will use the parquet metadata to split the selection
 /// into row-group-level access.
 ///
+/// If the external index is read where the file is read rather than during
+/// planning, implement [`ParquetRowSelector`](crate::ParquetRowSelector) and
+/// provide it as a
+/// [`DeferredParquetRowSelection`](crate::DeferredParquetRowSelection)
+/// extension. DataFusion asks it for the selection when it opens the file and
+/// applies it in addition to any other access extension.
+///
 /// The `DataSourceExec` will try and reduce any provided `ParquetAccessPlan`
 /// further based on the contents of `ParquetMetadata` and other settings.
 ///
@@ -315,11 +326,26 @@ pub struct ParquetSource {
     /// Sort order driving `PreparedAccessPlan::reorder_by_statistics`
     /// in the opener.
     sort_order_for_reorder: Option<LexOrdering>,
+    /// Limit file prioritization to two probes for a scalar aggregate.
+    prefer_extremum: bool,
     /// Filter measurements shared by the scan's files.
     adaptive_filter_counts: Arc<AdaptiveRowFilters>,
+    /// The plans that the files of a schema open by in the scan the source
+    /// runs, shared by the scan's partitions.
+    file_plans: Arc<FileSchemaPlans>,
+    /// Whether the files' inexact column minimums and maximums bound every
+    /// value of the files, so that a file is skipped by them before it is
+    /// opened. See [`Self::with_statistics_bounds`].
+    statistics_bounds: bool,
 }
 
 impl ParquetSource {
+    fn set_preferred_extremum(&mut self, order: PhysicalSortExpr) {
+        self.reverse_row_groups = order.options.descending;
+        self.sort_order_for_reorder = LexOrdering::new([order]);
+        self.prefer_extremum = true;
+    }
+
     /// Create a new ParquetSource to read the data specified in the file scan
     /// configuration with the provided schema.
     ///
@@ -343,8 +369,26 @@ impl ParquetSource {
             encryption_factory: None,
             reverse_row_groups: false,
             sort_order_for_reorder: None,
+            prefer_extremum: false,
             adaptive_filter_counts: Arc::default(),
+            file_plans: Arc::default(),
+            statistics_bounds: false,
         }
+    }
+
+    /// Declares that the column minimums and maximums of the files' statistics
+    /// bound every value of each file even where they are inexact, as the
+    /// metrics a table format keeps for its data files do: the scan then
+    /// prunes files by them when it opens them, as it does by exact ones.
+    pub fn with_statistics_bounds(mut self, statistics_bounds: bool) -> Self {
+        self.statistics_bounds = statistics_bounds;
+        self
+    }
+
+    /// Whether the files' inexact minimums and maximums bound their values.
+    /// See [`Self::with_statistics_bounds`].
+    pub fn statistics_bounds(&self) -> bool {
+        self.statistics_bounds
     }
 
     /// Set the `TableParquetOptions` for this ParquetSource.
@@ -567,6 +611,83 @@ impl From<ParquetSource> for Arc<dyn FileSource> {
 }
 
 impl FileSource for ParquetSource {
+    fn fingerprint(&self, state: &mut Fingerprinter) -> Result<(), NoFingerprint> {
+        let Self {
+            table_parquet_options,
+            metrics: _,
+            table_schema,
+            predicate,
+            // How the bytes of a file are fetched.
+            parquet_file_reader_factory: _,
+            batch_size: _,
+            metadata_size_hint: _,
+            projection,
+            #[cfg(feature = "parquet_encryption")]
+            encryption_factory,
+            // The order of the rows.
+            reverse_row_groups,
+            sort_order_for_reorder,
+            prefer_extremum,
+            statistics_bounds,
+            // What the scan learns as it runs.
+            adaptive_filter_counts: _,
+            file_plans: _,
+        } = self;
+        #[cfg(feature = "parquet_encryption")]
+        if encryption_factory.is_some() {
+            return Err(NoFingerprint::new(
+                "no rule for a scan with an encryption factory",
+            ));
+        }
+        if *prefer_extremum {
+            state.write_str("preferred_extremum");
+        }
+        state.write_bool(*statistics_bounds);
+        state.write_bool(*reverse_row_groups);
+        state.write_bool(sort_order_for_reorder.is_some());
+        if let Some(ordering) = sort_order_for_reorder {
+            state.write_sort_exprs(ordering.iter())?;
+        }
+        table_schema.fingerprint(state);
+        state.write_bool(predicate.is_some());
+        if let Some(predicate) = predicate {
+            // A scan that only prunes with its filter returns rows that the
+            // filter drops, and which of them depends on what it pruned by.
+            if !self.applies_filter() {
+                return Err(NoFingerprint::new(
+                    "the scan prunes with its filter without applying it",
+                ));
+            }
+            state.write_expr(predicate)?;
+        }
+        projection.fingerprint(state)?;
+
+        // Every option, since some change what a file is read as and what a
+        // filter keeps.
+        struct Options<'a>(&'a mut Fingerprinter);
+
+        impl Visit for Options<'_> {
+            fn some<V: std::fmt::Display>(
+                &mut self,
+                key: &str,
+                value: V,
+                _: &'static str,
+            ) {
+                self.0.write_str(key);
+                self.0.write_bool(true);
+                self.0.write_str(&value.to_string());
+            }
+
+            fn none(&mut self, key: &str, _: &'static str) {
+                self.0.write_str(key);
+                self.0.write_bool(false);
+            }
+        }
+
+        table_parquet_options.visit(&mut Options(state), "", "");
+        Ok(())
+    }
+
     fn create_file_opener(
         &self,
         _object_store: Arc<dyn ObjectStore>,
@@ -632,15 +753,67 @@ impl FileSource for ParquetSource {
         // when pushdown is off the predicate stays above the scan as a
         // `FilterExec` and resolves virtual columns there; the row-filter
         // ban only applies to the pushdown path.
+        // A scan whose filter it evaluates itself skips the granules that its
+        // static filter matches no row of, and one that reads every row it
+        // plans, without a limit, records them, by the rows' numbers.
+        let options = &self.table_parquet_options.global;
+        let condition_cache =
+            parquet_file_reader_factory.condition_cache().filter(|_| {
+                options.condition_cache
+                    && self.adaptive_row_filters()
+                    && self.predicate.is_some()
+            });
+        let virtual_columns = self.table_schema.virtual_columns();
         let virtual_state = build_virtual_columns_state(
-            self.table_schema.virtual_columns(),
+            virtual_columns,
             self.table_schema.file_schema(),
             self.predicate.as_ref(),
             self.pushdown_filters(),
         )?;
+        let condition_rows = match &condition_cache {
+            Some(_) if base_config.limit.is_none() => Some(ConditionRows::try_new(
+                virtual_columns,
+                self.table_schema.file_schema(),
+                self.predicate.as_ref(),
+                self.pushdown_filters(),
+            )?),
+            _ => None,
+        };
+        let condition_scan = condition_rows
+            .as_ref()
+            .filter(|_| options.condition_cache_top_k)
+            .and_then(|_| {
+                scan_hash(
+                    base_config
+                        .file_groups
+                        .iter()
+                        .flat_map(|group| group.iter()),
+                    &self.projection,
+                )
+            });
+
+        let file_plans = self.file_plans.for_scan(ScanInputs {
+            table_schema: self.table_schema.clone(),
+            predicate: self.predicate.clone(),
+            projection: self.projection.clone(),
+            expr_adapter_factory: base_config.expr_adapter_factory.clone(),
+            coerce_int96,
+            coerce_int96_tz: coerce_int96_tz.clone(),
+            filters_in_scan: self.pushdown_filters() || self.adaptive_row_filters(),
+            enable_page_index: self.enable_page_index(),
+            max_in_list_size: self.max_in_list_size(),
+        });
+        let predicate_creation_errors = MetricBuilder::new(self.metrics())
+            .with_category(MetricCategory::Rows)
+            .global_counter("num_predicate_creation_errors");
 
         Ok(Box::new(ParquetMorselizer {
+            late_reads: Arc::default(),
             partition_index: partition,
+            output_schema: Arc::new(
+                self.projection
+                    .project_schema(self.table_schema.table_schema())?,
+            ),
             projection: self.projection.clone(),
             batch_size: self
                 .batch_size
@@ -653,9 +826,12 @@ impl FileSource for ParquetSource {
             metrics: self.metrics().clone(),
             parquet_file_reader_factory,
             pushdown_filters: self.pushdown_filters(),
-            adaptive_row_filters: self
-                .adaptive_row_filters()
-                .then(|| Arc::clone(&self.adaptive_filter_counts)),
+            adaptive_row_filters: self.adaptive_row_filters().then(|| {
+                self.adaptive_filter_counts.set_verified_join_probe(
+                    self.table_parquet_options.global.verified_join_probe,
+                );
+                Arc::clone(&self.adaptive_filter_counts)
+            }),
             reorder_filters: self.reorder_filters(),
             force_filter_selections: self.force_filter_selections(),
             enable_page_index: self.enable_page_index(),
@@ -670,16 +846,38 @@ impl FileSource for ParquetSource {
             encryption_factory: self.get_encryption_factory_with_config(),
             max_predicate_cache_size: self.max_predicate_cache_size(),
             max_in_list_size: self.max_in_list_size(),
+            statistics_bounds: self.statistics_bounds,
             reverse_row_groups: self.reverse_row_groups,
             sort_order_for_reorder: self.sort_order_for_reorder.clone(),
             virtual_state,
+            file_plans,
+            predicate_creation_errors,
+            pruned_file_metrics: OnceLock::new(),
+            files_in_parts: Arc::default(),
+            condition_cache,
+            condition_rows,
+            condition_scan,
         }))
+    }
+
+    fn with_preferred_extremum(
+        &self,
+        order: PhysicalSortExpr,
+    ) -> Option<Arc<dyn FileSource>> {
+        let mut source = self.clone();
+        source.set_preferred_extremum(order);
+        Some(Arc::new(source))
     }
 
     fn reorder_files(
         &self,
         files: Vec<datafusion_datasource::PartitionedFile>,
     ) -> Vec<datafusion_datasource::PartitionedFile> {
+        if self.prefer_extremum
+            && let Some(order) = self.sort_order_for_reorder.as_ref()
+        {
+            return crate::sort::prioritize_extremum_files(files, order.first());
+        }
         crate::sort::reorder_files_by_min_statistics(
             files,
             self.sort_order_for_reorder.as_ref(),
@@ -897,6 +1095,12 @@ impl FileSource for ParquetSource {
         };
         source.predicate = Some(predicate);
         source.table_parquet_options.global.adaptive_row_filters = adaptive_row_filters;
+        source.table_parquet_options.global.condition_cache &=
+            config.execution.parquet.condition_cache;
+        source.table_parquet_options.global.condition_cache_top_k &=
+            config.execution.parquet.condition_cache_top_k;
+        source.table_parquet_options.global.verified_join_probe &=
+            config.execution.parquet.verified_join_probe;
         source = source.with_pushdown_filters(pushdown_filters);
         let source = Arc::new(source);
         // If pushdown_filters is false we tell our parents that they still have to handle the filters,
@@ -1046,7 +1250,28 @@ impl FileSource for ParquetSource {
         };
         let reversed_satisfies =
             reversed_eq_properties.ordering_satisfy(order.iter().cloned())?;
-        let sort_order = LexOrdering::new(order.iter().cloned());
+        // The request sorts the scan's output, whose projection may rename a
+        // table column, as Spark's does when a query selects only the column
+        // it sorts by: the files' statistics are of the table's name.
+        let output = eq_properties.schema();
+        let sort_order = LexOrdering::new(order.iter().map(|sort_expr| {
+            let renamed = |column: &Column| {
+                let in_output = output
+                    .fields()
+                    .get(column.index())
+                    .is_some_and(|field| field.name() == column.name());
+                let unprojected = self.projection.unproject_expr(&sort_expr.expr).ok()?;
+                let table_column = unprojected.downcast_ref::<Column>()?;
+                (in_output && table_column.name() != column.name())
+                    .then(|| Arc::clone(&unprojected))
+            };
+            let expr = sort_expr
+                .expr
+                .downcast_ref::<Column>()
+                .and_then(renamed)
+                .unwrap_or_else(|| Arc::clone(&sort_expr.expr));
+            PhysicalSortExpr::new(expr, sort_expr.options)
+        }));
         let column_in_file_schema = sort_order.as_ref().is_some_and(|s| {
             s.first().expr.downcast_ref::<Column>().is_some_and(|col| {
                 self.table_schema
@@ -1071,6 +1296,7 @@ impl FileSource for ParquetSource {
             .is_some_and(|s| s.first().options.descending);
         let mut new_source = self.clone();
         new_source.sort_order_for_reorder = sort_order;
+        new_source.prefer_extremum = false;
         new_source.reverse_row_groups = if column_in_file_schema {
             is_descending
         } else {
@@ -1113,9 +1339,16 @@ impl FileSource for ParquetSource {
             .map(|pred| ctx.encode_expr(&pred))
             .transpose()?;
 
+        let preferred_extremum = self
+            .sort_order_for_reorder
+            .as_ref()
+            .filter(|_| self.prefer_extremum)
+            .map(|order| order.first().try_to_proto(&ctx.expr_ctx()))
+            .transpose()?;
         let node = protobuf::ParquetScanExecNode {
             base_conf: Some(base.try_to_proto(ctx)?),
             predicate,
+            preferred_extremum,
             parquet_options: Some(self.table_parquet_options().try_into()?),
         };
         Ok(Some(protobuf::PhysicalPlanNode {
@@ -1190,6 +1423,16 @@ impl ParquetSource {
             .map(|expr| ctx.decode_expr(expr, predicate_schema.as_ref()))
             .transpose()?;
 
+        let preferred_extremum = scan
+            .preferred_extremum
+            .as_ref()
+            .map(|order| {
+                PhysicalSortExpr::try_from_proto(
+                    order,
+                    &ctx.expr_ctx(predicate_schema.as_ref()),
+                )
+            })
+            .transpose()?;
         let mut options = TableParquetOptions::default();
         if let Some(table_options) = scan.parquet_options.as_ref() {
             options = table_options.try_into()?;
@@ -1204,18 +1447,23 @@ impl ParquetSource {
             .task_ctx()
             .runtime_env()
             .object_store(object_store_url)?;
-        let metadata_cache = ctx
-            .task_ctx()
-            .runtime_env()
-            .cache_manager
-            .get_file_metadata_cache();
-        let reader_factory =
-            Arc::new(CachedParquetFileReaderFactory::new(store, metadata_cache));
+        let task_ctx = ctx.task_ctx();
+        let cache_manager = &task_ctx.runtime_env().cache_manager;
+        let reader_factory = Arc::new(
+            CachedParquetFileReaderFactory::new(
+                store,
+                cache_manager.get_file_metadata_cache(),
+            )
+            .with_condition_cache(cache_manager.get_condition_cache()),
+        );
 
         let mut source = ParquetSource::new(table_schema)
             .with_parquet_file_reader_factory(reader_factory)
             .with_table_parquet_options(options);
 
+        if let Some(order) = preferred_extremum {
+            source.set_preferred_extremum(order);
+        }
         if let Some(predicate) = predicate {
             source = source.with_predicate(predicate);
         }
@@ -1291,8 +1539,327 @@ fn table_schema_with_row_index_col(table_schema: &TableSchema) -> (TableSchema, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow::datatypes::Schema;
-    use datafusion_physical_expr::expressions::lit;
+    use std::any::Any;
+    use std::collections::HashSet;
+
+    use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+    use datafusion_common::ScalarValue;
+    use datafusion_datasource::PartitionedFile;
+    use datafusion_datasource::file_compression_type::FileCompressionType;
+    use datafusion_datasource::file_scan_config::{FileRead, FileScanConfigBuilder};
+    use datafusion_datasource::source::DataSourceExec;
+    use datafusion_execution::object_store::ObjectStoreUrl;
+    use datafusion_physical_expr::expressions::{BinaryExpr, Column, lit};
+    use datafusion_physical_expr_adapter::{
+        DefaultPhysicalExprAdapterFactory, PhysicalExprAdapter,
+        PhysicalExprAdapterFactory,
+    };
+    use datafusion_physical_expr_common::sort_expr::{LexOrdering, PhysicalSortExpr};
+    use datafusion_physical_plan::ExecutionPlan;
+    use datafusion_physical_plan::fingerprint::{
+        Fingerprint, PlanFingerprint, fingerprint_plan, no_rule,
+    };
+
+    fn columns() -> SchemaRef {
+        let fields = ["a", "b"].map(|name| Field::new(name, DataType::Int64, true));
+        Arc::new(Schema::new(fields.to_vec()))
+    }
+
+    /// A source that applies the filters it is given.
+    fn source() -> ParquetSource {
+        ParquetSource::new(columns()).with_pushdown_filters(true)
+    }
+
+    /// A file that its store tells from one written in its place.
+    fn file(name: &str) -> PartitionedFile {
+        let mut file = PartitionedFile::new(name, 100);
+        file.object_meta.e_tag = Some("1".to_string());
+        file
+    }
+
+    /// A scan of the file `a` by `source`, as `change` makes it.
+    fn scan_by(
+        source: ParquetSource,
+        change: &dyn Fn(FileScanConfigBuilder) -> FileScanConfigBuilder,
+    ) -> Arc<dyn ExecutionPlan> {
+        let url = ObjectStoreUrl::parse("s3://bucket").unwrap();
+        let builder = FileScanConfigBuilder::new(url, Arc::new(source));
+        DataSourceExec::from_data_source(change(builder.with_file(file("a"))).build())
+    }
+
+    fn of(plan: &Arc<dyn ExecutionPlan>) -> PlanFingerprint {
+        fingerprint_plan(plan.as_ref(), &Fingerprint::from_bytes([1; 16]), &no_rule)
+    }
+
+    fn scan(
+        change: &dyn Fn(FileScanConfigBuilder) -> FileScanConfigBuilder,
+    ) -> Result<Fingerprint, NoFingerprint> {
+        of(&scan_by(source(), change)).fingerprint
+    }
+
+    fn all_distinct(fingerprints: &[Result<Fingerprint, NoFingerprint>]) {
+        let distinct = fingerprints.iter().cloned().map(Result::unwrap);
+        assert_eq!(distinct.collect::<HashSet<_>>().len(), fingerprints.len());
+    }
+
+    #[test]
+    fn every_parameter_of_a_scan_changes_the_fingerprint() {
+        let changed = |change: &dyn Fn(&mut PartitionedFile)| {
+            let mut file = file("b");
+            change(&mut file);
+            scan(&|scan| scan.with_file(file.clone()))
+        };
+        let elsewhere = {
+            let url = ObjectStoreUrl::parse("s3://other").unwrap();
+            let scan = FileScanConfigBuilder::new(url, Arc::new(source()));
+            let scan =
+                DataSourceExec::from_data_source(scan.with_file(file("a")).build());
+            of(&(scan as Arc<dyn ExecutionPlan>)).fingerprint
+        };
+        let fingerprints = [
+            scan(&|scan| scan),
+            elsewhere,
+            // Another file beside the first: what its store says of it, what
+            // the scan reads of it, and what the scan reads it as.
+            changed(&|_| ()),
+            changed(&|file| file.object_meta.size = 101),
+            changed(&|file| file.object_meta.e_tag = Some("2".to_string())),
+            changed(&|file| file.object_meta.version = Some("1".to_string())),
+            changed(&|file| file.object_meta.last_modified = chrono::Utc::now()),
+            changed(&|file| *file = file.clone().with_range(0, 50)),
+            changed(&|file| {
+                let values = vec![ScalarValue::Int64(Some(1))];
+                *file = file.clone().with_partition_values(values);
+            }),
+            changed(&|file| {
+                let values = vec![ScalarValue::Int32(Some(1))];
+                *file = file.clone().with_partition_values(values);
+            }),
+            changed(&|file| *file = file.clone().with_arrow_schema(columns())),
+            scan(&|scan| scan.with_limit(Some(10))),
+            scan(&|scan| scan.with_limit(Some(11))),
+            scan(&|scan| scan.with_file_compression_type(FileCompressionType::GZIP)),
+        ];
+        all_distinct(&fingerprints);
+        assert_eq!(fingerprints[0], scan(&|scan| scan));
+    }
+
+    #[test]
+    fn every_parameter_of_a_parquet_source_changes_the_fingerprint() {
+        let by = |source: ParquetSource| of(&scan_by(source, &|scan| scan)).fingerprint;
+        let above = |value: i64| -> Arc<dyn PhysicalExpr> {
+            let a = Arc::new(Column::new("a", 0));
+            Arc::new(BinaryExpr::new(
+                a,
+                datafusion_expr::Operator::Gt,
+                lit(value),
+            ))
+        };
+        let other = Schema::new(vec![Field::new("a", DataType::Int32, true)]);
+        let partitioned = TableSchema::builder(columns())
+            .with_table_partition_cols(vec![Arc::new(Field::new(
+                "p",
+                DataType::Int64,
+                true,
+            ))])
+            .build();
+        let fingerprints = [
+            by(source()),
+            by(ParquetSource::new(Arc::new(other)).with_pushdown_filters(true)),
+            by(ParquetSource::new(partitioned).with_pushdown_filters(true)),
+            by(source().with_predicate(above(1))),
+            by(source().with_predicate(above(2))),
+            // The options of the source, of which some change what a filter
+            // keeps and none is told from the others.
+            by(source().with_pushdown_filters(false)),
+            by(source().with_reorder_filters(true)),
+            by(source().with_statistics_bounds(true)),
+            by(source().with_reverse_row_groups(true)),
+            by(source().with_enable_page_index(false)),
+            by(source().with_bloom_filter_on_read(false)),
+            of(&scan_by(source(), &|scan| {
+                scan.with_projection_indices(Some(vec![1])).unwrap()
+            }))
+            .fingerprint,
+        ];
+        all_distinct(&fingerprints);
+        // A source that only prunes with its filter returns rows that the
+        // filter drops.
+        let pruning = source().with_pushdown_filters(false);
+        let reason = by(pruning.with_predicate(above(1))).unwrap_err();
+        assert!(reason.reason().contains("without applying it"), "{reason}");
+    }
+
+    #[test]
+    fn a_scan_fetch_distinguishes_file_order_and_partition_boundaries() {
+        use datafusion_datasource::file_groups::FileGroup;
+        let key = |groups: &[&[&str]], limit| {
+            scan(&|builder| {
+                let groups = groups
+                    .iter()
+                    .map(|names| {
+                        FileGroup::new(names.iter().map(|name| file(name)).collect())
+                    })
+                    .collect();
+                builder.with_file_groups(groups).with_limit(limit)
+            })
+            .unwrap()
+        };
+        let ordered: &[&[&str]] = &[&["a", "b"]];
+        let reversed: &[&[&str]] = &[&["b", "a"]];
+        let split: &[&[&str]] = &[&["a"], &["b"]];
+        assert_eq!(key(ordered, None), key(split, None));
+        assert_eq!(key(ordered, None), key(reversed, None));
+        assert_ne!(key(ordered, Some(1)), key(split, Some(1)));
+        assert_ne!(key(ordered, Some(1)), key(reversed, Some(1)));
+    }
+
+    #[test]
+    fn a_scan_with_a_limit_is_told_by_the_order_it_keeps_to() {
+        let ordered = |name: &str, index: usize| {
+            let column = Arc::new(Column::new(name, index));
+            vec![LexOrdering::new(vec![PhysicalSortExpr::new_default(column)]).unwrap()]
+        };
+        // The scan of files in `orderings`, to which it keeps if `kept`, as
+        // the rule that pushes a limit down makes it.
+        let first = |orderings: Vec<LexOrdering>, kept: bool, limit: Option<usize>| {
+            let scan = scan_by(source(), &|scan| {
+                scan.with_output_ordering(orderings.clone())
+            });
+            let scan = match limit {
+                Some(limit) => scan.with_fetch(Some(limit)).unwrap(),
+                None => scan,
+            };
+            of(&scan.with_preserve_order(kept).unwrap())
+        };
+        let in_order = first(ordered("a", 0), true, Some(10));
+        let in_any = first(ordered("a", 0), false, Some(10));
+        let in_another = first(ordered("b", 1), true, Some(10));
+        for scan in [&in_order, &in_any, &in_another] {
+            assert!(scan.fingerprint.is_ok(), "{scan:?}");
+            assert!(scan.any_valid);
+        }
+        // The first rows in the order of the files are not the first that
+        // the scan comes to, nor the first in another order.
+        assert_ne!(in_order.fingerprint, in_any.fingerprint);
+        assert_ne!(in_order.fingerprint, in_another.fingerprint);
+        assert_eq!(in_order, first(ordered("a", 0), true, Some(10)));
+        // An order that the scan does not keep to is no order.
+        assert_eq!(
+            in_any.fingerprint,
+            first(vec![], false, Some(10)).fingerprint
+        );
+        // The rule of the scan says as much to whoever asks it alone.
+        let written = |kept: bool| {
+            let scan = scan_by(source(), &|scan| {
+                scan.with_output_ordering(ordered("a", 0))
+                    .with_limit(Some(10))
+            });
+            let mut state = Fingerprinter::part();
+            let scan = scan.with_preserve_order(kept).unwrap();
+            scan.fingerprint(&mut state).unwrap();
+            state.finish()
+        };
+        assert_ne!(written(true), written(false));
+        // Without a limit the scan returns the same rows either way.
+        let all = first(ordered("a", 0), true, None);
+        assert!(!all.any_valid);
+        assert_eq!(
+            all.fingerprint,
+            first(ordered("a", 0), false, None).fingerprint
+        );
+        assert_eq!(all.fingerprint, first(vec![], false, None).fingerprint);
+    }
+
+    /// A factory of another kind than the default, which adapts as it does.
+    #[derive(Debug)]
+    struct Renaming {
+        told: bool,
+    }
+
+    impl PhysicalExprAdapterFactory for Renaming {
+        fn create(
+            &self,
+            logical_file_schema: SchemaRef,
+            physical_file_schema: SchemaRef,
+        ) -> datafusion_common::Result<Arc<dyn PhysicalExprAdapter>> {
+            DefaultPhysicalExprAdapterFactory
+                .create(logical_file_schema, physical_file_schema)
+        }
+
+        fn fingerprint(&self, _state: &mut Fingerprinter) -> Result<(), NoFingerprint> {
+            match self.told {
+                true => Ok(()),
+                false => Err(NoFingerprint::no_rule::<Self>()),
+            }
+        }
+    }
+
+    #[test]
+    fn the_factories_that_adapt_files_are_told_by_their_kind() {
+        let adapted = |factory: Option<Arc<dyn PhysicalExprAdapterFactory>>| {
+            scan(&|scan| scan.with_expr_adapter(factory.clone()))
+        };
+        // Two kinds of factory whose rules write nothing.
+        let fingerprints = [
+            adapted(None),
+            adapted(Some(Arc::new(DefaultPhysicalExprAdapterFactory))),
+            adapted(Some(Arc::new(Renaming { told: true }))),
+        ];
+        all_distinct(&fingerprints);
+        assert!(adapted(Some(Arc::new(Renaming { told: false }))).is_err());
+    }
+
+    #[test]
+    fn a_file_made_up_from_its_path_and_its_size_has_no_fingerprint_of_itself() {
+        let of_file = |file: PartitionedFile| {
+            let url = ObjectStoreUrl::parse("s3://bucket").unwrap();
+            let scan = FileScanConfigBuilder::new(url, Arc::new(source()));
+            DataSourceExec::from_data_source(scan.with_file(file).build())
+                as Arc<dyn ExecutionPlan>
+        };
+        // Another file written at the path with the same size would be the
+        // same file.
+        let made_up = || PartitionedFile::new("a", 100);
+        let reason = of(&of_file(made_up())).fingerprint.unwrap_err();
+        assert!(reason.reason().contains("written in its place"), "{reason}");
+        let mut timestamp_only = made_up();
+        timestamp_only.object_meta.last_modified = chrono::Utc::now();
+        assert!(of(&of_file(timestamp_only)).fingerprint.is_err());
+        // What a store says of a file tells it from another.
+        let told: [&dyn Fn(&mut PartitionedFile); 2] = [
+            &|file| file.object_meta.e_tag = Some("1".to_string()),
+            &|file| file.object_meta.version = Some("1".to_string()),
+        ];
+        for tell in told {
+            let mut file = made_up();
+            tell(&mut file);
+            assert!(of(&of_file(file)).fingerprint.is_ok());
+        }
+        // Whoever knows that no file is written in the place of another
+        // says so with a rule of its own, as for what a file carries.
+        let vouched = |file: PartitionedFile, read: FileRead| {
+            let salt = Fingerprint::from_bytes([1; 16]);
+            let rule = |plan: &dyn ExecutionPlan, state: &mut Fingerprinter| {
+                let scan = (plan as &dyn Any).downcast_ref::<DataSourceExec>()?;
+                let config = scan.data_source().downcast_ref::<FileScanConfig>()?;
+                Some(config.fingerprint_with(state, &|_, _| Ok(read.clone())))
+            };
+            fingerprint_plan(of_file(file).as_ref(), &salt, &rule).fingerprint
+        };
+        assert!(vouched(made_up(), FileRead::Range).is_ok());
+        let carrying = || file("a").with_extension(7usize);
+        let reason = of(&of_file(carrying())).fingerprint.unwrap_err();
+        assert!(
+            reason.reason().contains("carries with its files"),
+            "{reason}"
+        );
+        assert!(vouched(carrying(), FileRead::Range).is_ok());
+        // A file of which the scan reads what another entry is told to
+        // read, and has no such entry.
+        let reason = vouched(made_up(), FileRead::Shared).unwrap_err();
+        assert!(reason.reason().contains("and not the rest"), "{reason}");
+    }
 
     #[test]
     #[expect(deprecated)]
@@ -1533,6 +2100,41 @@ mod tests {
             !inner_parquet.reverse_row_groups(),
             "ASC request must not set reverse_row_groups",
         );
+    }
+
+    /// A projection that renames the sort column, as Spark's does when the
+    /// query selects only it, still reorders by the table's column.
+    #[test]
+    fn try_pushdown_sort_reorders_by_the_column_an_alias_renames() {
+        use arrow::datatypes::{DataType, Field, Schema};
+        use datafusion_physical_expr::EquivalenceProperties;
+        use datafusion_physical_expr::expressions::Column;
+        use datafusion_physical_expr::projection::ProjectionExpr;
+        use pushdown_sort_helpers::*;
+
+        let schema = schema_with_a_int();
+        let mut source = ParquetSource::new(Arc::clone(&schema));
+        source.projection = ProjectionExprs::new([ProjectionExpr::new(
+            Arc::new(Column::new("a", 0)),
+            "x",
+        )]);
+        let output = Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, true)]));
+        let order = vec![sort_expr_on(&output, "x", false)];
+        let eq = EquivalenceProperties::new(Arc::clone(&output));
+
+        let result = source.try_pushdown_sort(&order, &eq).unwrap();
+
+        let SortOrderPushdownResult::Inexact { inner } = result else {
+            panic!("expected Inexact, got a different variant");
+        };
+        let inner_parquet = inner
+            .downcast_ref::<ParquetSource>()
+            .expect("inner is ParquetSource");
+        let sort_order = inner_parquet
+            .sort_order_for_reorder
+            .as_ref()
+            .expect("sort_order_for_reorder must be set so the opener can reorder");
+        assert_eq!(sort_order.first().expr.to_string(), "a@0");
     }
 
     /// Same as above but for DESC. `reverse_row_groups` must also be
@@ -1851,6 +2453,36 @@ mod tests {
                 .iter()
                 .map(|f| f.object_meta.location.as_ref())
                 .collect()
+        }
+    }
+
+    #[test]
+    fn scalar_extremum_probes_two_files_and_preserves_the_remaining_order() {
+        use datafusion_common::ScalarValue;
+        use datafusion_common::stats::Precision;
+        use reorder_files_helpers::{file_with_min, names};
+
+        let files = [
+            ("a", 2, 6),
+            ("b", 9, 90),
+            ("c", 8, 40),
+            ("d", 1, 100),
+            ("e", 5, 50),
+        ]
+        .map(|(name, min, max)| {
+            let mut file = file_with_min(name, Some(min));
+            Arc::make_mut(file.statistics.as_mut().unwrap()).column_statistics[0]
+                .max_value = Precision::Exact(ScalarValue::Int32(Some(max)));
+            file
+        });
+        let asc = PhysicalSortExpr::new_default(Arc::new(Column::new("val", 0)));
+        for (order, expected) in [
+            (asc.clone(), ["d", "a", "b", "c", "e"]),
+            (asc.reverse(), ["d", "b", "a", "c", "e"]),
+        ] {
+            let reordered =
+                crate::sort::prioritize_extremum_files(files.to_vec(), &order);
+            assert_eq!(names(&reordered), expected);
         }
     }
 

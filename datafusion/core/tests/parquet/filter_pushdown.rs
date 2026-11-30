@@ -57,6 +57,74 @@ async fn read_parquet_test_data<T: Into<String>>(path: T) -> Vec<RecordBatch> {
 }
 
 #[tokio::test]
+async fn equality_matches_nan_signs_and_payloads() -> datafusion_common::Result<()> {
+    use arrow::array::{ArrayRef, Float32Array, Float64Array, Int32Array};
+    use std::sync::Arc;
+
+    let batch = RecordBatch::try_from_iter([
+        (
+            "id",
+            Arc::new(Int32Array::from(vec![1, 2, 3, 4, 5])) as ArrayRef,
+        ),
+        (
+            "x",
+            Arc::new(Float64Array::from(vec![
+                Some(f64::NAN),
+                Some(-f64::NAN),
+                Some(f64::from_bits(0x7ff8_0000_0000_0042)),
+                Some(1.0),
+                None,
+            ])),
+        ),
+        (
+            "y",
+            Arc::new(Float32Array::from(vec![
+                Some(f32::NAN),
+                Some(-f32::NAN),
+                Some(f32::from_bits(0x7fc0_0042)),
+                Some(1.0),
+                Some(1.0),
+            ])),
+        ),
+    ])?;
+    let dir = TempDir::new()?;
+    let path = dir.path().join("nan.parquet");
+    let props = WriterProperties::builder()
+        .set_bloom_filter_enabled(true)
+        .set_max_row_group_row_count(Some(1))
+        .build();
+    let _file = TestParquetFile::try_new(path.clone(), props, vec![batch])?;
+    let mut config = SessionConfig::new();
+    // Match Lakeserve's Iceberg scans of tables that can contain NaNs.
+    let parquet = &mut config.options_mut().execution.parquet;
+    parquet.pruning = false;
+    parquet.enable_page_index = false;
+    parquet.bloom_filter_on_read = true;
+    parquet.pushdown_filters = true;
+    let ctx = SessionContext::new_with_config(config);
+    ctx.register_parquet("t", path.to_str().unwrap(), ParquetReadOptions::default())
+        .await?;
+    for predicate in [
+        "x = CAST('NaN' AS DOUBLE)",
+        "CAST('-NaN' AS REAL) = y",
+        "x IS NOT DISTINCT FROM CAST('-NaN' AS DOUBLE)",
+    ] {
+        let result = ctx
+            .sql(&format!("SELECT id FROM t WHERE {predicate} ORDER BY id"))
+            .await?
+            .collect()
+            .await?;
+        datafusion_common::assert_batches_eq!(
+            [
+                "+----+", "| id |", "+----+", "| 1  |", "| 2  |", "| 3  |", "+----+"
+            ],
+            &result
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn single_file() {
     let batches =
         read_parquet_test_data("tests/data/filter_pushdown/single_file.gz.parquet").await;

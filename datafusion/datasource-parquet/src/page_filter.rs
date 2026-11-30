@@ -24,13 +24,18 @@ use super::metrics::ParquetFileMetrics;
 use crate::ParquetAccessPlan;
 
 use arrow::array::BooleanArray;
+use arrow::buffer::BooleanBuffer;
 use arrow::{
     array::ArrayRef,
     datatypes::{Schema, SchemaRef},
 };
 use datafusion_common::ScalarValue;
 use datafusion_common::pruning::PruningStatistics;
+use datafusion_common::tree_node::TreeNode;
+use datafusion_physical_expr::expressions::KeySetExpr;
+use datafusion_physical_expr::simplifier::PhysicalExprSimplifier;
 use datafusion_physical_expr::{PhysicalExpr, split_conjunction};
+use datafusion_physical_expr_common::physical_expr::snapshot_physical_expr_opt;
 use datafusion_pruning::{PruningPredicate, PruningPredicateBuilder};
 
 use log::{debug, trace};
@@ -140,12 +145,37 @@ impl PagePruningAccessPlanFilter {
     /// expression.
     #[expect(clippy::needless_pass_by_value)]
     pub fn new(expr: &Arc<dyn PhysicalExpr>, schema: SchemaRef) -> Self {
-        // extract any single column predicates
-        let predicates = split_conjunction(expr)
+        // The predicate as its dynamic filters stand, so that their conjuncts are
+        // split too: the bounds of each join key, and the summary of each.
+        let expr = match snapshot_physical_expr_opt(Arc::clone(expr)) {
+            Ok(snapshot)
+                if snapshot.transformed
+                    && snapshot
+                        .data
+                        .exists(|node| Ok(node.downcast_ref::<KeySetExpr>().is_some()))
+                        .unwrap_or(false) =>
+            {
+                PhysicalExprSimplifier::new(&schema)
+                    .simplify(snapshot.data)
+                    .unwrap_or_else(|_| Arc::clone(expr))
+            }
+            _ => Arc::clone(expr),
+        };
+        let conjuncts: Vec<Arc<dyn PhysicalExpr>> = split_conjunction(&expr)
             .into_iter()
+            .flat_map(|conjunct| match conjunct.downcast_ref::<KeySetExpr>() {
+                // A summary of several keys prunes by each key's alone.
+                Some(key_set) if key_set.keys().len() > 1 => key_set.split_per_key(),
+                _ => vec![Arc::clone(conjunct)],
+            })
+            .collect();
+        // extract any single column predicates
+        let predicates = conjuncts
+            .iter()
             .filter_map(|predicate| {
                 let pp = match PruningPredicateBuilder::new()
                     .with_file_schema(Arc::clone(&schema))
+                    .with_in_list_ranges(true)
                     .try_build(Arc::clone(predicate))
                 {
                     Ok(pp) => pp,
@@ -253,14 +283,9 @@ impl PagePruningAccessPlanFilter {
             let mut overall_selection = None;
 
             let total_pages_in_group =
-                parquet_metadata.offset_index().map_or(0, |offset_index| {
-                    offset_index[row_group_index]
-                        .first()
-                        .map_or(0, |column| column.page_locations.len())
-                });
-            // stores the indexes of the matched pages
-            let mut matched_pages_in_group: HashSet<usize> =
-                HashSet::from_iter(0..total_pages_in_group);
+                group_page_count(row_group_index, parquet_metadata);
+            // whether each page of the group may match every predicate so far
+            let mut matched_pages_in_group = BooleanBuffer::new_set(total_pages_in_group);
 
             for predicate in page_index_predicates {
                 let Some(column) = predicate.required_columns().single_column() else {
@@ -307,13 +332,11 @@ impl PagePruningAccessPlanFilter {
                     predicate.predicate_expr(),
                 );
 
-                let matched_pages_indexes: HashSet<_> = pages
-                    .into_iter()
-                    .enumerate()
-                    .filter(|x| x.1)
-                    .map(|x| x.0)
-                    .collect();
-                matched_pages_in_group.retain(|x| matched_pages_indexes.contains(x));
+                let matched_pages =
+                    BooleanBuffer::collect_bool(total_pages_in_group, |page| {
+                        pages.get(page).copied().unwrap_or(false)
+                    });
+                matched_pages_in_group = &matched_pages_in_group & &matched_pages;
 
                 overall_selection = update_selection(overall_selection, selection);
 
@@ -354,7 +377,7 @@ impl PagePruningAccessPlanFilter {
                     parquet_metadata.row_group(row_group_index).num_rows() as usize;
             }
 
-            let pages_matched = matched_pages_in_group.len();
+            let pages_matched = matched_pages_in_group.count_set_bits();
             total_pages_select += pages_matched;
             total_pages_skip += total_pages_in_group - pages_matched;
         }
@@ -404,10 +427,18 @@ fn fully_matched_page_count(
     row_group_index: usize,
     parquet_metadata: &ParquetMetaData,
 ) -> usize {
+    group_page_count(row_group_index, parquet_metadata)
+}
+
+/// The number of pages of the first column of row group `row_group_index` whose offset index
+/// is loaded; a page index loaded for some columns leaves the others without page locations.
+fn group_page_count(row_group_index: usize, parquet_metadata: &ParquetMetaData) -> usize {
     parquet_metadata.offset_index().map_or(0, |offset_index| {
         offset_index[row_group_index]
-            .first()
-            .map_or(0, |column| column.page_locations.len())
+            .iter()
+            .map(|column| column.page_locations.len())
+            .find(|&pages| pages > 0)
+            .unwrap_or(0)
     })
 }
 
@@ -529,6 +560,16 @@ impl<'a> PagesPruningStatistics<'a> {
             return None;
         };
         let page_offsets = offset_index_metadata.page_locations();
+        // A column chunk has a page: an offset index without one is that of a column chunk
+        // whose offset index was not loaded, as a page index loaded for other columns leaves
+        // it, whose page statistics and row counts are unknown.
+        if page_offsets.is_empty() {
+            trace!(
+                "Offset index of column {:?} in row group {row_group_index} not loaded, skipping",
+                converter.arrow_field()
+            );
+            return None;
+        }
 
         Some(Self {
             row_group_index,

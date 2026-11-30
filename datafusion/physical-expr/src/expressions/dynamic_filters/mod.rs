@@ -15,7 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use parking_lot::RwLock;
+use datafusion_physical_expr_common::fingerprint::{Fingerprinter, NoFingerprint};
+use parking_lot::{Mutex, RwLock};
+use std::sync::Weak;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{fmt::Display, hash::Hash, sync::Arc};
 use tokio::sync::watch;
@@ -38,6 +40,19 @@ pub use tracker::{DynamicFilterTracker, DynamicFilterTracking};
 /// Per-generation cache of the remapped current expression for
 /// [`DynamicFilterPhysicalExpr::current`]. See the field docs there.
 type CurrentExprCache = Arc<RwLock<Option<(u64, Arc<dyn PhysicalExpr>)>>>;
+
+/// The caches of a filter and of the filters derived from it, which
+/// [`DynamicFilterPhysicalExpr::update`] clears of the expression it replaces.
+type DerivedCaches = Arc<Mutex<Vec<Weak<RwLock<Option<(u64, Arc<dyn PhysicalExpr>)>>>>>>;
+
+/// A new cache, among `caches`.
+fn new_cache(caches: &DerivedCaches) -> CurrentExprCache {
+    let cache: CurrentExprCache = Arc::new(RwLock::new(None));
+    let mut caches = caches.lock();
+    caches.retain(|cache| cache.strong_count() > 0);
+    caches.push(Arc::downgrade(&cache));
+    cache
+}
 
 /// State of a dynamic filter, tracking both updates and completion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +100,8 @@ pub struct DynamicFilterPhysicalExpr {
     /// and populated with `None` on `with_new_children` (each derived
     /// filter owns its own cache).
     current_cache: CurrentExprCache,
+    /// The caches of this filter and of every filter derived from it.
+    caches: DerivedCaches,
     /// The source of dynamic filters.
     inner: Arc<RwLock<Inner>>,
     /// Broadcasts filter state (updates and completion) to all waiters.
@@ -130,6 +147,9 @@ struct Inner {
     /// This is redundant with the watch channel state, but allows us to return immediately
     /// from `wait_complete()` without subscribing if already complete.
     is_complete: bool,
+    /// What the filter's producer computes its bounds from, as
+    /// [`DynamicFilterPhysicalExpr::condition_salt`] describes.
+    condition_salt: Option<u64>,
 }
 
 impl Inner {
@@ -141,6 +161,7 @@ impl Inner {
             generation: 1,
             expr,
             is_complete: false,
+            condition_salt: None,
         }
     }
 
@@ -215,11 +236,13 @@ impl DynamicFilterPhysicalExpr {
         inner: Arc<dyn PhysicalExpr>,
     ) -> Self {
         let (state_watch, _) = watch::channel(FilterState::InProgress { generation: 1 });
+        let caches = DerivedCaches::default();
         Self {
             children,
             remapped_children: None, // Initially no remapped children
             inner: Arc::new(RwLock::new(Inner::new(inner))),
-            current_cache: Arc::new(RwLock::new(None)),
+            current_cache: new_cache(&caches),
+            caches,
             state_watch,
             data_type: Arc::new(RwLock::new(None)),
             nullable: Arc::new(RwLock::new(None)),
@@ -299,7 +322,10 @@ impl DynamicFilterPhysicalExpr {
             let should_write = match cache.as_ref() {
                 Some((cached_gen, _)) => generation > *cached_gen,
                 None => true,
-            };
+            }
+                // An update since `generation` was read clears the caches after replacing
+                // the expression: one cached now would stay.
+                && self.inner.read().generation == generation;
             if should_write {
                 *cache = Some((generation, Arc::clone(&remapped)));
             }
@@ -323,7 +349,33 @@ impl DynamicFilterPhysicalExpr {
             self.remapped_children.as_ref(),
             new_expr,
         )?;
+        self.store(new_expr);
+        Ok(())
+    }
 
+    /// The children this filter was created with, as its creator sees them.
+    ///
+    /// [`PhysicalExpr::children`] returns the children as this instance sees them, which
+    /// [`PhysicalExpr::with_new_children`] remapped when the filter was pushed down, for example
+    /// into a scan's schema. An expression of these original children, passed to
+    /// [`Self::update_original`], reaches every instance of the filter with its own children.
+    pub fn original_children(&self) -> &[Arc<dyn PhysicalExpr>] {
+        &self.children
+    }
+
+    /// Updates the expression of every instance of this filter to `new_expr`, an expression of
+    /// [`Self::original_children`], and notifies all waiters, whichever instance it is called on.
+    ///
+    /// [`Self::update`] remaps `new_expr` to this instance's children first, which suits only this
+    /// instance and those with the same children: code that fills a filter from an instance it
+    /// found in a plan, such as a scan's, whose other instances read other schemas, calls this.
+    pub fn update_original(&self, new_expr: Arc<dyn PhysicalExpr>) -> Result<()> {
+        self.store(new_expr);
+        Ok(())
+    }
+
+    /// Stores `new_expr` as the filter's expression and notifies all waiters.
+    fn store(&self, new_expr: Arc<dyn PhysicalExpr>) {
         // Load the current inner, increment generation, and store the new one
         let mut current = self.inner.write();
         let new_generation = current.generation + 1;
@@ -333,14 +385,27 @@ impl DynamicFilterPhysicalExpr {
             generation: new_generation,
             expr: new_expr,
             is_complete: current.is_complete,
+            condition_salt: current.condition_salt,
         };
         drop(current); // Release the lock before broadcasting
+
+        // What this filter and those derived from it cached of the expression replaced may hold
+        // much, such as a hash join's hash table, until their next evaluation, which may never
+        // come.
+        for cache in self.caches.lock().iter().filter_map(Weak::upgrade) {
+            let mut cache = cache.write();
+            if cache
+                .as_ref()
+                .is_some_and(|(generation, _)| *generation < new_generation)
+            {
+                *cache = None;
+            }
+        }
 
         // Broadcast the new state to all waiters
         let _ = self.state_watch.send(FilterState::InProgress {
             generation: new_generation,
         });
-        Ok(())
     }
 
     /// Mark this dynamic filter as complete and broadcast to all waiters.
@@ -402,6 +467,24 @@ impl DynamicFilterPhysicalExpr {
     /// [`Self::mark_complete`] and will therefore never change again.
     pub fn is_complete(&self) -> bool {
         self.inner.read().is_complete
+    }
+
+    /// Notes that the bounds of the filter, at any time, reject only rows
+    /// that cannot be in the output of its producer, whose identity `salt`
+    /// hashes: everything but the rows of the scans it filters that the
+    /// producer computes them from. Two filters with the same salt, over the
+    /// same rows, reject the same rows at the end of their producers' runs.
+    ///
+    /// A scan that knows the salt may remember which of its rows no bound of
+    /// the filter kept, and skip them in the next run of the same producer
+    /// over the same rows; a filter without one is never remembered.
+    pub fn set_condition_salt(&self, salt: u64) {
+        self.inner.write().condition_salt = Some(salt);
+    }
+
+    /// The salt [`Self::set_condition_salt`] gave the filter, if any.
+    pub fn condition_salt(&self) -> Option<u64> {
+        self.inner.read().condition_salt
     }
 
     /// Subscribe to this filter's updates for cheap, synchronous change
@@ -481,12 +564,14 @@ impl DynamicFilterPhysicalExpr {
             }
         };
         let (state_watch, _) = watch::channel(state);
+        let caches = DerivedCaches::default();
 
         Self {
             children,
             remapped_children,
             inner: Arc::new(RwLock::new(inner)),
-            current_cache: Arc::new(RwLock::new(None)),
+            current_cache: new_cache(&caches),
+            caches,
             state_watch,
             data_type: Arc::new(RwLock::new(None)),
             nullable: Arc::new(RwLock::new(None)),
@@ -495,6 +580,11 @@ impl DynamicFilterPhysicalExpr {
 }
 
 impl PhysicalExpr for DynamicFilterPhysicalExpr {
+    fn fingerprint(&self, state: &mut Fingerprinter) -> Result<(), NoFingerprint> {
+        state.write_dynamic(self.inner.read().expression_id);
+        Ok(())
+    }
+
     fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> {
         self.remapped_children
             .as_ref()
@@ -514,7 +604,8 @@ impl PhysicalExpr for DynamicFilterPhysicalExpr {
             inner: Arc::clone(&self.inner),
             // Fresh cache per derived filter — remap depends on this
             // instance's `remapped_children`, which just changed.
-            current_cache: Arc::new(RwLock::new(None)),
+            current_cache: new_cache(&self.caches),
+            caches: Arc::clone(&self.caches),
             state_watch: self.state_watch.clone(),
             data_type: Arc::clone(&self.data_type),
             nullable: Arc::clone(&self.nullable),
@@ -695,6 +786,8 @@ impl DynamicFilterPhysicalExpr {
             generation: df.generation,
             expr: inner_expr,
             is_complete: df.is_complete,
+            // Another process's scans do not share this one's condition cache.
+            condition_salt: None,
         };
 
         Ok(Arc::new(Self::from_parts(
@@ -796,6 +889,9 @@ impl ExpressionIdAtomicCounter {
 
 /// Process-wide source of deterministic `expression_id`s for [`DynamicFilterPhysicalExpr`].
 ///
+/// The ids count up from zero, the range that [`Fingerprinter::write_dynamic`]
+/// keeps for them among what a plan fills as it runs.
+///
 /// Currently, no other [`PhysicalExpr`]s use this source. If needed, it can be moved out of this
 /// file and be made public for other expressions to use.
 static EXPR_ID_SOURCE: ExpressionIdAtomicCounter = ExpressionIdAtomicCounter::new();
@@ -811,7 +907,8 @@ impl DynamicFilterPhysicalExpr {
             children: self.children.clone(),
             remapped_children: self.remapped_children.clone(),
             inner: Arc::clone(&self.inner),
-            current_cache: Arc::new(RwLock::new(None)),
+            current_cache: new_cache(&self.caches),
+            caches: Arc::clone(&self.caches),
             state_watch: self.state_watch.clone(),
             data_type: Arc::clone(&self.data_type),
             nullable: Arc::clone(&self.nullable),
@@ -832,6 +929,70 @@ mod test {
     use datafusion_common::ScalarValue;
 
     use super::*;
+
+    #[test]
+    fn test_update_original_from_a_remapped_instance() {
+        let table_schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("b", DataType::Int32, false),
+        ]));
+        let dynamic_filter = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![col("a", &table_schema).unwrap()],
+            lit(true) as Arc<dyn PhysicalExpr>,
+        ));
+        // Two scans whose schemas order the columns differently each see the filter with their
+        // own children.
+        let schema_1 = Arc::clone(&table_schema);
+        let schema_2 = Arc::new(Schema::new(vec![
+            Field::new("b", DataType::Int32, false),
+            Field::new("a", DataType::Int32, false),
+        ]));
+        let filter_1 =
+            reassign_expr_columns(Arc::clone(&dynamic_filter) as _, &schema_1).unwrap();
+        let filter_2 =
+            reassign_expr_columns(Arc::clone(&dynamic_filter) as _, &schema_2).unwrap();
+        let remapped = filter_2
+            .downcast_ref::<DynamicFilterPhysicalExpr>()
+            .unwrap();
+        // The second instance reads `a` at index 1; the filter was created with `a` at index 0.
+        assert_eq!(
+            remapped.original_children(),
+            dynamic_filter.original_children()
+        );
+        assert_ne!(
+            remapped.children()[0],
+            &dynamic_filter.original_children()[0]
+        );
+
+        // Filled from the second scan's instance, with the original children: `a > 42`.
+        let original = Arc::clone(&remapped.original_children()[0]);
+        remapped
+            .update_original(Arc::new(BinaryExpr::new(
+                original,
+                datafusion_expr::Operator::Gt,
+                lit(42) as Arc<dyn PhysicalExpr>,
+            )))
+            .unwrap();
+
+        // Each scan's rows: `a` 43 is kept, `a` 41 is not, wherever `a` is.
+        let a = || ScalarValue::Int32(Some(43)).to_array_of_size(1).unwrap();
+        let b = || ScalarValue::Int32(Some(41)).to_array_of_size(1).unwrap();
+        let batch_1 =
+            RecordBatch::try_new(Arc::clone(&schema_1), vec![a(), b()]).unwrap();
+        let batch_2 =
+            RecordBatch::try_new(Arc::clone(&schema_2), vec![b(), a()]).unwrap();
+        let kept = |filter: &Arc<dyn PhysicalExpr>, batch: &RecordBatch| {
+            let ColumnarValue::Array(kept) = filter.evaluate(batch).unwrap() else {
+                panic!("expected an array");
+            };
+            kept
+        };
+        let expected = ScalarValue::Boolean(Some(true))
+            .to_array_of_size(1)
+            .unwrap();
+        assert!(kept(&filter_1, &batch_1).eq(&expected));
+        assert!(kept(&filter_2, &batch_2).eq(&expected));
+    }
 
     #[test]
     fn test_remap_children() {
@@ -1484,6 +1645,38 @@ mod test {
         assert!(Arc::ptr_eq(&d2_first, &d2.current().unwrap()));
     }
 
+    #[test]
+    fn test_update_clears_what_derived_filters_cached() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("b", DataType::Int32, false),
+        ]));
+        let col_a = col("a", &schema).unwrap();
+        // What the expression holds, as a hash join's hash table.
+        let held = lit(10) as Arc<dyn PhysicalExpr>;
+        let expr = Arc::new(BinaryExpr::new(
+            Arc::clone(&col_a),
+            datafusion_expr::Operator::Gt,
+            Arc::clone(&held),
+        ));
+        let filter = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![Arc::clone(&col_a)],
+            expr as Arc<dyn PhysicalExpr>,
+        ));
+        let derived = Arc::clone(&filter)
+            .with_new_children(vec![col("b", &schema).unwrap()])
+            .unwrap();
+        let derived = derived.downcast_ref::<DynamicFilterPhysicalExpr>().unwrap();
+        drop(derived.current().unwrap());
+        drop(filter.current().unwrap());
+        assert_eq!(Arc::strong_count(&held), 3);
+        // An update frees the expression it replaces in every filter's cache, without
+        // waiting for the next evaluation.
+        filter.update(lit(true) as Arc<dyn PhysicalExpr>).unwrap();
+        assert_eq!(Arc::strong_count(&held), 1);
+        assert_eq!(derived.current().unwrap().to_string(), "true");
+    }
+
     /// Stress-test the cache under concurrent readers and periodic writes.
     ///
     /// Motivation: prod scans run with tens/hundreds of partitions, each
@@ -1543,18 +1736,16 @@ mod test {
                     // formattable — proves it's a valid PhysicalExpr.
                     let _ = format!("{expr:?}");
                     // Cache generation observed by this reader must never
-                    // decrease across successive calls on the same filter.
-                    let cached = d
-                        .current_cache
-                        .read()
-                        .as_ref()
-                        .map(|(g, _)| *g)
-                        .unwrap_or(0);
-                    assert!(
-                        cached >= last_seen_gen,
-                        "cache generation regressed: {cached} < {last_seen_gen}",
-                    );
-                    last_seen_gen = cached;
+                    // decrease across successive calls on the same filter. An
+                    // update empties the cache, which the next call fills.
+                    let cached = d.current_cache.read().as_ref().map(|(g, _)| *g);
+                    if let Some(cached) = cached {
+                        assert!(
+                            cached >= last_seen_gen,
+                            "cache generation regressed: {cached} < {last_seen_gen}",
+                        );
+                        last_seen_gen = cached;
+                    }
                 }
             }));
         }

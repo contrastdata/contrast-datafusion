@@ -48,6 +48,7 @@ proto = ["dep:datafusion-proto-models"]
 
 [dependencies]
 arrow = { workspace = true }
+blake3 = { workspace = true }
 chrono = { workspace = true }
 datafusion-common = { workspace = true }
 datafusion-expr-common = { workspace = true }

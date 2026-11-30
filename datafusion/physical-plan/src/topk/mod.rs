@@ -25,7 +25,7 @@ use arrow::{
     },
     row::{OwnedRow, RowConverter, Rows, SortField},
 };
-use datafusion_expr::{ColumnarValue, Operator};
+use datafusion_expr::Operator;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::{cmp::Ordering, collections::BinaryHeap, sync::Arc};
@@ -39,9 +39,7 @@ use crate::{SendableRecordBatchStream, stream::RecordBatchStreamAdapter};
 
 use arrow::array::{ArrayRef, RecordBatch, UInt32Array};
 use arrow::datatypes::SchemaRef;
-use datafusion_common::{
-    HashMap, Result, ScalarValue, internal_datafusion_err, internal_err,
-};
+use datafusion_common::{HashMap, Result, ScalarValue, internal_datafusion_err};
 use datafusion_execution::{
     memory_pool::{MemoryConsumer, MemoryReservation},
     runtime_env::RuntimeEnv,
@@ -127,6 +125,9 @@ pub struct TopK {
     scratch_rows: Rows,
     /// stores the top k values and their sort key values, in order
     heap: TopKHeap,
+    /// The positions in `scratch_rows` of the rows of the last batch that the
+    /// heap took.
+    kept_rows: Vec<usize>,
     /// row converter, for common keys between the sort keys and the input ordering
     common_sort_prefix_converter: Option<RowConverter>,
     /// Common sort prefix between the input and the sort expressions to allow early exit optimization
@@ -144,15 +145,25 @@ pub struct TopK {
 /// [Dynamic Filters: Passing Information Between Operators During Execution for 25x Faster Queries blog]: https://datafusion.apache.org/blog/2025/09/10/dynamic-filters
 #[derive(Debug)]
 pub struct TopKDynamicFilters {
+    /// The best sort-key rows that the TopK emitters using this dynamic filter
+    /// have kept between them, the worst on top; at most as many as each emitter
+    /// keeps. Rows of several emitters reach that count, and then tighten the
+    /// threshold, long before any one emitter's own rows do.
+    best_rows: BinaryHeap<Vec<u8>>,
+    /// The memory `best_rows` holds.
+    best_rows_bytes: usize,
     /// The current threshold shared by all TopK emitters that use this dynamic
-    /// filter. Any emitter may tighten it.
+    /// filter: the worst of `best_rows`, once they are as many as an emitter
+    /// keeps.
     ///
     /// The full sort-key row and common-prefix row are stored together so they
-    /// always describe the same heap row.
+    /// always describe the same row.
     shared_threshold: Option<TopKThreshold>,
     /// The expression used to evaluate the dynamic filter
     /// Only updated when lock held for the duration of the update
     expr: Arc<DynamicFilterPhysicalExpr>,
+    /// Number of local TopK emitters that share this dynamic filter.
+    topk_emitter_count: usize,
     /// Number of local TopK emitters that have not called `emit` yet.
     ///
     /// A partition-preserving `SortExec` creates one local TopK per output
@@ -199,27 +210,6 @@ impl TopKThreshold {
 }
 
 #[derive(Clone, Copy)]
-struct TopKHeapBoundaryRow<'a> {
-    row: &'a TopKRow,
-}
-
-impl<'a> TopKHeapBoundaryRow<'a> {
-    fn new(row: &'a TopKRow) -> Self {
-        Self { row }
-    }
-
-    fn full_sort_key_row(&self) -> &[u8] {
-        self.row.row()
-    }
-
-    fn is_more_selective_than(&self, current: Option<&TopKThreshold>) -> bool {
-        current
-            .map(|current| self.full_sort_key_row() < current.full_sort_key_row())
-            .unwrap_or(true)
-    }
-}
-
-#[derive(Clone, Copy)]
 struct TopKHeapBoundary<'a> {
     row: &'a TopKRow,
     batch: &'a RecordBatch,
@@ -228,35 +218,6 @@ struct TopKHeapBoundary<'a> {
 impl<'a> TopKHeapBoundary<'a> {
     fn new(row: &'a TopKRow, batch: &'a RecordBatch) -> Self {
         Self { row, batch }
-    }
-
-    fn threshold_values(
-        &self,
-        sort_exprs: &[PhysicalSortExpr],
-    ) -> Result<Vec<ScalarValue>> {
-        let mut scalar_values = Vec::with_capacity(sort_exprs.len());
-        for sort_expr in sort_exprs {
-            let value = sort_expr
-                .expr
-                .evaluate(&self.batch.slice(self.row.index, 1))?;
-
-            let scalar = match value {
-                ColumnarValue::Scalar(scalar) => scalar,
-                ColumnarValue::Array(array) if array.len() == 1 => {
-                    ScalarValue::try_from_array(&array, 0)?
-                }
-                array => {
-                    return internal_err!("Expected a scalar value, got {:?}", array);
-                }
-            };
-            scalar_values.push(scalar);
-        }
-
-        Ok(scalar_values)
-    }
-
-    fn threshold(&self, common_prefix_row: Option<Vec<u8>>) -> TopKThreshold {
-        TopKThreshold::new(self.row.row().to_vec(), common_prefix_row)
     }
 }
 
@@ -274,10 +235,54 @@ impl TopKDynamicFilters {
     ) -> Self {
         debug_assert!(topk_emitter_count > 0);
         Self {
+            best_rows: BinaryHeap::new(),
+            best_rows_bytes: 0,
             shared_threshold: None,
             expr,
+            topk_emitter_count,
             remaining_topk_emitters: AtomicUsize::new(topk_emitter_count),
         }
+    }
+
+    /// Whether `row` would enter the best `k` rows the emitters share.
+    fn admits(&self, row: &[u8], k: usize) -> bool {
+        self.best_rows.len() < k
+            || self
+                .best_rows
+                .peek()
+                .is_some_and(|worst| row < worst.as_slice())
+    }
+
+    /// Adds the sort-key rows `rows`, which an emitter kept, to the best `k`
+    /// that the emitters share. Returns the worst of them if they are `k` and it
+    /// changed: the row that the threshold is to be.
+    fn offer(&mut self, rows: Vec<Vec<u8>>, k: usize) -> Option<Vec<u8>> {
+        for row in rows {
+            if self.best_rows.len() < k {
+                self.best_rows_bytes += row.capacity() + size_of::<Vec<u8>>();
+                self.best_rows.push(row);
+            } else if let Some(mut worst) = self.best_rows.peek_mut()
+                && row < *worst
+            {
+                self.best_rows_bytes += row.capacity();
+                self.best_rows_bytes -= worst.capacity();
+                *worst = row;
+            }
+        }
+        let worst = self
+            .best_rows
+            .peek()
+            .filter(|_| self.best_rows.len() >= k)?;
+        let current = self
+            .shared_threshold
+            .as_ref()
+            .map(TopKThreshold::full_sort_key_row);
+        (current != Some(worst.as_slice())).then(|| worst.clone())
+    }
+
+    /// The share of one emitter in the memory of the rows the emitters share.
+    fn size_per_emitter(&self) -> usize {
+        self.best_rows_bytes / self.topk_emitter_count.max(1)
     }
 
     pub fn expr(&self) -> Arc<DynamicFilterPhysicalExpr> {
@@ -384,6 +389,7 @@ impl TopK {
             row_converter,
             scratch_rows,
             heap: TopKHeap::new(k),
+            kept_rows: vec![],
             common_sort_prefix_converter: common_prefix_row_converter,
             common_sort_prefix: Arc::from(common_sort_prefix),
             finished: false,
@@ -492,7 +498,8 @@ impl TopK {
     ) -> usize {
         let mut replacements = 0;
         let rows = &mut self.scratch_rows;
-        for (index, row) in items.zip(rows.iter()) {
+        self.kept_rows.clear();
+        for (position, (index, row)) in items.zip(rows.iter()).enumerate() {
             match self.heap.max() {
                 // heap has k items, and the new row is greater than the
                 // current max in the heap ==> it is not a new topk
@@ -500,15 +507,12 @@ impl TopK {
                 // don't yet have k items or new item is lower than the currently k low values
                 None | Some(_) => {
                     self.heap.add(batch_entry, row, index);
+                    self.kept_rows.push(position);
                     replacements += 1;
                 }
             }
         }
         replacements
-    }
-
-    fn current_heap_boundary_row(&self) -> Option<TopKHeapBoundaryRow<'_>> {
-        self.heap.max().map(TopKHeapBoundaryRow::new)
     }
 
     fn current_heap_boundary(&self) -> Result<Option<TopKHeapBoundary<'_>>> {
@@ -529,43 +533,57 @@ impl TopK {
         Ok(TopKHeapBoundary::new(row, &batch_entry.batch))
     }
 
-    /// Update the filter representation of our TopK heap.
+    /// Update the filter with the rows that the heap took of the last batch.
+    ///
+    /// The rows join the best `k` rows that the emitters sharing the filter
+    /// have kept between them, and the filter keeps what sorts before the worst
+    /// of those: no other row is among the first `k` of all the emitters' rows.
     /// For example, given the sort expression `ORDER BY a DESC, b ASC LIMIT 3`,
-    /// and the current heap values `[(1, 5), (1, 4), (2, 3)]`,
-    /// the filter will be updated to:
+    /// and the best rows `[(2, 3), (1, 4), (1, 5)]`, the filter will be updated
+    /// to:
     ///
     /// ```sql
-    /// (a > 1 OR (a = 1 AND b < 5)) AND
-    /// (a > 1 OR (a = 1 AND b < 4)) AND
-    /// (a > 2 OR (a = 2 AND b < 3))
+    /// a > 1 OR (a = 1 AND b < 5)
     /// ```
     fn update_filter(&mut self) -> Result<()> {
-        // If the heap doesn't have k elements yet, we can't create thresholds
-        let Some(boundary_row) = self.current_heap_boundary_row() else {
-            return Ok(());
-        };
-
-        // Fast path: check if the current value in topk is better than what is
-        // currently set in the filter with a read only lock
-        let needs_update = {
+        let k = self.heap.k;
+        // Fast path: with a read only lock, the rows that would join the best.
+        let rows: Vec<Vec<u8>> = {
             let filter = self.filter.read();
-            boundary_row.is_more_selective_than(filter.shared_threshold.as_ref())
+            self.kept_rows
+                .iter()
+                .map(|&position| self.scratch_rows.row(position))
+                .filter(|row| filter.admits(row.as_ref(), k))
+                .map(|row| row.as_ref().to_vec())
+                .collect()
         };
-
-        // exit early if the current values are better
-        if !needs_update {
+        if rows.is_empty() {
             return Ok(());
         }
+        let Some(worst) = self.filter.write().offer(rows, k) else {
+            return Ok(());
+        };
 
-        let boundary = self.heap_boundary(boundary_row.row)?;
-
-        // Extract scalar values BEFORE acquiring lock to reduce critical section
-        let thresholds = boundary.threshold_values(&self.expr)?;
-
-        // Build the filter expression OUTSIDE any synchronization
+        // Build the threshold and the filter expression OUTSIDE any
+        // synchronization
+        let sort_keys = self
+            .row_converter
+            .convert_rows([self.row_converter.parser().parse(&worst)])?;
+        let thresholds = sort_keys
+            .iter()
+            .map(|key| ScalarValue::try_from_array(key, 0))
+            .collect::<Result<Vec<_>>>()?;
         let predicate = Self::build_filter_expression(&self.expr, &thresholds)?;
-        let new_threshold =
-            boundary.threshold(self.encode_topk_common_prefix_row(boundary)?);
+        let common_prefix_row = match &self.common_sort_prefix_converter {
+            Some(prefix_converter) => {
+                let mut scratch = prefix_converter.empty_rows(1, ESTIMATED_BYTES_PER_ROW);
+                prefix_converter
+                    .append(&mut scratch, &sort_keys[..self.common_sort_prefix.len()])?;
+                Some(scratch.row(0).as_ref().to_vec())
+            }
+            None => None,
+        };
+        let new_threshold = TopKThreshold::new(worst, common_prefix_row);
 
         // update the threshold. Since there was a lock gap, we must check if it is still the best
         // may have changed while we were building the expression without the lock
@@ -796,6 +814,7 @@ impl TopK {
             row_converter: _,
             scratch_rows: _,
             mut heap,
+            kept_rows: _,
             common_sort_prefix_converter: _,
             common_sort_prefix: _,
             finished: _,
@@ -835,6 +854,7 @@ impl TopK {
             + self.row_converter.size()
             + self.scratch_rows.size()
             + self.heap.size()
+            + self.filter.read().size_per_emitter()
     }
 }
 
@@ -2275,6 +2295,126 @@ mod tests {
         .await
         .expect("the final shared TopK emitter should mark the dynamic filter complete");
 
+        Ok(())
+    }
+
+    /// Tests that the shared threshold is the k-th best row of all the
+    /// emitters' rows, not of the emitter whose own k-th best is the best.
+    #[test]
+    fn test_shared_filter_threshold_is_kth_best_row_of_all_emitters() -> Result<()> {
+        let dynamic_filter = Arc::new(DynamicFilterPhysicalExpr::new(vec![], lit(true)));
+        let shared_filter = Arc::new(RwLock::new(
+            TopKDynamicFilters::new_with_topk_emitter_count(
+                Arc::clone(&dynamic_filter),
+                2,
+            ),
+        ));
+        // Each emitter keeps two rows.
+        let (schema, mut topk_0) =
+            make_single_column_topk_with_filter(0, Arc::clone(&shared_filter))?;
+        let (_, mut topk_1) =
+            make_single_column_topk_with_filter(1, Arc::clone(&shared_filter))?;
+        let insert = |topk: &mut TopK, value: i32| -> Result<String> {
+            let array: ArrayRef = Arc::new(Int32Array::from(vec![value]));
+            topk.insert_batch(RecordBatch::try_new(Arc::clone(&schema), vec![array])?)?;
+            Ok(dynamic_filter.current()?.to_string())
+        };
+
+        // One row is not yet two.
+        assert_eq!(insert(&mut topk_0, 10)?, "true");
+        // A row of each emitter makes two, before either has two of its own.
+        assert_eq!(insert(&mut topk_1, 20)?, "a@0 IS NULL OR a@0 < 20");
+        // The second best of 5, 10 and 20 is 10, though the emitter that
+        // took 5 holds 20 as its own second best.
+        assert_eq!(insert(&mut topk_1, 5)?, "a@0 IS NULL OR a@0 < 10");
+        // A row that is no better than the threshold leaves it.
+        assert_eq!(insert(&mut topk_0, 10)?, "a@0 IS NULL OR a@0 < 10");
+        assert_eq!(insert(&mut topk_0, 7)?, "a@0 IS NULL OR a@0 < 7");
+        Ok(())
+    }
+
+    /// Tests that emitters whose input the shared filter has pruned return,
+    /// between them, the first rows of all the input: in either direction,
+    /// with nulls first or last, and with ties.
+    #[tokio::test]
+    async fn test_shared_filter_keeps_the_first_rows_of_all_emitters() -> Result<()> {
+        let schema = make_ab_schema_with_nullable_a(true);
+        // Rows with few distinct keys, nulls among them, in a fixed order.
+        let rows: Vec<AbRow> = (0..600u32)
+            .map(|i| {
+                let x = i.wrapping_mul(2_654_435_761) >> 8;
+                let a = (x % 7 != 0).then_some((x % 23) as i32);
+                (a, f64::from((x >> 5) % 11))
+            })
+            .collect();
+        for (descending, nulls_first) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let options = SortOptions::new(descending, nulls_first);
+            let ordering = LexOrdering::from([
+                PhysicalSortExpr::new(col("a", schema.as_ref())?, options),
+                PhysicalSortExpr::new(col("b", schema.as_ref())?, options),
+            ]);
+            let dynamic_filter =
+                Arc::new(DynamicFilterPhysicalExpr::new(vec![], lit(true)));
+            let shared_filter = Arc::new(RwLock::new(
+                TopKDynamicFilters::new_with_topk_emitter_count(
+                    Arc::clone(&dynamic_filter),
+                    3,
+                ),
+            ));
+            let mut emitters = (0..3)
+                .map(|partition| {
+                    TopK::try_new(
+                        partition,
+                        Arc::clone(&schema),
+                        vec![],
+                        ordering.clone(),
+                        5,
+                        8,
+                        Arc::new(RuntimeEnv::default()),
+                        &ExecutionPlanMetricsSet::new(),
+                        Arc::clone(&shared_filter),
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?;
+            // Batches go to the emitters in turn, each pruned by the filter
+            // as it stands, as a scan would prune it.
+            for (index, chunk) in rows.chunks(8).enumerate() {
+                let batch = make_ab_rows_batch(Arc::clone(&schema), chunk)?;
+                let kept = dynamic_filter
+                    .current()?
+                    .evaluate(&batch)?
+                    .into_array(batch.num_rows())?;
+                let batch =
+                    arrow::compute::filter_record_batch(&batch, kept.as_boolean())?;
+                emitters[index % 3].insert_batch(batch)?;
+            }
+            let mut emitted = vec![];
+            for emitter in emitters {
+                let batches: Vec<RecordBatch> = emitter.emit()?.try_collect().await?;
+                emitted.extend(batches);
+            }
+            let first_rows = |batch: &RecordBatch| -> Result<RecordBatch> {
+                let columns = batch
+                    .columns()
+                    .iter()
+                    .map(|values| arrow::compute::SortColumn {
+                        values: Arc::clone(values),
+                        options: Some(options),
+                    })
+                    .collect::<Vec<_>>();
+                let indices = arrow::compute::lexsort_to_indices(&columns, Some(5))?;
+                Ok(take_record_batch(batch, &indices)?)
+            };
+            let all = make_ab_rows_batch(Arc::clone(&schema), &rows)?;
+            let emitted = arrow::compute::concat_batches(&schema, &emitted)?;
+            assert_eq!(
+                first_rows(&emitted)?,
+                first_rows(&all)?,
+                "descending: {descending}, nulls first: {nulls_first}"
+            );
+        }
         Ok(())
     }
 

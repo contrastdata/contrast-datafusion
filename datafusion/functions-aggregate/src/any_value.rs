@@ -119,6 +119,10 @@ impl AggregateUDFImpl for AnyValue {
         AggregateOrderSensitivity::Insensitive
     }
 
+    fn any_valid(&self) -> bool {
+        true
+    }
+
     fn documentation(&self) -> Option<&Documentation> {
         self.doc()
     }

@@ -21,10 +21,10 @@
 use std::sync::Arc;
 
 use datafusion_common::error::Result;
-use datafusion_physical_plan::ExecutionPlan;
 use datafusion_physical_plan::aggregates::{
     AggregateExec, AggregateMode, PhysicalGroupBy,
 };
+use datafusion_physical_plan::{ChildSatisfactionOptions, ExecutionPlan};
 
 use crate::PhysicalOptimizerRule;
 use datafusion_common::config::ConfigOptions;
@@ -102,6 +102,10 @@ impl PhysicalOptimizerRule for CombinePartialFinalAggregate {
                     combined_agg.with_limit_options(agg_exec.limit_options())
                 })
                 .ok()
+                .filter(|combined| {
+                    !input_agg_exec.group_expr().has_grouping_set()
+                        || input_satisfies_distribution(combined)
+                })
                 .map(Arc::new)
             } else {
                 None
@@ -135,10 +139,9 @@ fn can_combine(final_agg: GroupExprsRef, partial_agg: GroupExprsRef) -> bool {
     let (input_group_by, input_aggr_expr, input_filter_expr) = partial_agg;
 
     // Compare output expressions of the partial, and input expressions of the final operator.
-    physical_exprs_equal(
-        &input_group_by.output_exprs(),
-        &final_group_by.input_exprs(),
-    ) && input_group_by.groups() == final_group_by.groups()
+    // The final aggregate over grouping sets groups by the partial's output, the grouping ID
+    // among it, in one set.
+    let same_groups = input_group_by.groups() == final_group_by.groups()
         && input_group_by.null_expr().len() == final_group_by.null_expr().len()
         && input_group_by
             .null_expr()
@@ -146,7 +149,13 @@ fn can_combine(final_agg: GroupExprsRef, partial_agg: GroupExprsRef) -> bool {
             .zip(final_group_by.null_expr().iter())
             .all(|((lhs_expr, lhs_str), (rhs_expr, rhs_str))| {
                 lhs_expr.eq(rhs_expr) && lhs_str == rhs_str
-            })
+            });
+    let final_of_grouping_sets =
+        input_group_by.has_grouping_set() && *final_group_by == input_group_by.as_final();
+    physical_exprs_equal(
+        &input_group_by.output_exprs(),
+        &final_group_by.input_exprs(),
+    ) && (same_groups || final_of_grouping_sets)
         && final_aggr_expr.len() == input_aggr_expr.len()
         && final_aggr_expr
             .iter()
@@ -160,6 +169,21 @@ fn can_combine(final_agg: GroupExprsRef, partial_agg: GroupExprsRef) -> bool {
                 _ => false,
             },
         )
+}
+
+/// Whether the input of `aggregate`, a combined aggregate over grouping sets,
+/// is distributed as it requires: partitioned on the expressions that every
+/// set holds, which the partitioning that satisfied the final aggregate's
+/// keys, the grouping ID among them, need not be.
+fn input_satisfies_distribution(aggregate: &AggregateExec) -> bool {
+    aggregate
+        .input_distribution_requirements()
+        .child_satisfaction(
+            0,
+            aggregate.input().as_ref(),
+            ChildSatisfactionOptions::new().with_allow_subset(true),
+        )
+        .is_ok_and(|satisfaction| satisfaction.is_satisfied())
 }
 
 // See tests in datafusion/core/tests/physical_optimizer

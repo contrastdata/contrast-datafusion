@@ -18,8 +18,8 @@
 use std::sync::{Arc, OnceLock};
 
 use arrow::array::{
-    Array, BooleanArray, Capacities, MutableArrayData, Scalar, cast::AsArray, make_array,
-    make_comparator,
+    Array, ArrayRef, BooleanArray, Capacities, MutableArrayData, Scalar, StructArray,
+    cast::AsArray, make_array, make_comparator,
 };
 use arrow::compute::SortOptions;
 use arrow::datatypes::{DataType, Field, FieldRef};
@@ -216,7 +216,7 @@ fn extract_single_field(base: ColumnarValue, name: ScalarValue) -> Result<Column
                     )
                 })?;
             Ok(ColumnarValue::Array(
-                dict.with_values(Arc::clone(field_col)),
+                dict.with_values(field_of_struct(values_struct, field_col)?),
             ))
         }
         (DataType::Map(_, _), ScalarValue::List(arr), _) => {
@@ -238,7 +238,9 @@ fn extract_single_field(base: ColumnarValue, name: ScalarValue) -> Result<Column
             let as_struct_array = as_struct_array(&array)?;
             match as_struct_array.column_by_name(&k) {
                 None => exec_err!("Field {k} not found in struct"),
-                Some(col) => Ok(ColumnarValue::Array(Arc::clone(col))),
+                Some(col) => {
+                    Ok(ColumnarValue::Array(field_of_struct(as_struct_array, col)?))
+                }
             }
         }
         (DataType::Struct(_), name, _) => exec_err!(
@@ -249,6 +251,19 @@ fn extract_single_field(base: ColumnarValue, name: ScalarValue) -> Result<Column
         (dt, name, _) => exec_err!(
             "get_field is only possible on maps or structs. Received {dt} with {name:?} index"
         ),
+    }
+}
+
+/// The values of `field`, a child of `parent`, as the field reads them: null wherever the
+/// struct is null, whatever the child holds there.
+fn field_of_struct(parent: &StructArray, field: &ArrayRef) -> Result<ArrayRef> {
+    match parent.nulls() {
+        Some(nulls) if nulls.null_count() > 0 => {
+            let nulls = NullBuffer::union(Some(nulls), field.nulls());
+            let data = field.to_data().into_builder().nulls(nulls).build()?;
+            Ok(make_array(data))
+        }
+        _ => Ok(Arc::clone(field)),
     }
 }
 
@@ -728,6 +743,25 @@ mod tests {
 
         assert_eq!(result_array.as_ref(), &expected as &dyn Array);
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_get_field_of_null_struct_is_null() -> Result<()> {
+        // The child holds values under the null struct rows, as a CASE or IF that builds
+        // the struct leaves them.
+        let a_values = Int32Array::from(vec![Some(1), Some(2), None, Some(4)]);
+        let fields: Fields = vec![Field::new("a", DataType::Int32, true)].into();
+        let struct_array = StructArray::new(
+            fields,
+            vec![Arc::new(a_values) as ArrayRef],
+            Some(NullBuffer::from(vec![true, false, true, false])),
+        );
+        let base = ColumnarValue::Array(Arc::new(struct_array));
+        let key = ScalarValue::Utf8(Some("a".to_string()));
+        let result = extract_single_field(base, key)?.into_array(4)?;
+        let expected = Int32Array::from(vec![Some(1), None, None, None]);
+        assert_eq!(result.as_ref(), &expected as &dyn Array);
         Ok(())
     }
 
