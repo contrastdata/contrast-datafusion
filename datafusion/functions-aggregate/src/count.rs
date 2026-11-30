@@ -21,15 +21,17 @@ use arrow::{
     compute,
     datatypes::{
         DataType, Date32Type, Date64Type, Decimal128Type, Decimal256Type, Field,
-        FieldRef, Float16Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type,
-        Int64Type, Time32MillisecondType, Time32SecondType, Time64MicrosecondType,
+        FieldRef, Float16Type, Float32Type, Float64Type, Int32Type, Int64Type,
+        Time32MillisecondType, Time32SecondType, Time64MicrosecondType,
         Time64NanosecondType, TimeUnit, TimestampMicrosecondType,
         TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType,
-        UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+        UInt32Type, UInt64Type,
     },
 };
 use datafusion_common::hash_utils::RandomState;
 use datafusion_common::heap_size::{DFHeapSize, DFHeapSizeCtx};
+use datafusion_common::utils::memory::estimate_peak_capacity;
+use datafusion_common::utils::normalize_float_for_equality;
 use datafusion_common::{
     HashMap, Result, ScalarValue, downcast_value, exec_err, internal_err, not_impl_err,
     stats::Precision, utils::expr::COUNT_STAR_EXPANSION,
@@ -42,7 +44,9 @@ use datafusion_expr::{
     function::{AccumulatorArgs, StateFieldsArgs},
     utils::format_state_name,
 };
-use datafusion_functions_aggregate_common::aggregate::count_distinct::PrimitiveDistinctCountGroupsAccumulator;
+use datafusion_functions_aggregate_common::aggregate::count_distinct::{
+    distinct_count_groups_accumulator, distinct_count_groups_supported,
+};
 use datafusion_functions_aggregate_common::aggregate::{
     count_distinct::Bitmap65536DistinctCountAccumulator,
     count_distinct::Bitmap65536DistinctCountAccumulatorI16,
@@ -53,7 +57,9 @@ use datafusion_functions_aggregate_common::aggregate::{
     count_distinct::DictionaryCountAccumulator,
     count_distinct::FloatDistinctCountAccumulator,
     count_distinct::PrimitiveDistinctCountAccumulator,
+    count_distinct::RowDistinctCountAccumulator,
     groups_accumulator::accumulate::accumulate_indices,
+    groups_accumulator::lanes::{LANES, MAX_LANED_GROUPS, count_lanes, lanes_for},
 };
 use datafusion_macros::user_doc;
 use datafusion_physical_expr::expressions;
@@ -260,11 +266,19 @@ fn get_count_accumulator(data_type: &DataType) -> Box<dyn Accumulator> {
             OutputType::Binary,
         )),
 
-        // Use the generic accumulator based on `ScalarValue` for all other types
-        _ => Box::new(DistinctCountAccumulator {
-            values: HashSet::default(),
-            state_data_type: data_type.clone(),
-        }),
+        _ => match data_type
+            .is_nested()
+            .then(|| RowDistinctCountAccumulator::try_new(data_type))
+            .flatten()
+        {
+            // Nested values (structs, lists) are kept as rows of the row format
+            Some(accumulator) => Box::new(accumulator),
+            // Use the generic accumulator based on `ScalarValue` for all other types
+            None => Box::new(DistinctCountAccumulator {
+                values: HashSet::default(),
+                state_data_type: data_type.clone(),
+            }),
+        },
     }
 }
 
@@ -287,6 +301,11 @@ impl AggregateUDFImpl for Count {
 
     fn signature(&self) -> &Signature {
         &self.signature
+    }
+
+    fn follows_from_rows(&self) -> bool {
+        // Distinct floats are told apart by their bits, whatever order they come in.
+        true
     }
 
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
@@ -352,17 +371,7 @@ impl AggregateUDFImpl for Count {
         if !args.is_distinct {
             return true;
         }
-        matches!(
-            args.expr_fields[0].data_type(),
-            DataType::Int8
-                | DataType::Int16
-                | DataType::Int32
-                | DataType::Int64
-                | DataType::UInt8
-                | DataType::UInt16
-                | DataType::UInt32
-                | DataType::UInt64
-        )
+        distinct_count_groups_supported(args.expr_fields[0].data_type())
     }
 
     fn create_groups_accumulator(
@@ -450,32 +459,9 @@ fn create_distinct_count_groups_accumulator(
     args: &AccumulatorArgs,
 ) -> Result<Box<dyn GroupsAccumulator>> {
     let data_type = args.expr_fields[0].data_type();
-    match data_type {
-        DataType::Int8 => Ok(Box::new(
-            PrimitiveDistinctCountGroupsAccumulator::<Int8Type>::new(),
-        )),
-        DataType::Int16 => Ok(Box::new(PrimitiveDistinctCountGroupsAccumulator::<
-            Int16Type,
-        >::new())),
-        DataType::Int32 => Ok(Box::new(PrimitiveDistinctCountGroupsAccumulator::<
-            Int32Type,
-        >::new())),
-        DataType::Int64 => Ok(Box::new(PrimitiveDistinctCountGroupsAccumulator::<
-            Int64Type,
-        >::new())),
-        DataType::UInt8 => Ok(Box::new(PrimitiveDistinctCountGroupsAccumulator::<
-            UInt8Type,
-        >::new())),
-        DataType::UInt16 => Ok(Box::new(PrimitiveDistinctCountGroupsAccumulator::<
-            UInt16Type,
-        >::new())),
-        DataType::UInt32 => Ok(Box::new(PrimitiveDistinctCountGroupsAccumulator::<
-            UInt32Type,
-        >::new())),
-        DataType::UInt64 => Ok(Box::new(PrimitiveDistinctCountGroupsAccumulator::<
-            UInt64Type,
-        >::new())),
-        _ => not_impl_err!(
+    match distinct_count_groups_accumulator(data_type) {
+        Some(accumulator) => Ok(accumulator),
+        None => not_impl_err!(
             "GroupsAccumulator not supported for COUNT(DISTINCT) with {}",
             data_type
         ),
@@ -510,18 +496,24 @@ impl Accumulator for SlidingDistinctCountAccumulator {
     }
 
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
-        let arr = &values[0];
+        let arr = &normalize_float_for_equality(&values[0]);
         for i in 0..arr.len() {
             let v = ScalarValue::try_from_array(arr, i)?;
-            if !v.is_null() {
-                *self.counts.entry(v).or_default() += 1;
+            if v.is_null() {
+                continue;
+            }
+            match self.counts.get_mut(&v) {
+                Some(cnt) => *cnt += 1,
+                None => {
+                    self.counts.insert(v.compacted(), 1);
+                }
             }
         }
         Ok(())
     }
 
     fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
-        let arr = &values[0];
+        let arr = &normalize_float_for_equality(&values[0]);
         for i in 0..arr.len() {
             let v = ScalarValue::try_from_array(arr, i)?;
             if !v.is_null()
@@ -539,9 +531,15 @@ impl Accumulator for SlidingDistinctCountAccumulator {
     fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
         let list_arr = states[0].as_list::<i32>();
         for inner in list_arr.iter().flatten() {
+            let inner = normalize_float_for_equality(&inner);
             for j in 0..inner.len() {
                 let v = ScalarValue::try_from_array(&*inner, j)?;
-                *self.counts.entry(v).or_default() += 1;
+                match self.counts.get_mut(&v) {
+                    Some(cnt) => *cnt += 1,
+                    None => {
+                        self.counts.insert(v.compacted(), 1);
+                    }
+                }
             }
         }
         Ok(())
@@ -636,15 +634,54 @@ struct CountGroupsAccumulator {
     /// for the counts, the output [`Int64Array`] can be created
     /// without copy.
     counts: Vec<i64>,
+    /// Partial counts of a batch over few groups, [`LANES`] per group.
+    lanes: Vec<i64>,
 }
 
 impl CountGroupsAccumulator {
     pub fn new() -> Self {
-        Self { counts: vec![] }
+        Self {
+            counts: vec![],
+            lanes: vec![],
+        }
+    }
+
+    /// Counts the rows of a batch over few groups in lanes, so that consecutive rows of
+    /// one group do not wait on each other's increment.
+    fn count_in_lanes(&mut self, group_indices: &[usize], total_num_groups: usize) {
+        self.lanes.clear();
+        self.lanes.resize(total_num_groups * LANES, 0);
+        count_lanes(group_indices, &mut self.lanes);
+        for (count, lanes) in self.counts.iter_mut().zip(self.lanes.chunks_exact(LANES)) {
+            *count += lanes.iter().sum::<i64>();
+        }
+    }
+
+    /// Counts the rows of a batch over many groups a run of rows of one group at
+    /// a time, so that the rows of a run, as sorted or clustered input has, add
+    /// to a register rather than each to the count the one before stored.
+    fn count_runs(&mut self, group_indices: &[usize]) {
+        let Some((&first, rest)) = group_indices.split_first() else {
+            return;
+        };
+        let (mut group, mut run) = (first, 1);
+        for &next in rest {
+            if next == group {
+                run += 1;
+            } else {
+                self.counts[group] += run;
+                (group, run) = (next, 1);
+            }
+        }
+        self.counts[group] += run;
     }
 }
 
 impl GroupsAccumulator for CountGroupsAccumulator {
+    fn supports_grouped_row_counts(&self) -> bool {
+        true
+    }
+
     fn update_batch(
         &mut self,
         values: &[ArrayRef],
@@ -658,6 +695,15 @@ impl GroupsAccumulator for CountGroupsAccumulator {
         // Add one to each group's counter for each non null, non
         // filtered value
         self.counts.resize(total_num_groups, 0);
+        // Lanes count every row, so only where no row is null, logically too.
+        if opt_filter.is_none() && values.logical_null_count() == 0 {
+            if total_num_groups <= MAX_LANED_GROUPS {
+                self.count_in_lanes(group_indices, total_num_groups);
+            } else {
+                self.count_runs(group_indices);
+            }
+            return Ok(());
+        }
         accumulate_indices(
             group_indices,
             values.logical_nulls().as_ref(),
@@ -775,7 +821,21 @@ impl GroupsAccumulator for CountGroupsAccumulator {
         Ok(vec![state_array])
     }
     fn size(&self) -> usize {
-        self.counts.heap_size(&mut DFHeapSizeCtx::default())
+        let mut ctx = DFHeapSizeCtx::default();
+        self.counts.heap_size(&mut ctx) + self.lanes.heap_size(&mut ctx)
+    }
+
+    fn size_for_groups(&self, total_num_groups: usize) -> usize {
+        let counts = estimate_peak_capacity(self.counts.capacity(), total_num_groups);
+        let lanes =
+            estimate_peak_capacity(self.lanes.capacity(), lanes_for(total_num_groups));
+        (counts + lanes) * size_of::<i64>()
+    }
+
+    fn size_for_merge(&self, total_num_groups: usize) -> usize {
+        (estimate_peak_capacity(self.counts.capacity(), total_num_groups)
+            + self.lanes.capacity())
+            * size_of::<i64>()
     }
 }
 
@@ -858,15 +918,17 @@ impl Accumulator for DistinctCountAccumulator {
             return Ok(());
         }
 
-        let arr = &values[0];
+        // Floats, also nested, are distinct under SQL equality, as grouping
+        // compares them: -0.0 as +0.0 and every NaN as the canonical NaN.
+        let arr = &normalize_float_for_equality(&values[0]);
         if arr.data_type() == &DataType::Null {
             return Ok(());
         }
 
         (0..arr.len()).try_for_each(|index| {
             let scalar = ScalarValue::try_from_array(arr, index)?;
-            if !scalar.is_null() {
-                self.values.insert(scalar);
+            if !scalar.is_null() && !self.values.contains(&scalar) {
+                self.values.insert(scalar.compacted());
             }
             Ok(())
         })
@@ -909,16 +971,86 @@ impl Accumulator for DistinctCountAccumulator {
 }
 
 #[cfg(test)]
+mod distinct_groups_tests;
+
+#[cfg(test)]
 mod tests {
 
     use super::*;
     use arrow::{
-        array::{DictionaryArray, Int32Array, NullArray, StringArray},
-        datatypes::{DataType, Field, Int32Type, Schema},
+        array::{
+            DictionaryArray, Int32Array, ListArray, NullArray, StringArray,
+            StringViewArray, StructArray,
+        },
+        buffer::NullBuffer,
+        datatypes::{DataType, Field, Fields, Int32Type, Schema},
     };
     use datafusion_expr::function::AccumulatorArgs;
     use datafusion_physical_expr::{PhysicalExpr, expressions::Column};
     use std::sync::Arc;
+
+    /// The counts of `values` by `groups` from one batch, and from the same batch row by row.
+    fn counts_in_one_batch_and_by_row(
+        values: ArrayRef,
+        groups: &[usize],
+        total_num_groups: usize,
+    ) -> (ArrayRef, ArrayRef) {
+        let mut batch = CountGroupsAccumulator::new();
+        batch
+            .update_batch(&[Arc::clone(&values)], groups, None, total_num_groups)
+            .unwrap();
+        let mut by_row = CountGroupsAccumulator::new();
+        for (row, &group) in groups.iter().enumerate() {
+            by_row
+                .update_batch(&[values.slice(row, 1)], &[group], None, total_num_groups)
+                .unwrap();
+        }
+        (
+            batch.evaluate(EmitTo::All).unwrap(),
+            by_row.evaluate(EmitTo::All).unwrap(),
+        )
+    }
+
+    #[test]
+    fn counts_of_few_groups_in_lanes_equal_counts_by_row() {
+        let groups: Vec<usize> = (0..1003).map(|row| (row * 7) % 19).collect();
+        let values: ArrayRef = Arc::new(Int32Array::from_iter_values(0..1003));
+        let (batch, by_row) = counts_in_one_batch_and_by_row(values, &groups, 19);
+        assert_eq!(batch.to_data(), by_row.to_data());
+        // Rows that are null, physically or only logically, are not counted.
+        let nulls: ArrayRef = Arc::new(Int32Array::from_iter(
+            (0..1003).map(|row| (row % 3 != 0).then_some(row)),
+        ));
+        let (batch, by_row) = counts_in_one_batch_and_by_row(nulls, &groups, 19);
+        assert_eq!(batch.to_data(), by_row.to_data());
+        let all_null: ArrayRef = Arc::new(NullArray::new(1003));
+        let (batch, _) = counts_in_one_batch_and_by_row(all_null, &groups, 19);
+        assert_eq!(
+            batch
+                .as_primitive::<Int64Type>()
+                .values()
+                .iter()
+                .sum::<i64>(),
+            0
+        );
+        let dictionary: ArrayRef =
+            Arc::new(create_dictionary_with_null_values().unwrap());
+        let (batch, by_row) =
+            counts_in_one_batch_and_by_row(dictionary, &[0, 1, 0, 1, 0], 2);
+        assert_eq!(batch.to_data(), by_row.to_data());
+        // Too many groups for lanes.
+        let many: Vec<usize> = (0..1003).map(|row| row % 300).collect();
+        let values: ArrayRef = Arc::new(Int32Array::from_iter_values(0..1003));
+        let (batch, by_row) = counts_in_one_batch_and_by_row(values, &many, 300);
+        assert_eq!(batch.to_data(), by_row.to_data());
+        // Too many groups for lanes, in runs of rows of one group, as sorted
+        // input has, a group recurring after other runs.
+        let runs: Vec<usize> = (0..1003).map(|row| (row / 9) % 300 * 7 % 300).collect();
+        let values: ArrayRef = Arc::new(Int32Array::from_iter_values(0..1003));
+        let (batch, by_row) = counts_in_one_batch_and_by_row(values, &runs, 300);
+        assert_eq!(batch.to_data(), by_row.to_data());
+    }
+
     /// Helper function to create a dictionary array with non-null keys but some null values
     /// Returns a dictionary array where:
     /// - keys are [0, 1, 2, 0, 1] (all non-null)
@@ -944,7 +1076,9 @@ mod tests {
         assert!(acc.counts.capacity() > 0);
         let allocated_size = acc.counts.heap_size(&mut DFHeapSizeCtx::default());
         assert_eq!(allocated_size, acc.counts.capacity() * size_of::<i64>());
-        assert_eq!(acc.size(), allocated_size);
+        // A batch over few groups also holds its lanes.
+        let lanes = acc.lanes.capacity() * size_of::<i64>();
+        assert_eq!(acc.size(), allocated_size + lanes);
         assert!(acc.size() > empty_size);
 
         Ok(())
@@ -1120,6 +1254,118 @@ mod tests {
         merged.merge_batch(&state_arr2)?;
         // Expect distinct {1,2,3} → count = 3
         assert_eq!(merged.evaluate()?, ScalarValue::Int64(Some(3)));
+        Ok(())
+    }
+
+    /// A batch of 10,000 structs holding three distinct values.
+    fn structs_with_three_distinct_values() -> ArrayRef {
+        let ids: ArrayRef =
+            Arc::new(Int32Array::from_iter_values((0..10_000).map(|i| i % 3)));
+        let names: ArrayRef = Arc::new(StringArray::from_iter_values(
+            (0..10_000).map(|i| format!("name-{}", i % 3)),
+        ));
+        Arc::new(StructArray::from(vec![
+            (Arc::new(Field::new("id", DataType::Int32, false)), ids),
+            (Arc::new(Field::new("name", DataType::Utf8, false)), names),
+        ]))
+    }
+
+    #[test]
+    fn distinct_count_of_structs_does_not_keep_the_batch() -> Result<()> {
+        let batch = structs_with_three_distinct_values();
+        let mut acc = DistinctCountAccumulator {
+            values: HashSet::default(),
+            state_data_type: batch.data_type().clone(),
+        };
+        acc.update_batch(&[Arc::clone(&batch)])?;
+        acc.update_batch(&[Arc::clone(&batch)])?;
+        assert_eq!(acc.evaluate()?, ScalarValue::Int64(Some(3)));
+        assert!(acc.size() < batch.get_array_memory_size() / 10);
+
+        let mut merged = DistinctCountAccumulator {
+            values: HashSet::default(),
+            state_data_type: batch.data_type().clone(),
+        };
+        let state = acc
+            .state()?
+            .into_iter()
+            .map(|sv| sv.to_array())
+            .collect::<Result<Vec<_>>>()?;
+        merged.merge_batch(&state)?;
+        assert_eq!(merged.evaluate()?, ScalarValue::Int64(Some(3)));
+        assert!(merged.size() < batch.get_array_memory_size() / 10);
+        Ok(())
+    }
+
+    #[test]
+    fn sliding_distinct_count_of_structs_does_not_keep_the_batch() -> Result<()> {
+        let batch = structs_with_three_distinct_values();
+        let mut acc = SlidingDistinctCountAccumulator::try_new(batch.data_type())?;
+        acc.update_batch(&[Arc::clone(&batch)])?;
+        assert_eq!(acc.evaluate()?, ScalarValue::Int64(Some(3)));
+        assert!(acc.size() < batch.get_array_memory_size() / 10);
+        acc.retract_batch(&[Arc::clone(&batch)])?;
+        assert_eq!(acc.evaluate()?, ScalarValue::Int64(Some(0)));
+        Ok(())
+    }
+
+    /// 4,000 structs of a string view and a list, each value twice, with nulls
+    /// in the struct, in its fields and in the list.
+    fn nested_values() -> ArrayRef {
+        let keys = (0..4_000).map(|i| i % 2_000);
+        let names: ArrayRef =
+            Arc::new(StringViewArray::from_iter(keys.clone().map(|k| {
+                (k % 7 != 0)
+                    .then(|| format!("a name longer than a view's prefix {}", k % 300))
+            })));
+        let tags: ArrayRef = Arc::new(ListArray::from_iter_primitive::<Int32Type, _, _>(
+            keys.clone().map(|k| {
+                (k % 11 != 0).then(|| vec![Some(k % 5), (k % 3 != 0).then_some(k)])
+            }),
+        ));
+        let fields = Fields::from(vec![
+            Field::new("name", names.data_type().clone(), true),
+            Field::new("tags", tags.data_type().clone(), true),
+        ]);
+        let nulls = NullBuffer::from_iter(keys.map(|k| k % 13 != 0));
+        Arc::new(StructArray::new(fields, vec![names, tags], Some(nulls)))
+    }
+
+    #[test]
+    fn distinct_count_of_nested_values_counts_rows() -> Result<()> {
+        let values = nested_values();
+        let mut expected = DistinctCountAccumulator {
+            values: HashSet::default(),
+            state_data_type: values.data_type().clone(),
+        };
+        expected.update_batch(&[Arc::clone(&values)])?;
+        let expected = expected.evaluate()?;
+
+        let mut acc = get_count_accumulator(values.data_type());
+        assert!(format!("{acc:?}").starts_with("RowDistinctCountAccumulator"));
+        acc.update_batch(&[Arc::clone(&values)])?;
+        assert_eq!(acc.evaluate()?, expected);
+
+        // Two partial aggregates of a half each, merged
+        let mut merged = get_count_accumulator(values.data_type());
+        for half in [values.slice(0, 2_500), values.slice(2_500, 1_500)] {
+            let mut partial = get_count_accumulator(values.data_type());
+            for start in (0..half.len()).step_by(512) {
+                partial
+                    .update_batch(&[half.slice(start, 512.min(half.len() - start))])?;
+            }
+            let state = partial
+                .state()?
+                .into_iter()
+                .map(|sv| sv.to_array())
+                .collect::<Result<Vec<_>>>()?;
+            assert_eq!(
+                state[0].data_type(),
+                &DataType::new_list(values.data_type().clone(), true)
+            );
+            merged.merge_batch(&state)?;
+        }
+        assert_eq!(merged.evaluate()?, expected);
         Ok(())
     }
 }

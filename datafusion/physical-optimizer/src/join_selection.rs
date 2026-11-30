@@ -28,20 +28,26 @@ use crate::optimizer::{ConfigOnlyContext, PhysicalOptimizerContext};
 use datafusion_common::Statistics;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::error::Result;
+use datafusion_common::stats::Precision;
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion_common::{JoinSide, JoinType, internal_err};
 use datafusion_expr_common::sort_properties::SortProperties;
 use datafusion_physical_expr::LexOrdering;
 use datafusion_physical_expr::expressions::Column;
 use datafusion_physical_plan::execution_plan::EmissionType;
+use datafusion_physical_plan::filter::FilterExec;
 use datafusion_physical_plan::joins::utils::ColumnIndex;
 use datafusion_physical_plan::joins::{
     CrossJoinExec, HashJoinExec, NestedLoopJoinExec, PartitionMode,
     StreamJoinPartitionMode, SymmetricHashJoinExec,
 };
-use datafusion_physical_plan::operator_statistics::StatisticsRegistry;
+use datafusion_physical_plan::operator_statistics::{
+    StatisticsCache, StatisticsRegistry,
+};
+use datafusion_physical_plan::projection::ProjectionExec;
 use datafusion_physical_plan::statistics::{StatisticsArgs, StatisticsContext};
 use datafusion_physical_plan::{ExecutionPlan, ExecutionPlanProperties};
+use std::cell::RefCell;
 use std::sync::Arc;
 
 /// The [`JoinSelection`] rule tries to modify a given plan so that it can
@@ -54,6 +60,31 @@ impl JoinSelection {
     #[expect(missing_docs)]
     pub fn new() -> Self {
         Self {}
+    }
+}
+
+/// The statistics of the nodes of the plan join selection rewrites: from the registry if it
+/// has one, each node's computed once over the rule's walk of the plan.
+pub(crate) struct PlanStatistics<'a> {
+    registry: Option<&'a StatisticsRegistry>,
+    cache: RefCell<StatisticsCache>,
+}
+
+impl<'a> PlanStatistics<'a> {
+    pub(crate) fn new(registry: Option<&'a StatisticsRegistry>) -> Self {
+        Self {
+            registry,
+            cache: RefCell::default(),
+        }
+    }
+
+    fn of(&self, plan: &Arc<dyn ExecutionPlan>) -> Result<Arc<Statistics>> {
+        match self.registry {
+            Some(registry) => registry
+                .compute_cached(plan, &mut self.cache.borrow_mut())
+                .map(|s| Arc::<Statistics>::clone(s.base_arc())),
+            None => get_stats(plan.as_ref(), None),
+        }
     }
 }
 
@@ -77,8 +108,8 @@ fn get_stats(
 /// It follows these steps:
 /// 1. If a [`StatisticsRegistry`] is provided, use it for cross-operator estimates
 ///    (e.g., intermediate join outputs that would otherwise have `Absent` statistics).
-/// 2. Compare the in-memory sizes of both sides, and place the smaller side on
-///    the left (build) side.
+/// 2. Compare the in-memory sizes of both sides with the hash table each would
+///    need as the build side, and place the smaller side on the left (build) side.
 /// 3. If in-memory byte sizes are unavailable, fall back to row counts.
 /// 4. Do not reorder the join if neither statistic is available, or if
 ///    `datafusion.optimizer.join_reordering` is disabled.
@@ -86,23 +117,23 @@ fn get_stats(
 /// Used configurations inside arg `config`
 /// - `config.optimizer.join_reordering`: allows or forbids statistics-driven join swapping
 pub(crate) fn should_swap_join_order(
-    left: &dyn ExecutionPlan,
-    right: &dyn ExecutionPlan,
+    left: &Arc<dyn ExecutionPlan>,
+    right: &Arc<dyn ExecutionPlan>,
     config: &ConfigOptions,
-    registry: Option<&StatisticsRegistry>,
+    statistics: &PlanStatistics,
 ) -> Result<bool> {
     if !config.optimizer.join_reordering {
         return Ok(false);
     }
 
-    let left_stats = get_stats(left, registry)?;
-    let right_stats = get_stats(right, registry)?;
+    let left_stats = statistics.of(left)?;
+    let right_stats = statistics.of(right)?;
 
-    // First compare total_byte_size, then fall back to num_rows if byte
-    // sizes are unavailable.
+    // First compare what each side would take as the build side, then fall back
+    // to num_rows if byte sizes are unavailable.
     match (
-        left_stats.total_byte_size.get_value(),
-        right_stats.total_byte_size.get_value(),
+        build_size(&left_stats.total_byte_size, &left_stats.num_rows),
+        build_size(&right_stats.total_byte_size, &right_stats.num_rows),
     ) {
         (Some(l), Some(r)) => Ok(l > r),
         _ => match (
@@ -115,13 +146,27 @@ pub(crate) fn should_swap_join_order(
     }
 }
 
+/// The bytes a hash table takes for each build row beyond the row's own: its
+/// slot, tag and chain link, which are built and probed at random.
+const HASH_TABLE_ROW_BYTES: usize = 32;
+
+/// The bytes a hash join's build side takes, its rows' and its hash table's,
+/// if the rows' bytes are known.
+fn build_size(bytes: &Precision<usize>, rows: &Precision<usize>) -> Option<usize> {
+    let bytes = *bytes.get_value()?;
+    let entries = rows
+        .get_value()
+        .map_or(0, |rows| rows.saturating_mul(HASH_TABLE_ROW_BYTES));
+    Some(bytes.saturating_add(entries))
+}
+
 fn supports_collect_by_thresholds(
-    plan: &dyn ExecutionPlan,
+    plan: &Arc<dyn ExecutionPlan>,
     threshold_byte_size: usize,
     threshold_num_rows: usize,
-    registry: Option<&StatisticsRegistry>,
+    statistics: &PlanStatistics,
 ) -> bool {
-    let Ok(stats) = get_stats(plan, registry) else {
+    let Ok(stats) = statistics.of(plan) else {
         return false;
     };
 
@@ -129,13 +174,30 @@ fn supports_collect_by_thresholds(
     // `Exact(0)` and `Inexact(0)` are both valid stats, and we should not treat
     // them as unknown, `Absent` will return None (this is in regards to why
     // `!=0` is not checked)
-    if let Some(byte_size) = stats.total_byte_size.get_value() {
-        *byte_size < threshold_byte_size
-    } else if let Some(num_rows) = stats.num_rows.get_value() {
-        *num_rows < threshold_num_rows
+    //
+    // A byte size smaller than the side's rows take in its fixed-width columns is
+    // a compressed size, such as a file's: the rows decide instead.
+    let num_rows = stats.num_rows.get_value().copied();
+    let byte_size = stats.total_byte_size.get_value().copied().filter(|&bytes| {
+        num_rows
+            .is_none_or(|rows| bytes >= rows.saturating_mul(fixed_width(plan.as_ref())))
+    });
+    if let Some(byte_size) = byte_size {
+        byte_size < threshold_byte_size
+    } else if let Some(num_rows) = num_rows {
+        num_rows < threshold_num_rows
     } else {
         false
     }
+}
+
+/// The bytes a row of `plan` takes in its fixed-width columns.
+fn fixed_width(plan: &dyn ExecutionPlan) -> usize {
+    plan.schema()
+        .fields()
+        .iter()
+        .filter_map(|field| field.data_type().primitive_width())
+        .sum()
 }
 
 impl PhysicalOptimizerRule for JoinSelection {
@@ -170,9 +232,12 @@ impl PhysicalOptimizerRule for JoinSelection {
         let new_plan = plan
             .transform_up(|p| apply_subrules(p, &subrules, config))
             .data()?;
+        // Each join asks for the statistics of its inputs, whose subtrees the joins below it
+        // share: computed once each over the walk.
+        let statistics = PlanStatistics::new(registry);
         new_plan
             .transform_up(|plan| {
-                statistical_join_selection_subrule(plan, config, registry)
+                statistical_join_selection_subrule(plan, config, &statistics)
             })
             .data()
     }
@@ -184,6 +249,94 @@ impl PhysicalOptimizerRule for JoinSelection {
     fn schema_check(&self) -> bool {
         true
     }
+}
+
+/// The probe can still be a single scan input when join selection runs.
+fn available_probe_streams(
+    plan: &Arc<dyn ExecutionPlan>,
+    config: &ConfigOptions,
+) -> usize {
+    let current = plan
+        .output_partitioning()
+        .partition_count()
+        .min(config.execution.target_partitions);
+    if current > 1 || !config.optimizer.repartition_file_scans {
+        return current;
+    }
+    if let Some(projection) = plan.downcast_ref::<ProjectionExec>() {
+        return available_probe_streams(projection.input(), config);
+    }
+    if let Some(filter) = plan.downcast_ref::<FilterExec>() {
+        return available_probe_streams(filter.input(), config);
+    }
+    if !plan.children().is_empty() {
+        return current;
+    }
+    plan.repartitioned(config.execution.target_partitions, config)
+        .ok()
+        .flatten()
+        .map_or(current, |split| {
+            split.output_partitioning().partition_count()
+        })
+}
+
+/// On a single low-cardinality equality key, hashing both inputs can send most
+/// of the work to just a few partitions. A shared build lets the probe keep
+/// using its scan partitions. Limit the exception to narrow fixed-width builds
+/// with many repeated keys and room for their table, including hash entries.
+fn parallel_probe_is_cheaper(
+    build: &Arc<dyn ExecutionPlan>,
+    probe: &Arc<dyn ExecutionPlan>,
+    key: &Column,
+    config: &ConfigOptions,
+    statistics: &PlanStatistics,
+) -> Option<bool> {
+    let stats = statistics.of(build).ok()?;
+    let rows = *stats.num_rows.get_value()?;
+    let column = stats.column_statistics.get(key.index())?;
+    let integer_domain = (|| {
+        let lo = column.min_value.get_value()?;
+        let hi = column.max_value.get_value()?;
+        if !lo.data_type().is_integer() {
+            return None;
+        }
+        usize::try_from(hi.distance_u64(lo)?.checked_add(1)?).ok()
+    })();
+    let keys = column
+        .distinct_count
+        .get_value()
+        .copied()
+        .into_iter()
+        .chain(integer_domain)
+        .min()?
+        .max(1);
+    if rows / keys < 1024 || keys > config.execution.target_partitions / 2 {
+        return Some(false);
+    }
+    // A hash-partitioned probe may already concentrate the repeated keys.
+    if matches!(
+        probe.output_partitioning(),
+        datafusion_physical_expr::Partitioning::Hash(_, _)
+    ) {
+        return Some(false);
+    }
+    let streams = available_probe_streams(probe, config);
+    if keys > streams / 2 {
+        return Some(false);
+    }
+    let schema = build.schema();
+    let width: usize = schema
+        .fields()
+        .iter()
+        .map(|f| f.data_type().primitive_width())
+        .sum::<Option<usize>>()?;
+    let bytes = rows.checked_mul(width.checked_add(HASH_TABLE_ROW_BYTES)?)?;
+    let limit = config
+        .optimizer
+        .hash_join_single_partition_threshold
+        .saturating_mul(streams.min(32));
+    let probe_stats = statistics.of(probe).ok()?;
+    Some(bytes <= limit.min(32 << 20) && *probe_stats.num_rows.get_value()? >= rows)
 }
 
 /// Tries to create a [`HashJoinExec`] in [`PartitionMode::CollectLeft`] when possible.
@@ -201,7 +354,7 @@ pub(crate) fn try_collect_left(
     hash_join: &HashJoinExec,
     ignore_threshold: bool,
     config: &ConfigOptions,
-    registry: Option<&StatisticsRegistry>,
+    statistics: &PlanStatistics,
 ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
     let left = hash_join.left();
     let right = hash_join.right();
@@ -209,23 +362,44 @@ pub(crate) fn try_collect_left(
 
     let left_can_collect = ignore_threshold
         || supports_collect_by_thresholds(
-            &**left,
+            left,
             optimizer_config.hash_join_single_partition_threshold,
             optimizer_config.hash_join_single_partition_threshold_rows,
-            registry,
+            statistics,
         );
     let right_can_collect = ignore_threshold
         || supports_collect_by_thresholds(
-            &**right,
+            right,
             optimizer_config.hash_join_single_partition_threshold,
             optimizer_config.hash_join_single_partition_threshold_rows,
-            registry,
+            statistics,
         );
+
+    // Preserve ordinary small-build decisions and explicit hash join limits.
+    let (left_can_collect, right_can_collect) = if !left_can_collect
+        && !right_can_collect
+        && *hash_join.join_type() == JoinType::Inner
+        && hash_join.filter().is_none()
+        && optimizer_config.hash_join_single_partition_threshold == 1 << 20
+        && optimizer_config.hash_join_single_partition_threshold_rows == 128 << 10
+        && let [(l, r)] = hash_join.on()
+    {
+        let admits = |build, probe, key: &datafusion_physical_expr::PhysicalExprRef| {
+            key.downcast_ref::<Column>()
+                .and_then(|column| {
+                    parallel_probe_is_cheaper(build, probe, column, config, statistics)
+                })
+                .unwrap_or(false)
+        };
+        (admits(left, right, l), admits(right, left, r))
+    } else {
+        (left_can_collect, right_can_collect)
+    };
 
     match (left_can_collect, right_can_collect) {
         (true, true) => {
             if hash_join.join_type().supports_swap()
-                && should_swap_join_order(&**left, &**right, config, registry)?
+                && should_swap_join_order(left, right, config, statistics)?
             {
                 Ok(Some(hash_join.swap_inputs(PartitionMode::CollectLeft)?))
             } else {
@@ -265,12 +439,12 @@ pub(crate) fn try_collect_left(
 pub(crate) fn partitioned_hash_join(
     hash_join: &HashJoinExec,
     config: &ConfigOptions,
-    registry: Option<&StatisticsRegistry>,
+    statistics: &PlanStatistics,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let left = hash_join.left();
     let right = hash_join.right();
     if hash_join.join_type().supports_swap()
-        && should_swap_join_order(&**left, &**right, config, registry)?
+        && should_swap_join_order(left, right, config, statistics)?
     {
         // A null-aware join needs global knowledge of both sides.
         let mode = if hash_join.null_aware {
@@ -310,18 +484,19 @@ pub(crate) fn partitioned_hash_join(
 fn statistical_join_selection_subrule(
     plan: Arc<dyn ExecutionPlan>,
     config: &ConfigOptions,
-    registry: Option<&StatisticsRegistry>,
+    statistics: &PlanStatistics,
 ) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
     let transformed = if let Some(hash_join) = plan.downcast_ref::<HashJoinExec>() {
         match hash_join.partition_mode() {
-            PartitionMode::Auto => try_collect_left(hash_join, false, config, registry)?
-                .map_or_else(
-                    || partitioned_hash_join(hash_join, config, registry).map(Some),
+            PartitionMode::Auto => {
+                try_collect_left(hash_join, false, config, statistics)?.map_or_else(
+                    || partitioned_hash_join(hash_join, config, statistics).map(Some),
                     |v| Ok(Some(v)),
-                )?,
+                )?
+            }
             PartitionMode::CollectLeft => {
-                try_collect_left(hash_join, true, config, registry)?.map_or_else(
-                    || partitioned_hash_join(hash_join, config, registry).map(Some),
+                try_collect_left(hash_join, true, config, statistics)?.map_or_else(
+                    || partitioned_hash_join(hash_join, config, statistics).map(Some),
                     |v| Ok(Some(v)),
                 )?
             }
@@ -331,7 +506,7 @@ fn statistical_join_selection_subrule(
                 // Don't swap null-aware anti joins as they have specific side requirements
                 if hash_join.join_type().supports_swap()
                     && !hash_join.null_aware
-                    && should_swap_join_order(&**left, &**right, config, registry)?
+                    && should_swap_join_order(left, right, config, statistics)?
                 {
                     hash_join
                         .swap_inputs(PartitionMode::Partitioned)
@@ -344,7 +519,7 @@ fn statistical_join_selection_subrule(
     } else if let Some(cross_join) = plan.downcast_ref::<CrossJoinExec>() {
         let left = cross_join.left();
         let right = cross_join.right();
-        if should_swap_join_order(&**left, &**right, config, registry)? {
+        if should_swap_join_order(left, right, config, statistics)? {
             cross_join.swap_inputs().map(Some)?
         } else {
             None
@@ -353,7 +528,7 @@ fn statistical_join_selection_subrule(
         let left = nl_join.left();
         let right = nl_join.right();
         if nl_join.join_type().supports_swap()
-            && should_swap_join_order(&**left, &**right, config, registry)?
+            && should_swap_join_order(left, right, config, statistics)?
         {
             nl_join.swap_inputs().map(Some)?
         } else {

@@ -129,17 +129,52 @@ impl SubqueryIndex {
 /// Each slot is populated at execution time by `ScalarSubqueryExec`, read by
 /// `ScalarSubqueryExpr` instances that share this container, and cleared when
 /// the plan is reset for re-execution.
+///
+/// Each subquery may also have an estimate of its value that planning made
+/// from statistics, for the statistics of the expressions that use it. An
+/// estimate is never evaluated.
 #[derive(Clone, Default)]
 pub struct ScalarSubqueryResults {
     slots: Arc<Vec<Mutex<Option<ScalarValue>>>>,
+    estimates: Arc<Vec<Mutex<Option<ScalarValue>>>>,
 }
 
 impl ScalarSubqueryResults {
+    /// A number that tells the result at `index` from every other result
+    /// of this and of any other plan in the process, while the plan lives:
+    /// where the result is kept. It is no number that a dynamic filter has:
+    /// the highest bit is set, as `Fingerprinter::write_dynamic` of
+    /// `datafusion-physical-expr-common` says of the ranges of such numbers.
+    pub fn slot_id(&self, index: SubqueryIndex) -> Option<u64> {
+        let slot = self.slots.get(index.as_usize())?;
+        Some(std::ptr::from_ref(slot) as u64 | 1 << 63)
+    }
+
     /// Creates a new shared results container with `n` empty slots.
     pub fn new(n: usize) -> Self {
         Self {
             slots: Arc::new((0..n).map(|_| Mutex::new(None)).collect()),
+            estimates: Arc::new((0..n).map(|_| Mutex::new(None)).collect()),
         }
+    }
+
+    /// Returns the estimate of the value of the subquery at `index`, if
+    /// planning made one.
+    pub fn estimate(&self, index: SubqueryIndex) -> Option<ScalarValue> {
+        let slot = self.estimates.get(index.as_usize())?;
+        slot.lock().unwrap().clone()
+    }
+
+    /// Records `value` as the estimate of the value of the subquery at `index`.
+    pub fn set_estimate(&self, index: SubqueryIndex, value: ScalarValue) -> Result<()> {
+        let Some(slot) = self.estimates.get(index.as_usize()) else {
+            return internal_err!(
+                "ScalarSubqueryResults: estimate index {} is out of bounds",
+                index.as_usize()
+            );
+        };
+        *slot.lock().unwrap() = Some(value);
+        Ok(())
     }
 
     /// Returns the scalar value stored at `index`, if it has been populated.

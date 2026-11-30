@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use crate::cache::condition_cache::ConditionCache;
 use crate::cache::default_cache::DefaultCache;
 pub use crate::cache::{Cache, CacheValue, SchemaFingerprint, TableScopedPath};
 use datafusion_common::HashMap;
@@ -308,6 +309,7 @@ pub struct CacheManager {
     file_statistic_cache: Option<Arc<FileStatisticsCache>>,
     list_files_cache: Option<Arc<ListFilesCache>>,
     file_metadata_cache: Arc<FileMetadataCache>,
+    condition_cache: Option<Arc<ConditionCache>>,
 }
 
 impl CacheManager {
@@ -366,6 +368,7 @@ impl CacheManager {
             file_statistic_cache,
             list_files_cache,
             file_metadata_cache,
+            condition_cache: config.condition_cache.clone(),
         }))
     }
 
@@ -407,6 +410,11 @@ impl CacheManager {
     pub fn get_metadata_cache_limit(&self) -> usize {
         self.file_metadata_cache.cache_limit()
     }
+
+    /// Get the cache of the granules that scan filters match no row of.
+    pub fn get_condition_cache(&self) -> Option<Arc<ConditionCache>> {
+        self.condition_cache.clone()
+    }
 }
 
 #[derive(Clone)]
@@ -437,6 +445,9 @@ pub struct CacheManagerConfig {
     pub file_metadata_cache: Option<Arc<FileMetadataCache>>,
     /// Limit of the file-embedded metadata cache, in bytes.
     pub metadata_cache_limit: usize,
+    /// Cache of the granules of files that scan filters match no row of, which
+    /// scans with the same filters skip. Default: none.
+    pub condition_cache: Option<Arc<ConditionCache>>,
 }
 
 impl Default for CacheManagerConfig {
@@ -449,11 +460,18 @@ impl Default for CacheManagerConfig {
             list_files_cache_ttl: DEFAULT_LIST_FILES_CACHE_TTL,
             file_metadata_cache: Default::default(),
             metadata_cache_limit: DEFAULT_METADATA_CACHE_LIMIT,
+            condition_cache: None,
         }
     }
 }
 
 impl CacheManagerConfig {
+    /// Set the cache of the granules that scan filters match no row of.
+    pub fn with_condition_cache(mut self, cache: Option<Arc<ConditionCache>>) -> Self {
+        self.condition_cache = cache;
+        self
+    }
+
     /// Set the cache for file statistics.
     pub fn with_file_statistics_cache(
         mut self,

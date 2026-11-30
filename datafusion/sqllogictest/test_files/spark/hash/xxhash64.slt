@@ -195,3 +195,19 @@ SELECT id, xxhash64(id, name) FROM xxhash_test ORDER BY id;
 
 statement ok
 DROP TABLE xxhash_test;
+
+# Decimals: up to 18 digits as their unscaled long, beyond as the bytes of the unscaled
+# value that Java's BigInteger.toByteArray gives. Expected values are the results of Spark 4.1.4.
+query IIIIII
+SELECT xxhash64(arrow_cast('-123456789012345.678', 'Decimal128(18, 3)')), xxhash64(arrow_cast('12345678901234567.89', 'Decimal128(19, 2)')), xxhash64(arrow_cast('12345678901234567890.123', 'Decimal128(30, 3)')), xxhash64(arrow_cast('-98765432109876543210', 'Decimal128(38, 0)')), xxhash64(arrow_cast('99999999999999999999999999999999999999', 'Decimal128(38, 0)')), xxhash64(arrow_cast('-0.0000000001', 'Decimal128(38, 10)'));
+----
+7700742269099517432 6291565527293009989 1409737168217643118 -1356910155891070337 -47190729175993179 -4006032525457443936
+
+query IIIII
+SELECT xxhash64(arrow_cast(0, 'Decimal128(19, 0)')), xxhash64(arrow_cast(127, 'Decimal128(19, 0)')), xxhash64(arrow_cast(128, 'Decimal128(19, 0)')), xxhash64(arrow_cast(-128, 'Decimal128(19, 0)')), xxhash64(arrow_cast(-129, 'Decimal128(19, 0)'));
+----
+-8959994473701255385 -5998106174972408993 6715097930120473301 -7898411661632158123 -6459515886037897956
+
+# Spark rejects maps anywhere in the inputs, as equal maps may hash differently
+query error DataFusion error: Error during planning: Input to the function `xxhash64` cannot contain elements of the "MAP" type
+SELECT xxhash64(map(['a'], [1]));

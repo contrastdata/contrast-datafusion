@@ -30,6 +30,42 @@ use std::sync::Arc;
 #[expect(private_bounds)] // This is so that UdfEq can only be used with allowed pointer types (e.g. Arc), without allowing misuse.
 pub struct UdfEq<Ptr: UdfPointer>(Ptr);
 
+/// The identity of an implementation under the plan's configuration salt.
+#[derive(Clone, Copy)]
+pub(crate) enum ReuseRegistration {
+    Local(u64),
+    Singleton(&'static str),
+}
+
+impl ReuseRegistration {
+    pub(crate) fn new() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self::Local(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+
+    pub(crate) fn fingerprint(
+        self,
+        state: &mut datafusion_physical_expr_common::fingerprint::Fingerprinter,
+    ) {
+        use std::hash::{BuildHasher, RandomState};
+        use std::sync::LazyLock;
+        match self {
+            Self::Local(id) => {
+                static PROCESS: LazyLock<u64> =
+                    LazyLock::new(|| RandomState::new().hash_one(()));
+                state.write_bool(false);
+                state.write_u64(*PROCESS);
+                state.write_u64(id);
+            }
+            Self::Singleton(name) => {
+                state.write_bool(true);
+                state.write_str(name);
+            }
+        }
+    }
+}
+
 impl<Ptr> PartialEq for UdfEq<Ptr>
 where
     Ptr: UdfPointer,

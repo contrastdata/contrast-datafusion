@@ -26,6 +26,7 @@ use datafusion_common::cast::{as_list_array, as_primitive_array};
 use datafusion_common::hash_utils::RandomState;
 use datafusion_common::utils::SingleRowListArrayBuilder;
 use datafusion_common::utils::memory::estimate_memory_size;
+use datafusion_common::utils::normalize_float_for_equality;
 use datafusion_common::{
     HashSet, Result, ScalarValue, exec_err, internal_datafusion_err,
 };
@@ -232,7 +233,10 @@ impl<T: ArrowPrimitiveType> GenericDistinctBuffer<T> {
             "DistinctValuesBuffer::update_batch expects only a single input array"
         );
 
-        let arr = as_primitive_array::<T>(&values[0])?;
+        // Floats are distinct under SQL equality, as grouping compares them:
+        // -0.0 as +0.0 and every NaN as the canonical NaN.
+        let values = normalize_float_for_equality(&values[0]);
+        let arr = as_primitive_array::<T>(&values)?;
         if arr.null_count() > 0 {
             self.values.extend(arr.iter().flatten().map(Hashable));
         } else {

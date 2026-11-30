@@ -161,7 +161,7 @@ pub fn pushdown_limit_helper(
         );
         global_state.skip = skip;
         global_state.fetch = fetch;
-        global_state.preserve_order = limit_info.preserve_order;
+        global_state.preserve_order |= limit_info.preserve_order;
         global_state.satisfied = false;
 
         if let Some(fetch) = fetch
@@ -247,6 +247,11 @@ pub fn pushdown_limit_helper(
                 new_plan =
                     add_global_limit(new_plan, global_state.skip, global_state.fetch);
             }
+            // A merge with an embedded fetch (for example after removing a
+            // redundant sort) needs each input's smallest rows. An unordered
+            // per-partition limit may otherwise stop stolen file streams
+            // before a file containing smaller rows has been opened.
+            global_state.preserve_order |= pushdown_plan.is::<SortPreservingMergeExec>();
             global_state.fetch = skip_and_fetch;
             global_state.skip = 0;
             global_state.satisfied = true;

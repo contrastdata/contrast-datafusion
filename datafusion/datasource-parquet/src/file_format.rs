@@ -501,12 +501,15 @@ impl FileFormat for ParquetFormat {
         source = source.with_table_parquet_options(self.options.clone());
 
         // Use the CachedParquetFileReaderFactory
-        let metadata_cache = state.runtime_env().cache_manager.get_file_metadata_cache();
+        let cache_manager = &state.runtime_env().cache_manager;
+        let metadata_cache = cache_manager.get_file_metadata_cache();
         let store = state
             .runtime_env()
             .object_store(conf.object_store_url.clone())?;
-        let cached_parquet_read_factory =
-            Arc::new(CachedParquetFileReaderFactory::new(store, metadata_cache));
+        let cached_parquet_read_factory = Arc::new(
+            CachedParquetFileReaderFactory::new(store, metadata_cache)
+                .with_condition_cache(cache_manager.get_condition_cache()),
+        );
         source = source.with_parquet_file_reader_factory(cached_parquet_read_factory);
 
         if let Some(metadata_size_hint) = metadata_size_hint {
@@ -719,6 +722,9 @@ impl From<&ParquetFormatFactory> for protobuf::TableParquetOptions {
             reorder_filters: global_options.global.reorder_filters,
             force_filter_selections: global_options.global.force_filter_selections,
             adaptive_row_filters: global_options.global.adaptive_row_filters,
+            condition_cache: Some(global_options.global.condition_cache),
+            condition_cache_top_k: Some(global_options.global.condition_cache_top_k),
+            verified_join_probe: Some(global_options.global.verified_join_probe),
             data_pagesize_limit: global_options.global.data_pagesize_limit as u64,
             write_batch_size: global_options.global.write_batch_size as u64,
             writer_version: global_options.global.writer_version.to_string(),

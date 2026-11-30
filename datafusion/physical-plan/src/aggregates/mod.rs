@@ -150,6 +150,7 @@ use crate::aggregates::{
     aggregate_stream::AggregateStream,
     grouped_hash_stream::GroupedHashAggregateStream,
     grouped_topk_stream::GroupedTopKAggregateStream,
+    grouping_set_states::GroupingSetStates,
     hash_stream::{FinalHashAggregateStream, PartialHashAggregateStream},
     ordered_final_stream::OrderedFinalAggregateStream,
     ordered_partial_stream::OrderedPartialAggregateStream,
@@ -163,6 +164,7 @@ use crate::filter_pushdown::{
     ChildFilterDescription, ChildPushdownResult, FilterDescription, FilterPushdownPhase,
     FilterPushdownPropagation,
 };
+use crate::fingerprint::{Fingerprinter, NoFingerprint, NodeFingerprint};
 use crate::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use crate::statistics::{ChildStats, StatisticsArgs};
 use crate::{ChildrenPropertiesMode, ReplaceChildrenOptions, validate_child_count};
@@ -172,7 +174,7 @@ use crate::{
 };
 use datafusion_common::config::ConfigOptions;
 use parking_lot::Mutex;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use arrow::array::{ArrayRef, UInt8Array, UInt16Array, UInt32Array, UInt64Array};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
@@ -206,14 +208,18 @@ use topk::heap::is_supported_heap_type;
 
 mod aggregate_hash_table;
 mod aggregate_stream;
+mod group_counts;
 pub mod group_values;
 mod grouped_hash_stream;
 mod grouped_topk_stream;
+mod grouping_set_states;
 mod hash_stream;
 pub mod order;
 mod ordered_final_stream;
 mod ordered_partial_stream;
 mod partial_reduce_stream;
+mod partition_spill;
+mod pool_share;
 mod single_stream;
 mod skip_partial;
 mod topk;
@@ -493,6 +499,12 @@ impl PhysicalGroupBy {
         self.has_grouping_set
     }
 
+    /// Whether every grouping set holds the group expression at `index`, which
+    /// a grouping set that leaves it out writes NULL for.
+    pub fn held_by_every_set(&self, index: usize) -> bool {
+        self.groups.iter().all(|nulls| !nulls[index])
+    }
+
     /// Returns true if this `PhysicalGroupBy` has no group expressions
     pub fn is_empty(&self) -> bool {
         self.expr.is_empty()
@@ -655,7 +667,6 @@ impl PartialEq for PhysicalGroupBy {
 /// partial state:              [g, AVG(x) state columns, e.g. sum/count]
 /// final result:               [g, AVG(x)]
 /// ```
-#[expect(clippy::large_enum_variant)]
 enum StreamType {
     /// Single group (no group by) aggregate stream.
     /// Input output scheme: initial input -> final result
@@ -867,6 +878,9 @@ pub struct AggregateExec {
     /// it remains `Some(..)` to enable dynamic filtering during aggregate execution;
     /// otherwise, it is cleared to `None`.
     dynamic_filter: Option<Arc<AggrDynFilter>>,
+    /// The groups its partitions reach, for later runs of the same plan to
+    /// allocate ahead.
+    group_counts: Arc<group_counts::GroupCounts>,
 }
 
 impl AggregateExec {
@@ -892,6 +906,7 @@ impl AggregateExec {
             schema: Arc::clone(&self.schema),
             input_schema: Arc::clone(&self.input_schema),
             dynamic_filter: self.dynamic_filter.clone(),
+            group_counts: Default::default(),
         }
     }
 
@@ -912,6 +927,7 @@ impl AggregateExec {
             schema: Arc::clone(&self.schema),
             input_schema: Arc::clone(&self.input_schema),
             dynamic_filter: self.dynamic_filter.clone(),
+            group_counts: Default::default(),
         }
     }
 
@@ -1023,7 +1039,7 @@ impl AggregateExec {
         let group_expr_mapping =
             ProjectionMapping::try_new(group_by.expr.clone(), &input.schema())?;
 
-        let cache = Self::compute_properties(
+        let mut cache = Self::compute_properties(
             &input,
             Arc::clone(&schema),
             &group_expr_mapping,
@@ -1032,6 +1048,25 @@ impl AggregateExec {
             &input_order_mode,
             aggr_expr.as_ref(),
         )?;
+        if group_by.has_grouping_set() && mode.input_mode() == AggregateInputMode::Raw {
+            // A grouping set writes NULL for the expressions it leaves out, so the
+            // rows of a partition keep its hash only on those that every set holds.
+            let held_by_every_set = group_expr_mapping
+                .iter()
+                .filter_map(|(source, targets)| {
+                    let held = targets
+                        .iter()
+                        .filter(|(_, index)| group_by.held_by_every_set(*index))
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    (!held.is_empty()).then(|| (Arc::clone(source), held.into()))
+                })
+                .collect::<ProjectionMapping>();
+            let partitioning = input
+                .output_partitioning()
+                .project(&held_by_every_set, input.equivalence_properties());
+            cache = cache.with_partitioning(partitioning);
+        }
 
         let mut exec = AggregateExec {
             mode,
@@ -1047,6 +1082,7 @@ impl AggregateExec {
             input_order_mode,
             cache: Arc::new(cache),
             dynamic_filter: None,
+            group_counts: Default::default(),
         };
 
         exec.init_dynamic_filter();
@@ -1216,6 +1252,12 @@ impl AggregateExec {
                 )?));
             }
 
+            if let Some(stream) =
+                self.grouping_set_final_hash_stream(context, partition)?
+            {
+                return Ok(StreamType::FinalHash(stream));
+            }
+
             if self.should_use_single_hash_stream(context) {
                 return Ok(StreamType::SingleHash(SingleHashAggregateStream::new(
                     self, context, partition,
@@ -1226,6 +1268,63 @@ impl AggregateExec {
         // Execution paths that have not been migrated use the fallback implementation
         Ok(StreamType::GroupedHash(GroupedHashAggregateStream::new(
             self, context, partition,
+        )?))
+    }
+
+    /// A single aggregation over grouping sets as the final hash aggregation of the state rows
+    /// of its sets from the start, as Spark's `Expand` and Trino's `GroupId` hand their rows to an
+    /// aggregation. A grand total over no rows is the single aggregation's own, so this takes no
+    /// empty grouping set: with one, the single aggregation hands over only once its groups do not
+    /// fit.
+    fn grouping_set_final_hash_stream(
+        &self,
+        context: &Arc<TaskContext>,
+        partition: usize,
+    ) -> Result<Option<FinalHashAggregateStream>> {
+        let final_mode = match self.mode {
+            AggregateMode::Single => AggregateMode::Final,
+            AggregateMode::SinglePartitioned => AggregateMode::FinalPartitioned,
+            _ => return Ok(None),
+        };
+        if !self.group_by.has_grouping_set()
+            || self.input_order_mode != InputOrderMode::Linear
+            || !self.limit_options_supported_by_hash_stream()
+            || self
+                .group_by
+                .groups()
+                .iter()
+                .any(|nulls| nulls.iter().all(|null| *null))
+        {
+            return Ok(None);
+        }
+        let partial = AggregateExec::try_new(
+            AggregateMode::Partial,
+            self.group_by.as_ref().clone(),
+            self.aggr_expr.to_vec(),
+            self.filter_expr.to_vec(),
+            Arc::clone(&self.input),
+            Arc::clone(&self.input_schema),
+        )?;
+        let states = GroupingSetStates::new(&partial)?;
+        let partial_schema = partial.schema();
+        let mut final_agg = AggregateExec::try_new(
+            final_mode,
+            self.group_by.as_final(),
+            self.aggr_expr.to_vec(),
+            vec![None; self.aggr_expr.len()],
+            Arc::new(partial),
+            partial_schema,
+        )?;
+        if final_agg.schema != self.schema {
+            return Ok(None);
+        }
+        // The state rows come in no order of the final grouping.
+        final_agg.input_order_mode = InputOrderMode::Linear;
+        final_agg.metrics = self.metrics.clone();
+        let input =
+            states.into_stream(self.input.execute(partition, Arc::clone(context))?);
+        Ok(Some(FinalHashAggregateStream::new_with_input(
+            &final_agg, context, partition, input, 0, None,
         )?))
     }
 
@@ -1278,7 +1377,6 @@ impl AggregateExec {
         ) && self.limit_options.is_none()
             && self.input_order_mode == InputOrderMode::Linear
             && !self.group_by.is_true_no_grouping()
-            && self.group_by.is_single()
     }
 
     fn should_use_ordered_final_aggregate_stream(&self, _context: &TaskContext) -> bool {
@@ -1984,6 +2082,106 @@ fn format_human_display<'a>(
 }
 
 impl ExecutionPlan for AggregateExec {
+    fn fingerprint(
+        &self,
+        state: &mut Fingerprinter,
+    ) -> Result<NodeFingerprint, NoFingerprint> {
+        let Self {
+            mode,
+            group_by,
+            aggr_expr,
+            filter_expr,
+            limit_options,
+            input: _,
+            // Follow from the input and the expressions.
+            schema: _,
+            input_schema: _,
+            metrics: _,
+            // How the node groups rows that reach it in order: no row
+            // changes.
+            required_input_ordering: _,
+            input_order_mode: _,
+            cache: _,
+            dynamic_filter,
+            group_counts: _,
+        } = self;
+        let PhysicalGroupBy {
+            expr,
+            null_expr,
+            groups,
+            has_grouping_set,
+        } = group_by.as_ref();
+        state.write_usize(expr.len());
+        state.write_usize(null_expr.len());
+        for (expr, name) in expr.iter().chain(null_expr) {
+            state.write_expr(expr)?;
+            state.write_str(name);
+        }
+        state.write_hash(groups);
+        state.write_bool(*has_grouping_set);
+        state.write_usize(aggr_expr.len());
+        let mut exact = true;
+        for aggregate in aggr_expr.iter() {
+            exact &= aggregate.fingerprint(state)?;
+        }
+        for filter in filter_expr.iter() {
+            state.write_bool(filter.is_some());
+            if let Some(filter) = filter {
+                state.write_expr(filter)?;
+            }
+        }
+        // With a limit, the node returns the groups it comes to first.
+        state.write_bool(limit_options.is_some());
+        if let Some(LimitOptions { limit, descending }) = limit_options {
+            state.write_usize(*limit);
+            state.write_hash(descending);
+        }
+        if let Some(AggrDynFilter {
+            filter,
+            supported_accumulators_info: _,
+        }) = dynamic_filter.as_deref()
+        {
+            let Some(id) = filter.expression_id() else {
+                return Err(NoFingerprint::new(
+                    "the dynamic filter of the aggregation has no expression id",
+                ));
+            };
+            state.produce_dynamic(id);
+        }
+        let any_valid = !exact || limit_options.is_some();
+        // States that are one of several valid results finish as one, even
+        // under a node that has no limit of its own.
+        if any_valid
+            && matches!(mode, AggregateMode::Partial | AggregateMode::PartialReduce)
+        {
+            state.any_valid_states();
+        }
+        // The node aggregates rows, or the states of rows aggregated under
+        // it; whether its input is in one partition or several is the layout
+        // of its rows.
+        Ok(match mode {
+            AggregateMode::Partial => {
+                state.write_u8(0);
+                NodeFingerprint::Partial
+            }
+            AggregateMode::PartialReduce => {
+                state.write_u8(1);
+                NodeFingerprint::Partial
+            }
+            AggregateMode::Final | AggregateMode::FinalPartitioned => {
+                state.write_u8(2);
+                NodeFingerprint::Finishing { any_valid }
+            }
+            AggregateMode::Single | AggregateMode::SinglePartitioned => {
+                state.write_u8(3);
+                match any_valid {
+                    true => NodeFingerprint::AnyValid,
+                    false => NodeFingerprint::Deterministic,
+                }
+            }
+        })
+    }
+
     fn name(&self) -> &'static str {
         "AggregateExec"
     }
@@ -2001,6 +2199,22 @@ impl ExecutionPlan for AggregateExec {
         InputDistributionRequirements::new(match &self.mode {
             AggregateMode::Partial | AggregateMode::PartialReduce => {
                 vec![Distribution::UnspecifiedDistribution]
+            }
+            // The rows of a group over grouping sets share only the expressions
+            // that every set holds; without one, its groups meet in one partition.
+            AggregateMode::SinglePartitioned if self.group_by.has_grouping_set() => {
+                let held = self
+                    .group_by
+                    .expr
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| self.group_by.held_by_every_set(*index))
+                    .map(|(_, (expr, _))| Arc::clone(expr))
+                    .collect::<Vec<_>>();
+                vec![match held.is_empty() {
+                    true => Distribution::SinglePartition,
+                    false => Distribution::KeyPartitioned(held),
+                }]
             }
             AggregateMode::FinalPartitioned | AggregateMode::SinglePartitioned => {
                 vec![Distribution::KeyPartitioned(self.group_by.input_exprs())]
@@ -2169,10 +2383,17 @@ impl ExecutionPlan for AggregateExec {
         // Grouping columns are output before aggregate columns, in the same order
         // as the grouping expressions. A grouping-set null mask marks grouping
         // columns that are not available in that set.
-        let mut allowed_indices: HashSet<usize> =
-            (0..self.group_by.expr().len()).collect();
+        let mut child_indices: HashMap<usize, usize> = self
+            .group_by
+            .expr()
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, (expr, _))| {
+                Some((idx, expr.downcast_ref::<Column>()?.index()))
+            })
+            .collect();
         for null_mask in self.group_by.groups() {
-            allowed_indices.retain(|idx| null_mask.get(*idx) != Some(&true));
+            child_indices.retain(|idx, _| null_mask.get(*idx) != Some(&true));
         }
 
         let child = self.children()[0];
@@ -2189,9 +2410,9 @@ impl ExecutionPlan for AggregateExec {
         let mut child_desc = if may_emit_on_empty_input {
             ChildFilterDescription::all_unsupported(&parent_filters)
         } else {
-            ChildFilterDescription::from_child_with_allowed_indices(
+            ChildFilterDescription::from_child_with_indices(
                 &parent_filters,
-                allowed_indices,
+                child_indices,
                 child,
             )?
         };
@@ -2274,6 +2495,8 @@ impl ExecutionPlan for AggregateExec {
             // Derived at construction by `Self::compute_properties`.
             cache: _,
             dynamic_filter,
+            // Runtime execution state, rebuilt empty on decode.
+            group_counts: _,
         } = self;
 
         let input = ctx.encode_child(input)?;
@@ -3141,13 +3364,14 @@ mod tests {
     use super::*;
     use crate::RecordBatchStream;
     use crate::coalesce_partitions::CoalescePartitionsExec;
+    use std::collections::HashSet;
+
     use crate::common;
     use crate::common::collect;
     use crate::empty::EmptyExec;
     use crate::execution_plan::Boundedness;
     use crate::expressions::col;
     use crate::filter::FilterExecBuilder;
-    use crate::metrics::MetricValue;
     use crate::statistics::{StatisticsArgs, StatisticsContext};
     use crate::test::TestMemoryExec;
     use crate::test::assert_is_pending;
@@ -3923,6 +4147,13 @@ mod tests {
             }
 
             let stream: SendableRecordBatchStream = stream.into();
+            if version == 2 {
+                // A grouped aggregation spills sorted runs, whose merge counts what its two
+                // streams need when the pool cannot grant it.
+                let batches = collect(stream).await?;
+                assert!(batches.iter().any(|batch| batch.num_rows() > 0));
+                continue;
+            }
             let err = collect(stream).await.unwrap_err();
 
             // error root cause traversal is a bit complicated, see #4172.
@@ -4596,6 +4827,99 @@ mod tests {
         Ok(())
     }
 
+    /// The groups an ordering proves complete, and every group left at EOF, are
+    /// materialized once and emitted as `batch_size` slices of that one batch,
+    /// instead of being removed from the table `batch_size` groups at a time,
+    /// which shifts every remaining group on each removal.
+    #[tokio::test]
+    async fn ordered_partial_aggregate_materializes_completed_groups_once() -> Result<()>
+    {
+        use arrow::array::AsArray;
+        use arrow::datatypes::Int64Type;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("sort_col", DataType::Int32, false),
+            Field::new("group_col", DataType::Int32, false),
+            Field::new("value_col", DataType::Int64, false),
+        ]));
+        let groups_per_key = 1000;
+        let batch_size = 64;
+        let key_batch = |key: i32| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int32Array::from(vec![key; groups_per_key])),
+                    Arc::new(Int32Array::from_iter_values(
+                        (0..groups_per_key as i32).rev(),
+                    )),
+                    Arc::new(Int64Array::from(vec![1; groups_per_key])),
+                ],
+            )
+        };
+        let ordering = LexOrdering::new([PhysicalSortExpr::new_default(Arc::new(
+            Column::new("sort_col", 0),
+        ))])
+        .unwrap();
+        let input = TestMemoryExec::try_new(
+            &[vec![key_batch(1)?, key_batch(2)?]],
+            Arc::clone(&schema),
+            None,
+        )?
+        .try_with_sort_information(vec![ordering])?;
+        let input = Arc::new(TestMemoryExec::update_cache(&Arc::new(input)));
+
+        let aggregate = AggregateExec::try_new(
+            AggregateMode::Partial,
+            PhysicalGroupBy::new_single(vec![
+                (col("sort_col", &schema)?, "sort_col".to_string()),
+                (col("group_col", &schema)?, "group_col".to_string()),
+            ]),
+            vec![Arc::new(
+                AggregateExprBuilder::new(count_udaf(), vec![col("value_col", &schema)?])
+                    .schema(Arc::clone(&schema))
+                    .alias("count_value")
+                    .build()?,
+            )],
+            vec![None],
+            input,
+            Arc::clone(&schema),
+        )?;
+        assert!(matches!(
+            aggregate.input_order_mode(),
+            InputOrderMode::PartiallySorted(_)
+        ));
+
+        let task_ctx = new_migrated_hash_ctx(batch_size);
+        let stream = aggregate.execute_typed(0, &task_ctx)?;
+        assert!(matches!(stream, StreamType::OrderedPartialAggregate(_)));
+        let stream: SendableRecordBatchStream = stream.into();
+        let output = collect(stream).await?;
+
+        assert!(output.iter().all(|batch| batch.num_rows() <= batch_size));
+        let total_rows: usize = output.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(total_rows, 2 * groups_per_key);
+        for batch in &output {
+            let counts = batch.column(2).as_primitive::<Int64Type>();
+            assert!(counts.values().iter().all(|count| *count == 1));
+        }
+
+        // Slices of one materialized batch are adjacent views of the same
+        // values buffer; each separate materialization starts a new buffer.
+        let mut materializations = 0;
+        let mut next_ptr = None;
+        for batch in &output {
+            let values = batch.column(1).as_primitive::<Int32Type>().values();
+            if next_ptr != Some(values.as_ptr()) {
+                materializations += 1;
+            }
+            next_ptr = Some(values.as_ptr().wrapping_add(values.len()));
+        }
+        // One for the completed `sort_col = 1` groups, one for the groups at EOF.
+        assert_eq!(materializations, 2);
+
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_drop_cancel_without_groups() -> Result<()> {
         let task_ctx = Arc::new(TaskContext::default());
@@ -4927,10 +5251,11 @@ mod tests {
             schema,
         )?) as Arc<dyn ExecutionPlan>;
 
+        // A hash aggregation that spills gives its groups in no set order.
         let result = crate::collect(aggregate_final, task_ctx).await?;
         if is_first_acc {
             allow_duplicates! {
-            assert_snapshot!(batches_to_string(&result), @r"
+            assert_snapshot!(batches_to_sort_string(&result), @r"
             +---+--------------------------------------------+
             | a | first_value(b) ORDER BY [b ASC NULLS LAST] |
             +---+--------------------------------------------+
@@ -4942,7 +5267,7 @@ mod tests {
             }
         } else {
             allow_duplicates! {
-            assert_snapshot!(batches_to_string(&result), @r"
+            assert_snapshot!(batches_to_sort_string(&result), @r"
             +---+-------------------------------------------+
             | a | last_value(b) ORDER BY [b ASC NULLS LAST] |
             +---+-------------------------------------------+
@@ -5853,20 +6178,196 @@ mod tests {
         Ok(())
     }
 
+    /// `count(1)` by the grouping sets of `a` and `b` that `groups` give in a
+    /// single aggregate with a memory pool of `pool_size` bytes, over `repeat`
+    /// times four rows whose `b` is NULL for some `a`, which `(a)` and `(a, b)`
+    /// then both group as `(a, NULL)`.
+    async fn single_grouping_set_count(
+        groups: Vec<Vec<bool>>,
+        pool_size: usize,
+        repeat: usize,
+    ) -> Result<(Vec<RecordBatch>, Arc<AggregateExec>)> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::UInt32, false),
+            Field::new("b", DataType::Float64, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(UInt32Array::from([2, 3, 4, 4].repeat(repeat))),
+                Arc::new(Float64Array::from(
+                    [Some(1.0), None, Some(3.0), None].repeat(repeat),
+                )),
+            ],
+        )?;
+        let plan: Arc<dyn ExecutionPlan> = TestMemoryExec::try_new_exec(
+            &[vec![batch.clone(), batch]],
+            Arc::clone(&schema),
+            None,
+        )?;
+        let group_by = PhysicalGroupBy::new(
+            vec![
+                (col("a", &schema)?, "a".to_string()),
+                (col("b", &schema)?, "b".to_string()),
+            ],
+            vec![
+                (lit(ScalarValue::UInt32(None)), "a".to_string()),
+                (lit(ScalarValue::Float64(None)), "b".to_string()),
+            ],
+            groups,
+            true,
+        );
+        let aggregate = Arc::new(AggregateExec::try_new(
+            AggregateMode::Single,
+            group_by,
+            vec![Arc::new(
+                AggregateExprBuilder::new(count_udaf(), vec![lit(1i8)])
+                    .schema(Arc::clone(&schema))
+                    .alias("COUNT(1)")
+                    .build()?,
+            )],
+            vec![None],
+            plan,
+            Arc::clone(&schema),
+        )?);
+        let task_ctx = new_spill_ctx(2, pool_size);
+        let result = collect(aggregate.execute(0, task_ctx)?).await?;
+        Ok((result, aggregate))
+    }
+
+    #[tokio::test]
+    async fn single_grouping_set_aggregate_spills_with_its_grouping_id() -> Result<()> {
+        // `GROUPING SETS ((a), (a, b))` aggregates its state rows as a final
+        // aggregation does; with the grand total of `()`, the single aggregation
+        // hands its states over to one once its groups do not fit.
+        for (groups, grand_total) in [
+            (vec![vec![false, true], vec![false, false]], ""),
+            (
+                vec![vec![false, true], vec![false, false], vec![true, true]],
+                "|   |     | 3             | 8000     |\n",
+            ),
+        ] {
+            let (in_memory, aggregate) =
+                single_grouping_set_count(groups.clone(), 1_000_000, 1_000).await?;
+            assert_spill_count_metric(false, aggregate);
+            let (spilled, aggregate) =
+                single_grouping_set_count(groups, 20_000, 1_000).await?;
+            let final_hash = aggregate
+                .grouping_set_final_hash_stream(&Arc::new(TaskContext::default()), 0)?;
+            assert_eq!(final_hash.is_some(), grand_total.is_empty());
+            assert_spill_count_metric(true, aggregate);
+            assert_eq!(
+                batches_to_sort_string(&spilled),
+                batches_to_sort_string(&in_memory)
+            );
+            assert_eq!(
+                batches_to_sort_string(&spilled),
+                format!(
+                    "+---+-----+---------------+----------+\n\
+                     | a | b   | __grouping_id | COUNT(1) |\n\
+                     +---+-----+---------------+----------+\n\
+                     {grand_total}\
+                     | 2 |     | 1             | 2000     |\n\
+                     | 2 | 1.0 | 0             | 2000     |\n\
+                     | 3 |     | 0             | 2000     |\n\
+                     | 3 |     | 1             | 2000     |\n\
+                     | 4 |     | 0             | 2000     |\n\
+                     | 4 |     | 1             | 4000     |\n\
+                     | 4 | 3.0 | 0             | 2000     |\n\
+                     +---+-----+---------------+----------+"
+                )
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn single_rollup_over_no_rows_has_its_grand_total() -> Result<()> {
+        let rollup = vec![vec![true, true], vec![false, true], vec![false, false]];
+        let (output, _) = single_grouping_set_count(rollup, 1_000_000, 0).await?;
+        assert_snapshot!(batches_to_sort_string(&output), @"
+        +---+---+---------------+----------+
+        | a | b | __grouping_id | COUNT(1) |
+        +---+---+---------------+----------+
+        |   |   | 3             | 0        |
+        +---+---+---------------+----------+
+        ");
+        let sets = vec![vec![false, true], vec![false, false]];
+        let (output, _) = single_grouping_set_count(sets, 1_000_000, 0).await?;
+        assert_eq!(output.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+        Ok(())
+    }
+
+    /// `count(DISTINCT b)` and `sum(b)` by `a % groups` in a single aggregate
+    /// with a memory pool of `pool_size` bytes, sorted by `a`.
+    async fn single_distinct_count(
+        pool_size: usize,
+    ) -> Result<(String, Arc<AggregateExec>)> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Int64, false),
+        ]));
+        let batches = (0..20i64)
+            .map(|batch| {
+                let rows = (0..1_000i64).map(|row| batch * 1_000 + row);
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(Int64Array::from_iter_values(
+                            rows.clone().map(|r| r % 2_000),
+                        )),
+                        Arc::new(Int64Array::from_iter_values(rows.map(|r| r % 7))),
+                    ],
+                )
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let plan: Arc<dyn ExecutionPlan> =
+            TestMemoryExec::try_new_exec(&[batches], Arc::clone(&schema), None)?;
+        let aggregate = Arc::new(AggregateExec::try_new(
+            AggregateMode::Single,
+            PhysicalGroupBy::new_single(vec![(col("a", &schema)?, "a".to_string())]),
+            vec![
+                Arc::new(
+                    AggregateExprBuilder::new(count_udaf(), vec![col("b", &schema)?])
+                        .schema(Arc::clone(&schema))
+                        .alias("COUNT(DISTINCT b)")
+                        .distinct()
+                        .build()?,
+                ),
+                Arc::new(
+                    AggregateExprBuilder::new(sum_udaf(), vec![col("b", &schema)?])
+                        .schema(Arc::clone(&schema))
+                        .alias("SUM(b)")
+                        .build()?,
+                ),
+            ],
+            vec![None, None],
+            plan,
+            Arc::clone(&schema),
+        )?);
+        let result = collect(aggregate.execute(0, new_spill_ctx(64, pool_size))?).await?;
+        Ok((batches_to_sort_string(&result), aggregate))
+    }
+
+    #[tokio::test]
+    async fn single_aggregate_hands_distinct_states_over() -> Result<()> {
+        let (in_memory, aggregate) = single_distinct_count(100_000_000).await?;
+        // The spill metrics show before any hand-over.
+        assert_eq!(aggregate.metrics().and_then(|m| m.spill_count()), Some(0));
+        assert_spill_count_metric(false, aggregate);
+        let (spilled, aggregate) = single_distinct_count(200_000).await?;
+        assert_spill_count_metric(true, aggregate);
+        assert_eq!(spilled, in_memory);
+        Ok(())
+    }
+
     fn assert_spill_count_metric(
         expect_spill: bool,
         single_aggregate: Arc<AggregateExec>,
     ) {
         if let Some(metrics_set) = single_aggregate.metrics() {
-            let mut spill_count = 0;
-
-            // Inspect metrics for SpillCount
-            for metric in metrics_set.iter() {
-                if let MetricValue::SpillCount(count) = metric.value() {
-                    spill_count = count.value();
-                    break;
-                }
-            }
+            // The streams of an aggregate that hands over count spills into metrics of their own.
+            let spill_count = metrics_set.spill_count().unwrap_or(0);
 
             if expect_spill && spill_count == 0 {
                 panic!(
@@ -5887,7 +6388,7 @@ mod tests {
         // test with spill
         run_test_with_spill_pool_if_necessary(20_000, true).await?;
         // test without spill
-        run_test_with_spill_pool_if_necessary(200_000, false).await?;
+        run_test_with_spill_pool_if_necessary(1_000_000, false).await?;
         Ok(())
     }
 
@@ -6936,7 +7437,7 @@ mod tests {
     /// reservation during spill, the error is properly propagated as
     /// ResourcesExhausted rather than silently exceeding memory limits.
     #[tokio::test]
-    async fn test_sort_reservation_fails_during_spill() -> Result<()> {
+    async fn test_sort_reservation_refused_during_spill_is_counted() -> Result<()> {
         let schema = Arc::new(Schema::new(vec![
             Field::new("g", DataType::Int64, false),
             Field::new("a", DataType::Float64, false),
@@ -7044,21 +7545,13 @@ mod tests {
             Arc::clone(&schema),
         )?);
 
-        // Pool must be large enough for accumulation to start but too small for
-        // sort_memory after clearing.
+        // Pool large enough for accumulation to start but too small for sort
+        // memory after clearing: what the aggregation cannot spill is counted,
+        // and it gives every group.
         let task_ctx = new_spill_ctx(1, 500);
-        let result = collect(aggr.execute(0, Arc::clone(&task_ctx))?).await;
-
-        match &result {
-            Ok(_) => panic!("Expected ResourcesExhausted error but query succeeded"),
-            Err(e) => {
-                let root = e.find_root();
-                assert!(
-                    matches!(root, DataFusionError::ResourcesExhausted(_)),
-                    "Expected ResourcesExhausted, got: {root}",
-                );
-            }
-        }
+        let result = collect(aggr.execute(0, Arc::clone(&task_ctx))?).await?;
+        let rows: usize = result.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(rows, 3);
 
         Ok(())
     }

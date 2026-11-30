@@ -19,9 +19,11 @@ use std::sync::Arc;
 
 use datafusion_common::{DataFusionError, ScalarValue, SplitPoint};
 use datafusion_physical_expr::{
-    LexOrdering, Partitioning, PhysicalSortExpr, RangePartitioning,
+    KeyGroupedPartitioning, LexOrdering, Partitioning, PhysicalSortExpr,
+    RangePartitioning,
 };
 use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
+use stabby::string::String as SString;
 use stabby::vec::Vec as SVec;
 
 use crate::arrow_wrappers::WrappedArray;
@@ -37,6 +39,16 @@ pub struct FFI_RangePartitioning {
     ordering: SVec<FFI_PhysicalSortExpr>,
 }
 
+/// A stable struct for sharing [`KeyGroupedPartitioning`] across FFI boundaries.
+/// See [`KeyGroupedPartitioning`] for the descriptions of each field.
+#[repr(C)]
+#[derive(Debug)]
+pub struct FFI_KeyGroupedPartitioning {
+    exprs: SVec<FFI_PhysicalExpr>,
+    schemes: SVec<SString>,
+    partition_count: usize,
+}
+
 /// A stable struct for sharing [`Partitioning`] across FFI boundaries.
 /// See [`Partitioning`] for the meaning of each variant.
 #[repr(C)]
@@ -46,6 +58,7 @@ pub enum FFI_Partitioning {
     Hash(SVec<FFI_PhysicalExpr>, usize),
     UnknownPartitioning(usize),
     Range(FFI_RangePartitioning),
+    KeyGrouped(FFI_KeyGroupedPartitioning),
 }
 
 impl From<&Partitioning> for FFI_Partitioning {
@@ -85,6 +98,22 @@ impl From<&Partitioning> for FFI_Partitioning {
                 Self::Range(FFI_RangePartitioning {
                     split_points,
                     ordering,
+                })
+            }
+            Partitioning::KeyGrouped(grouped) => {
+                Self::KeyGrouped(FFI_KeyGroupedPartitioning {
+                    exprs: grouped
+                        .exprs()
+                        .iter()
+                        .map(Arc::clone)
+                        .map(FFI_PhysicalExpr::from)
+                        .collect(),
+                    schemes: grouped
+                        .schemes()
+                        .iter()
+                        .map(|scheme| SString::from(scheme.as_ref()))
+                        .collect(),
+                    partition_count: grouped.partition_count(),
                 })
             }
             Partitioning::UnknownPartitioning(size) => Self::UnknownPartitioning(*size),
@@ -128,6 +157,21 @@ impl TryFrom<FFI_Partitioning> for Partitioning {
 
                 Self::Range(RangePartitioning::try_new(ordering, split_points)?)
             }
+            FFI_Partitioning::KeyGrouped(grouped) => {
+                Self::KeyGrouped(KeyGroupedPartitioning::try_new(
+                    grouped
+                        .exprs
+                        .iter()
+                        .map(<Arc<dyn PhysicalExpr>>::from)
+                        .collect(),
+                    grouped
+                        .schemes
+                        .iter()
+                        .map(|scheme| Arc::from(scheme.as_str()))
+                        .collect(),
+                    grouped.partition_count,
+                )?)
+            }
             FFI_Partitioning::UnknownPartitioning(size) => {
                 Self::UnknownPartitioning(size)
             }
@@ -143,7 +187,8 @@ mod tests {
     use datafusion_common::{Result, ScalarValue, SplitPoint};
     use datafusion_physical_expr::expressions::{Column, lit};
     use datafusion_physical_expr::{
-        LexOrdering, Partitioning, PhysicalSortExpr, RangePartitioning,
+        KeyGroupedPartitioning, LexOrdering, Partitioning, PhysicalSortExpr,
+        RangePartitioning,
     };
     use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
     use stabby::vec::Vec as SVec;
@@ -181,6 +226,11 @@ mod tests {
             Partitioning::Hash(vec![lit(1)], 10),
             Partitioning::UnknownPartitioning(10),
             range_partitioning()?,
+            Partitioning::KeyGrouped(KeyGroupedPartitioning::try_new(
+                vec![Arc::new(Column::new("a", 0)) as Arc<dyn PhysicalExpr>],
+                vec![Arc::from("bucket[16]")],
+                16,
+            )?),
         ] {
             let ffi_partitioning: FFI_Partitioning = (&partitioning).into();
             let returned: Partitioning = ffi_partitioning.try_into()?;

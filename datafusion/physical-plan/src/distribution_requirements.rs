@@ -18,7 +18,9 @@
 //! Input distribution requirements for physical execution plans.
 
 use datafusion_common::{Result, internal_err};
-use datafusion_physical_expr::{Distribution, Partitioning, PartitioningSatisfaction};
+use datafusion_physical_expr::{
+    Distribution, EquivalenceProperties, Partitioning, PartitioningSatisfaction,
+};
 
 use crate::execution_plan::{ExecutionPlan, ExecutionPlanProperties, InvariantLevel};
 
@@ -263,43 +265,24 @@ impl InputDistributionRequirements {
         co_partitioned: &[usize],
         children: &[&dyn ExecutionPlan],
     ) -> bool {
-        let first_idx = co_partitioned[0];
-        let first_requirement = &self.children[first_idx];
-        let first = children[first_idx];
-        let first_partitioning = first.output_partitioning();
-
-        if !first_partitioning
-            .satisfaction(
-                &first_requirement.distribution,
-                first.equivalence_properties(),
-                false,
-            )
-            .is_satisfied()
-        {
-            return false;
-        }
-
-        for &child_idx in co_partitioned.iter().skip(1) {
-            let requirement = &self.children[child_idx];
-            let child = children[child_idx];
-            if !child
-                .output_partitioning()
-                .satisfaction(
-                    &requirement.distribution,
+        let layouts = co_partitioned
+            .iter()
+            .map(|&child_idx| {
+                let child = children[child_idx];
+                CoPartitioningLayout::of(
+                    &child.properties().partitioning,
+                    &self.children[child_idx].distribution,
                     child.equivalence_properties(),
-                    false,
                 )
-                .is_satisfied()
-                || !compatible_co_partitioning_layout(
-                    first_partitioning,
-                    child.output_partitioning(),
-                )
-            {
-                return false;
-            }
-        }
-
-        true
+            })
+            .collect::<Option<Vec<_>>>();
+        let Some(layouts) = layouts else {
+            return false;
+        };
+        layouts
+            .iter()
+            .skip(1)
+            .all(|layout| compatible_co_partitioning_layout(&layouts[0], layout))
     }
 }
 
@@ -329,10 +312,62 @@ fn validate_child_index(
     Ok(())
 }
 
+/// A child's partitioning that satisfies its own requirement, with what
+/// decides whether its partitions line up with those of another child.
+struct CoPartitioningLayout<'a> {
+    partitioning: &'a Partitioning,
+    /// For a key-grouped partitioning, the position of each of its keys among
+    /// the required keys.
+    key_positions: Option<Vec<usize>>,
+}
+
+impl<'a> CoPartitioningLayout<'a> {
+    /// The layout of `partitioning`, or `None` if it does not satisfy
+    /// `required` on its own.
+    ///
+    /// A key-grouped partitioning may satisfy a requirement through a subset of
+    /// its keys: equal values of all the required keys imply equal values of the
+    /// subset. Hash partitioning must match exactly, as different key
+    /// expressions hash to different partitions.
+    fn of(
+        partitioning: &'a Partitioning,
+        required: &Distribution,
+        eq_properties: &EquivalenceProperties,
+    ) -> Option<Self> {
+        let key_grouped = matches!(partitioning, Partitioning::KeyGrouped(_));
+        if !partitioning
+            .satisfaction(required, eq_properties, key_grouped)
+            .is_satisfied()
+        {
+            return None;
+        }
+        #[expect(
+            deprecated,
+            reason = "HashPartitioned is accepted during the KeyPartitioned migration"
+        )]
+        let key_positions = match (partitioning, required) {
+            (
+                Partitioning::KeyGrouped(grouped),
+                Distribution::KeyPartitioned(required)
+                | Distribution::HashPartitioned(required),
+            ) if partitioning.partition_count() > 1 => {
+                Some(grouped.key_positions(required, eq_properties)?)
+            }
+            _ => None,
+        };
+        Some(Self {
+            partitioning,
+            key_positions,
+        })
+    }
+}
+
 fn compatible_co_partitioning_layout(
-    first_partitioning: &Partitioning,
-    other_partitioning: &Partitioning,
+    first: &CoPartitioningLayout<'_>,
+    other: &CoPartitioningLayout<'_>,
 ) -> bool {
+    let (first_partitioning, other_partitioning) =
+        (first.partitioning, other.partitioning);
     if first_partitioning.partition_count() == 1
         && other_partitioning.partition_count() == 1
     {
@@ -345,6 +380,13 @@ fn compatible_co_partitioning_layout(
 
     match (first_partitioning, other_partitioning) {
         (Partitioning::Hash(_, _), Partitioning::Hash(_, _)) => true,
+        // Partition i of both holds the same groups when the keys stand for the
+        // same required keys, in the same order, under the same schemes.
+        (Partitioning::KeyGrouped(left), Partitioning::KeyGrouped(right)) => {
+            first.key_positions.is_some()
+                && first.key_positions == other.key_positions
+                && left.schemes() == right.schemes()
+        }
         (Partitioning::Range(left), Partitioning::Range(right)) => {
             left.split_points() == right.split_points()
                 && left.ordering().len() == right.ordering().len()

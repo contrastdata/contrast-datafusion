@@ -24,6 +24,7 @@ use crate::PhysicalExpr;
 use crate::expressions::{CastExpr, Column, Literal};
 use crate::scalar_function::ScalarFunctionExpr;
 use crate::utils::collect_columns;
+use datafusion_physical_expr_common::fingerprint::{Fingerprinter, NoFingerprint};
 
 use arrow::array::{RecordBatch, RecordBatchOptions};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
@@ -177,6 +178,17 @@ impl AsRef<[ProjectionExpr]> for ProjectionExprs {
 }
 
 impl ProjectionExprs {
+    /// Writes the expressions in their order, each with its alias.
+    pub fn fingerprint(&self, state: &mut Fingerprinter) -> Result<(), NoFingerprint> {
+        let Self { exprs } = self;
+        state.write_usize(exprs.len());
+        exprs.iter().try_for_each(|ProjectionExpr { expr, alias }| {
+            state.write_expr(expr)?;
+            state.write_str(alias);
+            Ok(())
+        })
+    }
+
     /// Make a new [`ProjectionExprs`] from expressions iterator.
     pub fn new(exprs: impl IntoIterator<Item = ProjectionExpr>) -> Self {
         Self {
@@ -924,6 +936,17 @@ pub struct Projector {
 }
 
 impl Projector {
+    /// Writes the projection.
+    pub fn fingerprint(&self, state: &mut Fingerprinter) -> Result<(), NoFingerprint> {
+        let Self {
+            projection,
+            // What the projection gives over the schema of its input.
+            output_schema: _,
+            expression_metrics: _,
+        } = self;
+        projection.fingerprint(state)
+    }
+
     /// Construct the projector with metrics. After execution, related metrics will
     /// be tracked inside `ExecutionPlanMetricsSet`
     ///
