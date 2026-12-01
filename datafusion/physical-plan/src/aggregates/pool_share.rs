@@ -34,6 +34,7 @@ pub(in crate::aggregates) struct PoolShare {
     pool: Arc<dyn MemoryPool>,
     limit: usize,
     share: usize,
+    partitions: usize,
 }
 
 impl PoolShare {
@@ -49,6 +50,15 @@ impl PoolShare {
             pool: Arc::clone(pool),
             limit,
             share: limit / partitions.max(1),
+            partitions: partitions.max(1),
+        }
+    }
+
+    /// A partition's share of what the pool allows now.
+    pub(in crate::aggregates) fn share_now(&self) -> usize {
+        match self.pool.memory_limit() {
+            MemoryLimit::Finite(limit) => limit / self.partitions,
+            MemoryLimit::Infinite | MemoryLimit::Unknown => usize::MAX,
         }
     }
 
