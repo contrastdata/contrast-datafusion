@@ -16,6 +16,11 @@ use std::mem;
 use std::ops::{Deref, DerefMut, Index, IndexMut};
 use std::sync::Arc;
 
+/// The files for each partition from which a scan whose streams take its
+/// files as they run is balanced by them: see
+/// [`FileGroupPartitioner::balanced_as_it_runs`].
+pub const FILES_PER_PARTITION_BALANCED_AS_IT_RUNS: usize = 8;
+
 /// Repartition input files into `target_partitions` partitions, if total file size exceed
 /// `repartition_file_min_size`
 ///
@@ -184,6 +189,36 @@ impl FileGroupPartitioner {
         } else {
             self.repartition_evenly_by_size(file_groups)
         }
+    }
+
+    /// Whether `file_groups` are balanced by their files across
+    /// `target_partitions` partitions whose streams take the files from one
+    /// queue as they run (see `SharedWorkSource`): they are in
+    /// `target_partitions` groups, of at least
+    /// [`FILES_PER_PARTITION_BALANCED_AS_IT_RUNS`] files for each partition,
+    /// none larger than a quarter of a partition's share of their bytes.
+    /// Streams that take such files as they run finish within a quarter of a
+    /// share of one another, so splitting the files by byte ranges, which
+    /// copies every file, would balance them little better.
+    pub fn balanced_as_it_runs(
+        file_groups: &[FileGroup],
+        target_partitions: usize,
+    ) -> bool {
+        let target_partitions = target_partitions.max(1);
+        if file_groups.len() != target_partitions
+            || file_groups.iter().map(FileGroup::len).sum::<usize>()
+                < FILES_PER_PARTITION_BALANCED_AS_IT_RUNS * target_partitions
+        {
+            return false;
+        }
+        let (bytes, largest) = file_groups
+            .iter()
+            .flat_map(FileGroup::iter)
+            .map(PartitionedFile::effective_size)
+            .fold((0u64, 0u64), |(bytes, largest), size| {
+                (bytes.saturating_add(size), largest.max(size))
+            });
+        largest.saturating_mul(4 * target_partitions as u64) <= bytes
     }
 
     /// Evenly repartition files across partitions by size, ignoring any
@@ -401,6 +436,13 @@ impl FileGroup {
 
     /// Returns a slice of the files in this group
     pub fn files(&self) -> &[PartitionedFile] {
+        &self.files
+    }
+
+    /// The files of this group as its copies share them: two groups whose
+    /// files are the same allocation hold the same files, so a user that
+    /// computes something of a group's files may keep it by that allocation.
+    pub fn shared_files(&self) -> &Arc<Vec<PartitionedFile>> {
         &self.files
     }
 
@@ -1267,6 +1309,40 @@ mod test {
 
         assert_partitioned_files(repartitioned.clone(), repartitioned_preserving_sort);
         repartitioned
+    }
+
+    #[test]
+    fn files_balance_streams_that_take_them_as_they_run() {
+        let groups = |groups: usize, files: usize, size: u64| -> Vec<FileGroup> {
+            (0..groups)
+                .map(|group| {
+                    FileGroup::new(
+                        (0..files)
+                            .map(|file| pfile(format!("{group}/{file}"), size))
+                            .collect(),
+                    )
+                })
+                .collect()
+        };
+        let balanced = FileGroupPartitioner::balanced_as_it_runs;
+        // 4 partitions of 8 files each.
+        assert!(balanced(&groups(4, 8, 10), 4));
+        // Fewer files than 8 for each partition.
+        let mut fewer = groups(4, 8, 10);
+        fewer[0].pop();
+        assert!(!balanced(&fewer, 4));
+        // As many files in groups other than the target's.
+        assert!(!balanced(&groups(2, 16, 10), 4));
+        assert!(!balanced(&groups(8, 4, 10), 4));
+        // A file larger than a quarter of a partition's share of the bytes,
+        // of 340 bytes and 330.
+        let mut large = groups(4, 8, 10);
+        large[0][0] = pfile("large", 30);
+        assert!(!balanced(&large, 4));
+        large[0][0] = pfile("large", 20);
+        assert!(balanced(&large, 4));
+        // No partitions are as one.
+        assert!(balanced(&groups(1, 8, 10), 0));
     }
 
     #[test]
