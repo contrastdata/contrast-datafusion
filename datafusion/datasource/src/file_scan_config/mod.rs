@@ -1283,6 +1283,24 @@ impl FileScanConfig {
             && config.execution.enable_file_stream_work_stealing
     }
 
+    /// Whether the scan's streams, `target_partitions` of them, take its
+    /// files from one queue as they run, and its files balance them as they
+    /// do (see [`FileGroupPartitioner::balanced_as_it_runs`]): regrouping the
+    /// files of such a scan would balance it no better.
+    ///
+    /// [`FileGroupPartitioner::balanced_as_it_runs`]: crate::file_groups::FileGroupPartitioner::balanced_as_it_runs
+    pub fn balanced_as_it_runs(
+        &self,
+        target_partitions: usize,
+        config: &ConfigOptions,
+    ) -> bool {
+        self.shares_files(config)
+            && crate::file_groups::FileGroupPartitioner::balanced_as_it_runs(
+                &self.file_groups,
+                target_partitions,
+            )
+    }
+
     /// Writes the scan to `state`, as [`DataSource::fingerprint`] does, with
     /// what `extensions` writes for a file standing for the extensions of the
     /// file: only the user of the scan can tell what they hold.
@@ -1298,23 +1316,24 @@ impl FileScanConfig {
         state: &mut Fingerprinter,
         extensions: &FileExtensionsRule<'_>,
     ) -> Result<NodeFingerprint, NoFingerprint> {
-        let Self {
-            object_store_url,
-            file_groups,
-            // What is known of the rows.
-            constraints: _,
-            preserve_order,
-            output_ordering,
-            limit,
-            file_compression_type,
-            file_source,
-            batch_size: _,
-            expr_adapter_factory,
-            statistics: _,
-            output_partitioning: _,
-        } = self;
-        state.write_str(object_store_url.as_str());
+        let files = self.files_fingerprint(extensions)?;
+        self.fingerprint_with_files(state, &files)
+    }
 
+    /// The fingerprint of the files the scan reads and of how it reads each,
+    /// as [`Self::fingerprint_with`] writes them: a function of the file
+    /// groups, of whether the scan has a limit, and of what `extensions`
+    /// writes, which a user of many scans of the same groups may keep and
+    /// pass to [`Self::fingerprint_with_files`].
+    pub fn files_fingerprint(
+        &self,
+        extensions: &FileExtensionsRule<'_>,
+    ) -> Result<Fingerprint, NoFingerprint> {
+        let Self {
+            file_groups, limit, ..
+        } = self;
+        let mut files_state = Fingerprinter::part();
+        let state = &mut files_state;
         // How each file is read, by what else tells the file.
         struct Read {
             size: u64,
@@ -1450,6 +1469,33 @@ impl FileScanConfig {
             }
         }
 
+        Ok(files_state.finish())
+    }
+
+    /// Writes the scan to `state` as [`Self::fingerprint_with`] does, with
+    /// `files` the fingerprint of its files (see [`Self::files_fingerprint`]).
+    pub fn fingerprint_with_files(
+        &self,
+        state: &mut Fingerprinter,
+        files: &Fingerprint,
+    ) -> Result<NodeFingerprint, NoFingerprint> {
+        let Self {
+            object_store_url,
+            file_groups: _,
+            // What is known of the rows.
+            constraints: _,
+            preserve_order,
+            output_ordering,
+            limit,
+            file_compression_type,
+            file_source,
+            batch_size: _,
+            expr_adapter_factory,
+            statistics: _,
+            output_partitioning: _,
+        } = self;
+        state.write_str(object_store_url.as_str());
+        state.write_fingerprint(files);
         state.write_hash(limit);
         // With a limit, the scan returns the first rows it reads: those of
         // its files in their order if it keeps to it, and otherwise those of
@@ -2469,6 +2515,44 @@ mod tests {
         .unwrap()
         .with_statistics(statistics)
         .build()
+    }
+
+    #[test]
+    fn scans_balanced_as_they_run_keep_their_groups() -> Result<()> {
+        use crate::source::DataSourceExec;
+        use datafusion_physical_plan::ExecutionPlan;
+
+        let groups = (0..4)
+            .map(|group| {
+                FileGroup::new(
+                    (0..8)
+                        .map(|file| PartitionedFile::new(format!("{group}/{file}"), 100))
+                        .collect(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let scan = |preserve_order| {
+            FileScanConfigBuilder::new(
+                ObjectStoreUrl::parse("test:///").unwrap(),
+                Arc::new(MockSource::new(aggr_test_schema())),
+            )
+            .with_file_groups(groups.clone())
+            .with_preserve_order(preserve_order)
+            .build()
+        };
+        let mut options = ConfigOptions::default();
+        options.optimizer.repartition_file_min_size = 0;
+        assert!(scan(false).balanced_as_it_runs(4, &options));
+        assert!(!scan(false).balanced_as_it_runs(8, &options));
+        // Streams that keep the order of their files take no others.
+        assert!(!scan(true).balanced_as_it_runs(4, &options));
+        let exec = DataSourceExec::from_data_source(scan(false));
+        assert!(exec.repartitioned(4, &options)?.is_none());
+
+        options.execution.enable_file_stream_work_stealing = false;
+        assert!(!scan(false).balanced_as_it_runs(4, &options));
+        assert!(exec.repartitioned(4, &options)?.is_some());
+        Ok(())
     }
 
     #[test]

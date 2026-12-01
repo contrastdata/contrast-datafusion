@@ -471,6 +471,15 @@ impl ExecutionPlan for DataSourceExec {
         target_partitions: usize,
         config: &ConfigOptions,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        // Its streams balance such a scan as they run; regrouping its files
+        // would copy every one of them.
+        if self
+            .data_source
+            .downcast_ref::<FileScanConfig>()
+            .is_some_and(|scan| scan.balanced_as_it_runs(target_partitions, config))
+        {
+            return Ok(None);
+        }
         let data_source = self.data_source.repartitioned(
             target_partitions,
             config.optimizer.repartition_file_min_size,
