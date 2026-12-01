@@ -367,8 +367,10 @@ impl FileGroupPartitioner {
 /// This allows query optimizers to prune entire file groups based on partition bounds.
 #[derive(Debug, Clone)]
 pub struct FileGroup {
-    /// The files in this group
-    files: Vec<PartitionedFile>,
+    /// The files in this group, shared with the copies of the group until one of them changes
+    /// its files: a plan of many files is cloned by every rule that rewrites its scan, and most
+    /// leave the files as they are.
+    files: Arc<Vec<PartitionedFile>>,
     /// Optional statistics for the data across all files in the group.
     ///
     /// These statistics cover the full table schema: file columns plus partition columns.
@@ -381,7 +383,7 @@ impl FileGroup {
     /// Creates a new FileGroup from a vector of PartitionedFile objects
     pub fn new(files: Vec<PartitionedFile>) -> Self {
         Self {
-            files,
+            files: Arc::new(files),
             statistics: None,
         }
     }
@@ -404,7 +406,8 @@ impl FileGroup {
 
     /// Apply a source's visit order while retaining the statistics for the group.
     pub(crate) fn reorder_files(&mut self, source: &dyn crate::file::FileSource) {
-        self.files = source.reorder_files(mem::take(&mut self.files));
+        let files = Arc::unwrap_or_clone(mem::take(&mut self.files));
+        self.files = Arc::new(source.reorder_files(files));
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &PartitionedFile> {
@@ -412,7 +415,7 @@ impl FileGroup {
     }
 
     pub fn into_inner(self) -> Vec<PartitionedFile> {
-        self.files
+        Arc::unwrap_or_clone(self.files)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -421,12 +424,12 @@ impl FileGroup {
 
     /// Removes the last element from the files vector and returns it, or None if empty
     pub fn pop(&mut self) -> Option<PartitionedFile> {
-        self.files.pop()
+        Arc::make_mut(&mut self.files).pop()
     }
 
     /// Adds a file to the group
     pub fn push(&mut self, partitioned_file: PartitionedFile) {
-        self.files.push(partitioned_file);
+        Arc::make_mut(&mut self.files).push(partitioned_file);
     }
 
     /// Get the specific file statistics for the given index
@@ -445,7 +448,7 @@ impl FileGroup {
     }
 
     /// Partition the list of files into `n` groups
-    pub fn split_files(mut self, n: usize) -> Vec<FileGroup> {
+    pub fn split_files(self, n: usize) -> Vec<FileGroup> {
         if self.is_empty() {
             return vec![];
         }
@@ -453,13 +456,14 @@ impl FileGroup {
         // ObjectStore::list does not guarantee any consistent order and for some
         // implementations such as LocalFileSystem, it may be inconsistent. Thus
         // Sort files by path to ensure consistent plans when run more than once.
-        self.files.sort_by(|a, b| a.path().cmp(b.path()));
+        let mut files = Arc::unwrap_or_clone(self.files);
+        files.sort_by(|a, b| a.path().cmp(b.path()));
 
         // effectively this is div with rounding up instead of truncating
-        let chunk_size = self.len().div_ceil(n);
+        let chunk_size = files.len().div_ceil(n);
         let mut chunks = Vec::with_capacity(n);
         let mut current_chunk = Vec::with_capacity(chunk_size);
-        for file in self.files.drain(..) {
+        for file in files {
             current_chunk.push(file);
             if current_chunk.len() == chunk_size {
                 let full_chunk = FileGroup::new(mem::replace(
@@ -510,7 +514,7 @@ impl FileGroup {
         let mut partition_groups: HashMap<Vec<ScalarValue>, Vec<PartitionedFile>> =
             HashMap::new();
 
-        for file in self.files {
+        for file in Arc::unwrap_or_clone(self.files) {
             partition_groups
                 .entry(file.partition_values.clone())
                 .or_default()
@@ -570,7 +574,7 @@ impl Index<usize> for FileGroup {
 
 impl IndexMut<usize> for FileGroup {
     fn index_mut(&mut self, index: usize) -> &mut Self::Output {
-        &mut self.files[index]
+        &mut Arc::make_mut(&mut self.files)[index]
     }
 }
 
