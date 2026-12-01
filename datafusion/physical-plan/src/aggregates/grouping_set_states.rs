@@ -17,10 +17,9 @@
 
 //! The state rows of an aggregation's grouping sets, unaggregated.
 //!
-//! A single aggregation over grouping sets without the empty set hands them to a final hash
-//! aggregation, which spills by partition, as Spark's `Expand` and Trino's `GroupId` hand their
-//! rows to an aggregation. A single aggregation whose groups do not fit hands over the states of
-//! the rest of its input the same way.
+//! A single aggregation whose groups do not fit hands the states of the rest of its input to a
+//! final hash aggregation, which spills by partition, as Spark's `Expand` and Trino's `GroupId`
+//! hand their rows to an aggregation.
 
 use std::pin::Pin;
 use std::sync::Arc;
