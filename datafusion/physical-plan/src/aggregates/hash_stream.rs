@@ -711,7 +711,11 @@ impl PartialHashAggregateStream {
             MemoryConsumer::new(format!("PartialHashAggregateStream[{partition}]"))
                 .with_can_spill(true)
                 .register(context.memory_pool());
-        hash_table.reserve_expected_groups(agg, &reservation);
+        hash_table.reserve_expected_groups(
+            agg,
+            context.memory_pool().as_ref(),
+            &reservation,
+        );
 
         Ok(Self {
             schema,
@@ -1384,7 +1388,11 @@ impl FinalHashAggregateStream {
                     .register(context.memory_pool())
             }
         };
-        hash_table.reserve_expected_groups(agg, &reservation);
+        hash_table.reserve_expected_groups(
+            agg,
+            context.memory_pool().as_ref(),
+            &reservation,
+        );
 
         Ok(Self {
             schema,

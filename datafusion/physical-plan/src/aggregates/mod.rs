@@ -150,7 +150,6 @@ use crate::aggregates::{
     aggregate_stream::AggregateStream,
     grouped_hash_stream::GroupedHashAggregateStream,
     grouped_topk_stream::GroupedTopKAggregateStream,
-    grouping_set_states::GroupingSetStates,
     hash_stream::{FinalHashAggregateStream, PartialHashAggregateStream},
     ordered_final_stream::OrderedFinalAggregateStream,
     ordered_partial_stream::OrderedPartialAggregateStream,
@@ -1252,12 +1251,6 @@ impl AggregateExec {
                 )?));
             }
 
-            if let Some(stream) =
-                self.grouping_set_final_hash_stream(context, partition)?
-            {
-                return Ok(StreamType::FinalHash(stream));
-            }
-
             if self.should_use_single_hash_stream(context) {
                 return Ok(StreamType::SingleHash(SingleHashAggregateStream::new(
                     self, context, partition,
@@ -1268,63 +1261,6 @@ impl AggregateExec {
         // Execution paths that have not been migrated use the fallback implementation
         Ok(StreamType::GroupedHash(GroupedHashAggregateStream::new(
             self, context, partition,
-        )?))
-    }
-
-    /// A single aggregation over grouping sets as the final hash aggregation of the state rows
-    /// of its sets from the start, as Spark's `Expand` and Trino's `GroupId` hand their rows to an
-    /// aggregation. A grand total over no rows is the single aggregation's own, so this takes no
-    /// empty grouping set: with one, the single aggregation hands over only once its groups do not
-    /// fit.
-    fn grouping_set_final_hash_stream(
-        &self,
-        context: &Arc<TaskContext>,
-        partition: usize,
-    ) -> Result<Option<FinalHashAggregateStream>> {
-        let final_mode = match self.mode {
-            AggregateMode::Single => AggregateMode::Final,
-            AggregateMode::SinglePartitioned => AggregateMode::FinalPartitioned,
-            _ => return Ok(None),
-        };
-        if !self.group_by.has_grouping_set()
-            || self.input_order_mode != InputOrderMode::Linear
-            || !self.limit_options_supported_by_hash_stream()
-            || self
-                .group_by
-                .groups()
-                .iter()
-                .any(|nulls| nulls.iter().all(|null| *null))
-        {
-            return Ok(None);
-        }
-        let partial = AggregateExec::try_new(
-            AggregateMode::Partial,
-            self.group_by.as_ref().clone(),
-            self.aggr_expr.to_vec(),
-            self.filter_expr.to_vec(),
-            Arc::clone(&self.input),
-            Arc::clone(&self.input_schema),
-        )?;
-        let states = GroupingSetStates::new(&partial)?;
-        let partial_schema = partial.schema();
-        let mut final_agg = AggregateExec::try_new(
-            final_mode,
-            self.group_by.as_final(),
-            self.aggr_expr.to_vec(),
-            vec![None; self.aggr_expr.len()],
-            Arc::new(partial),
-            partial_schema,
-        )?;
-        if final_agg.schema != self.schema {
-            return Ok(None);
-        }
-        // The state rows come in no order of the final grouping.
-        final_agg.input_order_mode = InputOrderMode::Linear;
-        final_agg.metrics = self.metrics.clone();
-        let input =
-            states.into_stream(self.input.execute(partition, Arc::clone(context))?);
-        Ok(Some(FinalHashAggregateStream::new_with_input(
-            &final_agg, context, partition, input, 0, None,
         )?))
     }
 
@@ -6237,9 +6173,9 @@ mod tests {
 
     #[tokio::test]
     async fn single_grouping_set_aggregate_spills_with_its_grouping_id() -> Result<()> {
-        // `GROUPING SETS ((a), (a, b))` aggregates its state rows as a final
-        // aggregation does; with the grand total of `()`, the single aggregation
-        // hands its states over to one once its groups do not fit.
+        // `GROUPING SETS ((a), (a, b))`, and with the grand total of `()`: the
+        // single aggregation hands its states over to a final aggregation that
+        // spills by partition once its groups do not fit.
         for (groups, grand_total) in [
             (vec![vec![false, true], vec![false, false]], ""),
             (
@@ -6252,9 +6188,6 @@ mod tests {
             assert_spill_count_metric(false, aggregate);
             let (spilled, aggregate) =
                 single_grouping_set_count(groups, 20_000, 1_000).await?;
-            let final_hash = aggregate
-                .grouping_set_final_hash_stream(&Arc::new(TaskContext::default()), 0)?;
-            assert_eq!(final_hash.is_some(), grand_total.is_empty());
             assert_spill_count_metric(true, aggregate);
             assert_eq!(
                 batches_to_sort_string(&spilled),
@@ -6358,6 +6291,57 @@ mod tests {
         let (spilled, aggregate) = single_distinct_count(200_000).await?;
         assert_spill_count_metric(true, aggregate);
         assert_eq!(spilled, in_memory);
+        Ok(())
+    }
+
+    /// `sum(b)` by `a` over 100 000 groups in a single aggregate whose plan is
+    /// the same in every run, with a memory pool of `pool_size` bytes; returns
+    /// what its stream reserved before it read a row.
+    async fn single_sum_reserved_ahead(pool_size: usize) -> Result<usize> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from_iter_values(0..100_000)),
+                Arc::new(Int64Array::from(vec![1; 100_000])),
+            ],
+        )?;
+        let plan: Arc<dyn ExecutionPlan> =
+            TestMemoryExec::try_new_exec(&[vec![batch]], Arc::clone(&schema), None)?;
+        let aggregate = AggregateExec::try_new(
+            AggregateMode::Single,
+            PhysicalGroupBy::new_single(vec![(col("a", &schema)?, "a".to_string())]),
+            vec![Arc::new(
+                AggregateExprBuilder::new(sum_udaf(), vec![col("b", &schema)?])
+                    .schema(Arc::clone(&schema))
+                    .alias("SUM(b)")
+                    .build()?,
+            )],
+            vec![None],
+            plan,
+            Arc::clone(&schema),
+        )?;
+        let context = new_spill_ctx(8192, pool_size);
+        let stream = aggregate.execute(0, Arc::clone(&context))?;
+        let reserved = context.memory_pool().reserved();
+        collect(stream).await?;
+        Ok(reserved)
+    }
+
+    #[tokio::test]
+    async fn expected_groups_are_allocated_ahead_within_half_the_pool() -> Result<()> {
+        // The first run records the groups it reached.
+        single_sum_reserved_ahead(1 << 30).await?;
+        let ahead = single_sum_reserved_ahead(1 << 30).await?;
+        assert!(
+            ahead > 0,
+            "the groups of the earlier run are not allocated ahead"
+        );
+        // A pool that holds the table, but not twice it: the table grows as it fills.
+        assert_eq!(single_sum_reserved_ahead(ahead * 3 / 2).await?, 0);
         Ok(())
     }
 

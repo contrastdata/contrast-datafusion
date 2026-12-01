@@ -242,7 +242,11 @@ impl SingleHashAggregateStream {
             MemoryConsumer::new(format!("SingleHashAggregateStream[{partition}]"))
                 .with_can_spill(can_spill)
                 .register(context.memory_pool());
-        hash_table.reserve_expected_groups(agg, &reservation);
+        hash_table.reserve_expected_groups(
+            agg,
+            context.memory_pool().as_ref(),
+            &reservation,
+        );
 
         Ok(Self {
             schema,
