@@ -15,8 +15,8 @@ use arrow::datatypes::{DataType, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use datafusion_common::utils::memory::estimate_peak_capacity;
 use datafusion_common::{Result, internal_err};
-use datafusion_execution::memory_pool::MemoryReservation;
 use datafusion_execution::memory_pool::proxy::VecAllocExt;
+use datafusion_execution::memory_pool::{MemoryLimit, MemoryPool, MemoryReservation};
 use datafusion_expr::{AggregateMetrics, EmitTo, GroupsAccumulator};
 use datafusion_physical_expr::GroupsAccumulatorAdapter;
 use datafusion_physical_expr::aggregate::AggregateFunctionExpr;
@@ -434,9 +434,18 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
     /// Allocates the groups an earlier run of `agg` reached ahead, once
     /// `reservation` grew by the memory that takes, before the table
     /// aggregates its input; if it may not grow, the table grows as it goes.
+    ///
+    /// The tables of all the plan's partitions take at most half of what
+    /// `pool` allows ahead, as ClickHouse bounds the groups it allocates ahead
+    /// for all the tables of an aggregation together
+    /// (`max_size_to_preallocate_for_aggregation`). The pool's memory goes to
+    /// other operators and queries too: a table near its share would hold it
+    /// before the rows that fill it arrive, while what they need waits. Such a
+    /// table grows as it fills instead.
     pub(in crate::aggregates) fn reserve_expected_groups(
         &mut self,
         agg: &AggregateExec,
+        pool: &dyn MemoryPool,
         reservation: &MemoryReservation,
     ) {
         let Some(groups) = agg.group_counts.expected(agg) else {
@@ -444,7 +453,14 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
         };
         let group_values = &mut self.state.building_mut().group_values;
         let size = group_values.size_to_reserve(groups);
-        if size == 0 || reservation.try_grow_optional(size).is_err() {
+        let fits = match pool.memory_limit() {
+            MemoryLimit::Finite(limit) => {
+                let partitions = agg.cache.output_partitioning().partition_count().max(1);
+                size.saturating_mul(partitions) <= limit / 2
+            }
+            MemoryLimit::Infinite | MemoryLimit::Unknown => true,
+        };
+        if size == 0 || !fits || reservation.try_grow_optional(size).is_err() {
             return;
         }
         group_values.reserve_groups(groups);

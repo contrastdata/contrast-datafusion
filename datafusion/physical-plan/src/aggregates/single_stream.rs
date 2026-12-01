@@ -255,7 +255,11 @@ impl SingleHashAggregateStream {
             MemoryConsumer::new(format!("SingleHashAggregateStream[{partition}]"))
                 .with_can_spill(can_spill)
                 .register(context.memory_pool());
-        hash_table.reserve_expected_groups(agg, &reservation);
+        hash_table.reserve_expected_groups(
+            agg,
+            context.memory_pool().as_ref(),
+            &reservation,
+        );
 
         // Reserve memory for the initial hash table. that we hold for the lifetime of the stream.
         // The groups an earlier run reached may be reserved and allocated already.
