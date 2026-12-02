@@ -81,7 +81,7 @@
 //!   input
 //! ```
 //!
-//! See [`SingleHashAggregateStream`] for details.
+//! See [`FinalHashAggregateStream::new_single`] for details.
 //!
 //! Related configuration:
 //!
@@ -143,7 +143,7 @@
 #![expect(rustdoc::private_intra_doc_links)]
 
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use super::{DisplayAs, ExecutionPlanProperties, PlanProperties};
 use crate::aggregates::{
@@ -154,7 +154,6 @@ use crate::aggregates::{
     ordered_final_stream::OrderedFinalAggregateStream,
     ordered_partial_stream::OrderedPartialAggregateStream,
     partial_reduce_stream::PartialReduceHashAggregateStream,
-    single_stream::SingleHashAggregateStream,
 };
 use crate::execution_plan::{
     CardinalityEffect, EmissionType, plan_contains_expression_id,
@@ -183,7 +182,7 @@ use datafusion_common::stats::Precision;
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::{
     ColumnStatistics, Constraint, Constraints, Result, ScalarValue,
-    assert_eq_or_internal_err, internal_err, not_impl_err,
+    assert_eq_or_internal_err, internal_datafusion_err, internal_err, not_impl_err,
 };
 use datafusion_execution::TaskContext;
 use datafusion_execution::memory_pool::MemoryLimit;
@@ -219,7 +218,6 @@ mod ordered_partial_stream;
 mod partial_reduce_stream;
 mod partition_spill;
 mod pool_share;
-mod single_stream;
 mod skip_partial;
 mod topk;
 
@@ -679,9 +677,9 @@ enum StreamType {
     /// Final stage of the hash aggregation
     /// Input output scheme: partial state -> final result
     FinalHash(FinalHashAggregateStream),
-    /// Single stage of the hash aggregation
+    /// Single stage of the hash aggregation: the final hash aggregation stream over raw rows
     /// Input output scheme: initial input -> final result
-    SingleHash(SingleHashAggregateStream),
+    SingleHash(FinalHashAggregateStream),
     /// Partial stage of aggregation for ordered input.
     OrderedPartialAggregate(OrderedPartialAggregateStream),
     /// Final stage of aggregation for ordered input.
@@ -880,6 +878,20 @@ pub struct AggregateExec {
     /// The groups its partitions reach, for later runs of the same plan to
     /// allocate ahead.
     group_counts: Arc<group_counts::GroupCounts>,
+    /// A single aggregation's final counterpart, built once for its partitions: see
+    /// [`Self::final_counterpart`].
+    final_counterpart: Arc<OnceLock<FinalCounterpart>>,
+}
+
+/// What a single aggregation whose groups do not fit becomes: the final aggregation of the
+/// states of its partial counterpart, as Spark and Velox split an aggregation into its partial
+/// and final steps.
+#[derive(Debug)]
+pub(super) struct FinalCounterpart {
+    /// The partial aggregation, whose states the single aggregation's rows become.
+    pub(super) partial: Arc<AggregateExec>,
+    /// The final aggregation of those states, whose output is the single aggregation's.
+    pub(super) aggregate: Arc<AggregateExec>,
 }
 
 impl AggregateExec {
@@ -906,6 +918,7 @@ impl AggregateExec {
             input_schema: Arc::clone(&self.input_schema),
             dynamic_filter: self.dynamic_filter.clone(),
             group_counts: Default::default(),
+            final_counterpart: Default::default(),
         }
     }
 
@@ -927,11 +940,52 @@ impl AggregateExec {
             input_schema: Arc::clone(&self.input_schema),
             dynamic_filter: self.dynamic_filter.clone(),
             group_counts: Default::default(),
+            final_counterpart: Default::default(),
         }
     }
 
     pub fn cache(&self) -> &PlanProperties {
         &self.cache
+    }
+
+    /// The final counterpart of this single aggregation, built on first use and shared by its
+    /// partitions.
+    pub(super) fn final_counterpart(&self) -> Result<&FinalCounterpart> {
+        if let Some(counterpart) = self.final_counterpart.get() {
+            return Ok(counterpart);
+        }
+        let partial = Arc::new(AggregateExec::try_new(
+            AggregateMode::Partial,
+            self.group_by.as_ref().clone(),
+            self.aggr_expr.to_vec(),
+            self.filter_expr.to_vec(),
+            Arc::clone(&self.input),
+            Arc::clone(&self.input_schema),
+        )?);
+        let partial_schema = partial.schema();
+        let mut aggregate = AggregateExec::try_new(
+            match self.mode {
+                AggregateMode::SinglePartitioned => AggregateMode::FinalPartitioned,
+                _ => AggregateMode::Final,
+            },
+            self.group_by.as_final(),
+            self.aggr_expr.to_vec(),
+            vec![None; self.aggr_expr.len()],
+            Arc::clone(&partial) as Arc<dyn ExecutionPlan>,
+            partial_schema,
+        )?
+        .with_limit_options(self.limit_options());
+        // The states come in no order of the final grouping.
+        aggregate.input_order_mode = InputOrderMode::Linear;
+        aggregate.metrics = self.metrics.clone();
+        // A partition that built it first wins; the others' copies are dropped.
+        let _ = self.final_counterpart.set(FinalCounterpart {
+            partial,
+            aggregate: Arc::new(aggregate),
+        });
+        self.final_counterpart
+            .get()
+            .ok_or_else(|| internal_datafusion_err!("final counterpart was not kept"))
     }
 
     /// Create a new hash aggregate execution plan
@@ -1082,6 +1136,7 @@ impl AggregateExec {
             cache: Arc::new(cache),
             dynamic_filter: None,
             group_counts: Default::default(),
+            final_counterpart: Default::default(),
         };
 
         exec.init_dynamic_filter();
@@ -1252,9 +1307,9 @@ impl AggregateExec {
             }
 
             if self.should_use_single_hash_stream(context) {
-                return Ok(StreamType::SingleHash(SingleHashAggregateStream::new(
-                    self, context, partition,
-                )?));
+                return Ok(StreamType::SingleHash(
+                    FinalHashAggregateStream::new_single(self, context, partition)?,
+                ));
             }
         }
 
@@ -2040,6 +2095,7 @@ impl ExecutionPlan for AggregateExec {
             cache: _,
             dynamic_filter,
             group_counts: _,
+            final_counterpart: _,
         } = self;
         let PhysicalGroupBy {
             expr,
@@ -2433,6 +2489,7 @@ impl ExecutionPlan for AggregateExec {
             dynamic_filter,
             // Runtime execution state, rebuilt empty on decode.
             group_counts: _,
+            final_counterpart: _,
         } = self;
 
         let input = ctx.encode_child(input)?;
@@ -4044,7 +4101,7 @@ mod tests {
         let aggregates_v0: Vec<Arc<AggregateFunctionExpr>> =
             vec![Arc::new(test_median_agg_expr(Arc::clone(&input_schema))?)];
 
-        // Use the fast path in `single_stream.rs`.
+        // Use the single hash stream.
         let aggregates_v2: Vec<Arc<AggregateFunctionExpr>> = vec![Arc::new(
             AggregateExprBuilder::new(avg_udaf(), vec![col("b", &input_schema)?])
                 .schema(Arc::clone(&input_schema))
@@ -4394,7 +4451,7 @@ mod tests {
         )
     }
 
-    /// For single aggregation, ensures `SingleHashAggregateStream` is used when
+    /// For single aggregation, ensures the single hash stream is used when
     /// enabled by migration config.
     #[tokio::test]
     async fn single_aggregate_planning() -> Result<()> {
