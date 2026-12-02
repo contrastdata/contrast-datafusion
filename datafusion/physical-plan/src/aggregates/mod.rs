@@ -4286,6 +4286,96 @@ mod tests {
         Ok(())
     }
 
+    /// A column that a filter fixes is no constant of a grouping-set aggregate's output: the
+    /// sets that leave it out write NULL in its place. A final aggregate that took it as one
+    /// would read its input as sorted by it, and emit the groups of rows that alternate
+    /// between the value and NULL more than once.
+    #[test]
+    fn grouping_sets_keep_no_constant_of_a_column_some_set_leaves_out() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::UInt32, true),
+            Field::new("b", DataType::Float64, true),
+        ]));
+        let input: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(Arc::clone(&schema)));
+        let a_is_7 = binary(
+            col("a", &schema)?,
+            Operator::Eq,
+            lit(ScalarValue::UInt32(Some(7))),
+            &schema,
+        )?;
+        let filtered: Arc<dyn ExecutionPlan> =
+            Arc::new(FilterExecBuilder::new(a_is_7, input).build()?);
+        let a = col("a", &schema)?;
+        assert!(
+            filtered
+                .equivalence_properties()
+                .is_expr_constant(&a)
+                .is_some()
+        );
+        let aggregate = |has_grouping_set, groups| -> Result<Arc<AggregateExec>> {
+            let group_by = PhysicalGroupBy::new(
+                vec![
+                    (col("a", &schema)?, "a".to_string()),
+                    (col("b", &schema)?, "b".to_string()),
+                ],
+                vec![
+                    (lit(ScalarValue::UInt32(None)), "a".to_string()),
+                    (lit(ScalarValue::Float64(None)), "b".to_string()),
+                ],
+                groups,
+                has_grouping_set,
+            );
+            let count = Arc::new(
+                AggregateExprBuilder::new(count_udaf(), vec![lit(1i8)])
+                    .schema(Arc::clone(&schema))
+                    .alias("COUNT(1)")
+                    .build()?,
+            );
+            Ok(Arc::new(AggregateExec::try_new(
+                AggregateMode::Partial,
+                group_by,
+                vec![count],
+                vec![None],
+                Arc::clone(&filtered),
+                Arc::clone(&schema),
+            )?))
+        };
+        // ROLLUP(a, b): the grand total leaves `a` out.
+        let rollup = aggregate(
+            true,
+            vec![vec![true, true], vec![false, true], vec![false, false]],
+        )?;
+        let out_a = col("a", &rollup.schema())?;
+        assert!(
+            rollup
+                .properties()
+                .equivalence_properties()
+                .is_expr_constant(&out_a)
+                .is_none()
+        );
+        // Every set holds `a`: grouping-set aggregates keep no equivalences of their input
+        // (apache/datafusion#24422), so it is no constant either.
+        let held = aggregate(true, vec![vec![false, true], vec![false, false]])?;
+        let out_a = col("a", &held.schema())?;
+        assert!(
+            held.properties()
+                .equivalence_properties()
+                .is_expr_constant(&out_a)
+                .is_none()
+        );
+        // A plain GROUP BY keeps it too.
+        let plain = aggregate(false, vec![vec![false, false]])?;
+        let out_a = col("a", &plain.schema())?;
+        assert!(
+            plain
+                .properties()
+                .equivalence_properties()
+                .is_expr_constant(&out_a)
+                .is_some()
+        );
+        Ok(())
+    }
+
     async fn check_grouping_sets(
         input: Arc<dyn ExecutionPlan>,
         spill: bool,
