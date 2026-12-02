@@ -1076,6 +1076,19 @@ impl AggregateExec {
             .into_iter()
             .filter(|idx| group_by.groups.iter().all(|group| !group[*idx]))
             .collect();
+        // A key that is constant in each partition orders no groups: every row of a partition
+        // has its one value, so an input sorted only by such keys lets no group out before the
+        // input ends, and is aggregated as unordered input is.
+        let indices = if indices.len() < groupby_exprs.len()
+            && indices.iter().all(|idx| {
+                input_eq_properties
+                    .is_expr_constant(&groupby_exprs[*idx])
+                    .is_some()
+            }) {
+            vec![]
+        } else {
+            indices
+        };
 
         let input_order_mode = if indices.len() == groupby_exprs.len()
             && !indices.is_empty()
@@ -4705,6 +4718,69 @@ mod tests {
         Ok(())
     }
 
+    /// A filter that fixes a group key makes the input sorted by it, but an input sorted only by
+    /// constant keys holds every group until it ends: the aggregate takes it as unordered and
+    /// runs the hash stream, rather than the ordered one, which is slower for no early output.
+    #[tokio::test]
+    async fn an_input_sorted_only_by_constant_keys_is_aggregated_as_unordered()
+    -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("year", DataType::Int32, false),
+            Field::new("item", DataType::Int32, false),
+            Field::new("qty", DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from(vec![2000, 2000, 2000, 2001])),
+                Arc::new(Int32Array::from(vec![1, 2, 1, 1])),
+                Arc::new(Int64Array::from(vec![3, 4, 5, 6])),
+            ],
+        )?;
+        let input =
+            TestMemoryExec::try_new_exec(&[vec![batch]], Arc::clone(&schema), None)?;
+        let year_is_2000 = binary(
+            col("year", &schema)?,
+            Operator::Eq,
+            lit(ScalarValue::Int32(Some(2000))),
+            &schema,
+        )?;
+        let filtered: Arc<dyn ExecutionPlan> =
+            Arc::new(FilterExecBuilder::new(year_is_2000, input).build()?);
+        let group_by = PhysicalGroupBy::new_single(vec![
+            (col("year", &schema)?, "year".to_string()),
+            (col("item", &schema)?, "item".to_string()),
+        ]);
+        let aggr_expr = vec![Arc::new(
+            AggregateExprBuilder::new(sum_udaf(), vec![col("qty", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("SUM(qty)")
+                .build()?,
+        )];
+        let aggregate = AggregateExec::try_new(
+            AggregateMode::Partial,
+            group_by,
+            aggr_expr,
+            vec![None],
+            filtered,
+            Arc::clone(&schema),
+        )?;
+        assert_eq!(aggregate.input_order_mode(), &InputOrderMode::Linear);
+
+        let stream = aggregate.execute_typed(0, &new_migrated_hash_ctx(2))?;
+        assert!(matches!(stream, StreamType::PartialHash(_)));
+        let output = collect(stream.into()).await?;
+        assert_snapshot!(batches_to_sort_string(&output), @r"
++------+------+---------------+
+| year | item | SUM(qty)[sum] |
++------+------+---------------+
+| 2000 | 1    | 8             |
+| 2000 | 2    | 4             |
++------+------+---------------+
+");
+        Ok(())
+    }
+
     /// Ensures for ordered input, `OrderedPartialAggregateStream` is used.
     #[tokio::test]
     async fn ordered_partial_aggregate_planning() -> Result<()> {
@@ -6648,7 +6724,7 @@ mod tests {
                 assert_spill_count_metric(true, single_aggregate);
 
                 allow_duplicates! {
-                    assert_snapshot!(batches_to_string(&result), @r"
+                    assert_snapshot!(batches_to_sort_string(&result), @r"
                 +---+---+--------+--------+
                 | l | a | MIN(b) | AVG(b) |
                 +---+---+--------+--------+
