@@ -4488,6 +4488,31 @@ mod tests {
         Ok(())
     }
 
+    /// A single aggregation that runs out of memory without temporary files says that it is
+    /// the single stage that cannot spill.
+    #[tokio::test]
+    async fn single_aggregate_without_spilling_names_its_stage() -> Result<()> {
+        use datafusion_execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
+        let single = single_test_aggregate()?;
+        let runtime = RuntimeEnvBuilder::default()
+            .with_memory_limit(1, 1.0)
+            .with_disk_manager_builder(
+                DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled),
+            )
+            .build_arc()?;
+        let task_ctx = Arc::new(
+            TaskContext::default()
+                .with_runtime(runtime)
+                .with_session_config(migrated_hash_session_config(2)),
+        );
+        let stream = single.execute_typed(0, &task_ctx)?;
+        assert!(matches!(stream, StreamType::SingleHash(_)));
+        let err = collect(stream.into()).await.unwrap_err().to_string();
+        assert!(err.contains("Single hash aggregate cannot spill"), "{err}");
+        assert!(err.contains("SingleHashAggregateStream[0]"), "{err}");
+        Ok(())
+    }
+
     fn partial_reduce_test_aggregate() -> Result<AggregateExec> {
         let schema = Arc::new(Schema::new(vec![
             Field::new("a", DataType::UInt32, false),
