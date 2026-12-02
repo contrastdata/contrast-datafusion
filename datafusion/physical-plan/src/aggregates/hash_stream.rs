@@ -1645,18 +1645,20 @@ impl FinalHashAggregateStream {
         let reclaimer = (partition_spill.is_some() && handoff.is_none())
             .then(aggregate_reclaimer)
             .flatten();
+        let stage = if hash_table.of_rows() {
+            "Single"
+        } else {
+            "Final"
+        };
+        let name = format!("{stage}HashAggregateStream[{partition}]");
         let reservation = match (handed, &reclaimer) {
             (Some(reservation), _) => reservation,
-            (None, Some(reclaimer)) => {
-                MemoryConsumer::new(format!("FinalHashAggregateStream[{partition}]"))
-                    .with_reclaimer(Arc::clone(reclaimer) as Arc<dyn MemoryReclaimer>)
-                    .register(context.memory_pool())
-            }
-            (None, None) => {
-                MemoryConsumer::new(format!("FinalHashAggregateStream[{partition}]"))
-                    .with_can_spill(can_spill)
-                    .register(context.memory_pool())
-            }
+            (None, Some(reclaimer)) => MemoryConsumer::new(name)
+                .with_reclaimer(Arc::clone(reclaimer) as Arc<dyn MemoryReclaimer>)
+                .register(context.memory_pool()),
+            (None, None) => MemoryConsumer::new(name)
+                .with_can_spill(can_spill)
+                .register(context.memory_pool()),
         };
         hash_table.reserve_expected_groups(
             origin,
@@ -1970,9 +1972,10 @@ impl FinalHashAggregateStream {
                     Err(e @ DataFusionError::ResourcesExhausted(_)) => {
                         // OOM and don't support spilling from configuration
                         let Some(spill_context) = spill_context else {
-                            return Self::break_with_err(e.context(
-                                "Final hash aggregate cannot spill because temporary files are not enabled in the DiskManager",
-                            ));
+                            let stage = if self.single { "Single" } else { "Final" };
+                            return Self::break_with_err(e.context(format!(
+                                "{stage} hash aggregate cannot spill because temporary files are not enabled in the DiskManager",
+                            )));
                         };
                         // A table of one group splits no further: spilling would write the
                         // group and read it back to aggregate it again, freeing nothing, as for
