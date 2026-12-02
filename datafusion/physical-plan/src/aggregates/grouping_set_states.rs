@@ -4,9 +4,9 @@
 
 //! The state rows of an aggregation's grouping sets, unaggregated.
 //!
-//! A single aggregation whose groups do not fit hands the states of the rest of its input to a
-//! final hash aggregation, which spills by partition, as Spark's `Expand` and Trino's `GroupId`
-//! hand their rows to an aggregation.
+//! A single aggregation whose groups do not fit turns the rest of its input into these states,
+//! which its final counterpart aggregates and spills by partition, as Spark's `Expand` and Trino's
+//! `GroupId` hand their rows to an aggregation.
 
 use std::pin::Pin;
 use std::sync::Arc;
