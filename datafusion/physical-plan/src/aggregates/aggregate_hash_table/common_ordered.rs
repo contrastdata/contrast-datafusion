@@ -85,9 +85,6 @@ pub(in crate::aggregates) struct OrderedAggregateTable<OrderedAggrMode> {
     /// to pass through or spill its current state.
     pub(super) state_schema: SchemaRef,
 
-    /// Maximum rows per emitted output batch, from config `batch_size`.
-    pub(super) batch_size: usize,
-
     /// Grouping and accumulator-specific timing metrics.
     pub(super) group_by_metrics: GroupByMetrics,
 
@@ -174,7 +171,6 @@ impl<AggrMode> OrderedAggregateTable<AggrMode> {
         Ok(Self {
             output_schema,
             state_schema,
-            batch_size,
             group_by_metrics,
             buffer: OrderedAggregateTableBuffer {
                 group_by: Arc::clone(&agg.group_by),
@@ -341,38 +337,11 @@ impl<AggrMode> OrderedAggregateTable<AggrMode> {
         Ok(())
     }
 
-    /// Emits groups allowed by `GroupOrdering`, leaving only the current
-    /// unfinished ordered-key range buffered.
+    /// Removes the selected groups once and materializes their output columns.
+    /// The caller passes what `GroupOrdering` proves complete, and slices the
+    /// batch to its output size: removing a prefix shifts every group that stays.
     ///
     /// This common utility is used by ordered partial and ordered final aggregation.
-    ///
-    /// # Argument: `is_final`
-    ///
-    /// - `true`: output final aggregate values.
-    /// - `false`: output partial accumulator states.
-    pub(super) fn next_output_batch_for_mode(
-        &mut self,
-        is_final: bool,
-    ) -> Result<Option<RecordBatch>> {
-        if self.buffer.group_values.is_empty() {
-            return Ok(None);
-        }
-
-        let Some(emit_to) = self.buffer.group_ordering.emit_to() else {
-            return Ok(None);
-        };
-        let emit_to = match emit_to {
-            EmitTo::First(n) => EmitTo::First(n.min(self.batch_size)),
-            EmitTo::All if self.num_groups() > self.batch_size => {
-                EmitTo::First(self.batch_size)
-            }
-            EmitTo::All => EmitTo::All,
-        };
-        self.materialize_groups(emit_to, is_final).map(Some)
-    }
-
-    /// Removes the selected groups once and materializes their output columns.
-    /// The caller chooses the completed prefix and any output-size limit.
     ///
     /// # Argument: `is_final`
     ///
@@ -385,11 +354,7 @@ impl<AggrMode> OrderedAggregateTable<AggrMode> {
     ) -> Result<RecordBatch> {
         let timer = self.group_by_metrics.emitting_time.timer();
         let mut output = self.buffer.group_values.emit(emit_to)?;
-        // EOF can also emit a prefix when a caller limits its batch size,
-        // but the completed ordering state no longer tracks group indexes.
-        if let EmitTo::First(n) = emit_to
-            && matches!(self.buffer.group_ordering.emit_to(), Some(EmitTo::First(_)))
-        {
+        if let EmitTo::First(n) = emit_to {
             self.buffer.group_ordering.remove_groups(n);
         }
 

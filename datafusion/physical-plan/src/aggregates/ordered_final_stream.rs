@@ -61,6 +61,17 @@ use crate::{InputOrderMode, RecordBatchStream, SendableRecordBatchStream};
 ///   batch and full index remain live until the run is written.
 /// - After input ends, merge the sorted runs and replay them through a fully
 ///   ordered final aggregate stream.
+///
+/// # Output
+///
+/// The groups the input ordering proves complete, and every group left when the
+/// input ends, are taken out of the table once, as one batch, and emitted as
+/// `batch_size` slices that share its buffers. Taking them `batch_size` at a
+/// time with [`EmitTo::First`] shifts every group that stays on each removal,
+/// which is quadratic in the groups of one ordered key: all of them, when that
+/// key is constant.
+///
+/// [`EmitTo::First`]: datafusion_expr::EmitTo::First
 pub(crate) struct OrderedFinalAggregateStream {
     schema: SchemaRef,
     input: SendableRecordBatchStream,
@@ -70,6 +81,8 @@ pub(crate) struct OrderedFinalAggregateStream {
     /// Whether the input is sorted on all the group keys: the table then holds only the groups
     /// still open, a bounded amount, which is counted rather than refused.
     sorted: bool,
+    /// Maximum rows per emitted output batch, from config `batch_size`.
+    batch_size: usize,
 }
 
 /// Spill configuration and accumulated runs for partially ordered final
@@ -108,7 +121,13 @@ enum OrderedFinalAggregateState {
         spill_context: Box<OrderedFinalSpillContext>,
     },
     ProducingOutput {
-        table: OrderedAggregateTable<FinalMarker>,
+        /// Finalized groups not emitted yet. Each poll emits the first `batch_size`
+        /// rows and keeps the remaining slice.
+        batch: RecordBatch,
+        /// Memory reserved for `batch` until its last slice is handed on.
+        batch_memory: usize,
+        /// `ReadingInput` to resume aggregation; `Done` after the input ended.
+        next: Box<OrderedFinalAggregateState>,
     },
     PreparingMergeInput {
         table: OrderedAggregateTable<FinalMarker>,
@@ -327,6 +346,7 @@ impl OrderedFinalAggregateStream {
                 spill_context,
             }),
             sorted: matches!(input_order_mode, InputOrderMode::Sorted),
+            batch_size,
         })
     }
 
@@ -374,6 +394,7 @@ impl OrderedFinalAggregateStream {
                 spill_context: None,
             }),
             sorted: true,
+            batch_size,
         })
     }
 
@@ -406,8 +427,36 @@ impl OrderedFinalAggregateStream {
         }
     }
 
-    /// Consumes one ordered partial-state input batch, then immediately emits
-    /// finalized groups if the ordering proves any group is ready.
+    /// Returns the state that emits `batch`, the groups just taken out of the
+    /// table, and then moves to `next`. `table_memory` is what the table keeps
+    /// reserved meanwhile.
+    ///
+    /// The batch is built from the state the table held for those groups, and
+    /// replaces it: it is counted, not refused. A batch of one slice is handed on
+    /// at once and is not counted.
+    fn producing_output(
+        &mut self,
+        batch: RecordBatch,
+        table_memory: usize,
+        next: OrderedFinalAggregateState,
+    ) -> OrderedFinalAggregateState {
+        let batch_memory = if batch.num_rows() > self.batch_size {
+            batch.get_array_memory_size()
+        } else {
+            0
+        };
+        self.reservation
+            .resize(table_memory.saturating_add(batch_memory));
+        OrderedFinalAggregateState::ProducingOutput {
+            batch,
+            batch_memory,
+            next: Box::new(next),
+        }
+    }
+
+    /// Consumes one ordered partial-state input batch, then takes every group the
+    /// ordering proves complete out of the table to emit it. When the input ends,
+    /// takes every group left.
     ///
     /// See comments at `poll_next()` for details.
     ///
@@ -514,30 +563,25 @@ impl OrderedFinalAggregateStream {
                     Ok(None)
                 } else {
                     let timer = elapsed_compute.timer();
-                    let result = table.next_output_batch();
+                    let result = table.take_completed_output_batch();
                     timer.done();
                     result
                 };
 
                 match result {
-                    // Some finalized groups can be emitted. Yield them, then
-                    // continue aggregating input in the current state.
+                    // Some groups are complete. Emit them, then continue
+                    // aggregating input.
                     Ok(Some(batch)) => {
-                        // What emitting leaves is counted, not refused: it hands the batch on.
-                        self.reservation.resize(self.reservation_size_for_table(
-                            &table,
-                            spill_context.as_deref(),
-                        ));
-                        let next_state = OrderedFinalAggregateState::ReadingInput {
+                        let table_memory = self
+                            .reservation_size_for_table(&table, spill_context.as_deref());
+                        let next = OrderedFinalAggregateState::ReadingInput {
                             table,
                             spill_context,
                         };
-
-                        ControlFlow::Break((
-                            Poll::Ready(Some(Ok(
-                                batch.record_output(&self.baseline_metrics)
-                            ))),
-                            next_state,
+                        ControlFlow::Continue(self.producing_output(
+                            batch,
+                            table_memory,
+                            next,
                         ))
                     }
                     // Can't do early emit, continue aggregating.
@@ -575,10 +619,29 @@ impl OrderedFinalAggregateStream {
                         )
                     }
                     _ => {
+                        // Every group left is complete.
                         table.input_done();
-                        ControlFlow::Continue(
-                            OrderedFinalAggregateState::ProducingOutput { table },
-                        )
+                        let timer = self.baseline_metrics.elapsed_compute().timer();
+                        let result = table.take_completed_output_batch();
+                        drop(table);
+                        timer.done();
+
+                        match result {
+                            Ok(Some(batch)) => {
+                                ControlFlow::Continue(self.producing_output(
+                                    batch,
+                                    0,
+                                    OrderedFinalAggregateState::Done,
+                                ))
+                            }
+                            Ok(None) => {
+                                ControlFlow::Continue(OrderedFinalAggregateState::Done)
+                            }
+                            Err(e) => ControlFlow::Break((
+                                Poll::Ready(Some(Err(e))),
+                                OrderedFinalAggregateState::Done,
+                            )),
+                        }
                     }
                 }
             }
@@ -730,10 +793,8 @@ impl OrderedFinalAggregateStream {
         }
     }
 
-    /// Emits one batch after input is exhausted.
-    ///
-    /// `table.input_done()` has already made every remaining group safe to emit,
-    /// so this state keeps draining until the table is empty.
+    /// Emits one `batch_size` slice of a batch of finalized groups, without
+    /// touching the table. The slices share the batch's buffers.
     ///
     /// See comments at `poll_next()` for details.
     ///
@@ -742,54 +803,37 @@ impl OrderedFinalAggregateStream {
         &mut self,
         original_state: OrderedFinalAggregateState,
     ) -> OrderedFinalAggregateStateTransition {
-        let OrderedFinalAggregateState::ProducingOutput { table } = original_state else {
+        let OrderedFinalAggregateState::ProducingOutput {
+            batch,
+            batch_memory,
+            next,
+        } = original_state
+        else {
             return Self::break_with_internal_err(
                 "Ordered final aggregate stream expected ProducingOutput state",
             );
         };
 
-        let mut table = table;
-        let elapsed_compute = self.baseline_metrics.elapsed_compute().clone();
-        let timer = elapsed_compute.timer();
-        let result = table.next_output_batch();
-        timer.done();
-
-        match result {
-            Ok(Some(batch)) => {
-                let next_state = if table.is_empty() {
-                    drop(table);
-                    if let Err(e) = self.reservation.try_resize(0) {
-                        return ControlFlow::Break((
-                            Poll::Ready(Some(Err(e))),
-                            OrderedFinalAggregateState::Done,
-                        ));
-                    }
-                    OrderedFinalAggregateState::Done
-                } else {
-                    // Emitting grows the table by at most the batch it materializes, which it
-                    // hands on at once: it is counted, not refused.
-                    self.reservation.resize(table.memory_size());
-                    OrderedFinalAggregateState::ProducingOutput { table }
-                };
-
-                ControlFlow::Break((
-                    Poll::Ready(Some(Ok(batch.record_output(&self.baseline_metrics)))),
-                    next_state,
-                ))
-            }
-            Err(e) => ControlFlow::Break((
-                Poll::Ready(Some(Err(e))),
-                OrderedFinalAggregateState::ProducingOutput { table },
-            )),
-            Ok(None) => {
-                drop(table);
-                let next_state = OrderedFinalAggregateState::Done;
-                if let Err(e) = self.reservation.try_resize(0) {
-                    return ControlFlow::Break((Poll::Ready(Some(Err(e))), next_state));
-                }
-                ControlFlow::Continue(next_state)
-            }
+        if batch.num_rows() > self.batch_size {
+            let output = batch.slice(0, self.batch_size);
+            let batch = batch.slice(self.batch_size, batch.num_rows() - self.batch_size);
+            return ControlFlow::Break((
+                Poll::Ready(Some(Ok(output.record_output(&self.baseline_metrics)))),
+                OrderedFinalAggregateState::ProducingOutput {
+                    batch,
+                    batch_memory,
+                    next,
+                },
+            ));
         }
+
+        // The last slice hands the buffers to the consumer.
+        self.reservation
+            .resize(self.reservation.size().saturating_sub(batch_memory));
+        ControlFlow::Break((
+            Poll::Ready(Some(Ok(batch.record_output(&self.baseline_metrics)))),
+            *next,
+        ))
     }
 }
 
@@ -810,17 +854,20 @@ impl Stream for OrderedFinalAggregateStream {
     ///
     /// ReadingInput
     ///   -> ReadingInput
-    ///      Merge one input batch. If it fits in memory, optionally yield groups
-    ///      proven complete by the input ordering, then read the next batch.
+    ///      Merge one input batch. If it fits in memory and the input ordering
+    ///      proves no group complete, read the next batch.
     ///   -> Spilling
     ///      The table cannot reserve enough memory. Move all current states into
     ///      one fully group-key-sorted spill run.
     ///   -> ProducingOutput
-    ///      Input was exhausted without spilling. Mark every remaining group as
-    ///      complete and produce its final result.
+    ///      The input ordering proved some groups complete, or input was
+    ///      exhausted without spilling, which completes every remaining group.
+    ///      Take those groups out of the table once, as one batch.
     ///   -> PreparingMergeInput
     ///      Input was exhausted after spilling. Spill the last in-memory run and
     ///      construct the ordered input used to merge all spill files.
+    ///   -> Done
+    ///      Input was exhausted without spilling and no group is left.
     ///
     /// Spilling
     ///   -> ReadingInput
@@ -841,10 +888,12 @@ impl Stream for OrderedFinalAggregateStream {
     ///
     /// ProducingOutput
     ///   -> ProducingOutput
-    ///      One remaining final aggregate batch was yielded; repeat to continue
-    ///      draining the table.
+    ///      One `batch_size` slice of the batch was yielded; more are left.
+    ///   -> ReadingInput
+    ///      The last slice of groups completed by the input ordering was
+    ///      yielded; resume reading the input.
     ///   -> Done
-    ///      All remaining groups were emitted.
+    ///      The last slice of the groups left at the end of input was yielded.
     ///
     /// Done
     ///   -> (end)

@@ -94,10 +94,17 @@ impl OrderedAggregateTable<FinalMarker> {
         self.aggregate_evaluated_batch(&evaluated_batch, true)
     }
 
-    /// See comments in `ordered_partial_stream::next_output_batch`
-    pub(in crate::aggregates) fn next_output_batch(
+    /// Materializes the final values of all groups proven complete by the input
+    /// ordering, leaving the active ordered-key range in the table.
+    pub(in crate::aggregates) fn take_completed_output_batch(
         &mut self,
     ) -> Result<Option<RecordBatch>> {
-        self.next_output_batch_for_mode(true)
+        if self.is_empty() {
+            return Ok(None);
+        }
+        let Some(emit_to) = self.group_ordering().emit_to() else {
+            return Ok(None);
+        };
+        self.materialize_groups(emit_to, true).map(Some)
     }
 }
