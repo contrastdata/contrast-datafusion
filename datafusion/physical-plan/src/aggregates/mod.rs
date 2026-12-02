@@ -1118,7 +1118,17 @@ impl AggregateExec {
             let partitioning = input
                 .output_partitioning()
                 .project(&held_by_every_set, input.equivalence_properties());
-            cache = cache.with_partitioning(partitioning);
+            // Nor do they keep what the input knew of the others: a column that a filter
+            // fixed holds NULL in the rows of the sets that leave it out, so it is neither
+            // constant nor ordered as the input's was.
+            let constraints = cache.equivalence_properties().constraints().clone();
+            let eq_properties = input
+                .equivalence_properties()
+                .project(&held_by_every_set, Arc::clone(&schema))
+                .with_constraints(constraints);
+            cache = cache
+                .with_partitioning(partitioning)
+                .with_eq_properties(eq_properties);
         }
 
         let mut exec = AggregateExec {
@@ -3385,7 +3395,7 @@ mod tests {
     use datafusion_execution::runtime_env::RuntimeEnvBuilder;
     use datafusion_expr::function::{AccumulatorArgs, StateFieldsArgs};
     use datafusion_expr::{
-        Accumulator, AggregateUDF, AggregateUDFImpl, EmitTo, GroupsAccumulator,
+        Accumulator, AggregateUDF, AggregateUDFImpl, EmitTo, GroupsAccumulator, Operator,
         Signature, Volatility,
     };
     use datafusion_functions_aggregate::approx_percentile_cont::approx_percentile_cont_udaf;
@@ -3399,7 +3409,7 @@ mod tests {
     use datafusion_physical_expr::Partitioning;
     use datafusion_physical_expr::PhysicalSortExpr;
     use datafusion_physical_expr::aggregate::AggregateExprBuilder;
-    use datafusion_physical_expr::expressions::{Literal, NotExpr};
+    use datafusion_physical_expr::expressions::{Literal, NotExpr, binary};
 
     use crate::projection::ProjectionExec;
     use crate::repartition::RepartitionExec;
@@ -3562,6 +3572,95 @@ mod tests {
                 .with_runtime(runtime)
                 .with_session_config(migrated_hash_session_config(batch_size)),
         ))
+    }
+
+    /// A column that a filter fixes is no constant of a grouping-set aggregate's output: the
+    /// sets that leave it out write NULL in its place. A final aggregate that took it as one
+    /// would read its input as sorted by it, and emit the groups of rows that alternate
+    /// between the value and NULL more than once.
+    #[test]
+    fn grouping_sets_keep_no_constant_of_a_column_some_set_leaves_out() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::UInt32, true),
+            Field::new("b", DataType::Float64, true),
+        ]));
+        let input: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(Arc::clone(&schema)));
+        let a_is_7 = binary(
+            col("a", &schema)?,
+            Operator::Eq,
+            lit(ScalarValue::UInt32(Some(7))),
+            &schema,
+        )?;
+        let filtered: Arc<dyn ExecutionPlan> =
+            Arc::new(FilterExecBuilder::new(a_is_7, input).build()?);
+        let a = col("a", &schema)?;
+        assert!(
+            filtered
+                .equivalence_properties()
+                .is_expr_constant(&a)
+                .is_some()
+        );
+        let aggregate = |has_grouping_set, groups| -> Result<Arc<AggregateExec>> {
+            let group_by = PhysicalGroupBy::new(
+                vec![
+                    (col("a", &schema)?, "a".to_string()),
+                    (col("b", &schema)?, "b".to_string()),
+                ],
+                vec![
+                    (lit(ScalarValue::UInt32(None)), "a".to_string()),
+                    (lit(ScalarValue::Float64(None)), "b".to_string()),
+                ],
+                groups,
+                has_grouping_set,
+            );
+            let count = Arc::new(
+                AggregateExprBuilder::new(count_udaf(), vec![lit(1i8)])
+                    .schema(Arc::clone(&schema))
+                    .alias("COUNT(1)")
+                    .build()?,
+            );
+            Ok(Arc::new(AggregateExec::try_new(
+                AggregateMode::Partial,
+                group_by,
+                vec![count],
+                vec![None],
+                Arc::clone(&filtered),
+                Arc::clone(&schema),
+            )?))
+        };
+        // ROLLUP(a, b): the grand total leaves `a` out.
+        let rollup = aggregate(
+            true,
+            vec![vec![true, true], vec![false, true], vec![false, false]],
+        )?;
+        let out_a = col("a", &rollup.schema())?;
+        assert!(
+            rollup
+                .properties()
+                .equivalence_properties()
+                .is_expr_constant(&out_a)
+                .is_none()
+        );
+        // Every set holds `a`: it stays constant.
+        let held = aggregate(true, vec![vec![false, true], vec![false, false]])?;
+        let out_a = col("a", &held.schema())?;
+        assert!(
+            held.properties()
+                .equivalence_properties()
+                .is_expr_constant(&out_a)
+                .is_some()
+        );
+        // A plain GROUP BY keeps it too.
+        let plain = aggregate(false, vec![vec![false, false]])?;
+        let out_a = col("a", &plain.schema())?;
+        assert!(
+            plain
+                .properties()
+                .equivalence_properties()
+                .is_expr_constant(&out_a)
+                .is_some()
+        );
+        Ok(())
     }
 
     async fn check_grouping_sets(
