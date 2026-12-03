@@ -17,6 +17,8 @@
   under the License.
 -->
 
+> **This is [Lakeserve](https://github.com/contrastdata/lakeserve)'s fork of Apache DataFusion.** Branch `lakeserve` is upstream 56.0.0 with the changes Lakeserve needs; Lakeserve builds against the tags of this branch that its `Cargo.toml` pins (such as `contrast-56.0.0-1`). For DataFusion itself, use [apache/datafusion](https://github.com/apache/datafusion). Changes to the fork go through pull requests against `lakeserve`; the rest of this README is upstream's.
+
 # Apache DataFusion
 
 [![Crates.io][crates-badge]][crates-url]
