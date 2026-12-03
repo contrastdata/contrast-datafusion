@@ -110,6 +110,19 @@ pub trait ParquetFileReaderFactory: Debug + Send + Sync + 'static {
     ) -> Option<Box<dyn ParquetFilePrefetch>> {
         None
     }
+
+    /// The bytes of each of `ranges` of `partitioned_file` that a cache its
+    /// readers read through holds, so that they read them without a request to
+    /// the object store; `None` (the default) if it cannot tell. A scan leaves
+    /// unread the Bloom filters that its dynamic filters test in a row group
+    /// whose column chunks it would read from such a cache anyway.
+    fn cached_bytes(
+        &self,
+        _partitioned_file: &PartitionedFile,
+        _ranges: &[Range<u64>],
+    ) -> Option<Vec<u64>> {
+        None
+    }
 }
 
 /// Starts fetching byte ranges of a Parquet file before its reader reads them.
