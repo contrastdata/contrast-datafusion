@@ -1243,7 +1243,18 @@ impl AggregateExec {
                 let partitioning = input
                     .output_partitioning()
                     .project(&held_by_every_set, input.equivalence_properties());
-                cache.with_partitioning(partitioning)
+                // Nor do they keep what the input knew of the others: a column that a
+                // filter fixed holds NULL in the rows of the sets that leave it out. The
+                // constants and equal columns of those that every set holds remain; no
+                // ordering does, as the rows of the sets interleave
+                // (apache/datafusion#24422).
+                let mut eq_properties = input
+                    .equivalence_properties()
+                    .project(&held_by_every_set, Arc::clone(&schema));
+                eq_properties.clear_orderings();
+                cache
+                    .with_partitioning(partitioning)
+                    .with_eq_properties(eq_properties)
             } else {
                 cache
             }
@@ -4458,15 +4469,33 @@ mod tests {
                 .is_expr_constant(&out_a)
                 .is_none()
         );
-        // Every set holds `a`: grouping-set aggregates keep no equivalences of their input
-        // (apache/datafusion#24422), so it is no constant either.
+        // Every set holds `a`: it stays constant, also above the final aggregate.
         let held = aggregate(true, vec![vec![false, true], vec![false, false]])?;
         let out_a = col("a", &held.schema())?;
         assert!(
             held.properties()
                 .equivalence_properties()
                 .is_expr_constant(&out_a)
-                .is_none()
+                .is_some()
+        );
+        // No ordering survives the interleaved rows of the sets (apache/datafusion#24422).
+        assert!(held.properties().output_ordering().is_none());
+        let final_group_by = held.group_expr().as_final();
+        let final_aggregate = AggregateExec::try_new(
+            AggregateMode::Final,
+            final_group_by,
+            held.aggr_expr().to_vec(),
+            held.filter_expr().to_vec(),
+            Arc::clone(&held) as Arc<dyn ExecutionPlan>,
+            Arc::clone(&schema),
+        )?;
+        let final_a = col("a", &final_aggregate.schema())?;
+        assert!(
+            final_aggregate
+                .properties()
+                .equivalence_properties()
+                .is_expr_constant(&final_a)
+                .is_some()
         );
         // A plain GROUP BY keeps it too.
         let plain = aggregate(false, vec![vec![false, false]])?;
