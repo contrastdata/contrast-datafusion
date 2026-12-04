@@ -933,13 +933,19 @@ impl HashJoinStream {
         let is_empty = !build_side.left_data.has_matchable_build_rows();
 
         if is_empty {
-            let result = self.not_in.after_empty_build(build_batch_empty_build_side(
-                &self.schema,
-                build_side.left_data.batch(),
-                &state.batch,
+            let result = self.not_in.after_empty_build(
+                &build_side.left_data,
+                build_batch_empty_build_side(
+                    &self.schema,
+                    build_side.left_data.batch(),
+                    &state.batch,
+                    &self.column_indices,
+                    self.join_type,
+                )?,
                 &self.column_indices,
-                self.join_type,
-            )?)?;
+                &state.values,
+                state.valid_keys.as_ref(),
+            )?;
             timer.done();
             self.output_buffer.push_batch(result)?;
             self.state = HashJoinStreamState::FetchProbeBatch;
@@ -1069,12 +1075,23 @@ impl HashJoinStream {
             self.right_side_ordered,
         )?;
 
+        let mut mark_column = None;
         if let Some(not_in) = build_side.left_data.not_in() {
             right_indices = self.not_in.after_lookup(
                 not_in,
                 &state.values,
                 state.valid_keys.as_ref(),
                 right_indices,
+            );
+            // A null-aware `RightMark` (probe rows in `left_indices`, their
+            // matches in `right_indices`) marks UNKNOWN rows NULL.
+            mark_column = self.not_in.probe_marks(
+                not_in,
+                build_side.left_data.batch().num_rows(),
+                &state.values,
+                state.valid_keys.as_ref(),
+                &left_indices,
+                Some(&right_indices),
             );
         }
 
@@ -1095,7 +1112,7 @@ impl HashJoinStream {
             &self.column_indices,
             join_side,
             self.join_type,
-            None,
+            mark_column.as_ref(),
         )?;
 
         // Reclaim the array map scratch buffers now that no index array

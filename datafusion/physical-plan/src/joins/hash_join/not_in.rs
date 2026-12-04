@@ -45,7 +45,7 @@ use crate::joins::join_hash_map::ProbeOffset::{AtRow, MidChain};
 use crate::joins::join_hash_map::{JoinHashMapType, ProbeOffset};
 use crate::joins::probe_completion::ProbeSideSummary;
 use crate::joins::utils::{
-    BuildProbeJoinMetrics, JoinFilter, apply_join_filter_to_indices,
+    BuildProbeJoinMetrics, ColumnIndex, JoinFilter, apply_join_filter_to_indices,
     equal_rows_arr_with_normalized_left, matchable_join_keys, update_hash,
 };
 
@@ -59,10 +59,13 @@ pub(super) enum NotIn {
         scope: NotInScope,
         output: NotInOutput,
     },
-    /// `probe.key NOT IN (build.key)`, `CollectLeft` (`RightAnti`): emits the
-    /// probe rows whose `IN` is FALSE, decided while streaming because every
-    /// probe row sees the whole build side.
-    ProbeRows { scope: NotInScope },
+    /// `probe.key NOT IN (build.key)`, `CollectLeft` (`RightAnti`, or
+    /// `RightMark` for the `IN` mark): decided per probe row while streaming,
+    /// because every probe row sees the whole build side.
+    ProbeRows {
+        scope: NotInScope,
+        output: NotInOutput,
+    },
 }
 
 /// Which rows of the other side a NULL can make a row's `IN` UNKNOWN for.
@@ -81,12 +84,13 @@ pub(super) enum NotInScope {
     Correlated { value_keys: usize },
 }
 
-/// What a [`NotIn::BuildRows`] join emits.
+/// What a `NOT IN` join emits, of the rows of the side it decides for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum NotInOutput {
-    /// `LeftAnti`: the build rows whose mark is FALSE.
+    /// `LeftAnti` / `RightAnti`: the rows whose mark is FALSE.
     Rows,
-    /// `LeftMark`: every build row with its mark, a nullable Boolean column.
+    /// `LeftMark` / `RightMark`: every row with its mark, a nullable Boolean
+    /// column.
     Mark,
 }
 
@@ -101,16 +105,22 @@ impl NotIn {
         has_filter: bool,
     ) -> Result<Self> {
         // The join type and mode come first: no value key count can make up
-        // for them. `None` is `RightAnti`, which emits probe rows.
-        let output = match (join_type, partition_mode) {
-            (JoinType::LeftAnti, _) => Some(NotInOutput::Rows),
-            (JoinType::LeftMark, _) => Some(NotInOutput::Mark),
-            // `PartitionMode::CollectLeft` is safe because `RightAnti` is
+        // for them. `probe_rows` joins (`RightAnti`, `RightMark`) decide for
+        // the probe rows.
+        let (output, probe_rows) = match (join_type, partition_mode) {
+            (JoinType::LeftAnti, _) => (NotInOutput::Rows, false),
+            (JoinType::LeftMark, _) => (NotInOutput::Mark, false),
+            // `PartitionMode::CollectLeft` is safe because these joins are
             // probe-driven: every probe row sees the whole build side.
-            (JoinType::RightAnti, PartitionMode::CollectLeft) => None,
+            (JoinType::RightAnti, PartitionMode::CollectLeft) => {
+                (NotInOutput::Rows, true)
+            }
+            (JoinType::RightMark, PartitionMode::CollectLeft) => {
+                (NotInOutput::Mark, true)
+            }
             _ => {
                 return plan_err!(
-                    "null_aware can only be true for LeftAnti joins and RightAnti joins with `CollectLeft` `PartitionMode`, or LeftMark joins, got {join_type} with {partition_mode}"
+                    "null_aware can only be true for LeftAnti joins and RightAnti joins with `CollectLeft` `PartitionMode`, LeftMark joins, or RightMark joins with `CollectLeft` `PartitionMode`, got {join_type} with {partition_mode}"
                 );
             }
         };
@@ -153,15 +163,16 @@ impl NotIn {
         } else {
             NotInScope::Uncorrelated
         };
-        Ok(match output {
-            Some(output) => Self::BuildRows { scope, output },
-            None => Self::ProbeRows { scope },
+        Ok(if probe_rows {
+            Self::ProbeRows { scope, output }
+        } else {
+            Self::BuildRows { scope, output }
         })
     }
 
     fn scope(self) -> NotInScope {
         match self {
-            Self::BuildRows { scope, .. } | Self::ProbeRows { scope } => scope,
+            Self::BuildRows { scope, .. } | Self::ProbeRows { scope, .. } => scope,
         }
     }
 
@@ -203,12 +214,15 @@ pub(super) enum NotInBuild {
     /// The fields are those of [`Self::BuildRowsCorrelated`].
     ProbeRowsCorrelated {
         value_keys: usize,
+        output: NotInOutput,
         scope_map: Option<Box<dyn JoinHashMapType>>,
         null_value_rows: Option<NullValueBuildRows>,
     },
     /// Uncorrelated [`NotIn::ProbeRows`].
     ProbeRowsUncorrelated {
-        /// Whether a build key is NULL: then no probe row is emitted.
+        output: NotInOutput,
+        /// Whether a build key is NULL: then no probe row is emitted, and
+        /// every unmatched probe row's mark is UNKNOWN.
         build_has_null: bool,
     },
 }
@@ -244,16 +258,20 @@ impl NotInBuild {
         match not_in {
             NotIn::ProbeRows {
                 scope: NotInScope::Uncorrelated,
+                output,
             } => Ok(Self::ProbeRowsUncorrelated {
+                output,
                 build_has_null: keys[0].logical_null_count() > 0,
             }),
             NotIn::ProbeRows {
                 scope: NotInScope::Correlated { value_keys },
+                output,
             } => {
                 let (scope_map, null_value_rows) =
                     correlated_row_state(value_keys, reservation)?;
                 Ok(Self::ProbeRowsCorrelated {
                     value_keys,
+                    output,
                     scope_map,
                     null_value_rows,
                 })
@@ -425,8 +443,9 @@ impl NotInProbe {
     /// batch's first lookup: a batch may resume lookup several times, but
     /// what it contributes to `NOT IN` is recorded once.
     ///
-    /// - Uncorrelated [`NotIn::ProbeRows`] emits probe rows, so a NULL build
-    ///   key skips every batch.
+    /// - Uncorrelated [`NotIn::ProbeRows`] anti join emits probe rows, so a
+    ///   NULL build key skips every batch. The mark join still looks up the
+    ///   matches, whose marks are TRUE.
     /// - Uncorrelated [`NotIn::BuildRows`]: record what the batch saw for the
     ///   final stage. The anti join skips once any partition saw a NULL probe
     ///   key: every unmatched mark is then UNKNOWN. This is a best-effort
@@ -454,7 +473,10 @@ impl NotInProbe {
             return Ok(false);
         };
         match not_in {
-            NotInBuild::ProbeRowsUncorrelated { build_has_null } => Ok(*build_has_null),
+            NotInBuild::ProbeRowsUncorrelated {
+                output,
+                build_has_null,
+            } => Ok(*build_has_null && *output == NotInOutput::Rows),
             NotInBuild::BuildRowsUncorrelated { output, .. } => {
                 if first_chunk {
                     // `on[0]` is the `NOT IN` value key. Only batches with rows
@@ -500,6 +522,7 @@ impl NotInProbe {
                 value_keys,
                 scope_map,
                 null_value_rows,
+                ..
             } => {
                 if !first_chunk {
                     return Ok(false);
@@ -540,11 +563,12 @@ impl NotInProbe {
         }
     }
 
-    /// After a lookup, drops the probe rows a [`NotIn::ProbeRows`] join must
-    /// not emit: when uncorrelated, those whose key is NULL, since
+    /// After a lookup, drops the probe rows a [`NotIn::ProbeRows`] anti join
+    /// must not emit: when uncorrelated, those whose key is NULL, since
     /// `NULL NOT IN (..)` is never TRUE; when correlated, those that
     /// [`Self::before_lookup`] marked UNKNOWN. `valid_keys` is the probe keys'
-    /// validity (`matchable_join_keys`), when the batch has one.
+    /// validity (`matchable_join_keys`), when the batch has one. A mark join
+    /// keeps every probe row and marks them with [`Self::probe_marks`].
     pub(super) fn after_lookup(
         &self,
         not_in: &NotInBuild,
@@ -553,6 +577,14 @@ impl NotInProbe {
         right_indices: UInt32Array,
     ) -> UInt32Array {
         match not_in {
+            NotInBuild::ProbeRowsUncorrelated {
+                output: NotInOutput::Mark,
+                ..
+            }
+            | NotInBuild::ProbeRowsCorrelated {
+                output: NotInOutput::Mark,
+                ..
+            } => right_indices,
             NotInBuild::ProbeRowsUncorrelated { .. } => {
                 let mask = valid_keys
                     .cloned()
@@ -575,10 +607,97 @@ impl NotInProbe {
         }
     }
 
+    /// The `IN` marks of a null-aware `RightMark` join's probe rows
+    /// (`probe_rows`, the rows of the probe batch the output holds), `None`
+    /// for any other join. A row that `matched` (a valid index at its
+    /// position; `None` when nothing matched) is TRUE. An unmatched one is
+    /// UNKNOWN (NULL) where its `NOT IN` is: when uncorrelated, if a build key
+    /// is NULL, or its own key is NULL and the build side has a row; when
+    /// correlated, where [`Self::before_lookup`] marked it. The rest are FALSE.
+    pub(super) fn probe_marks(
+        &self,
+        not_in: &NotInBuild,
+        build_rows: usize,
+        probe_values: &[ArrayRef],
+        valid_keys: Option<&NullBuffer>,
+        probe_rows: &UInt64Array,
+        matched: Option<&UInt32Array>,
+    ) -> Option<ArrayRef> {
+        let key_nulls = match not_in {
+            NotInBuild::ProbeRowsUncorrelated {
+                output: NotInOutput::Mark,
+                ..
+            } => valid_keys
+                .cloned()
+                .or_else(|| probe_values[0].logical_nulls())
+                .filter(|nulls| nulls.null_count() > 0),
+            NotInBuild::ProbeRowsCorrelated {
+                output: NotInOutput::Mark,
+                ..
+            } => None,
+            _ => return None,
+        };
+        let unknown = |row: usize| match not_in {
+            NotInBuild::ProbeRowsUncorrelated { build_has_null, .. } => {
+                *build_has_null
+                    || (build_rows > 0
+                        && key_nulls.as_ref().is_some_and(|nulls| nulls.is_null(row)))
+            }
+            _ => self
+                .unknown_probe_rows
+                .as_ref()
+                .is_some_and(|unknown| unknown.value(row)),
+        };
+        let marks: BooleanArray = probe_rows
+            .values()
+            .iter()
+            .enumerate()
+            .map(|(position, row)| {
+                if matched.is_some_and(|matched| matched.is_valid(position)) {
+                    Some(true)
+                } else {
+                    (!unknown(*row as usize)).then_some(false)
+                }
+            })
+            .collect();
+        Some(Arc::new(marks))
+    }
+
     /// With an empty build map the lookup is skipped and `output` holds the
-    /// probe batch as the join type emits it. Drops the probe rows that
-    /// [`Self::before_lookup`] marked UNKNOWN, as [`Self::after_lookup`] does.
-    pub(super) fn after_empty_build(&self, output: RecordBatch) -> Result<RecordBatch> {
+    /// probe batch as the join type emits it (`column_indices`). Drops the
+    /// probe rows that [`Self::before_lookup`] marked UNKNOWN, as
+    /// [`Self::after_lookup`] does, or for a mark join sets their marks, as
+    /// [`Self::probe_marks`] does.
+    pub(super) fn after_empty_build(
+        &self,
+        left_data: &JoinLeftData,
+        output: RecordBatch,
+        column_indices: &[ColumnIndex],
+        probe_values: &[ArrayRef],
+        valid_keys: Option<&NullBuffer>,
+    ) -> Result<RecordBatch> {
+        if let Some(not_in) = left_data.not_in() {
+            let probe_rows = UInt64Array::from_iter_values(0..output.num_rows() as u64);
+            if let Some(marks) = self.probe_marks(
+                not_in,
+                left_data.batch().num_rows(),
+                probe_values,
+                valid_keys,
+                &probe_rows,
+                None,
+            ) {
+                let columns = output
+                    .columns()
+                    .iter()
+                    .zip(column_indices)
+                    .map(|(column, index)| match index.side {
+                        JoinSide::None => Arc::clone(&marks),
+                        _ => Arc::clone(column),
+                    })
+                    .collect();
+                return Ok(RecordBatch::try_new(output.schema(), columns)?);
+            }
+        }
         match &self.unknown_probe_rows {
             Some(unknown) => Ok(filter_record_batch(
                 &output,

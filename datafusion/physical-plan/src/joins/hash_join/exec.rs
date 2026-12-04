@@ -1963,8 +1963,8 @@ pub struct HashJoinExec {
     /// only the probe rows that pass it take part in the three-valued logic.
     ///
     /// `JoinSelection` may swap a null-aware `LeftAnti` into a `RightAnti`
-    /// join that builds on the subquery side and decides each outer (probe)
-    /// row as it streams.
+    /// join, and a `LeftMark` into a `RightMark` join, that builds on the
+    /// subquery side and decides each outer (probe) row as it streams.
     ///
     /// Key-ordering convention (relied on positionally, not enforced): for a
     /// null-aware join, `on[..V]` are the `NOT IN` value keys and `on[V..]`
@@ -13307,7 +13307,10 @@ mod tests {
         )?;
         let scope = NotInScope::Correlated { value_keys: 1 };
         let expected = match join_type {
-            JoinType::RightAnti => NotIn::ProbeRows { scope },
+            JoinType::RightAnti => NotIn::ProbeRows {
+                scope,
+                output: NotInOutput::Rows,
+            },
             _ => NotIn::BuildRows {
                 scope,
                 output: NotInOutput::Rows,
@@ -13855,6 +13858,107 @@ mod tests {
             ");
         }
 
+        Ok(())
+    }
+
+    /// A null-aware `LeftMark` swapped into a `RightMark`, which builds the
+    /// subquery and marks the outer rows as they stream, gives every outer row
+    /// the same mark: uncorrelated (NULLs on either side, an empty or all-NULL
+    /// subquery), correlated by a scope key, and correlated by a filter only.
+    #[apply(hash_join_exec_configs)]
+    #[tokio::test]
+    async fn test_null_aware_right_mark_matches_left_mark(
+        batch_size: usize,
+    ) -> Result<()> {
+        let outer = || {
+            build_table_two_cols(
+                (
+                    "id",
+                    &vec![Some(1), Some(2), None, Some(4), None, Some(5), Some(2)],
+                ),
+                (
+                    "z",
+                    &vec![
+                        Some(10),
+                        Some(20),
+                        Some(30),
+                        Some(40),
+                        Some(1),
+                        Some(1),
+                        Some(3),
+                    ],
+                ),
+            )
+        };
+        let subqueries = [
+            (vec![Some(1), Some(4)], vec![Some(10), Some(40)]),
+            (
+                vec![Some(1), None, Some(4)],
+                vec![Some(5), Some(50), Some(35)],
+            ),
+            (vec![], vec![]),
+            (vec![None, None], vec![Some(20), Some(1)]),
+            (
+                vec![Some(2), None, Some(7)],
+                vec![Some(20), Some(30), Some(3)],
+            ),
+        ];
+        for (ids, zs) in subqueries {
+            let subquery = || build_table_two_cols(("id", &ids), ("z", &zs));
+            let key = |left: &Arc<dyn ExecutionPlan>,
+                       right: &Arc<dyn ExecutionPlan>,
+                       name: &str|
+             -> Result<(PhysicalExprRef, PhysicalExprRef)> {
+                Ok((
+                    Arc::new(Column::new_with_schema(name, &left.schema())?) as _,
+                    Arc::new(Column::new_with_schema(name, &right.schema())?) as _,
+                ))
+            };
+            let (left, right) = (outer(), subquery());
+            let shapes: Vec<(JoinOn, Option<JoinFilter>, usize)> = vec![
+                (vec![key(&left, &right, "id")?], None, 1),
+                (
+                    vec![key(&left, &right, "id")?, key(&left, &right, "z")?],
+                    None,
+                    1,
+                ),
+                (
+                    vec![key(&left, &right, "id")?],
+                    Some(prepare_second_column_gt_filter()),
+                    1,
+                ),
+            ];
+            for (on, filter, value_keys) in shapes {
+                let left_mark =
+                    HashJoinExecBuilder::new(outer(), subquery(), on, JoinType::LeftMark)
+                        .with_filter(filter)
+                        .with_partition_mode(PartitionMode::CollectLeft)
+                        .with_null_aware(true)
+                        .with_null_aware_value_keys(value_keys)
+                        .build()?;
+                let right_mark = left_mark.swap_inputs(PartitionMode::CollectLeft)?;
+                let right_join = right_mark
+                    .downcast_ref::<HashJoinExec>()
+                    .expect("a hash join");
+                assert_eq!(*right_join.join_type(), JoinType::RightMark);
+                assert!(right_join.null_aware);
+
+                let expected = common::collect(
+                    left_mark.execute(0, prepare_task_ctx(batch_size, false))?,
+                )
+                .await?;
+                let actual = common::collect(
+                    right_mark.execute(0, prepare_task_ctx(batch_size, false))?,
+                )
+                .await?;
+                assert_eq!(
+                    batches_to_sort_string(&actual),
+                    batches_to_sort_string(&expected),
+                    "subquery ids {ids:?}, z {zs:?}, join {}",
+                    right_join.name()
+                );
+            }
+        }
         Ok(())
     }
 

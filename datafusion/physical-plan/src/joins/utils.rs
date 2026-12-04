@@ -329,7 +329,7 @@ pub fn build_join_schema(
         JoinType::RightSemi | JoinType::RightAnti => right_fields().unzip(),
         JoinType::RightMark => {
             let left_field = once((
-                // Nullable for symmetry with `LeftMark`; never actually NULL.
+                // Nullable: null-aware `RightMark` joins use NULL for SQL UNKNOWN.
                 Field::new("mark", DataType::Boolean, true),
                 ColumnIndex {
                     index: 0,

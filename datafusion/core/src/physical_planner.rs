@@ -4631,10 +4631,15 @@ mod tests {
 
         let plan = ctx.sql(query).await?.create_physical_plan().await?;
         let formatted = displayable(plan.as_ref()).indent(true).to_string();
-        assert_contains!(
-            &formatted,
-            "HashJoinExec: mode=CollectLeft, join_type=LeftMark"
+        // Join selection may swap the null-aware LeftMark into a RightMark that
+        // builds the subquery.
+        assert!(
+            formatted.contains("HashJoinExec: mode=CollectLeft, join_type=LeftMark")
+                || formatted
+                    .contains("HashJoinExec: mode=CollectLeft, join_type=RightMark"),
+            "{formatted}"
         );
+        assert_contains!(&formatted, "null_aware");
         assert!(!formatted.contains("SortMergeJoinExec"), "{formatted}");
 
         let batches = ctx.sql(query).await?.collect().await?;

@@ -195,13 +195,17 @@ impl PhysicalOptimizerRule for JoinSelection {
 }
 
 /// Determines whether it is possible to swap inputs of a hash join. Of the
-/// null-aware joins only a `LeftAnti` can be swapped: the resulting `RightAnti`
-/// decides `NOT IN` per probe row, including multi-column and correlated
-/// (scope keys or a join filter) shapes. A null-aware `LeftMark` has no
-/// null-aware `RightMark` counterpart.
+/// null-aware joins a `LeftAnti` and a `LeftMark` can be swapped: the
+/// resulting `RightAnti` or `RightMark` decides `NOT IN` per probe row,
+/// including multi-column and correlated (scope keys or a join filter) shapes,
+/// and builds the subquery rather than the outer rows.
 fn can_swap_hash_join(hash_join: &HashJoinExec) -> bool {
     hash_join.join_type().supports_swap()
-        && (!hash_join.null_aware || *hash_join.join_type() == JoinType::LeftAnti)
+        && (!hash_join.null_aware
+            || matches!(
+                hash_join.join_type(),
+                JoinType::LeftAnti | JoinType::LeftMark
+            ))
 }
 
 /// The probe can still be a single scan input when join selection runs.
@@ -350,7 +354,7 @@ pub(crate) fn try_collect_left(
 
     match (left_can_collect, right_can_collect) {
         (true, true) => {
-            // For null-aware joins, we only swap `LeftAnti` joins where the left side is > right side
+            // For null-aware joins, we only swap `LeftAnti` / `LeftMark` joins where the left side is > right side
             if can_swap_hash_join(hash_join)
                 && should_swap_join_order(left, right, context)?
             {
