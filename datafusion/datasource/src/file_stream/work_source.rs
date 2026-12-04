@@ -5,10 +5,12 @@
 use std::cmp::Reverse;
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::task::{Context, Waker};
 
 use crate::PartitionedFile;
 use crate::file_groups::FileGroup;
 use crate::file_scan_config::FileScanConfig;
+use datafusion_common::DataFusionError;
 use parking_lot::Mutex;
 
 /// Source of work for `ScanState`.
@@ -22,6 +24,18 @@ pub(super) enum WorkSource {
     Local(VecDeque<PartitionedFile>),
     /// Files shared with sibling streams.
     Shared(SharedWorkSource),
+}
+
+/// What a stream that has no file to plan does next, by [`WorkSource::wait`].
+pub(super) enum Wait {
+    /// No file is left, nor will one arrive: the stream is done.
+    Done,
+    /// The files stopped arriving with this error.
+    Failed(DataFusionError),
+    /// A file arrived since the stream last looked: it looks again.
+    Arrived,
+    /// The stream waits for a file to arrive, which wakes it.
+    Pending,
 }
 
 impl WorkSource {
@@ -53,6 +67,15 @@ impl WorkSource {
         }
     }
 
+    /// What a stream with no file to plan does next: it is done unless files
+    /// may still arrive, in which case `cx` is woken when one does.
+    pub(super) fn wait(&self, cx: &mut Context<'_>) -> Wait {
+        match self {
+            Self::Local(_) => Wait::Done,
+            Self::Shared(shared) => shared.wait(cx),
+        }
+    }
+
     /// Return how many queued files should be counted as already processed
     /// when this stream stops early after hitting a global limit.
     pub(super) fn skipped_on_limit(&self) -> usize {
@@ -69,34 +92,72 @@ impl WorkSource {
 /// sibling streams for that execution. Whichever stream becomes idle first may
 /// take the next unopened file from the front of the queue.
 ///
+/// A queue made by [`SharedWorkSource::fed`] starts empty and receives its files
+/// while the streams run, from its [`FileFeed`]: a stream that finds it empty
+/// waits for the next file until the feed finishes, so a scan can read the
+/// first files of a list that another operator is still producing.
+///
 /// It uses a [`Mutex`] internally to provide thread-safe access
 /// to the shared file queue.
 #[derive(Debug, Clone)]
-pub(crate) struct SharedWorkSource {
+pub struct SharedWorkSource {
     inner: Arc<SharedWorkSourceInner>,
 }
 
 #[derive(Debug, Default)]
 pub(super) struct SharedWorkSourceInner {
-    files: Mutex<VecDeque<PartitionedFile>>,
+    state: Mutex<SharedState>,
     /// The sibling streams taking files from the queue.
     streams: usize,
+}
+
+#[derive(Debug, Default)]
+struct SharedState {
+    files: VecDeque<PartitionedFile>,
+    /// Whether files may still arrive: a fed queue until its feed finishes.
+    open: bool,
+    /// Why the feed stopped, which every stream waiting on it reports.
+    error: Option<Arc<DataFusionError>>,
+    /// The streams waiting for a file to arrive.
+    waiting: Vec<Waker>,
 }
 
 impl SharedWorkSource {
     /// Create a shared work source containing the provided unopened files,
     /// which `streams` sibling streams take.
-    pub(crate) fn new(
-        files: impl IntoIterator<Item = PartitionedFile>,
-        streams: usize,
-    ) -> Self {
+    pub fn new(files: impl IntoIterator<Item = PartitionedFile>, streams: usize) -> Self {
         let files = files.into_iter().collect();
         Self {
             inner: Arc::new(SharedWorkSourceInner {
-                files: Mutex::new(files),
+                state: Mutex::new(SharedState {
+                    files,
+                    ..Default::default()
+                }),
                 streams,
             }),
         }
+    }
+
+    /// Create an empty shared work source that `streams` sibling streams take
+    /// files from as its [`FileFeed`] gives them. The streams end once the feed
+    /// finishes and the files are taken. A feed dropped before it finishes
+    /// fails the streams, so that a producer that stops early never reads as
+    /// a list of fewer files.
+    pub fn fed(streams: usize) -> (Self, FileFeed) {
+        let source = Self {
+            inner: Arc::new(SharedWorkSourceInner {
+                state: Mutex::new(SharedState {
+                    open: true,
+                    ..Default::default()
+                }),
+                streams,
+            }),
+        };
+        let feed = FileFeed {
+            inner: Arc::clone(&source.inner),
+            finished: false,
+        };
+        (source, feed)
     }
 
     /// Create a shared work source for the unopened files in `config`.
@@ -120,18 +181,111 @@ impl SharedWorkSource {
 
     /// Pop the next file from the shared work queue.
     ///
-    /// Returns `None` if the queue is empty
+    /// Returns `None` if the queue is empty, or its feed failed.
     fn pop_front(&self) -> Option<PartitionedFile> {
-        self.inner.files.lock().pop_front()
+        let mut state = self.inner.state.lock();
+        if state.error.is_some() {
+            return None;
+        }
+        state.files.pop_front()
     }
 
-    /// Pop the next file if the files left after it are one for every sibling.
+    /// Pop the next file if the files left after it are one for every sibling. While a fed
+    /// queue is open, more files arrive: the next is given if one is left for every sibling
+    /// that waits for one.
     fn pop_ahead(&self) -> Option<PartitionedFile> {
-        let mut files = self.inner.files.lock();
-        if files.len() >= self.inner.streams {
-            files.pop_front()
+        let mut state = self.inner.state.lock();
+        let ahead = if state.open {
+            state.files.len() > state.waiting.len()
+        } else {
+            state.files.len() >= self.inner.streams
+        };
+        if state.error.is_none() && ahead {
+            state.files.pop_front()
         } else {
             None
+        }
+    }
+
+    /// What a stream that found no file does next.
+    fn wait(&self, cx: &mut Context<'_>) -> Wait {
+        let mut state = self.inner.state.lock();
+        if let Some(error) = &state.error {
+            return Wait::Failed(DataFusionError::Shared(Arc::clone(error)));
+        }
+        if !state.files.is_empty() {
+            return Wait::Arrived;
+        }
+        if !state.open {
+            return Wait::Done;
+        }
+        if !state
+            .waiting
+            .iter()
+            .any(|waker| waker.will_wake(cx.waker()))
+        {
+            state.waiting.push(cx.waker().clone());
+        }
+        Wait::Pending
+    }
+}
+
+/// The producer's end of a [`SharedWorkSource::fed`] queue: gives its streams
+/// files as they become known, and ends them by [`FileFeed::finish`].
+/// A failure ends every stream with its error once the file it reads is done.
+#[derive(Debug)]
+pub struct FileFeed {
+    inner: Arc<SharedWorkSourceInner>,
+    finished: bool,
+}
+
+impl FileFeed {
+    /// Give the streams `files`, waking those that wait for one.
+    pub fn push(&self, files: impl IntoIterator<Item = PartitionedFile>) {
+        let waiting = {
+            let mut state = self.inner.state.lock();
+            let before = state.files.len();
+            state.files.extend(files);
+            if state.files.len() == before {
+                return;
+            }
+            std::mem::take(&mut state.waiting)
+        };
+        waiting.into_iter().for_each(Waker::wake);
+    }
+
+    /// No more files arrive: the streams end once they have taken those given.
+    pub fn finish(mut self) {
+        self.close(None);
+    }
+
+    /// The files stopped arriving with `error`: every stream that has not ended
+    /// reports it instead of taking another file.
+    pub fn fail(mut self, error: DataFusionError) {
+        self.close(Some(Arc::new(error)));
+    }
+
+    fn close(&mut self, error: Option<Arc<DataFusionError>>) {
+        self.finished = true;
+        let waiting = {
+            let mut state = self.inner.state.lock();
+            state.open = false;
+            if state.error.is_none() {
+                state.error = error;
+            }
+            std::mem::take(&mut state.waiting)
+        };
+        waiting.into_iter().for_each(Waker::wake);
+    }
+}
+
+impl Drop for FileFeed {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.close(Some(Arc::new(DataFusionError::Execution(
+                "the files of a scan stopped arriving before their list ended"
+                    .to_string(),
+            ))));
         }
     }
 }

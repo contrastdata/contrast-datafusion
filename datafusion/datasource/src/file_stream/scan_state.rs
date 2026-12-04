@@ -13,7 +13,7 @@ use datafusion_physical_plan::metrics::ScopedTimerGuard;
 use futures::stream::BoxStream;
 use futures::{FutureExt as _, StreamExt as _};
 
-use super::work_source::WorkSource;
+use super::work_source::{Wait, WorkSource};
 use super::{FileStreamMetrics, OnError};
 use datafusion_common::instant::Instant;
 use std::time::Duration;
@@ -400,7 +400,13 @@ impl ScanState {
         // No active reader: what the first file being planned offers.
         self.plan(cx);
         let Some(file) = self.files.front_mut() else {
-            return ScanAndReturn::Done(None);
+            // Nothing to plan or read: done, unless files may still arrive.
+            return match self.work_source.wait(cx) {
+                Wait::Done => ScanAndReturn::Done(None),
+                Wait::Failed(err) => ScanAndReturn::Error(err),
+                Wait::Arrived => ScanAndReturn::Continue,
+                Wait::Pending => ScanAndReturn::Return(Poll::Pending),
+            };
         };
         if let Some(err) = file.error.take() {
             self.files.pop_front();

@@ -34,6 +34,7 @@ use self::scan_state::{ScanAndReturn, ScanState};
 
 pub use builder::FileStreamBuilder;
 pub use metrics::{FileStreamMetrics, StartableTime};
+pub use work_source::{FileFeed, SharedWorkSource};
 
 /// A stream that iterates record batch by record batch, file over file.
 pub struct FileStream {
@@ -158,6 +159,7 @@ enum FileStreamState {
 
 #[cfg(test)]
 mod tests {
+    use crate::file_groups::FileGroup;
     use crate::file_scan_config::{FileScanConfig, FileScanConfigBuilder};
     use crate::morsel::mocks::{
         IoFutureId, MockMorselizer, MockPlanBuilder, MockPlanner, MorselId,
@@ -1739,6 +1741,100 @@ mod tests {
         (omitted due to with_file_stream_events(false))
         ");
 
+        Ok(())
+    }
+
+    /// Streams of a fed queue wait for files while it is open, read them as
+    /// they arrive, and end once the feed finishes.
+    #[tokio::test]
+    async fn morsel_fed_streams_read_files_as_they_arrive() -> Result<()> {
+        let test = two_partition_morsel_test();
+        let config = test.test_config();
+        let files: Vec<_> = config
+            .file_groups
+            .iter()
+            .flat_map(FileGroup::iter)
+            .cloned()
+            .collect();
+        let (source, feed) = SharedWorkSource::fed(2);
+        let metrics = ExecutionPlanMetricsSet::new();
+        let mut streams = (0..2)
+            .map(|partition| {
+                FileStreamBuilder::new(&config)
+                    .with_partition(partition)
+                    .with_shared_work_source(Some(source.clone()))
+                    .with_morselizer(Box::new(test.morselizer.clone()))
+                    .with_metrics(&metrics)
+                    .build()
+            })
+            .collect::<Result<Vec<_>>>()?;
+        // Nothing has arrived: the streams wait rather than end.
+        for stream in &mut streams {
+            assert!(futures::poll!(stream.next()).is_pending());
+        }
+        feed.push(files[..1].iter().cloned());
+        let first = streams[0].next().await.expect("a batch")?;
+        assert_eq!(format_result(Ok(first)), "Batch: 101");
+        assert!(futures::poll!(streams[1].next()).is_pending());
+        feed.push(files[1..].iter().cloned());
+        feed.finish();
+        let mut batches = vec![];
+        for stream in streams {
+            batches.push(drain_stream_output(stream).await?);
+        }
+        let mut lines: Vec<_> = batches
+            .iter()
+            .flat_map(|output| output.lines())
+            .filter(|line| !line.is_empty())
+            .collect();
+        lines.sort_unstable();
+        assert_eq!(lines, ["Batch: 102", "Batch: 103", "Batch: 201"]);
+        Ok(())
+    }
+
+    /// A feed dropped before it finishes fails the streams that wait on it, so
+    /// a producer that stops early never reads as a shorter list of files.
+    #[tokio::test]
+    async fn morsel_fed_streams_fail_when_the_feed_stops_early() -> Result<()> {
+        let test = two_partition_morsel_test();
+        let config = test.test_config();
+        let (source, feed) = SharedWorkSource::fed(1);
+        let metrics = ExecutionPlanMetricsSet::new();
+        let mut stream = FileStreamBuilder::new(&config)
+            .with_partition(0)
+            .with_shared_work_source(Some(source))
+            .with_morselizer(Box::new(test.morselizer.clone()))
+            .with_metrics(&metrics)
+            .build()?;
+        assert!(futures::poll!(stream.next()).is_pending());
+        drop(feed);
+        let error = stream.next().await.expect("an error").unwrap_err();
+        assert!(
+            error.to_string().contains("stopped arriving"),
+            "unexpected error: {error}"
+        );
+        assert!(stream.next().await.is_none());
+        Ok(())
+    }
+
+    /// A failed feed ends its streams with its error.
+    #[tokio::test]
+    async fn morsel_fed_streams_report_the_feed_error() -> Result<()> {
+        let test = two_partition_morsel_test();
+        let config = test.test_config();
+        let (source, feed) = SharedWorkSource::fed(1);
+        let metrics = ExecutionPlanMetricsSet::new();
+        let mut stream = FileStreamBuilder::new(&config)
+            .with_partition(0)
+            .with_shared_work_source(Some(source))
+            .with_morselizer(Box::new(test.morselizer.clone()))
+            .with_metrics(&metrics)
+            .build()?;
+        feed.fail(DataFusionError::Execution(
+            "manifest unreadable".to_string(),
+        ));
+        let error = stream.next().await.expect("an error").unwrap_err();
+        assert!(error.to_string().contains("manifest unreadable"), "{error}");
         Ok(())
     }
 
