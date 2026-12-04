@@ -20,6 +20,15 @@
 //! accounting shows up as a missing or extra call, a flipped refusal or
 //! `can_spill`, or a different outcome. The one byte count that is a rule of
 //! its own, the spill headroom, has its own test.
+//!
+//! Lakeserve's fork accounts differently from upstream, and these snapshots pin
+//! the fork's calls: the Final and Single hash streams spill by partition of the
+//! group keys (no sorted runs, so no sort indices) and reserve the growth of their
+//! next batch ahead within a share of the pool; a Final stream reserves a batch's
+//! bytes before merging it; a Single aggregation runs in the Final hash stream
+//! with a table of raw rows until the pool refuses it, then with a table of its
+//! partial states; and refusals that cannot free memory are counted rather than
+//! failing the query.
 
 use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -446,9 +455,9 @@ fn hide_byte_counts() -> Settings {
 
 /// Runs `case` as Final and as Single and returns the Final run.
 ///
-/// The Final and Single streams account in the same way, so this asserts that
-/// both make the same pool calls, with the same byte counts, once the stream
-/// name is replaced, and the test snapshots only the Final run.
+/// The clustered Final and Single streams account in the same way, so this
+/// asserts that both make the same pool calls, with the same byte counts, once
+/// the stream name is replaced, and the test snapshots only the Final run.
 async fn run_final_and_single(case: impl Fn(AggregateMode) -> Case) -> Result<Run> {
     let final_run = case(AggregateMode::Final).run().await?;
     let single_run = case(AggregateMode::Single).run().await?;
@@ -458,6 +467,51 @@ async fn run_final_and_single(case: impl Fn(AggregateMode) -> Case) -> Result<Ru
         "Final and Single make different pool calls"
     );
     Ok(final_run)
+}
+
+/// Runs `case` as Final and as Single, and with no memory limit, and returns
+/// the Final and the Single runs, whose output must be the unlimited run's.
+///
+/// A Single hash aggregation updates a table of raw rows until the pool refuses
+/// it, without reserving the bytes of each batch before merging it as a Final
+/// one does, so the two make different calls: the test snapshots both.
+async fn run_final_and_single_apart(
+    case: impl Fn(AggregateMode) -> Case,
+) -> Result<(Run, Run)> {
+    let final_run = case(AggregateMode::Final).run().await?;
+    let single_run = case(AggregateMode::Single).run().await?;
+    let unlimited = Case {
+        memory_limit: usize::MAX,
+        ..case(AggregateMode::Final)
+    }
+    .run()
+    .await?;
+    let expected = sorted_rows(&unlimited.output);
+    assert_eq!(sorted_rows(&final_run.output), expected, "Final output");
+    assert_eq!(sorted_rows(&single_run.output), expected, "Single output");
+    Ok((final_run, single_run))
+}
+
+/// The rows of `batches` as strings, sorted: streams that spill by partition
+/// emit their groups in another order.
+fn sorted_rows(batches: &[RecordBatch]) -> Vec<String> {
+    let mut rows = vec![];
+    for batch in batches {
+        for row in 0..batch.num_rows() {
+            rows.push(
+                batch
+                    .columns()
+                    .iter()
+                    .map(|column| {
+                        arrow::util::display::array_value_to_string(column, row).unwrap()
+                    })
+                    .collect::<Vec<_>>()
+                    .join(","),
+            );
+        }
+    }
+    rows.sort();
+    rows
 }
 
 /// Every key appears twice, in different spill runs.
@@ -493,61 +547,67 @@ fn clustered_partial_input_long_run() -> Vec<Vec<(i64, i64)>> {
 // Final, Single (GroupClusteringMode::None): spill or fail
 // ---------------------------------------------------------------------------
 
-/// Final and Single: two spills, then the merge and the replay stream run as
-/// siblings of the stream's reservation (same consumer name).
+/// Final and Single: the pool refuses the table, whose largest partitions
+/// spill (the fork spills by partition of the group keys); the spilled
+/// partitions are aggregated after the table's groups, each by an aggregation
+/// that takes the stream's reservation (same consumer name). The Single
+/// aggregation's table of raw rows becomes a table of states at its first
+/// refusal; it reserves no batch before merging it, as the Final one does.
 #[tokio::test]
 async fn spills_twice_then_replays() -> Result<()> {
     let _bound = hide_byte_counts().bind_to_scope();
-    let run = run_final_and_single(|mode| Case {
+    let (run, single) = run_final_and_single_apart(|mode| Case {
         batch_size: 256,
         memory_limit: 39_000,
         ..case(mode, &["a"], false, hash_input_repeated())
     })
     .await?;
     assert_eq!(run.clustering, GroupClusteringMode::None);
-    assert_eq!(run.spill_count(), 2);
-    assert_snapshot!(run.snapshot, @r"
+    assert!(run.spill_count() > 0);
+    assert!(single.spill_count() > 0);
+    assert_snapshot!(run.snapshot, @"
     FinalHashAggregateStream[0] register can_spill=true
     FinalHashAggregateStream[0] try_grow [bytes]
     FinalHashAggregateStream[0] try_grow [bytes]
+    FinalHashAggregateStream[0] try_grow [bytes] -> refused
     FinalHashAggregateStream[0] try_grow [bytes]
+    FinalHashAggregateStream[0] try_grow [bytes]
+    FinalHashAggregateStream[0] shrink [bytes]
     FinalHashAggregateStream[0] try_grow [bytes] -> refused
     FinalHashAggregateStream[0] shrink [bytes]
+    FinalHashAggregateStream[0] try_grow [bytes] -> refused
     FinalHashAggregateStream[0] try_grow [bytes]
     FinalHashAggregateStream[0] try_grow [bytes]
     FinalHashAggregateStream[0] try_grow [bytes] -> refused
-    FinalHashAggregateStream[0] shrink [bytes]
-    FinalHashAggregateStream[0] shrink [bytes]
     FinalHashAggregateStream[0] try_grow [bytes]
-    FinalHashAggregateStream[0] try_grow [bytes]
+    FinalHashAggregateStream[0] shrink [bytes]
     FinalHashAggregateStream[0] try_grow [bytes] -> refused
-    FinalHashAggregateStream[0] shrink [bytes]
-    FinalHashAggregateStream[0] try_grow [bytes]
     FinalHashAggregateStream[0] try_grow [bytes]
     FinalHashAggregateStream[0] shrink [bytes]
+    FinalHashAggregateStream[0] try_grow [bytes] -> refused
     FinalHashAggregateStream[0] try_grow [bytes]
-    FinalHashAggregateStream[0] try_grow [bytes]
-    FinalHashAggregateStream[0] shrink [bytes]
-    FinalHashAggregateStream[0] try_grow [bytes]
-    FinalHashAggregateStream[0] try_grow [bytes]
-    FinalHashAggregateStream[0] shrink [bytes]
-    FinalHashAggregateStream[0] try_grow [bytes]
-    FinalHashAggregateStream[0] try_grow [bytes]
-    FinalHashAggregateStream[0] shrink [bytes]
-    FinalHashAggregateStream[0] try_grow [bytes]
-    FinalHashAggregateStream[0] try_grow [bytes]
-    FinalHashAggregateStream[0] shrink [bytes]
-    FinalHashAggregateStream[0] try_grow [bytes]
-    FinalHashAggregateStream[0] try_grow [bytes]
-    FinalHashAggregateStream[0] shrink [bytes]
-    FinalHashAggregateStream[0] try_grow [bytes]
-    FinalHashAggregateStream[0] try_grow [bytes]
-    FinalHashAggregateStream[0] shrink [bytes]
-    FinalHashAggregateStream[0] shrink [bytes]
     FinalHashAggregateStream[0] shrink [bytes]
     FinalHashAggregateStream[0] shrink [bytes]
     FinalHashAggregateStream[0] unregister
-    => Ok(768 rows in 7 batches)
+    => Ok(768 rows in 13 batches)
+    ");
+    assert_snapshot!(single.snapshot, @"
+    SingleHashAggregateStream[0] register can_spill=true
+    SingleHashAggregateStream[0] try_grow [bytes]
+    SingleHashAggregateStream[0] grow [bytes]
+    SingleHashAggregateStream[0] try_grow [bytes]
+    SingleHashAggregateStream[0] grow [bytes]
+    SingleHashAggregateStream[0] shrink [bytes]
+    SingleHashAggregateStream[0] try_grow [bytes] -> refused
+    SingleHashAggregateStream[0] try_grow [bytes] -> refused
+    SingleHashAggregateStream[0] shrink [bytes]
+    SingleHashAggregateStream[0] try_grow [bytes] -> refused
+    SingleHashAggregateStream[0] try_grow [bytes] -> refused
+    SingleHashAggregateStream[0] try_grow [bytes] -> refused
+    SingleHashAggregateStream[0] try_grow [bytes] -> refused
+    SingleHashAggregateStream[0] shrink [bytes]
+    SingleHashAggregateStream[0] unregister
+    => Ok(768 rows in 16 batches)
     ");
     Ok(())
 }
@@ -578,12 +638,15 @@ async fn without_spilling_returns_refusal() -> Result<()> {
     Ok(())
 }
 
-/// The table fits, but growing the reservation to the materialized output
-/// (`try_resize(memory_size())` on the first of several output batches) is
-/// refused. The streams disagree: Final spills the output and reads it back
-/// (#26701), Single hands the output off unreserved (`reserved = false`, no
-/// further calls), and Partial and PartialReduce ignore it (and retry on every
-/// batch). This pins each behavior as it is.
+/// Upstream: the table fits, but growing the reservation to the materialized
+/// output is refused. In the fork the Final stream reserves a batch's bytes
+/// before merging it and the growth of its next batch ahead, so the table of
+/// 256 padded states does not fit in the first place: it spills by partition
+/// and the output comes from the aggregations of the spilled partitions. The
+/// Single aggregation, which runs in the Final hash stream, does the same once
+/// its table of rows becomes a table of states; without temporary files the
+/// refusal is an error. Partial and PartialReduce ignore the refused output
+/// (and retry on every batch).
 ///
 /// Built-in aggregates materialize at most a little more than their accounted
 /// state (`string_agg` does, see #26701), so this uses [`PaddedOutputUdaf`],
@@ -597,27 +660,31 @@ async fn output_materialization_refused() -> Result<()> {
         ..case(mode, &["a"], false, vec![distinct_a(0, 256)])
     };
 
-    let run = padded(AggregateMode::Final).run().await?;
-    assert_eq!(run.spill_count(), 1);
-    assert_eq!(run.output_batch_rows, vec![64; 4]);
-    assert_snapshot!(run.snapshot, @r"
+    let (run, single) = run_final_and_single_apart(padded).await?;
+    assert!(run.spill_count() > 0);
+    assert!(single.spill_count() > 0);
+    assert_snapshot!(run.snapshot, @"
     FinalHashAggregateStream[0] register can_spill=true
     FinalHashAggregateStream[0] try_grow [bytes]
     FinalHashAggregateStream[0] try_grow [bytes]
     FinalHashAggregateStream[0] try_grow [bytes] -> refused
+    FinalHashAggregateStream[0] try_grow [bytes] -> refused
+    FinalHashAggregateStream[0] shrink [bytes]
     FinalHashAggregateStream[0] shrink [bytes]
     FinalHashAggregateStream[0] unregister
-    => Ok(256 rows in 4 batches)
+    => Ok(256 rows in 16 batches)
     ");
-
-    let unlimited = Case {
-        memory_limit: usize::MAX,
-        ..padded(AggregateMode::Final)
-    }
-    .run()
-    .await?;
-    assert_eq!(unlimited.spill_count(), 0);
-    assert_eq!(run.output, unlimited.output);
+    assert_snapshot!(single.snapshot, @"
+    SingleHashAggregateStream[0] register can_spill=true
+    SingleHashAggregateStream[0] try_grow [bytes]
+    SingleHashAggregateStream[0] grow [bytes]
+    SingleHashAggregateStream[0] try_grow [bytes] -> refused
+    SingleHashAggregateStream[0] grow [bytes]
+    SingleHashAggregateStream[0] shrink [bytes]
+    SingleHashAggregateStream[0] shrink [bytes]
+    SingleHashAggregateStream[0] unregister
+    => Ok(256 rows in 16 batches)
+    ");
 
     let run = Case {
         spill_enabled: false,
@@ -626,40 +693,36 @@ async fn output_materialization_refused() -> Result<()> {
     .run()
     .await?;
     assert_eq!(run.spill_count(), 0);
-    assert!(run.snapshot.contains("cannot spill its output"));
-
-    let run = padded(AggregateMode::Single).run().await?;
-    assert_eq!(run.spill_count(), 0);
-    assert_eq!(run.output_batch_rows, vec![64; 4]);
-    assert_snapshot!(run.snapshot, @r"
-    SingleHashAggregateStream[0] register can_spill=true
-    SingleHashAggregateStream[0] try_grow [bytes]
-    SingleHashAggregateStream[0] try_grow [bytes]
-    SingleHashAggregateStream[0] try_grow [bytes] -> refused
-    SingleHashAggregateStream[0] shrink [bytes]
-    SingleHashAggregateStream[0] unregister
+    assert_snapshot!(run.snapshot, @"
+    FinalHashAggregateStream[0] register can_spill=false
+    FinalHashAggregateStream[0] try_grow [bytes]
+    FinalHashAggregateStream[0] try_grow [bytes]
+    FinalHashAggregateStream[0] try_grow [bytes] -> refused
+    FinalHashAggregateStream[0] grow [bytes]
+    FinalHashAggregateStream[0] shrink [bytes]
+    FinalHashAggregateStream[0] unregister
     => Ok(256 rows in 4 batches)
     ");
 
+    // The fork's Partial stream reserves the growth of its next batch ahead: refused, it
+    // emits its groups early, all at once.
     let run = padded(AggregateMode::Partial).run().await?;
-    assert_eq!(run.metric("early_emit_count"), 0);
-    assert_eq!(run.output_batch_rows, vec![64; 4]);
-    assert_snapshot!(run.snapshot, @r"
+    assert_eq!(run.metric("early_emit_count"), 1);
+    assert_eq!(run.output_batch_rows, vec![256]);
+    assert_snapshot!(run.snapshot, @"
     PartialHashAggregateStream[0] register can_spill=true
     PartialHashAggregateStream[0] try_grow [bytes]
-    PartialHashAggregateStream[0] try_grow [bytes]
-    PartialHashAggregateStream[0] try_grow [bytes] -> refused
-    PartialHashAggregateStream[0] try_grow [bytes] -> refused
     PartialHashAggregateStream[0] try_grow [bytes] -> refused
     PartialHashAggregateStream[0] shrink [bytes]
+    PartialHashAggregateStream[0] shrink [bytes]
     PartialHashAggregateStream[0] unregister
-    => Ok(256 rows in 4 batches)
+    => Ok(256 rows in 1 batches)
     ");
 
     let run = padded(AggregateMode::PartialReduce).run().await?;
     assert_eq!(run.metric("early_emit_count"), 0);
     assert_eq!(run.output_batch_rows, vec![64; 4]);
-    assert_snapshot!(run.snapshot, @r"
+    assert_snapshot!(run.snapshot, @"
     PartialReduceHashAggregateStream[0] register can_spill=true
     PartialReduceHashAggregateStream[0] try_grow [bytes]
     PartialReduceHashAggregateStream[0] try_grow [bytes]
@@ -685,84 +748,160 @@ fn clustered(mode: AggregateMode, memory_limit: usize) -> Case {
     }
 }
 
-/// ClusteredPartial: the table fits, but the completed groups do not fit next
-/// to it, so they are emitted whole.
+/// ClusteredPartial: the table does not fit with the completed groups. The
+/// fork's stream emits the table's states on the refusal and, holding them
+/// while it slices them, emits them in batches of the batch size (upstream
+/// emits the completed groups whole).
 #[tokio::test]
-async fn clustered_partial_emits_completed_groups_whole() -> Result<()> {
+async fn clustered_partial_emits_completed_groups_on_refusal() -> Result<()> {
     let _bound = hide_byte_counts().bind_to_scope();
     let run = clustered(AggregateMode::Partial, 32_000).run().await?;
     assert_eq!(run.clustering, GroupClusteringMode::Partial(vec![0]));
-    assert_eq!(run.max_output_rows(), 256);
-    assert_snapshot!(run.snapshot, @r"
+    assert_eq!(run.max_output_rows(), 64);
+    assert_snapshot!(run.snapshot, @"
     ClusteredPartialAggregateStream[0] register can_spill=true
     ClusteredPartialAggregateStream[0] try_grow [bytes]
     ClusteredPartialAggregateStream[0] try_grow [bytes]
+    ClusteredPartialAggregateStream[0] try_grow [bytes] -> refused
+    ClusteredPartialAggregateStream[0] shrink [bytes]
+    ClusteredPartialAggregateStream[0] shrink [bytes]
     ClusteredPartialAggregateStream[0] try_grow [bytes]
     ClusteredPartialAggregateStream[0] try_grow [bytes] -> refused
-    ClusteredPartialAggregateStream[0] try_grow [bytes] -> refused
-    ClusteredPartialAggregateStream[0] try_grow [bytes] -> refused
+    ClusteredPartialAggregateStream[0] shrink [bytes]
     ClusteredPartialAggregateStream[0] shrink [bytes]
     ClusteredPartialAggregateStream[0] shrink [bytes]
     ClusteredPartialAggregateStream[0] unregister
-    => Ok(1024 rows in 7 batches)
+    => Ok(1024 rows in 16 batches)
     ");
     Ok(())
 }
 
-/// ClusteredFinal and ClusteredSingle: completed groups held while sliced, then
-/// emitted whole under a lower limit.
+/// ClusteredFinal and ClusteredSingle: completed groups held while sliced. In
+/// the fork both limits refuse the table's growth, which spills sorted runs
+/// that are merged and replayed (upstream holds the groups under the higher
+/// limit and emits them whole under the lower one).
 #[tokio::test]
 async fn clustered_completed_groups() -> Result<()> {
     let _bound = hide_byte_counts().bind_to_scope();
     let run = run_final_and_single(|mode| clustered(mode, 39_000)).await?;
     assert_eq!(run.clustering, GroupClusteringMode::Partial(vec![0]));
-    assert_eq!(run.spill_count(), 0);
+    assert_eq!(run.spill_count(), 2);
     assert_eq!(run.max_output_rows(), 64);
-    assert_snapshot!(run.snapshot, @r"
+    assert_snapshot!(run.snapshot, @"
     ClusteredFinalAggregateStream[0] register can_spill=true
     ClusteredFinalAggregateStream[0] try_grow [bytes]
     ClusteredFinalAggregateStream[0] try_grow [bytes]
+    ClusteredFinalAggregateStream[0] try_grow [bytes] -> refused
+    ClusteredFinalAggregateStream[0] shrink [bytes]
+    ClusteredFinalAggregateStream[0] try_grow [bytes]
+    ClusteredFinalAggregateStream[0] try_grow [bytes] -> refused
+    ClusteredFinalAggregateStream[0] shrink [bytes]
+    ClusteredFinalAggregateStream[0] try_grow [bytes]
     ClusteredFinalAggregateStream[0] try_grow [bytes]
     ClusteredFinalAggregateStream[0] try_grow [bytes]
     ClusteredFinalAggregateStream[0] shrink [bytes]
     ClusteredFinalAggregateStream[0] try_grow [bytes]
+    ClusteredFinalAggregateStream[0] shrink [bytes]
     ClusteredFinalAggregateStream[0] try_grow [bytes]
     ClusteredFinalAggregateStream[0] shrink [bytes]
     ClusteredFinalAggregateStream[0] try_grow [bytes]
+    ClusteredFinalAggregateStream[0] shrink [bytes]
     ClusteredFinalAggregateStream[0] try_grow [bytes]
+    ClusteredFinalAggregateStream[0] shrink [bytes]
+    ClusteredFinalAggregateStream[0] try_grow [bytes]
+    ClusteredFinalAggregateStream[0] shrink [bytes]
+    ClusteredFinalAggregateStream[0] try_grow [bytes]
+    ClusteredFinalAggregateStream[0] shrink [bytes]
+    ClusteredFinalAggregateStream[0] try_grow [bytes]
+    ClusteredFinalAggregateStream[0] shrink [bytes]
+    ClusteredFinalAggregateStream[0] try_grow [bytes]
+    ClusteredFinalAggregateStream[0] shrink [bytes]
+    ClusteredFinalAggregateStream[0] try_grow [bytes]
+    ClusteredFinalAggregateStream[0] shrink [bytes]
+    ClusteredFinalAggregateStream[0] try_grow [bytes]
+    ClusteredFinalAggregateStream[0] shrink [bytes]
+    ClusteredFinalAggregateStream[0] try_grow [bytes]
+    ClusteredFinalAggregateStream[0] shrink [bytes]
+    ClusteredFinalAggregateStream[0] try_grow [bytes]
+    ClusteredFinalAggregateStream[0] shrink [bytes]
+    ClusteredFinalAggregateStream[0] try_grow [bytes]
+    ClusteredFinalAggregateStream[0] shrink [bytes]
+    ClusteredFinalAggregateStream[0] try_grow [bytes]
+    ClusteredFinalAggregateStream[0] shrink [bytes]
+    ClusteredFinalAggregateStream[0] try_grow [bytes]
+    ClusteredFinalAggregateStream[0] shrink [bytes]
+    ClusteredFinalAggregateStream[0] try_grow [bytes]
+    ClusteredFinalAggregateStream[0] shrink [bytes]
     ClusteredFinalAggregateStream[0] shrink [bytes]
     ClusteredFinalAggregateStream[0] shrink [bytes]
     ClusteredFinalAggregateStream[0] shrink [bytes]
     ClusteredFinalAggregateStream[0] unregister
-    => Ok(1024 rows in 16 batches)
+    => Ok(1024 rows in 17 batches)
     ");
 
     let run = run_final_and_single(|mode| clustered(mode, 34_000)).await?;
-    assert_eq!(run.spill_count(), 0);
-    assert_eq!(run.max_output_rows(), 256);
-    assert_snapshot!(run.snapshot, @r"
+    assert_eq!(run.spill_count(), 2);
+    assert_eq!(run.max_output_rows(), 64);
+    assert_snapshot!(run.snapshot, @"
     ClusteredFinalAggregateStream[0] register can_spill=true
     ClusteredFinalAggregateStream[0] try_grow [bytes]
     ClusteredFinalAggregateStream[0] try_grow [bytes]
-    ClusteredFinalAggregateStream[0] try_grow [bytes]
     ClusteredFinalAggregateStream[0] try_grow [bytes] -> refused
     ClusteredFinalAggregateStream[0] shrink [bytes]
     ClusteredFinalAggregateStream[0] try_grow [bytes]
     ClusteredFinalAggregateStream[0] try_grow [bytes] -> refused
     ClusteredFinalAggregateStream[0] shrink [bytes]
     ClusteredFinalAggregateStream[0] try_grow [bytes]
+    ClusteredFinalAggregateStream[0] try_grow [bytes]
     ClusteredFinalAggregateStream[0] try_grow [bytes] -> refused
+    ClusteredFinalAggregateStream[0] shrink [bytes]
+    ClusteredFinalAggregateStream[0] try_grow [bytes]
+    ClusteredFinalAggregateStream[0] try_grow [bytes]
+    ClusteredFinalAggregateStream[0] shrink [bytes]
+    ClusteredFinalAggregateStream[0] try_grow [bytes]
+    ClusteredFinalAggregateStream[0] shrink [bytes]
+    ClusteredFinalAggregateStream[0] try_grow [bytes]
+    ClusteredFinalAggregateStream[0] shrink [bytes]
+    ClusteredFinalAggregateStream[0] try_grow [bytes]
+    ClusteredFinalAggregateStream[0] shrink [bytes]
+    ClusteredFinalAggregateStream[0] try_grow [bytes]
+    ClusteredFinalAggregateStream[0] shrink [bytes]
+    ClusteredFinalAggregateStream[0] try_grow [bytes]
+    ClusteredFinalAggregateStream[0] shrink [bytes]
+    ClusteredFinalAggregateStream[0] try_grow [bytes]
+    ClusteredFinalAggregateStream[0] shrink [bytes]
+    ClusteredFinalAggregateStream[0] try_grow [bytes]
+    ClusteredFinalAggregateStream[0] shrink [bytes]
+    ClusteredFinalAggregateStream[0] try_grow [bytes]
+    ClusteredFinalAggregateStream[0] shrink [bytes]
+    ClusteredFinalAggregateStream[0] try_grow [bytes]
+    ClusteredFinalAggregateStream[0] shrink [bytes]
+    ClusteredFinalAggregateStream[0] try_grow [bytes]
+    ClusteredFinalAggregateStream[0] shrink [bytes]
+    ClusteredFinalAggregateStream[0] try_grow [bytes]
+    ClusteredFinalAggregateStream[0] shrink [bytes]
+    ClusteredFinalAggregateStream[0] try_grow [bytes]
+    ClusteredFinalAggregateStream[0] shrink [bytes]
+    ClusteredFinalAggregateStream[0] try_grow [bytes]
+    ClusteredFinalAggregateStream[0] shrink [bytes]
+    ClusteredFinalAggregateStream[0] try_grow [bytes]
+    ClusteredFinalAggregateStream[0] shrink [bytes]
+    ClusteredFinalAggregateStream[0] try_grow [bytes]
+    ClusteredFinalAggregateStream[0] shrink [bytes]
+    ClusteredFinalAggregateStream[0] try_grow [bytes]
+    ClusteredFinalAggregateStream[0] shrink [bytes]
     ClusteredFinalAggregateStream[0] shrink [bytes]
     ClusteredFinalAggregateStream[0] shrink [bytes]
     ClusteredFinalAggregateStream[0] shrink [bytes]
     ClusteredFinalAggregateStream[0] unregister
-    => Ok(1024 rows in 7 batches)
+    => Ok(1024 rows in 17 batches)
     ");
     Ok(())
 }
 
 /// ClusteredFinal and ClusteredSingle: one long run of `a = 0` overflows the
-/// table, which spills; the spills are then merged and replayed.
+/// table, which spills; the spills are then merged and replayed. The fork's
+/// streams spill more often, and count what a refusal cannot free.
 #[tokio::test]
 async fn clustered_spills_then_replays() -> Result<()> {
     let _bound = hide_byte_counts().bind_to_scope();
@@ -773,80 +912,134 @@ async fn clustered_spills_then_replays() -> Result<()> {
     })
     .await?;
     assert_eq!(run.clustering, GroupClusteringMode::Partial(vec![0]));
-    assert_eq!(run.spill_count(), 2);
-    assert_snapshot!(run.snapshot, @r"
+    assert_eq!(run.spill_count(), 7);
+    assert_snapshot!(run.snapshot, @"
     ClusteredFinalAggregateStream[0] register can_spill=true
     ClusteredFinalAggregateStream[0] try_grow [bytes]
     ClusteredFinalAggregateStream[0] try_grow [bytes]
+    ClusteredFinalAggregateStream[0] try_grow [bytes] -> refused
+    ClusteredFinalAggregateStream[0] shrink [bytes]
     ClusteredFinalAggregateStream[0] try_grow [bytes]
     ClusteredFinalAggregateStream[0] try_grow [bytes] -> refused
     ClusteredFinalAggregateStream[0] shrink [bytes]
     ClusteredFinalAggregateStream[0] try_grow [bytes]
+    ClusteredFinalAggregateStream[0] try_grow [bytes] -> refused
+    ClusteredFinalAggregateStream[0] try_grow [bytes] -> refused
+    ClusteredFinalAggregateStream[0] try_grow [bytes] -> refused
+    ClusteredFinalAggregateStream[0] grow [bytes]
+    ClusteredFinalAggregateStream[0] shrink [bytes]
+    ClusteredFinalAggregateStream[0] try_grow [bytes] -> refused
+    ClusteredFinalAggregateStream[0] try_grow [bytes]
+    ClusteredFinalAggregateStream[0] try_grow [bytes] -> refused
+    ClusteredFinalAggregateStream[0] shrink [bytes]
+    ClusteredFinalAggregateStream[0] grow [bytes]
+    ClusteredFinalAggregateStream[0] shrink [bytes]
+    ClusteredFinalAggregateStream[0] try_grow [bytes] -> refused
+    ClusteredFinalAggregateStream[0] try_grow [bytes]
+    ClusteredFinalAggregateStream[0] try_grow [bytes] -> refused
+    ClusteredFinalAggregateStream[0] shrink [bytes]
+    ClusteredFinalAggregateStream[0] grow [bytes]
     ClusteredFinalAggregateStream[0] shrink [bytes]
     ClusteredFinalAggregateStream[0] try_grow [bytes]
     ClusteredFinalAggregateStream[0] try_grow [bytes] -> refused
+    ClusteredFinalAggregateStream[0] shrink [bytes]
     ClusteredFinalAggregateStream[0] try_grow [bytes]
     ClusteredFinalAggregateStream[0] try_grow [bytes]
+    ClusteredFinalAggregateStream[0] try_grow [bytes] -> refused
+    ClusteredFinalAggregateStream[0] shrink [bytes]
+    ClusteredFinalAggregateStream[0] shrink [bytes]
+    ClusteredFinalAggregateStream[0] try_grow [bytes]
+    ClusteredFinalAggregateStream[0] try_grow [bytes] -> refused
     ClusteredFinalAggregateStream[0] shrink [bytes]
     ClusteredFinalAggregateStream[0] try_grow [bytes]
     ClusteredFinalAggregateStream[0] try_grow [bytes]
     ClusteredFinalAggregateStream[0] shrink [bytes]
     ClusteredFinalAggregateStream[0] try_grow [bytes]
+    ClusteredFinalAggregateStream[0] shrink [bytes]
     ClusteredFinalAggregateStream[0] try_grow [bytes]
     ClusteredFinalAggregateStream[0] shrink [bytes]
     ClusteredFinalAggregateStream[0] try_grow [bytes]
+    ClusteredFinalAggregateStream[0] shrink [bytes]
     ClusteredFinalAggregateStream[0] try_grow [bytes]
     ClusteredFinalAggregateStream[0] shrink [bytes]
     ClusteredFinalAggregateStream[0] try_grow [bytes]
+    ClusteredFinalAggregateStream[0] shrink [bytes]
+    ClusteredFinalAggregateStream[0] try_grow [bytes]
+    ClusteredFinalAggregateStream[0] shrink [bytes]
+    ClusteredFinalAggregateStream[0] try_grow [bytes]
+    ClusteredFinalAggregateStream[0] shrink [bytes]
+    ClusteredFinalAggregateStream[0] try_grow [bytes]
+    ClusteredFinalAggregateStream[0] shrink [bytes]
+    ClusteredFinalAggregateStream[0] try_grow [bytes]
+    ClusteredFinalAggregateStream[0] shrink [bytes]
+    ClusteredFinalAggregateStream[0] try_grow [bytes]
+    ClusteredFinalAggregateStream[0] shrink [bytes]
+    ClusteredFinalAggregateStream[0] try_grow [bytes]
+    ClusteredFinalAggregateStream[0] shrink [bytes]
+    ClusteredFinalAggregateStream[0] try_grow [bytes]
+    ClusteredFinalAggregateStream[0] shrink [bytes]
+    ClusteredFinalAggregateStream[0] try_grow [bytes]
+    ClusteredFinalAggregateStream[0] shrink [bytes]
+    ClusteredFinalAggregateStream[0] try_grow [bytes]
+    ClusteredFinalAggregateStream[0] shrink [bytes]
+    ClusteredFinalAggregateStream[0] try_grow [bytes]
+    ClusteredFinalAggregateStream[0] shrink [bytes]
+    ClusteredFinalAggregateStream[0] try_grow [bytes]
+    ClusteredFinalAggregateStream[0] shrink [bytes]
     ClusteredFinalAggregateStream[0] try_grow [bytes]
     ClusteredFinalAggregateStream[0] shrink [bytes]
     ClusteredFinalAggregateStream[0] shrink [bytes]
     ClusteredFinalAggregateStream[0] shrink [bytes]
     ClusteredFinalAggregateStream[0] shrink [bytes]
     ClusteredFinalAggregateStream[0] unregister
-    => Ok(832 rows in 5 batches)
+    => Ok(832 rows in 18 batches)
     ");
     Ok(())
 }
 
-/// Full clustering: a limit too small for even one group returns the refusal
-/// in every clustered stream, because none of them spills under full
-/// clustering and the one group never completes. ClusteredPartial emits the
-/// completed groups on a refusal when there are any (#26576); ClusteredFinal
-/// and ClusteredSingle return the refusal even then, which #26628 reports.
+/// Full clustering: a limit too small for even one group. None of the streams
+/// spills under full clustering and the one group never completes. In the
+/// fork ClusteredPartial and ClusteredFinal count a table of only its open
+/// group rather than failing (refusals that cannot free memory are counted);
+/// ClusteredSingle, which upstream added, returns the refusal as upstream does
+/// (#26628).
 #[tokio::test]
-async fn full_clustering_refusal_is_an_error() -> Result<()> {
+async fn full_clustering_refusal_of_one_group() -> Result<()> {
     let _bound = hide_byte_counts().bind_to_scope();
     let one_group = |mode| Case {
-        memory_limit: 6_000,
+        memory_limit: 3_600,
         ..case(mode, &["a"], true, vec![vec![(0, 0); 64]])
     };
 
     let run = one_group(AggregateMode::Partial).run().await?;
     assert_eq!(run.clustering, GroupClusteringMode::Full);
-    assert_snapshot!(run.snapshot, @r"
+    assert_snapshot!(run.snapshot, @"
     ClusteredPartialAggregateStream[0] register can_spill=false
     ClusteredPartialAggregateStream[0] try_grow [bytes]
     ClusteredPartialAggregateStream[0] try_grow [bytes] -> refused
+    ClusteredPartialAggregateStream[0] grow [bytes]
+    ClusteredPartialAggregateStream[0] shrink [bytes]
     ClusteredPartialAggregateStream[0] shrink [bytes]
     ClusteredPartialAggregateStream[0] unregister
-    => Err(Resources exhausted: Failed to allocate additional [bytes] for ClusteredPartialAggregateStream[0] with [bytes] already allocated for this reservation - [bytes] remain available for the total memory pool: greedy(used: [bytes], pool_size: [bytes]))
+    => Ok(1 rows in 1 batches)
     ");
 
     let run = one_group(AggregateMode::Final).run().await?;
     assert_eq!(run.clustering, GroupClusteringMode::Full);
-    assert_snapshot!(run.snapshot, @r"
+    assert_snapshot!(run.snapshot, @"
     ClusteredFinalAggregateStream[0] register can_spill=true
     ClusteredFinalAggregateStream[0] try_grow [bytes]
     ClusteredFinalAggregateStream[0] try_grow [bytes] -> refused
+    ClusteredFinalAggregateStream[0] grow [bytes]
+    ClusteredFinalAggregateStream[0] shrink [bytes]
     ClusteredFinalAggregateStream[0] shrink [bytes]
     ClusteredFinalAggregateStream[0] unregister
-    => Err(Resources exhausted: Failed to allocate additional [bytes] for ClusteredFinalAggregateStream[0] with [bytes] already allocated for this reservation - [bytes] remain available for the total memory pool: greedy(used: [bytes], pool_size: [bytes]))
+    => Ok(1 rows in 1 batches)
     ");
 
     let run = one_group(AggregateMode::Single).run().await?;
     assert_eq!(run.clustering, GroupClusteringMode::Full);
-    assert_snapshot!(run.snapshot, @r"
+    assert_snapshot!(run.snapshot, @"
     ClusteredSingleAggregateStream[0] register can_spill=false
     ClusteredSingleAggregateStream[0] try_grow [bytes]
     ClusteredSingleAggregateStream[0] try_grow [bytes] -> refused
@@ -861,9 +1054,11 @@ async fn full_clustering_refusal_is_an_error() -> Result<()> {
 // Spill headroom
 // ---------------------------------------------------------------------------
 
-/// A stream that can spill reserves one `u32` sort index per group on top of
-/// its table. Comparing runs with temporary files enabled and disabled cancels
-/// out the table, so this byte count is exact on every target.
+/// A clustered stream that can spill reserves one `u32` sort index per group on
+/// top of its table. Comparing runs with temporary files enabled and disabled
+/// cancels out the table, so this byte count is exact on every target. The
+/// fork's hash streams spill by partition, which sorts nothing: they reserve the
+/// growth of their next batch ahead instead, only when they can spill.
 #[tokio::test]
 async fn spill_headroom_is_one_sort_index_per_group() -> Result<()> {
     let hash = |mode, spill_enabled| Case {
@@ -895,11 +1090,20 @@ async fn spill_headroom_is_one_sort_index_per_group() -> Result<()> {
             GroupClusteringMode::None
         };
         assert_eq!(spillable.clustering, expected_clustering);
-        assert_eq!(
-            spillable.peak - unspillable.peak,
-            256 * size_of::<u32>(),
-            "{mode:?}, clustered: {clustered_input}"
-        );
+        if clustered_input {
+            assert_eq!(
+                spillable.peak - unspillable.peak,
+                256 * size_of::<u32>(),
+                "{mode:?}, clustered: {clustered_input}"
+            );
+        } else {
+            // Spilling partitions sorts nothing: the stream reserves the growth of its
+            // next batch ahead instead, which it reserves only when it can spill.
+            assert!(
+                spillable.peak > unspillable.peak,
+                "{mode:?}, clustered: {clustered_input}"
+            );
+        }
     }
     Ok(())
 }
