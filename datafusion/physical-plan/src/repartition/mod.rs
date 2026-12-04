@@ -1438,7 +1438,7 @@ impl BatchPartitioner {
                 let count = rows.len();
                 let selected = if count == batch.num_rows() {
                     rows.clear();
-                    batch.clone()
+                    batch.clone().with_schema(Arc::clone(&schema))?
                 } else {
                     let indices =
                         PrimitiveArray::<UInt32Type>::from_iter_values(rows.drain(..));
@@ -1469,7 +1469,9 @@ impl BatchPartitioner {
 
         if partition_ranges.len() == 1 && partition_ranges[0].2 == batch.num_rows() {
             let (partition, _, _) = partition_ranges[0];
-            return Ok(vec![Ok((partition, batch.clone()))]);
+            // The whole batch goes on in the partitioner's copy of the schema, as the batches
+            // it builds do.
+            return Ok(vec![Ok((partition, batch.clone().with_schema(schema)?))]);
         }
 
         let batches = {
