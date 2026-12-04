@@ -4390,6 +4390,39 @@ mod test {
         assert_eq!(num_rows, 10);
     }
 
+    #[tokio::test]
+    async fn test_adaptive_row_filters_check_floating_point_conjuncts_on_nan() {
+        // Rows 7, 107, ..., 907 are NaN, which Parquet's bounds leave out; the others
+        // hold their row numbers, 0 to 999.
+        let nan = |i: i32| i % 100 == 7;
+        let batch = record_batch!(
+            (
+                "d",
+                Float64,
+                (0..1000)
+                    .map(|i| Some(if nan(i) { f64::NAN } else { f64::from(i) }))
+                    .collect::<Vec<_>>()
+            ),
+            (
+                "f",
+                Float32,
+                (0..1000)
+                    .map(|i| Some(if nan(i) { f32::NAN } else { i as f32 }))
+                    .collect::<Vec<_>>()
+            )
+        )
+        .unwrap();
+        let schema = batch.schema();
+        // Every bound is below 1000, but NaN, the greatest value, is not: the
+        // statistics prove nothing, and the scan keeps the rows that are not NaN.
+        let predicate = logical2physical(&col("d").lt(lit(1000.0)), &schema);
+        let num_rows = count_adaptive_scan_rows(&batch, &predicate, &[0, 1], None).await;
+        assert_eq!(num_rows, 990);
+        let predicate = logical2physical(&col("f").lt(lit(1000.0f32)), &schema);
+        let num_rows = count_adaptive_scan_rows(&batch, &predicate, &[0, 1], None).await;
+        assert_eq!(num_rows, 990);
+    }
+
     /// The rows a scan of `file` keeps of `predicate` with the condition cache
     /// `cache`, and those the cache left out.
     async fn scan_with_condition_cache(

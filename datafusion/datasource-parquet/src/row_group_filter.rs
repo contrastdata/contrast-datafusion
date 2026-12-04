@@ -17,6 +17,7 @@ use datafusion_common::pruning::PruningStatistics;
 use datafusion_common::{Column, Result, ScalarValue};
 use datafusion_datasource::FileRange;
 use datafusion_physical_expr::PhysicalExpr;
+use datafusion_physical_expr::utils::collect_columns;
 use datafusion_pruning::{PruningPredicate, PruningPredicateBuilder};
 use parquet::arrow::arrow_reader::statistics::StatisticsConverter;
 use parquet::basic::ColumnOrder;
@@ -606,11 +607,22 @@ impl FullyMatchedPredicate {
 
 /// The predicate whose pruning of every row group of a file proves that every
 /// row passes `conjunct`: neither its inversion nor a NULL in a column it
-/// reads can match. `None` if there is no such predicate.
+/// reads can match. `None` if there is no such predicate, as for a conjunct
+/// that reads a floating-point column: Parquet bounds leave out NaN, which
+/// the conjunct may reject (`x < 5`) though every bound passes it.
 pub(crate) fn proving_predicate(
     conjunct: &Arc<dyn PhysicalExpr>,
     arrow_schema: &SchemaRef,
 ) -> Option<PruningPredicate> {
+    let floating = collect_columns(conjunct).iter().any(|column| {
+        arrow_schema
+            .fields()
+            .get(column.index())
+            .is_none_or(|field| field.data_type().is_floating())
+    });
+    if floating {
+        return None;
+    }
     let predicate = PruningPredicateBuilder::new()
         .with_file_schema(Arc::clone(arrow_schema))
         .try_build(Arc::clone(conjunct))
