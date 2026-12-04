@@ -132,7 +132,6 @@ impl AggregateSpill {
     /// Full group clustering aggregates in bounded memory and never spills.
     ///
     /// `spill_schema` is the schema of the intermediate state batches.
-    #[expect(clippy::too_many_arguments)]
     pub(super) fn try_new(
         label: &'static str,
         agg: &AggregateExec,

@@ -1137,8 +1137,8 @@ where
             .sums
             .iter_mut()
             .zip(self.counts.iter_mut())
-            .zip(sums.chunks_exact(LANES))
-            .zip(counts.chunks_exact(LANES))
+            .zip(sums.as_chunks::<LANES>().0)
+            .zip(counts.as_chunks::<LANES>().0)
         {
             for (&partial, &n) in lane_sums.iter().zip(lane_counts) {
                 *sum = sum.add_wrapping(partial);

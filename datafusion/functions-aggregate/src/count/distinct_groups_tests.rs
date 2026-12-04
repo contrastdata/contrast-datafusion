@@ -448,7 +448,7 @@ fn wide_values_differ_in_any_word() -> Result<()> {
         .map(|i| match i % 3 {
             0 => i as i128,
             1 => (i as i128) << 64,
-            _ => -(i as i128) << 70 | i as i128,
+            _ => (-(i as i128) << 70) | i as i128,
         })
         .collect();
     let decimals = arrow::array::Decimal128Array::from(wide.clone())

@@ -3214,7 +3214,7 @@ impl ExecutionPlan for HashJoinExec {
                     let reservation = build_consumer(
                         "HashJoinInput".to_string(),
                         spill.is_some(),
-                        &parking,
+                        parking.as_ref(),
                     )
                     .register(context.memory_pool());
 
@@ -3278,7 +3278,7 @@ impl ExecutionPlan for HashJoinExec {
                 let reservation = build_consumer(
                     format!("HashJoinInput[{partition}]"),
                     spill.is_some(),
-                    &parking,
+                    parking.as_ref(),
                 )
                 .register(context.memory_pool());
 
@@ -4654,8 +4654,9 @@ fn concat_build_batches(
     )
 }
 
-/// [`concat_build_batches`], reserving the copy out of `headroom` and `room` first (see
-/// [`grow_into`]) and giving what the inputs held to `give_back`, if any, instead of the pool:
+/// Concatenates the build batches as `concat_build_batches` does, reserving the copy out
+/// of `headroom` and `room` first (see [`grow_into`]) and giving what the inputs held to
+/// `give_back`, if any, instead of the pool:
 /// a join that spilled keeps what its batches held for the joins of its spilled groups.
 #[expect(clippy::too_many_arguments)]
 fn concat_build_batches_funded(
@@ -4826,7 +4827,7 @@ fn give_back(mut state: BuildSideState, bytes: usize) -> Result<BuildSideState> 
 fn build_consumer(
     name: String,
     can_spill: bool,
-    parking: &Option<Arc<Parking<BuildSideState>>>,
+    parking: Option<&Arc<Parking<BuildSideState>>>,
 ) -> MemoryConsumer {
     match parking {
         Some(parking) => MemoryConsumer::new(name)
@@ -4857,7 +4858,7 @@ fn parallel_build_threads(
 ) -> Option<usize> {
     let threads = parallel_build::build_threads(rows, probe_threads);
     (threads > 1
-        && rows <= u32::MAX as usize
+        && u32::try_from(rows).is_ok()
         && reservation
             .try_grow(parallel_build::transient_size(rows))
             .is_ok())
@@ -4886,7 +4887,7 @@ fn parallel_build_threads(
 ///
 /// # Memory Accounting
 /// Build batches are added to `reservation` as they arrive. They are then copied
-/// into a single batch, see [`concat_build_batches`]: the copy is reserved
+/// into a single batch, see `concat_build_batches_funded`: the copy is reserved
 /// before it is made, and the reservation is trimmed to what the single batch
 /// retains once the input batches are dropped. Join key arrays that do not
 /// share the buffers of that batch are reserved as well.
@@ -5932,8 +5933,7 @@ mod tests {
         ));
         let schema = Arc::new(Schema::new_with_metadata(
             vec![Field::new("number", DataType::Int64, false)],
-            [("version".to_owned(), "one".to_owned())]
-                .into_iter()
+            std::iter::once(("version".to_owned(), "one".to_owned()))
                 .collect::<HashMap<_, _>>(),
         ));
         build.batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::clone(&col)])?;
@@ -10574,7 +10574,7 @@ mod tests {
         );
         let run = |limit: usize| {
             let left = TestMemoryExec::try_new_exec(
-                &[left_batches.clone()],
+                std::slice::from_ref(&left_batches),
                 left_batch.schema(),
                 None,
             )
@@ -11315,7 +11315,7 @@ mod tests {
     /// `cargo test --profile fast-release -p datafusion-physical-plan --lib
     /// bench_key_summary_build_cost -- --ignored --nocapture`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    #[ignore]
+    #[ignore = "benchmark: prints the cost of key summaries"]
     async fn bench_key_summary_build_cost() -> Result<()> {
         use arrow::array::{Int64Array, StringArray};
         use datafusion_common::instant::Instant;

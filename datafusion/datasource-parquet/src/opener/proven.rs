@@ -364,7 +364,7 @@ mod tests {
     }
 
     /// Exact statistics: `d` in [100, 200] and `i` in [10, 20] without nulls, `f` in [1, 2]
-    /// without nulls, `s` in ["b", "c"] with one null.
+    /// without nulls, `s` in `["b", "c"]` with one null.
     fn statistics() -> Statistics {
         let column = |min: ScalarValue, max: ScalarValue, nulls| ColumnStatistics {
             null_count: Precision::Exact(nulls),

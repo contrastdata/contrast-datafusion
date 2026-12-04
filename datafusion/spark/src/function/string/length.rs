@@ -200,16 +200,15 @@ fn continuation_bytes(bytes: &[u8]) -> usize {
     if bytes.len() < 8 {
         return bytes.iter().filter(|byte| is_continuation(byte)).count();
     }
-    let mut chunks = bytes.chunks_exact(16);
+    let (chunks, mut rest) = bytes.as_chunks::<16>();
     let mut count = 0;
-    for chunk in &mut chunks {
+    for chunk in chunks {
         // At most 16, so a byte holds the sum.
         count += chunk
             .iter()
             .map(|byte| is_continuation(byte) as u8)
             .sum::<u8>() as usize;
     }
-    let mut rest = chunks.remainder();
     if rest.len() >= 8 {
         count += word_continuation_bytes(word(&rest[..8]));
         rest = &rest[8..];

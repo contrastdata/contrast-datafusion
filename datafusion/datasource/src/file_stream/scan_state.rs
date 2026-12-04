@@ -178,7 +178,7 @@ impl ScanState {
         loop {
             let before = self.files.len();
             self.files
-                .retain(|file| !(file.is_finished() && !file.has_data));
+                .retain(|file| !file.is_finished() || file.has_data);
             if self.remain.is_some() {
                 // A file pruned whole came up short of the limit.
                 self.short += before - self.files.len();

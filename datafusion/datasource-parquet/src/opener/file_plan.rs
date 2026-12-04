@@ -209,6 +209,10 @@ pub(super) struct FileSchemaPlan {
 }
 
 impl FileSchemaPlan {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the parts a plan of the files of one schema is made of"
+    )]
     pub(super) fn new(
         reader_metadata: &ArrowReaderMetadata,
         literals: HashMap<String, ScalarValue>,

@@ -675,7 +675,11 @@ impl CountGroupsAccumulator {
         self.lanes.clear();
         self.lanes.resize(total_num_groups * LANES, 0);
         count_lanes(group_indices, &mut self.lanes);
-        for (count, lanes) in self.counts.iter_mut().zip(self.lanes.chunks_exact(LANES)) {
+        for (count, lanes) in self
+            .counts
+            .iter_mut()
+            .zip(self.lanes.as_chunks::<LANES>().0)
+        {
             *count += lanes.iter().sum::<i64>();
         }
     }

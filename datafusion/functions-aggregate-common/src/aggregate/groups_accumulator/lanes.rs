@@ -55,7 +55,7 @@ pub fn can_use_lanes(
 /// Adds one to the lane of each row's group in `lanes`, `group * LANES + row % LANES`.
 #[inline]
 pub fn count_lanes(group_indices: &[usize], lanes: &mut [i64]) {
-    for groups in group_indices.chunks_exact(LANES) {
+    for groups in group_indices.as_chunks::<LANES>().0 {
         for lane in 0..LANES {
             lanes[groups[lane] * LANES + lane] += 1;
         }
@@ -75,8 +75,10 @@ pub fn update_lanes<V: Copy>(
     mut update: impl FnMut(usize, V),
 ) {
     let rows = group_indices
-        .chunks_exact(LANES)
-        .zip(values.chunks_exact(LANES));
+        .as_chunks::<LANES>()
+        .0
+        .iter()
+        .zip(values.as_chunks::<LANES>().0);
     for (groups, values) in rows {
         for lane in 0..LANES {
             update(groups[lane] * LANES + lane, values[lane]);

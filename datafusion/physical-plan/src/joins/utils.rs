@@ -1097,10 +1097,10 @@ fn estimate_inner_join_cardinality(
     // Several keys together hold at least as many distinct values as the most selective one,
     // and at most as many as their combinations on the side with fewer.
     if let Some(composite) = max_composite_distinct_count(
-        &left_num_rows,
-        &left_column_statistics,
-        &right_num_rows,
-        &right_column_statistics,
+        left_num_rows,
+        left_column_statistics,
+        right_num_rows,
+        right_column_statistics,
     ) {
         join_selectivity = join_selectivity.max(&Precision::Inexact(composite));
     }

@@ -115,14 +115,11 @@ pub fn spark_compatible_murmur3_hash<T: AsRef<[u8]>>(data: T, seed: u32) -> u32 
 
     let data = data.as_ref();
     let mut h1 = seed;
-    let mut words = data.chunks_exact(4);
-    for word in &mut words {
-        h1 = mix_h1(
-            h1,
-            mix_k1(u32::from_le_bytes([word[0], word[1], word[2], word[3]])),
-        );
+    let (words, remainder) = data.as_chunks::<4>();
+    for word in words {
+        h1 = mix_h1(h1, mix_k1(u32::from_le_bytes(*word)));
     }
-    for &byte in words.remainder() {
+    for &byte in remainder {
         h1 = mix_h1(h1, mix_k1(byte as i8 as i32 as u32));
     }
     fmix(h1, data.len() as u32)

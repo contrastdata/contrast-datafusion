@@ -1585,7 +1585,7 @@ fn min_max_non_null_exprs(
 /// container min/max stats against the build side's key-range bitmap, which is
 /// fixed size and built once with the join's hash table.
 fn build_hash_lookup_pruning_expr(
-    on_columns: Vec<&Arc<dyn PhysicalExpr>>,
+    on_columns: &[&Arc<dyn PhysicalExpr>],
     bitmap: Option<&Arc<KeyRangeBitmap>>,
     schema: &Schema,
     required_columns: &mut RequiredColumns,
@@ -1938,7 +1938,7 @@ fn build_predicate_expression(
     }
     if let Some(lookup) = expr.downcast_ref::<HashTableLookupExpr>() {
         return build_hash_lookup_pruning_expr(
-            lookup.children(),
+            &lookup.children(),
             lookup.pruning_bitmap(),
             schema,
             required_columns,
@@ -1947,7 +1947,7 @@ fn build_predicate_expression(
     }
     if let Some(lookup) = expr.downcast_ref::<BloomLookupExpr>() {
         return build_hash_lookup_pruning_expr(
-            lookup.children(),
+            &lookup.children(),
             lookup.pruning_bitmap(),
             schema,
             required_columns,

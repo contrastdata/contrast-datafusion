@@ -707,7 +707,7 @@ impl<'a> OptimizedRegex<'a> {
             // regex since it won't match across lines. Fall back to the full
             // regex replacement.
             return Ok(self.re()?.replacen(val, limit, replacement));
-        };
+        }
         // The fast path only applies to `${1}` replacements, so the result is
         // either capture group 1 or the empty string if that group did not match.
         if let Some((start, end)) = group {

@@ -1070,7 +1070,7 @@ mod tests {
             let mut expected = vec![0];
             for i in 0..distinct {
                 let value = Some(i as i64 * 7919 % 1_000_003);
-                for _ in 0..i % 4 + 1 {
+                for _ in 0..=(i % 4) {
                     rows.push(value);
                     expected.push(i + 1);
                 }

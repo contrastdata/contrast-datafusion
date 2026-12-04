@@ -218,7 +218,8 @@ fn empty_slots<K: PairKey>(slots: usize) -> Vec<(u32, K)> {
         if pointer.is_null() {
             std::alloc::handle_alloc_error(layout);
         }
-        Vec::from_raw_parts(pointer.cast(), slots, slots)
+        Box::from_raw(std::ptr::slice_from_raw_parts_mut(pointer.cast(), slots))
+            .into_vec()
     }
 }
 
@@ -737,7 +738,7 @@ impl DistinctNative for i128 {
 
     #[inline(always)]
     fn from_key(key: [u64; 2]) -> Self {
-        ((key[1] as u128) << 64 | key[0] as u128) as i128
+        (((key[1] as u128) << 64) | key[0] as u128) as i128
     }
 }
 
@@ -758,8 +759,8 @@ impl DistinctNative for i256 {
     #[inline(always)]
     fn from_key(key: [u64; 4]) -> Self {
         i256::from_parts(
-            (key[1] as u128) << 64 | key[0] as u128,
-            ((key[3] as u128) << 64 | key[2] as u128) as i128,
+            ((key[1] as u128) << 64) | key[0] as u128,
+            (((key[3] as u128) << 64) | key[2] as u128) as i128,
         )
     }
 }
@@ -769,7 +770,7 @@ impl DistinctNative for IntervalDayTime {
 
     #[inline(always)]
     fn to_key(self) -> u64 {
-        (self.days as u32 as u64) << 32 | self.milliseconds as u32 as u64
+        ((self.days as u32 as u64) << 32) | self.milliseconds as u32 as u64
     }
 
     #[inline(always)]
@@ -784,7 +785,7 @@ impl DistinctNative for IntervalMonthDayNano {
     #[inline(always)]
     fn to_key(self) -> [u64; 2] {
         [
-            (self.months as u32 as u64) << 32 | self.days as u32 as u64,
+            ((self.months as u32 as u64) << 32) | self.days as u32 as u64,
             self.nanoseconds as u64,
         ]
     }
@@ -1470,7 +1471,7 @@ const UNKNOWN_ID: u32 = NO_ID - 1;
 /// the high half, and the id plus one, so that no slot of a value is zero.
 #[inline(always)]
 fn slot_of(hash: u64, id: usize) -> u64 {
-    hash << 32 | (id as u64 + 1)
+    (hash << 32) | (id as u64 + 1)
 }
 
 /// Whether the value of `slot`, which is not empty, may be of hash `hash`.
@@ -1854,7 +1855,7 @@ impl Interner {
         const AHEAD: usize = 16;
         for (at, &id) in ids.iter().enumerate() {
             if let Some(&ahead) = ids.get(at + AHEAD) {
-                prefetch(self.record(ahead) as *const Record);
+                prefetch(std::ptr::from_ref::<Record>(self.record(ahead)));
             }
             value(self.bytes(id));
         }
@@ -2014,7 +2015,10 @@ impl<T: ByteViewType> ByteValues for GenericByteViewArray<T> {
             // SAFETY: a view holds a value of at most `INLINE` bytes in the
             // bytes after its length. Views are little-endian, as Arrow's.
             return unsafe {
-                std::slice::from_raw_parts((view as *const u128 as *const u8).add(4), len)
+                std::slice::from_raw_parts(
+                    std::ptr::from_ref::<u128>(view).cast::<u8>().add(4),
+                    len,
+                )
             };
         }
         let index = (*view >> 64) as u32 as usize;
@@ -2986,7 +2990,7 @@ mod tests {
         let mut acc = IntegerDistinctCountGroupsAccumulator::<Int64Type>::new();
         let empty_size = acc.size();
         let values = Int64Array::from_iter_values(0..4096);
-        acc.update_batch(&[Arc::new(values)], &[0; 4096], None, 1)?;
+        acc.update_batch(&[Arc::new(values)], &vec![0; 4096], None, 1)?;
         let states = acc.state(EmitTo::All)?;
         assert_eq!(acc.size(), empty_size);
         acc.merge_batch(&states, &[0], 1)?;

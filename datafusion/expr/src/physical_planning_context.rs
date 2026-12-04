@@ -134,7 +134,7 @@ impl ScalarSubqueryResults {
     /// `datafusion-physical-expr-common` says of the ranges of such numbers.
     pub fn slot_id(&self, index: SubqueryIndex) -> Option<u64> {
         let slot = self.slots.get(index.as_usize())?;
-        Some(std::ptr::from_ref(slot) as u64 | 1 << 63)
+        Some(std::ptr::from_ref(slot) as u64 | (1 << 63))
     }
 
     /// Creates a new shared results container with `n` empty slots.

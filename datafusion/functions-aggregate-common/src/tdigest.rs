@@ -779,7 +779,7 @@ mod tests {
     fn test_runs_of_equal_values_keep_their_value() {
         // Values not exact in binary: a centroid of one of them is exactly that value, where its
         // mean computed from sums drifts (0.05 became 0.04999999999999882).
-        let digest = digest_of_batches(&[0.05; 1_000_000]);
+        let digest = digest_of_batches(&vec![0.05; 1_000_000]);
         assert!(digest.centroids().iter().all(|c| c.mean() == 0.05));
         for q in [0.0, 0.01, 0.5, 0.99, 1.0] {
             assert_eq!(digest.estimate_quantile(q), 0.05, "quantile {q}");

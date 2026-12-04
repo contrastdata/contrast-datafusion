@@ -266,7 +266,7 @@ impl PartitionSpill {
     pub(super) fn finish(&mut self) -> Result<Vec<Arc<dyn SpillFile>>> {
         self.write_all_gathered()?;
         let mut files = vec![];
-        for file in self.files.iter_mut().flat_map(Option::take) {
+        for file in self.files.iter_mut().filter_map(Option::take) {
             let mut file = file;
             if let Some(file) = file.finish()? {
                 files.push(file);

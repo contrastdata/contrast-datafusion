@@ -984,9 +984,7 @@ mod tests {
             None,
         );
         let described = FieldMetadata::new(
-            [("unit".to_string(), "m".to_string())]
-                .into_iter()
-                .collect(),
+            std::iter::once(("unit".to_string(), "m".to_string())).collect(),
         );
         let returning = |data_type: DataType| -> Arc<dyn PhysicalExpr> {
             let function = Function {
@@ -1860,9 +1858,7 @@ mod tests {
             projected(Arc::new(value)).unwrap()
         };
         let described = FieldMetadata::new(
-            [("unit".to_string(), "m".to_string())]
-                .into_iter()
-                .collect(),
+            std::iter::once(("unit".to_string(), "m".to_string())).collect(),
         );
         assert_eq!(projected_value(None), projected_value(None));
         assert_ne!(projected_value(None), projected_value(Some(described)));

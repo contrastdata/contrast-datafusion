@@ -289,7 +289,7 @@ impl Output {
             Self::Position(kind, peers) => (kind, peers),
         };
         let rows = offset..offset + len;
-        if let PartitionSummary::RowNumber = kind {
+        if matches!(kind, PartitionSummary::RowNumber) {
             return Ok(Arc::new(UInt64Array::from_iter_values(
                 rows.map(|i| i as u64 + 1),
             )));

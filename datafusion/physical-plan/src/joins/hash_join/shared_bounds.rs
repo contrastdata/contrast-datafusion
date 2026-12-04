@@ -931,7 +931,7 @@ impl SharedBuildAccumulator {
                 self.build_collect_left_filter(partition)
             }
             FinalizeInput::Partitioned(partitions) => {
-                self.build_partitioned_filter(partitions)
+                self.build_partitioned_filter(&partitions)
             }
         }
     }
@@ -1007,7 +1007,7 @@ impl SharedBuildAccumulator {
     /// Builds one routed probe-side filter from finalized partitioned build data.
     /// Empty partitions reject their routed rows, while canceled partitions stay
     /// permissive because their build contents are unknown.
-    fn build_partitioned_filter(&self, partitions: Vec<PartitionStatus>) -> Result<()> {
+    fn build_partitioned_filter(&self, partitions: &[PartitionStatus]) -> Result<()> {
         let mut partition_filters = Vec::with_capacity(partitions.len());
         let mut real_partition_ids = Vec::new();
         let mut empty_partition_ids = Vec::new();
@@ -1021,7 +1021,7 @@ impl SharedBuildAccumulator {
         // (a canceled partition or an array map), for hash partitioning.
         let partitioned_lookup =
             if self.probe_range_partitioning.is_none() && !self.probe_key_grouped {
-                self.partitioned_lookup(&partitions)
+                self.partitioned_lookup(partitions)
             } else {
                 None
             };
@@ -1111,9 +1111,9 @@ impl SharedBuildAccumulator {
         } else if self.probe_key_grouped {
             // Source-declared key groups: no expression routes a probe row to its
             // partition, so check the keys of every partition.
-            self.unrouted_filter(&partitions, members.as_deref(), merged_bounds.as_ref())?
+            self.unrouted_filter(partitions, members.as_deref(), merged_bounds.as_ref())?
                 .unwrap_or_else(|| lit(true))
-        } else if let Some(bloom) = self.partitioned_bloom(&partitions, || {
+        } else if let Some(bloom) = self.partitioned_bloom(partitions, || {
             members.as_deref().and_then(|members| {
                 self.merged_pruning_bitmap(members, merged_bounds.as_ref())
             })

@@ -107,7 +107,7 @@ fn empty_groups<T: ArrowNativeType>(len: usize) -> Vec<[Slot<T>; GROUP_SLOTS]> {
         if groups.is_null() {
             std::alloc::handle_alloc_error(layout);
         }
-        Vec::from_raw_parts(groups, len, len)
+        Box::from_raw(std::ptr::slice_from_raw_parts_mut(groups, len)).into_vec()
     }
 }
 
@@ -973,7 +973,8 @@ mod tests {
         let rows = hashes.iter().enumerate().map(|(row, hash)| (row + 2, hash));
         table.extend(rows, 2);
 
-        let (input, matched) = table.matched_indices([7].iter().enumerate(), Some(2));
+        let (input, matched) =
+            table.matched_indices(std::iter::once(&7).enumerate(), Some(2));
         assert_eq!((input, matched), (vec![0, 0, 0], vec![3, 2, 0]));
     }
 
@@ -981,14 +982,15 @@ mod tests {
     fn test_hashes_of_one_group_spill_into_the_next() {
         // The top bits of these hashes pick the first group of a table of
         // several, and they share a tag.
-        let hashes: Vec<u64> = (0..3 * GROUP_SLOTS as u64).map(|i| i << 8 | 7).collect();
+        let hashes: Vec<u64> =
+            (0..3 * GROUP_SLOTS as u64).map(|i| (i << 8) | 7).collect();
         let mut table = JoinHashTable::<u32>::with_capacity(4 * hashes.len());
         assert!(table.tags.len() > 3);
         table.extend(hashes.iter().enumerate(), 0);
         assert!(hashes.iter().all(|&hash| table.first_group(hash) == 0));
         assert_eq!(table.len(), hashes.len());
 
-        let probe: Vec<u64> = (0..4 * GROUP_SLOTS as u64).map(|i| i << 8 | 7).collect();
+        let probe: Vec<u64> = (0..4 * GROUP_SLOTS as u64).map(|i| (i << 8) | 7).collect();
         let found = table.contain_hashes(&probe);
         for (row, hash) in probe.iter().enumerate() {
             assert_eq!(found.value(row), hashes.contains(hash), "hash {hash}");

@@ -882,7 +882,9 @@ pub(crate) mod tests {
     fn a_digest_tells_rows_apart_whatever_their_order_and_their_batches() {
         let of = |batches: &[RecordBatch]| {
             let mut digest = RowsDigest::default();
-            batches.iter().for_each(|batch| digest.add(batch).unwrap());
+            for batch in batches.iter() {
+                digest.add(batch).unwrap();
+            }
             digest
         };
         let rows = batch("l", &[1, 2, 2, 3, 5]);

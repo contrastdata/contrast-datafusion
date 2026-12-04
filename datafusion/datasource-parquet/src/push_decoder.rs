@@ -976,11 +976,11 @@ impl PushDecoderStreamState {
         }
         if filter_needs_toggle {
             let want_filter = desired_filter.expect("filter_needs_toggle ⇒ desired Some");
+            let ctx = self
+                .row_filter_context
+                .as_ref()
+                .expect("filter_needs_toggle ⇒ context set");
             if want_filter {
-                let ctx = self
-                    .row_filter_context
-                    .as_ref()
-                    .expect("filter_needs_toggle ⇒ context set");
                 builder = builder.with_row_filter(ctx.build_row_filter());
                 if let Some(cap) = ctx.max_predicate_cache_size {
                     builder = builder.with_max_predicate_cache_size(cap);
@@ -988,10 +988,6 @@ impl PushDecoderStreamState {
                 self.filter_installed = true;
             } else {
                 // Skip per-row filtering for the upcoming fully-matched RG.
-                let ctx = self
-                    .row_filter_context
-                    .as_ref()
-                    .expect("filter_needs_toggle ⇒ context set");
                 builder = builder.with_row_filter(ctx.build_skipped_row_filter());
                 self.filter_installed = false;
                 self.row_filter_skipped_fully_matched.add_one();

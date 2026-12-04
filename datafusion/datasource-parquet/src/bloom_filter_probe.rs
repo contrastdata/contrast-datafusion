@@ -447,7 +447,7 @@ mod tests {
         let probed = probe_bloom_filters(
             &mut std::io::Cursor::new(data.to_vec()),
             &parse_metadata(&data),
-            &[equal_to(0..(MAX_PROBED_VALUES as i64 + 1))],
+            &[equal_to(0..=(MAX_PROBED_VALUES as i64))],
             &columns,
             &[0],
         )
@@ -546,7 +546,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        let absent = (300_000..).find(|v: &i64| !whole.check(v)).unwrap();
+        let absent = (300_000..i64::MAX).find(|v: &i64| !whole.check(v)).unwrap();
         assert!(rules_out(longs.clone(), Schema::new(vec![with_id("1")]), absent).await);
         assert!(!rules_out(longs, Schema::new(vec![with_id("2")]), absent).await);
     }
@@ -581,7 +581,7 @@ mod tests {
                 Sbbf::read_from_column_chunk(metadata.row_group(0).column(1), &data)
                     .unwrap()
                     .unwrap();
-            let absent = (300_000..).find(|v: &i64| !whole.check(v)).unwrap();
+            let absent = (300_000..i64::MAX).find(|v: &i64| !whole.check(v)).unwrap();
             // The table lists the columns in another order.
             let table = Schema::new(vec![field("b", id("2")), field("a", id("1"))]);
             let predicate = pruning_predicate(col("b").eq(lit(absent)), &table);

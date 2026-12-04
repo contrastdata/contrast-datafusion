@@ -496,7 +496,7 @@ fn rewrite_aggregate(
                 continue;
             }
             let (plan, expr) = rewrite_inner_subqueries(
-                std::mem::replace(&mut input, LogicalPlan::default()),
+                std::mem::take(&mut input),
                 expr,
                 config,
                 true,

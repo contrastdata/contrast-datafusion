@@ -102,7 +102,7 @@ where
         update_lanes(group_indices, values.values(), |slot, value| {
             prim_fn(&mut lanes[slot], value)
         });
-        for (value, lanes) in self.values.iter_mut().zip(lanes.chunks_exact(LANES)) {
+        for (value, lanes) in self.values.iter_mut().zip(lanes.as_chunks::<LANES>().0) {
             for &partial in lanes {
                 prim_fn(value, partial);
             }
