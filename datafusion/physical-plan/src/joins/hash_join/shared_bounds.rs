@@ -31,7 +31,7 @@ use crate::joins::key_range_bitmap::{KeyRangeBitmap, KeyRangePart};
 use crate::metrics::Time;
 use crate::repartition::RangeExpr;
 use crate::statistics::{StatisticsArgs, StatisticsContext};
-use arrow::array::{ArrayRef, AsArray};
+use arrow::array::{Array, ArrayRef, AsArray};
 use arrow::compute::concat;
 use arrow::datatypes::{DataType, Field, Schema};
 use datafusion_common::config::{ConfigOptions, OptimizerOptions};
@@ -688,6 +688,55 @@ impl SharedBuildAccumulator {
         ))
     }
 
+    /// A [`BloomLookupExpr`] over the listed key values `values` (a struct of the keys,
+    /// for more than one), if it fits both [`Self::bloom_max_size`] and the memory pool.
+    /// `pruning_bitmap` summarizes their key range for container pruning.
+    fn bloom_of_values(
+        &self,
+        values: &ArrayRef,
+        pruning_bitmap: Option<Arc<KeyRangeBitmap>>,
+    ) -> Result<Option<BloomLookupExpr>> {
+        if self.bloom_max_size == 0 {
+            return Ok(None);
+        }
+        let Some(size) =
+            JoinBloomFilter::capped_size_for(values.len(), self.bloom_max_size)
+        else {
+            return Ok(None);
+        };
+        if self.bloom_reservation.try_grow_optional(size).is_err() {
+            return Ok(None);
+        }
+        let columns = match values.as_struct_opt() {
+            Some(columns) if self.on_right.len() > 1 => columns.columns(),
+            _ => std::slice::from_ref(values),
+        };
+        let mut hashes = vec![0; values.len()];
+        create_hashes(columns, HASH_JOIN_SEED.random_state(), &mut hashes)?;
+        let mut filter = JoinBloomFilter::with_size(size);
+        for hash in hashes {
+            filter.insert(hash);
+        }
+        let bloom = BuildLookup::new(Arc::new(filter));
+        *self.bloom.lock() = Some(Arc::clone(&bloom));
+        Ok(Some(BloomLookupExpr::new(
+            self.on_right.clone(),
+            HASH_JOIN_SEED,
+            bloom,
+            pruning_bitmap,
+        )))
+    }
+
+    /// Whether the partitions' IN lists `lists` together still fit the limits a
+    /// single build uses to pick an IN list (`hash_join_inlist_pushdown_max_size`
+    /// and `hash_join_inlist_pushdown_max_distinct_values`).
+    fn in_lists_fit<'a>(&self, lists: impl IntoIterator<Item = &'a dyn Array>) -> bool {
+        let (values, bytes) = lists.into_iter().fold((0, 0), |(values, bytes), list| {
+            (values + list.len(), bytes + list.get_array_memory_size())
+        });
+        values <= self.in_list_max_values && bytes <= self.in_list_max_size
+    }
+
     /// A bloom over every partition's keys, when the probe side is hash
     /// partitioned, every partition with rows reported a hash table and none was
     /// canceled. `pruning_bitmap` gives the summary of their key range.
@@ -1273,17 +1322,27 @@ impl SharedBuildAccumulator {
 
         // Every partition is an IN list, and together they still fit the limits a
         // single build uses to pick an IN list: one combined list keeps the
-        // statistics and bloom filter pruning an IN list allows. Past those
-        // limits, a hash lookup is cheaper per row and carries a pruning bitmap.
-        let combined_in_list = lists.len() == members.len() && {
-            let values = lists.iter().map(|list| list.len()).sum::<usize>();
-            let bytes = lists
-                .iter()
-                .map(|list| list.get_array_memory_size())
-                .sum::<usize>();
-            values <= self.in_list_max_values && bytes <= self.in_list_max_size
+        // statistics and bloom filter pruning an IN list allows. Each partition
+        // lists its keys under the limits, but together they can hold many times
+        // more: past them, a bloom filter of their keys checks each row, as a
+        // collected build of as many keys would use one (a long IN list costs more
+        // per row and prunes no more row groups). Without room for a bloom, or with
+        // a partition that has a hash table, each row is looked up in its
+        // partition's table, with a pruning bitmap.
+        let all_in_lists = lists.len() == members.len();
+        let fits = all_in_lists && self.in_lists_fit(lists.iter().map(|l| l.as_ref()));
+        let bloom = if all_in_lists && !fits {
+            let union = concat(&lists.iter().map(|l| l.as_ref()).collect::<Vec<_>>())?;
+            self.bloom_of_values(
+                &union,
+                self.merged_pruning_bitmap(members, merged_bounds.as_ref()),
+            )?
+        } else {
+            None
         };
-        let membership = if combined_in_list {
+        let membership: PhysicalExprRef = if let Some(bloom) = bloom {
+            Arc::new(bloom)
+        } else if fits {
             let values = concat(&lists.iter().map(|l| l.as_ref()).collect::<Vec<_>>())?;
             create_membership_predicate(
                 &self.on_right,
@@ -1362,12 +1421,29 @@ impl SharedBuildAccumulator {
                 if lists.is_empty() {
                     None
                 } else {
-                    create_membership_predicate(
-                        &self.on_right,
-                        PushdownStrategy::InList(concat(&lists)?),
-                        &HASH_JOIN_SEED,
-                        self.probe_schema.as_ref(),
-                    )?
+                    // Past the IN list limits, a bloom filter of the listed keys
+                    // checks the rows, as in a routed partitioned join.
+                    let fits = self.in_lists_fit(lists.iter().copied());
+                    let union = concat(&lists)?;
+                    let bloom = if fits {
+                        None
+                    } else {
+                        self.bloom_of_values(
+                            &union,
+                            members.and_then(|members| {
+                                self.merged_pruning_bitmap(members, merged_bounds)
+                            }),
+                        )?
+                    };
+                    match bloom {
+                        Some(bloom) => Some(Arc::new(bloom) as PhysicalExprRef),
+                        None => create_membership_predicate(
+                            &self.on_right,
+                            PushdownStrategy::InList(union),
+                            &HASH_JOIN_SEED,
+                            self.probe_schema.as_ref(),
+                        )?,
+                    }
                 }
             }
         };
@@ -2307,6 +2383,34 @@ mod tests {
         assert_eq!(
             result.iter().collect::<Vec<_>>(),
             [true, true, false, true, false, true, false].map(Some)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn partitioned_in_lists_past_the_limit_check_a_bloom_filter() -> Result<()> {
+        let mut acc = make_partitioned_expr_accumulator_for_test(3);
+        acc.bloom_max_size = usize::MAX;
+        acc.in_list_max_values = 3;
+        acc.build_filter(FinalizeInput::Partitioned(vec![
+            reported(in_list(&[1, 5]), bounds(1, 5)),
+            reported(PushdownStrategy::Empty, no_bounds()),
+            reported(in_list(&[20, 30]), bounds(20, 30)),
+        ]))?;
+        let expr = current_expr(&acc);
+        assert!(expr.to_string().contains("bloom_lookup"), "{expr}");
+        assert!(!expr.to_string().contains("IN (SET)"), "{expr}");
+        assert!(!expr.to_string().contains("hash_lookup"), "{expr}");
+        let batch = RecordBatch::try_new(
+            test_probe_schema(),
+            vec![Arc::new(Int32Array::from(vec![1, 5, 20, 30, 40]))],
+        )?;
+        let result = expr.evaluate(&batch)?.into_array(batch.num_rows())?;
+        let result = result.as_any().downcast_ref::<BooleanArray>().unwrap();
+        // Every listed key passes; a bloom filter may also pass others within the bounds.
+        assert_eq!(
+            result.iter().collect::<Vec<_>>(),
+            [true, true, true, true, false].map(Some)
         );
         Ok(())
     }

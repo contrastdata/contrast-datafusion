@@ -1936,7 +1936,9 @@ config_namespace! {
         ///
         /// This uses the deduplicated row count once the build side has been evaluated.
         ///
-        /// The default is 150 values per partition.
+        /// The default is 150 values per partition. A partitioned join whose partitions' IN lists
+        /// together hold more than this checks a Bloom filter of their keys instead, within
+        /// `hash_join_bloom_filter_pushdown_max_size`.
         /// This is inspired by Trino's `max-filter-keys-per-column` setting.
         /// See: <https://trino.io/docs/current/admin/dynamic-filtering.html#dynamic-filter-collection-thresholds>
         pub hash_join_inlist_pushdown_max_distinct_values: usize, default = 150
