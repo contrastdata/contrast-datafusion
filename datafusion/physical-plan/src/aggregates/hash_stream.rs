@@ -1131,7 +1131,7 @@ impl FinalHashAggregateStream {
         'input: loop {
             let next =
                 futures::future::poll_fn(|cx| self.poll_input(cx, &mut held)).await;
-            let Some(input) = next.transpose()? else {
+            let Some(mut input) = next.transpose()? else {
                 break;
             };
             let (hash_table, spill_context) = held.as_mut().ok_or_else(|| {
@@ -1169,6 +1169,9 @@ impl FinalHashAggregateStream {
                 {
                     if hash_table.building_group_count() > 1 {
                         self.spill_table(hash_table, context)?;
+                        // Only the rows kept are routed again: those of partitions spilled
+                        // before are in their files already.
+                        input = batch;
                         continue;
                     }
                     self.reservation.resize(wanted);
