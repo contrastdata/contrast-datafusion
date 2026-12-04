@@ -106,7 +106,7 @@ impl<'a> FileStreamBuilder<'a> {
     }
 
     /// Configure the [`SharedWorkSource`] for sibling work stealing.
-    pub(crate) fn with_shared_work_source(
+    pub fn with_shared_work_source(
         mut self,
         shared_work_source: Option<SharedWorkSource>,
     ) -> Self {
