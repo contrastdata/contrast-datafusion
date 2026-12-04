@@ -709,7 +709,10 @@ impl PartialHashAggregateStream {
             group_values_soft_limit: agg.limit_options().map(|config| config.limit()),
             group_counts: agg.group_counts.shared(),
             partition,
-            cache_flush: if agg.states_merged_again {
+            // Grouping sets keep their groups: emitting the table when it outgrows the cache
+            // would emit the coarser sets' groups again each time (fork-head aggregated them in
+            // the grouped hash stream, which never emits for the cache).
+            cache_flush: if agg.states_merged_again || !agg.group_by().is_single() {
                 CacheFlush::growable()
             } else {
                 CacheFlush::default()
