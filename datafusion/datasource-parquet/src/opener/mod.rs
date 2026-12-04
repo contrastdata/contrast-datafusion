@@ -24,7 +24,7 @@ use crate::adaptive_row_filter::{
     AdaptiveRowFilters, ConjunctProofs, FileFilters, Recording, awaits_dynamic_filter,
     coalesce_batches, dynamic_conjunct_pending, unproven_conjuncts,
 };
-use crate::bloom_filter_probe::{bloom_columns, load_probed};
+use crate::bloom_filter_probe::{bloom_columns, load_probed, load_whole};
 use crate::byte_strings::ByteStrings;
 use crate::decoder_projection::{BatchFilters, DecoderProjection};
 use crate::metrics::{ByteProgress, RowFilterSkippedFullyMatchedMetric};
@@ -56,6 +56,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::mem;
+use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
 use arrow::datatypes::{FieldRef, Schema, SchemaRef, TimeUnit};
@@ -2096,6 +2097,28 @@ impl RowGroupsPrunedParquetOpen {
     /// are read whole.
     fn page_index_masks(&self) -> PageIndexMasks {
         let loaded = &self.prepared.loaded;
+        let (filtered, read) = self.scan_leaves();
+        let row_groups = loaded
+            .file_in_parts
+            .is_none()
+            .then(|| self.row_groups.row_group_indexes().collect::<Vec<_>>());
+        let mask = |columns: Vec<usize>| match &row_groups {
+            Some(row_groups) => ColumnChunkMask::row_groups_and_columns(
+                row_groups.iter().copied(),
+                columns,
+            ),
+            None => ColumnChunkMask::columns(columns),
+        };
+        PageIndexMasks {
+            column_index: mask(filtered),
+            offset_index: mask(read),
+        }
+    }
+
+    /// The leaf columns of the file that the scan's predicate reads, and those that the
+    /// scan reads: of its predicate and its projection.
+    fn scan_leaves(&self) -> (Vec<usize>, Vec<usize>) {
+        let loaded = &self.prepared.loaded;
         let prepared = &loaded.prepared;
         let parquet_schema = loaded.reader_metadata.parquet_schema();
         let roots = parquet_schema.root_schema().get_fields().len();
@@ -2123,21 +2146,7 @@ impl RowGroupsPrunedParquetOpen {
                 parquet_schema.get_column_root_idx(leaf)
             }),
         ));
-        let row_groups = loaded
-            .file_in_parts
-            .is_none()
-            .then(|| self.row_groups.row_group_indexes().collect::<Vec<_>>());
-        let mask = |columns: Vec<usize>| match &row_groups {
-            Some(row_groups) => ColumnChunkMask::row_groups_and_columns(
-                row_groups.iter().copied(),
-                columns,
-            ),
-            None => ColumnChunkMask::columns(columns),
-        };
-        PageIndexMasks {
-            column_index: mask(filtered),
-            offset_index: mask(read),
-        }
+        (filtered, read)
     }
 
     /// Load bloom filters needed for pruning when enabled and a pruning predicate exists.
@@ -2161,14 +2170,15 @@ impl RowGroupsPrunedParquetOpen {
                 .any(|idx| !self.row_groups.access_plan().is_fully_matched(idx))
         {
             let reader_metadata = self.prepared.loaded.reader_metadata.clone();
-            let prepared = &mut self.prepared.loaded.prepared;
+            let physical_file_schema =
+                &self.prepared.loaded.prepared.physical_file_schema;
             let parquet_columns: Vec<(String, usize, Type, i32)> =
                 bloom_columns(predicate)
                     .filter_map(|column_name| {
                         let parquet_schema = reader_metadata.parquet_schema();
                         let (column_idx, _) = parquet_column(
                             parquet_schema,
-                            &prepared.physical_file_schema,
+                            physical_file_schema,
                             column_name,
                         )?;
                         Some((
@@ -2179,6 +2189,17 @@ impl RowGroupsPrunedParquetOpen {
                         ))
                     })
                     .collect();
+            // A dynamic filter's Bloom filters are left unread for the row groups
+            // whose column chunks the scan reads from a cache: such a filter comes
+            // mid-scan, so its reads wait on the object store while the data waits
+            // in the cache. A static filter's are read: a point lookup's filters
+            // spare the page index and the reads around the row groups they rule
+            // out, and planning may have read them already.
+            let read = match parquet_columns.is_empty() || pruning.generation == 0 {
+                true => vec![],
+                false => self.scan_leaves().1,
+            };
+            let prepared = &mut self.prepared.loaded.prepared;
 
             // Statistics have already proved that every row of a fully matched
             // group matches the predicate, so its Bloom filters cannot prune it.
@@ -2196,15 +2217,33 @@ impl RowGroupsPrunedParquetOpen {
                     })
                 })
                 .collect::<Vec<_>>();
+            let unread = cached_without_filters(
+                prepared.parquet_file_reader_factory.as_ref(),
+                &prepared.partitioned_file,
+                reader_metadata.metadata(),
+                &read,
+                &parquet_columns,
+                &row_groups,
+            );
+            let wanted = |row_group, column| !unread.contains(&(row_group, column));
             // Probe large filters for the blocks the predicate's values map to;
-            // read the others whole.
+            // read the others whole, together.
             let unprobed = load_probed(
                 prepared.async_file_reader.as_mut(),
                 reader_metadata.metadata(),
                 predicate.literal_guarantees(),
                 &parquet_columns,
                 &row_groups,
+                &wanted,
                 &mut row_group_bloom_filters,
+            )
+            .await;
+            let unprobed = load_whole(
+                prepared.async_file_reader.as_mut(),
+                reader_metadata.metadata(),
+                unprobed,
+                &mut row_group_bloom_filters,
+                &prepared.file_metrics.predicate_evaluation_errors,
             )
             .await;
             if !unprobed.is_empty() {
@@ -3013,13 +3052,10 @@ pub(crate) fn build_pruning_predicates(
 const PAGE_INDEX_COALESCE_GAP: u64 = object_store::OBJECT_STORE_COALESCE_DEFAULT;
 
 /// `ranges`, sorted, with those less than `gap` bytes apart read as one.
-fn coalesce_index_ranges(
-    ranges: &[std::ops::Range<u64>],
-    gap: u64,
-) -> Vec<std::ops::Range<u64>> {
+fn coalesce_index_ranges(ranges: &[Range<u64>], gap: u64) -> Vec<Range<u64>> {
     let mut sorted = ranges.to_vec();
     sorted.sort_unstable_by_key(|range| range.start);
-    let mut coalesced: Vec<std::ops::Range<u64>> = Vec::with_capacity(sorted.len());
+    let mut coalesced: Vec<Range<u64>> = Vec::with_capacity(sorted.len());
     for range in sorted {
         match coalesced.last_mut() {
             Some(last) if range.start <= last.end.saturating_add(gap) => {
@@ -3035,6 +3071,75 @@ fn coalesce_index_ranges(
 struct PageIndexMasks {
     column_index: ColumnChunkMask,
     offset_index: ColumnChunkMask,
+}
+
+/// The row groups and leaf columns, of `columns` in `row_groups`, whose Bloom filters
+/// a scan that reads the leaf columns `read` leaves unread: those of the row groups
+/// whose column chunks that the scan reads `factory`'s cache holds whole, and whose
+/// filters it does not. Decoding such a row group's chunks from the cache costs less
+/// than waiting for its filter from the object store would save.
+fn cached_without_filters(
+    factory: &dyn ParquetFileReaderFactory,
+    file: &PartitionedFile,
+    metadata: &ParquetMetaData,
+    read: &[usize],
+    columns: &[(String, usize, Type, i32)],
+    row_groups: &[usize],
+) -> HashSet<(usize, usize)> {
+    let mut unread = HashSet::new();
+    if read.is_empty() {
+        return unread;
+    }
+    for &row_group in row_groups {
+        let group = metadata.row_group(row_group);
+        // The filters of the columns, with the range of each whose length is known.
+        let filters: Vec<(usize, Option<Range<u64>>)> = columns
+            .iter()
+            .filter_map(|(_, column, _, _)| {
+                let chunk = group.column(*column);
+                let offset = u64::try_from(chunk.bloom_filter_offset()?).ok()?;
+                let range = chunk
+                    .bloom_filter_length()
+                    .and_then(|length| u64::try_from(length).ok())
+                    .map(|length| offset..offset.saturating_add(length));
+                Some((*column, range))
+            })
+            .collect();
+        if filters.is_empty() {
+            continue;
+        }
+        let ranges: Vec<Range<u64>> = (filters.iter())
+            .filter_map(|(_, range)| range.clone())
+            .chain(read.iter().map(|&leaf| {
+                let (start, length) = group.column(leaf).byte_range();
+                start..start.saturating_add(length)
+            }))
+            .collect();
+        let Some(cached) = factory.cached_bytes(file, &ranges) else {
+            // No cache that tells what it holds: every filter is read.
+            return unread;
+        };
+        let held =
+            |at: usize| cached.get(at) == Some(&(ranges[at].end - ranges[at].start));
+        let located = ranges.len() - read.len();
+        if !(located..ranges.len()).all(held) {
+            continue;
+        }
+        let mut filter_at = 0;
+        for (column, range) in &filters {
+            let filter_held = match range {
+                Some(_) => {
+                    filter_at += 1;
+                    held(filter_at - 1)
+                }
+                None => false,
+            };
+            if !filter_held {
+                unread.insert((row_group, *column));
+            }
+        }
+    }
+    unread
 }
 
 /// Returns a `ArrowReaderMetadata` with the page index of the column chunks
@@ -3510,6 +3615,12 @@ mod test {
         /// Enable row group stats pruning.
         fn with_row_group_stats_pruning(mut self, enable: bool) -> Self {
             self.enable_row_group_stats_pruning = enable;
+            self
+        }
+
+        /// Enable reading Bloom filters to prune row groups.
+        fn with_bloom_filter(mut self, enable: bool) -> Self {
+            self.enable_bloom_filter = enable;
             self
         }
 
@@ -5502,6 +5613,259 @@ mod test {
                 assert!(before, "{r:?} was read without a prefetch: {accesses:?}");
             }
         }
+    }
+
+    /// A reader factory whose cache holds `held` of the file, and that records the
+    /// metadata ranges its readers read: `None` for a factory with no cache that
+    /// tells what it holds.
+    #[derive(Debug)]
+    struct HoldingReaderFactory {
+        inner: DefaultParquetFileReaderFactory,
+        held: Option<Vec<Range<u64>>>,
+        metadata_reads: Arc<std::sync::Mutex<Vec<Vec<Range<u64>>>>>,
+    }
+
+    struct MetadataRecordingReader {
+        inner: Box<dyn AsyncFileReader + Send>,
+        metadata_reads: Arc<std::sync::Mutex<Vec<Vec<Range<u64>>>>>,
+    }
+
+    impl ParquetFileReaderFactory for HoldingReaderFactory {
+        fn create_reader(
+            &self,
+            partition_index: usize,
+            partitioned_file: PartitionedFile,
+            metadata_size_hint: Option<usize>,
+            metrics: &ExecutionPlanMetricsSet,
+        ) -> Result<Box<dyn AsyncFileReader + Send>> {
+            Ok(Box::new(MetadataRecordingReader {
+                inner: self.inner.create_reader(
+                    partition_index,
+                    partitioned_file,
+                    metadata_size_hint,
+                    metrics,
+                )?,
+                metadata_reads: Arc::clone(&self.metadata_reads),
+            }))
+        }
+
+        fn cached_bytes(
+            &self,
+            _partitioned_file: &PartitionedFile,
+            ranges: &[Range<u64>],
+        ) -> Option<Vec<u64>> {
+            let held = self.held.as_ref()?;
+            Some(
+                ranges
+                    .iter()
+                    .map(|range| {
+                        held.iter()
+                            .map(|h| {
+                                h.end
+                                    .min(range.end)
+                                    .saturating_sub(h.start.max(range.start))
+                            })
+                            .sum()
+                    })
+                    .collect(),
+            )
+        }
+    }
+
+    impl AsyncFileReader for MetadataRecordingReader {
+        fn get_bytes(
+            &mut self,
+            range: Range<u64>,
+        ) -> BoxFuture<'_, parquet::errors::Result<Bytes>> {
+            self.inner.get_bytes(range)
+        }
+
+        fn get_byte_ranges(
+            &mut self,
+            ranges: Vec<Range<u64>>,
+        ) -> BoxFuture<'_, parquet::errors::Result<Vec<Bytes>>> {
+            self.inner.get_byte_ranges(ranges)
+        }
+
+        fn get_metadata_ranges(
+            &mut self,
+            ranges: Vec<Range<u64>>,
+        ) -> BoxFuture<'_, parquet::errors::Result<Vec<Bytes>>> {
+            self.metadata_reads.lock().unwrap().push(ranges.clone());
+            self.inner.get_metadata_ranges(ranges)
+        }
+
+        fn get_metadata<'a>(
+            &'a mut self,
+            options: Option<&'a ArrowReaderOptions>,
+        ) -> BoxFuture<'a, parquet::errors::Result<Arc<ParquetMetaData>>> {
+            self.inner.get_metadata(options)
+        }
+    }
+
+    /// Scans, for `a = 13` as a dynamic filter if `dynamic`, else as a static one,
+    /// a file of four row groups of ten values of `a`, each
+    /// with a small Bloom filter: row group `r` holds `r, r + 4, ..., r + 36`, so
+    /// that statistics keep every row group and only the filters rule out those
+    /// without 13. The factory's cache holds what `held` picks of the file's
+    /// metadata. Returns the rows the scan read and the Bloom filters it read, each
+    /// as the row group whose filter it is, by request.
+    async fn scan_bloom_filtered(
+        dynamic: bool,
+        held: impl FnOnce(&ParquetMetaData) -> Option<Vec<Range<u64>>>,
+    ) -> (usize, Vec<Vec<usize>>) {
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let values: Vec<_> = (0..4)
+            .flat_map(|r| (0..10).map(move |k| Some(r + 4 * k)))
+            .collect();
+        let batch = record_batch!(("a", Int64, values)).unwrap();
+        let schema = batch.schema();
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(10))
+            .set_bloom_filter_enabled(true)
+            .set_bloom_filter_max_ndv(10)
+            .build();
+        let size = write_parquet_batches(
+            Arc::clone(&store),
+            "test.parquet",
+            vec![batch],
+            Some(props),
+        )
+        .await;
+        let bytes = store
+            .get(&Path::from("test.parquet"))
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let metadata = ParquetMetaDataReader::new()
+            .parse_and_finish(&bytes)
+            .unwrap();
+        assert_eq!(metadata.num_row_groups(), 4);
+        let metadata_reads = Arc::default();
+        let factory = HoldingReaderFactory {
+            inner: DefaultParquetFileReaderFactory::new(Arc::clone(&store)),
+            held: held(&metadata),
+            metadata_reads: Arc::clone(&metadata_reads),
+        };
+        let morselizer = ParquetMorselizerBuilder::new()
+            .with_store(Arc::clone(&store))
+            .with_schema(Arc::clone(&schema))
+            .with_parquet_file_reader_factory(Arc::new(factory));
+        let mut predicate = logical2physical(&col("a").eq(lit(13i64)), &schema);
+        if dynamic {
+            let filter = Arc::new(DynamicFilterPhysicalExpr::new(
+                predicate.children().into_iter().map(Arc::clone).collect(),
+                logical2physical(&lit(true), &schema),
+            ));
+            filter.update(predicate).unwrap();
+            predicate = filter;
+        }
+        let morselizer = morselizer
+            .with_predicate(predicate)
+            .with_row_group_stats_pruning(true)
+            .with_bloom_filter(true)
+            .build();
+        let file = PartitionedFile::new("test.parquet".to_string(), size as u64);
+        let stream = open_file(&morselizer, file).await.unwrap();
+        let rows = count_batches_and_rows(stream).await.1;
+        let filter_of = |range: &Range<u64>| {
+            (0..4).find(|&r| {
+                let chunk = metadata.row_group(r).column(0);
+                chunk.bloom_filter_offset() == Some(range.start as i64)
+            })
+        };
+        let filters_read = metadata_reads
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|ranges| ranges.iter().filter_map(filter_of).collect::<Vec<_>>())
+            .filter(|read: &Vec<usize>| !read.is_empty())
+            .collect();
+        (rows, filters_read)
+    }
+
+    /// The column chunks of `row_groups` of the file of `metadata`.
+    fn column_chunks(
+        metadata: &ParquetMetaData,
+        row_groups: impl IntoIterator<Item = usize>,
+    ) -> Vec<Range<u64>> {
+        row_groups.into_iter().map(|r| chunk(metadata, r)).collect()
+    }
+
+    /// The Bloom filters of `row_groups` of the file of `metadata`.
+    fn bloom_filters(
+        metadata: &ParquetMetaData,
+        row_groups: impl IntoIterator<Item = usize>,
+    ) -> Vec<Range<u64>> {
+        row_groups
+            .into_iter()
+            .map(|r| {
+                let chunk = metadata.row_group(r).column(0);
+                let offset = chunk.bloom_filter_offset().unwrap() as u64;
+                offset..offset + chunk.bloom_filter_length().unwrap() as u64
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn test_small_bloom_filters_are_read_together() {
+        for dynamic in [false, true] {
+            // Without a cache that tells what it holds, every filter is read, all
+            // in one request, and they rule out all row groups but the one with 13.
+            let (rows, filters_read) = scan_bloom_filtered(dynamic, |_| None).await;
+            assert_eq!(rows, 10);
+            assert_eq!(filters_read, vec![vec![0, 1, 2, 3]]);
+            // So too with a cache that holds none of the file.
+            let (rows, filters_read) =
+                scan_bloom_filtered(dynamic, |_| Some(vec![])).await;
+            assert_eq!(rows, 10);
+            assert_eq!(filters_read, vec![vec![0, 1, 2, 3]]);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_static_filters_read_bloom_filters_of_cached_column_chunks() {
+        let (rows, filters_read) =
+            scan_bloom_filtered(false, |md| Some(column_chunks(md, 0..4))).await;
+        assert_eq!(rows, 10);
+        assert_eq!(filters_read, vec![vec![0, 1, 2, 3]]);
+    }
+
+    #[tokio::test]
+    async fn test_dynamic_filters_read_no_bloom_filter_of_cached_column_chunks() {
+        // The cache holds every column chunk and no filter: no filter is read,
+        // and every row group is read from the cache.
+        let (rows, filters_read) =
+            scan_bloom_filtered(true, |md| Some(column_chunks(md, 0..4))).await;
+        assert_eq!(rows, 40);
+        assert!(filters_read.is_empty(), "{filters_read:?}");
+
+        // A filter the cache holds is read, as cheap as the chunk it rules out.
+        let (rows, filters_read) = scan_bloom_filtered(true, |md| {
+            Some([column_chunks(md, 0..4), bloom_filters(md, [2])].concat())
+        })
+        .await;
+        assert_eq!(rows, 30);
+        assert_eq!(filters_read, vec![vec![2]]);
+
+        // Only the filters of the row groups whose chunks the cache holds are
+        // left unread.
+        let (rows, filters_read) =
+            scan_bloom_filtered(true, |md| Some(column_chunks(md, [0, 3]))).await;
+        assert_eq!(rows, 30);
+        assert_eq!(filters_read, vec![vec![1, 2]]);
+
+        // Nor is a chunk the cache holds in part read from it alone.
+        let (rows, filters_read) = scan_bloom_filtered(true, |md| {
+            let mut held = column_chunks(md, 0..4);
+            held[0].end -= 1;
+            Some(held)
+        })
+        .await;
+        assert_eq!(rows, 30);
+        assert_eq!(filters_read, vec![vec![0]]);
     }
 
     /// The byte range of the only column chunk of `row_group`.
