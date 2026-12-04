@@ -577,14 +577,26 @@ fn inverted_predicate(
 
 /// The predicate whose pruning of every row group of a file proves that every
 /// row passes `conjunct`: neither its inversion nor a NULL in a column it
-/// reads can match. `None` if there is no such predicate.
+/// reads can match. `None` if there is no such predicate, as for a conjunct
+/// that reads a floating-point column: Parquet bounds leave out NaN, which
+/// the conjunct may reject (`x < 5`) though every bound passes it.
 pub(crate) fn proving_predicate(
     conjunct: &Arc<dyn PhysicalExpr>,
     arrow_schema: &SchemaRef,
 ) -> Option<PruningPredicate> {
+    let columns = collect_columns(conjunct);
+    let floating = columns.iter().any(|column| {
+        arrow_schema
+            .fields()
+            .get(column.index())
+            .is_none_or(|field| field.data_type().is_floating())
+    });
+    if floating {
+        return None;
+    }
     let mut inverted: Arc<dyn PhysicalExpr> =
         Arc::new(NotExpr::new(Arc::clone(conjunct)));
-    for column in collect_columns(conjunct) {
+    for column in columns {
         if arrow_schema
             .fields()
             .get(column.index())

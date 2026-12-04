@@ -24,7 +24,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, UInt64Array};
-use arrow::datatypes::{DataType, SchemaRef};
+use arrow::datatypes::SchemaRef;
 use datafusion_common::pruning::PrunableStatistics;
 use datafusion_common::stats::Precision;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
@@ -80,7 +80,7 @@ fn unproven_under(
             all.iter()
                 .position(|candidate| *candidate == conjunct)
                 .and_then(|index| proofs[index].as_ref())
-                .filter(|_| provable(conjunct, schema))
+                .filter(|_| provable(conjunct))
         })
         .collect();
     let mut columns: Vec<usize> = conjuncts
@@ -108,20 +108,13 @@ fn unproven_under(
         .collect()
 }
 
-/// Whether the bounds of a column can prove `conjunct` over `schema`: not if it is dynamic,
-/// compares with a null literal, which it is never true for, or reads a floating-point column,
-/// whose bounds leave out NaN.
-fn provable(conjunct: &Arc<dyn PhysicalExpr>, schema: &SchemaRef) -> bool {
-    let floating = collect_columns(conjunct).iter().any(|column| {
-        schema.fields().get(column.index()).is_none_or(|field| {
-            matches!(
-                field.data_type(),
-                DataType::Float16 | DataType::Float32 | DataType::Float64
-            )
-        })
-    });
-    !floating
-        && !DynamicFilterTracking::classify(conjunct).contains_dynamic_filter()
+/// Whether the bounds of a column can prove `conjunct`, of which there is a proof (none reads a
+/// floating-point column, see [`proving_predicate`]): not if it is dynamic, or compares with a
+/// null literal, which it is never true for.
+///
+/// [`proving_predicate`]: crate::row_group_filter::proving_predicate
+fn provable(conjunct: &Arc<dyn PhysicalExpr>) -> bool {
+    !DynamicFilterTracking::classify(conjunct).contains_dynamic_filter()
         && !has_null_literal(conjunct)
 }
 
