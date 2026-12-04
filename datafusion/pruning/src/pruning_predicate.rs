@@ -1076,6 +1076,9 @@ struct PruningExpressionBuilder<'a> {
     op: Operator,
     scalar_expr: Arc<dyn PhysicalExpr>,
     field: &'a Field,
+    /// Whether the compared values may be NaN, which float statistics may
+    /// leave out of their bounds.
+    may_hold_nan: bool,
     required_columns: &'a mut RequiredColumns,
 }
 
@@ -1132,6 +1135,10 @@ impl<'a> PruningExpressionBuilder<'a> {
                 return plan_err!("Field not found in schema");
             }
         };
+        let may_hold_nan = is_floating(field.data_type())
+            && column_expr
+                .data_type(schema)
+                .is_ok_and(|data_type| is_floating(&data_type));
 
         Ok(Self {
             column,
@@ -1139,6 +1146,7 @@ impl<'a> PruningExpressionBuilder<'a> {
             op: correct_operator,
             scalar_expr,
             field,
+            may_hold_nan,
             required_columns,
         })
     }
@@ -1149,6 +1157,10 @@ impl<'a> PruningExpressionBuilder<'a> {
 
     fn scalar_expr(&self) -> &Arc<dyn PhysicalExpr> {
         &self.scalar_expr
+    }
+
+    fn may_hold_nan(&self) -> bool {
+        self.may_hold_nan
     }
 
     fn min_column_expr(&mut self) -> Result<Arc<dyn PhysicalExpr>> {
@@ -1367,6 +1379,14 @@ fn rewrite_column_expr(
         Ok(Transformed::no(expr))
     })
     .data()
+}
+
+/// Whether `data_type` is a float type, or a dictionary of one.
+fn is_floating(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Dictionary(_, value) => value.is_floating(),
+        data_type => data_type.is_floating(),
+    }
 }
 
 fn reverse_operator(op: Operator) -> Result<Operator> {
@@ -1989,6 +2009,12 @@ fn build_statistics_expr(
                 "LIKE expression with wildcard at the beginning is not supported"
             )
         })?,
+        // Parquet writers leave NaNs out of float bounds, and NaN sorts above every
+        // other value, so a container whose maximum is below the literal may
+        // still hold rows that match.
+        Operator::Gt | Operator::GtEq if expr_builder.may_hold_nan() => {
+            Arc::new(phys_expr::Literal::new(ScalarValue::Boolean(Some(true))))
+        }
         Operator::Gt => {
             // column > literal => (min, max) > literal => max > literal
             Arc::new(phys_expr::BinaryExpr::new(
@@ -2092,6 +2118,13 @@ fn build_eq_statistics_expr(
 fn build_ne_statistics_expr(
     expr_builder: &mut PruningExpressionBuilder,
 ) -> Result<Arc<dyn PhysicalExpr>> {
+    // Equal float bounds do not make a container constant: its NaNs, which the
+    // bounds may leave out, differ from the literal.
+    if expr_builder.may_hold_nan() {
+        return Ok(Arc::new(phys_expr::Literal::new(ScalarValue::Boolean(
+            Some(true),
+        ))));
+    }
     let min_column_expr = expr_builder.min_column_expr()?;
     let max_column_expr = expr_builder.max_column_expr()?;
     Ok(or_expr(
@@ -2419,7 +2452,10 @@ mod tests {
 
     use arrow::array::Decimal128Array;
     use arrow::{
-        array::{BinaryArray, Int32Array, Int64Array, StringArray, UInt64Array},
+        array::{
+            BinaryArray, Float32Array, Float64Array, Int32Array, Int64Array, StringArray,
+            UInt64Array,
+        },
         datatypes::TimeUnit,
     };
     use datafusion_expr::expr::InList;
@@ -2492,6 +2528,24 @@ mod tests {
             Self::new()
                 .with_min(Arc::new(min.into_iter().collect::<Int32Array>()))
                 .with_max(Arc::new(max.into_iter().collect::<Int32Array>()))
+        }
+
+        fn new_f32(
+            min: impl IntoIterator<Item = Option<f32>>,
+            max: impl IntoIterator<Item = Option<f32>>,
+        ) -> Self {
+            Self::new()
+                .with_min(Arc::new(min.into_iter().collect::<Float32Array>()))
+                .with_max(Arc::new(max.into_iter().collect::<Float32Array>()))
+        }
+
+        fn new_f64(
+            min: impl IntoIterator<Item = Option<f64>>,
+            max: impl IntoIterator<Item = Option<f64>>,
+        ) -> Self {
+            Self::new()
+                .with_min(Arc::new(min.into_iter().collect::<Float64Array>()))
+                .with_max(Arc::new(max.into_iter().collect::<Float64Array>()))
         }
 
         fn new_utf8<'a>(
@@ -4479,6 +4533,158 @@ mod tests {
             &schema,
             &statistics,
             expected_ret,
+        );
+    }
+
+    /// Statistics of float columns `f32` and `f64` for three containers, whose
+    /// bounds leave out any NaNs as Parquet writers do:
+    ///
+    /// [1, 3]
+    /// [6, 9]
+    /// [NULL, NULL] (all rows null)
+    fn float_setup() -> (SchemaRef, TestStatistics) {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("f32", DataType::Float32, true),
+            Field::new("f64", DataType::Float64, true),
+        ]));
+        let null_counts = [Some(0), Some(0), Some(10)];
+        let row_counts = [Some(10), Some(10), Some(10)];
+        let statistics = TestStatistics::new()
+            .with(
+                "f32",
+                ContainerStats::new_f32(
+                    vec![Some(1.0), Some(6.0), None], // min
+                    vec![Some(3.0), Some(9.0), None], // max
+                )
+                .with_null_counts(null_counts)
+                .with_row_counts(row_counts),
+            )
+            .with(
+                "f64",
+                ContainerStats::new_f64(
+                    vec![Some(1.0), Some(6.0), None], // min
+                    vec![Some(3.0), Some(9.0), None], // max
+                )
+                .with_null_counts(null_counts)
+                .with_row_counts(row_counts),
+            );
+        (schema, statistics)
+    }
+
+    #[test]
+    fn prune_float_col_gt_keeps_nan() {
+        let (schema, statistics) = float_setup();
+
+        // A NaN in [1, 3] passes "x > 5" and "x >= 5", so only the all-null
+        // container can be pruned.
+        let expected_ret = &[true, true, false];
+
+        for expr in [
+            col("f32").gt(lit(5.0f32)),
+            col("f32").gt_eq(lit(5.0f32)),
+            lit(5.0f32).lt(col("f32")),
+            lit(5.0f32).lt_eq(col("f32")),
+            cast(col("f32"), DataType::Float64).gt(lit(5.0)),
+            col("f64").gt(lit(5.0)),
+            col("f64").gt_eq(lit(5.0)),
+            lit(5.0).lt(col("f64")),
+            lit(5.0).lt_eq(col("f64")),
+            // -f64 < -5 => f64 > 5
+            Expr::Negative(Box::new(col("f64"))).lt(lit(-5.0)),
+        ] {
+            prune_with_expr(expr, &schema, &statistics, expected_ret);
+        }
+    }
+
+    #[test]
+    fn prune_float_col_lt() {
+        let (schema, statistics) = float_setup();
+
+        // f [1, 3] ==> some rows could pass (must keep)
+        // f [6, 9] ==> no rows can pass (not keep)
+        // f [NULL, NULL] ==> no rows can pass (not keep)
+        let expected_ret = &[true, false, false];
+
+        for expr in [
+            col("f32").lt(lit(5.0f32)),
+            col("f32").lt_eq(lit(5.0f32)),
+            lit(5.0f32).gt(col("f32")),
+            col("f64").lt(lit(5.0)),
+            col("f64").lt_eq(lit(5.0)),
+            lit(5.0).gt_eq(col("f64")),
+        ] {
+            prune_with_expr(expr, &schema, &statistics, expected_ret);
+        }
+    }
+
+    #[test]
+    fn prune_float_col_not_eq_keeps_nan() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("f32", DataType::Float32, true),
+            Field::new("f64", DataType::Float64, true),
+        ]));
+        let statistics = TestStatistics::new()
+            .with(
+                "f32",
+                ContainerStats::new_f32(
+                    vec![Some(5.0), Some(1.0)],
+                    vec![Some(5.0), Some(9.0)],
+                )
+                .with_null_counts([Some(0), Some(0)])
+                .with_row_counts([Some(2), Some(2)]),
+            )
+            .with(
+                "f64",
+                ContainerStats::new_f64(
+                    vec![Some(5.0), Some(1.0)],
+                    vec![Some(5.0), Some(9.0)],
+                )
+                .with_null_counts([Some(0), Some(0)])
+                .with_row_counts([Some(2), Some(2)]),
+            );
+
+        // A NaN in [5, 5] differs from 5
+        let expected_ret = &[true, true];
+
+        for expr in [
+            col("f32").not_eq(lit(5.0f32)),
+            col("f64").not_eq(lit(5.0)),
+            is_distinct_from(col("f64"), lit(5.0)),
+            col("f64").in_list(vec![lit(5.0), lit(6.0)], true),
+        ] {
+            prune_with_expr(expr, &schema, &statistics, expected_ret);
+        }
+    }
+
+    #[test]
+    fn prune_int64_col_with_float_literal() {
+        let schema = Arc::new(Schema::new(vec![Field::new("i", DataType::Int64, true)]));
+        let statistics = TestStatistics::new().with(
+            "i",
+            ContainerStats::new_i64(
+                vec![Some(1), Some(6), Some(5)], // min
+                vec![Some(3), Some(9), Some(5)], // max
+            ),
+        );
+
+        // Integers hold no NaN, so their bounds still prune
+        prune_with_expr(
+            col("i").gt(lit(5i64)),
+            &schema,
+            &statistics,
+            &[false, true, false],
+        );
+        prune_with_expr(
+            cast(col("i"), DataType::Float64).gt_eq(lit(5.5)),
+            &schema,
+            &statistics,
+            &[false, true, false],
+        );
+        prune_with_expr(
+            col("i").not_eq(lit(5i64)),
+            &schema,
+            &statistics,
+            &[true, true, false],
         );
     }
 
