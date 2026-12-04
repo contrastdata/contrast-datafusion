@@ -836,15 +836,15 @@ async fn prune_f64_lt() {
 #[tokio::test]
 async fn prune_f64_scalar_fun_and_gt() {
     // result of sql "SELECT * FROM t where abs(f - 1) <= 0.000001  and f >= 0.1"
-    // "f >= 0.1" does not prune: float statistics leave out NaN, which passes it
+    // only use "f >= 0" to prune
     RowGroupPruningTest::new()
         .with_scenario(Scenario::Float64)
         .with_query("SELECT * FROM t where abs(f - 1) <= 0.000001  and f >= 0.1")
         .with_expected_errors(Some(0))
-        .with_matched_by_stats(Some(4))
-        .with_pruned_by_stats(Some(0))
+        .with_matched_by_stats(Some(2))
+        .with_pruned_by_stats(Some(2))
         .with_pruned_files(Some(0))
-        .with_matched_by_bloom_filter(Some(4))
+        .with_matched_by_bloom_filter(Some(2))
         .with_pruned_by_bloom_filter(Some(0))
         .with_expected_rows(1)
         .test_row_group_prune()
@@ -1872,7 +1872,8 @@ async fn prune_is_not_distinct_from_i32() -> datafusion_common::error::Result<()
 async fn prune_f64_keeps_nan() -> datafusion_common::error::Result<()> {
     // Parquet writers leave NaNs out of float statistics, so the first row
     // group has bounds [1.0, 1.0] although its NaN passes `f > 5.0`,
-    // `f >= 5.0` and `f != 1.0`.
+    // `f >= 5.0` and `f != 1.0`. Its NaN count of 1 keeps it; the NaN counts
+    // of 0 of the others let their bounds prune them.
     let schema = Arc::new(Schema::new(vec![Field::new("f", DataType::Float64, true)]));
     let batch = |values: Vec<f64>| {
         RecordBatch::try_new(
@@ -1885,15 +1886,16 @@ async fn prune_f64_keeps_nan() -> datafusion_common::error::Result<()> {
         batch(vec![1.0, f64::NAN])?,
         batch(vec![6.0, 9.0])?,
         batch(vec![-3.0, -1.0])?,
+        batch(vec![4.0, 4.0])?,
     ];
 
-    for (query, expected_rows, expected_pruned) in [
-        ("SELECT f FROM t WHERE f > 5.0", 3, 0),
-        ("SELECT f FROM t WHERE f >= 5.0", 3, 0),
-        ("SELECT f FROM t WHERE 5.0 < f", 3, 0),
-        ("SELECT f FROM t WHERE f != 1.0", 5, 0),
-        // `f < 0.0` still prunes by the minimum
-        ("SELECT f FROM t WHERE f < 0.0", 2, 2),
+    for (query, expected_rows, expected_matched, expected_pruned) in [
+        ("SELECT f FROM t WHERE f > 5.0", 3, 2, 2),
+        ("SELECT f FROM t WHERE f >= 5.0", 3, 2, 2),
+        ("SELECT f FROM t WHERE 5.0 < f", 3, 2, 2),
+        ("SELECT f FROM t WHERE f != 1.0", 7, 4, 0),
+        ("SELECT f FROM t WHERE f != 4.0", 6, 3, 1),
+        ("SELECT f FROM t WHERE f < 0.0", 2, 1, 3),
     ] {
         let output = ContextWithParquet::with_custom_data(
             Scenario::Float64,
@@ -1911,12 +1913,30 @@ async fn prune_f64_keeps_nan() -> datafusion_common::error::Result<()> {
             output.description()
         );
         assert_eq!(
+            output.row_groups_matched_statistics(),
+            Some(expected_matched),
+            "{query}: {}",
+            output.description()
+        );
+        assert_eq!(
             output.row_groups_pruned_statistics(),
             Some(expected_pruned),
             "{query}: {}",
             output.description()
         );
     }
+
+    // The NaN row passes `f > 5.0`
+    let output = ContextWithParquet::with_custom_data(
+        Scenario::Float64,
+        RowGroup(2),
+        Arc::clone(&schema),
+        batches,
+    )
+    .await
+    .query("SELECT f FROM t WHERE f > 5.0 AND isnan(f)")
+    .await;
+    assert_eq!(output.result_rows, 1, "{}", output.description());
 
     Ok(())
 }

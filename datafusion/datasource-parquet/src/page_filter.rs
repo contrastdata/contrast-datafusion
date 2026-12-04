@@ -649,6 +649,20 @@ impl PruningStatistics for PagesPruningStatistics<'_> {
         }
     }
 
+    fn nan_counts(&self, _column: &datafusion_common::Column) -> Option<ArrayRef> {
+        match self.converter.data_page_nan_counts(
+            self.column_index,
+            self.offset_index,
+            [&self.row_group_index],
+        ) {
+            Ok(nan_counts) => Some(Arc::new(nan_counts)),
+            Err(e) => {
+                debug!("Error evaluating data page NaN counts {e}");
+                None
+            }
+        }
+    }
+
     fn row_counts(&self) -> Option<ArrayRef> {
         match self.converter.data_page_row_counts(
             self.offset_index,
