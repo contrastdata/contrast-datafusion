@@ -45,6 +45,14 @@ impl WorkSource {
         }
     }
 
+    /// Whether sibling streams take files from this source too.
+    pub(super) fn has_siblings(&self) -> bool {
+        match self {
+            Self::Local(_) => false,
+            Self::Shared(shared) => shared.inner.streams > 1,
+        }
+    }
+
     /// Return how many queued files should be counted as already processed
     /// when this stream stops early after hitting a global limit.
     pub(super) fn skipped_on_limit(&self) -> usize {

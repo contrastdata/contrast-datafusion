@@ -1664,6 +1664,42 @@ mod tests {
         Ok(())
     }
 
+    /// Verifies that a stream whose shared file planning prunes does not plan
+    /// further ahead: the files it would take ahead are its siblings' to read.
+    #[tokio::test]
+    async fn morsel_pruned_shared_files_leave_siblings_their_files() -> Result<()> {
+        let mut test = FileStreamMorselTest::new().with_file_in_partition(
+            PartitionId(0),
+            MockPlanner::builder("file1.parquet").return_none(),
+        );
+        for i in 2..=7 {
+            test = test.with_file_in_partition(
+                PartitionId(1),
+                MockPlanner::builder(format!("file{i}.parquet"))
+                    .add_plan(
+                        MockPlanBuilder::new().with_morsel(MorselId(i), 100 + i as i32),
+                    )
+                    .return_none(),
+            );
+        }
+        let run = test
+            .with_max_lookahead(16)
+            .with_reads(vec![PartitionId(0)])
+            .with_file_stream_events(false)
+            .run()
+            .await?;
+        let batches = |partition: usize| {
+            run.split(&format!("----- Partition {partition} -----"))
+                .nth(1)
+                .and_then(|rest| rest.split("-----").next())
+                .map_or(0, |output| output.matches("Batch:").count())
+        };
+        // Partition 0, polled twice first, prunes file 1 and plans one file ahead of the one
+        // it reads, not every file but the one left for partition 1.
+        assert_eq!((batches(0), batches(1)), (4, 2), "{run}");
+        Ok(())
+    }
+
     /// Ensures that if a sibling is built and polled
     /// before another sibling has been built and contributed its files to the
     /// shared queue, the first sibling does not finish prematurely.

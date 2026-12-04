@@ -39,7 +39,7 @@ const LIMIT_SCALE_UP: usize = 4;
 ///
 /// Files are planned in order, each with at most one planner I/O outstanding:
 /// [`Morselizer::files_ahead`] files ahead of the one being read, up to
-/// `max_lookahead` once planning prunes a file. Under a row limit nothing is planned ahead until
+/// `max_lookahead` once planning prunes a file of a queue no sibling shares. Under a row limit nothing is planned ahead until
 /// files come up short of it, and then in growing waves (see [`ScanState::wanted_under_limit`]).
 /// Nothing is planned ahead while the morselizer would plan a file differently later; from a queue
 /// shared with siblings, only while a file is left for each of them.
@@ -300,7 +300,15 @@ impl ScanState {
             }
             Ok(None) => {
                 self.metrics.files_processed.add(1);
-                if !file.has_data && file.is_finished() {
+                // A stream whose files planning prunes whole reads nothing meanwhile, and plans
+                // further ahead. Not from a queue shared with siblings: the files it would take
+                // ahead and find data in, it would read one after another while its siblings
+                // idle. Planning prunes a file range whose row groups are all pruned without a
+                // morsel (#26476), so a selective scan would hoard most of its files.
+                if !file.has_data
+                    && file.is_finished()
+                    && !self.work_source.has_siblings()
+                {
                     self.lookahead = self.max_lookahead;
                 }
             }
