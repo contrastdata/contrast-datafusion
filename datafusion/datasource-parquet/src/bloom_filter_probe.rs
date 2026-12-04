@@ -29,6 +29,7 @@ use crate::bloom_filter::{
 use arrow::datatypes::{Field, Schema};
 use bytes::Bytes;
 use datafusion_physical_expr::utils::{Guarantee, LiteralGuarantee};
+use datafusion_physical_plan::metrics::Count;
 use datafusion_pruning::PruningPredicate;
 use log::debug;
 use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
@@ -99,6 +100,7 @@ async fn probe_bloom_filters(
     guarantees: &[LiteralGuarantee],
     columns: &[BloomFilterColumn],
     row_groups: &[usize],
+    wanted: &(dyn Fn(usize, usize) -> bool + Sync),
 ) -> HashMap<(usize, usize), ProbedBloomFilter> {
     let mut ranges = vec![];
     let mut probes = vec![];
@@ -122,7 +124,7 @@ async fn probe_bloom_filters(
         {
             continue;
         }
-        for &row_group in row_groups {
+        for &row_group in row_groups.iter().filter(|&&rg| wanted(rg, *column)) {
             let chunk = metadata.row_group(row_group).column(*column);
             if let Some(probe) = plan_probe(chunk, &encoded, &mut ranges) {
                 probes.push(((row_group, *column), probe));
@@ -186,20 +188,23 @@ fn plan_probe(
 
 /// Adds the probed Bloom filters of `columns` in `row_groups` to `statistics`, which
 /// holds an entry for every row group of the file, and returns the row group columns
-/// whose filters are left to read whole.
+/// whose filters are left to read whole. Of the filters of a row group and leaf
+/// column that `wanted` rejects, it reads nothing.
 pub(crate) async fn load_probed<'a>(
     reader: &mut dyn AsyncFileReader,
     metadata: &ParquetMetaData,
     guarantees: &[LiteralGuarantee],
     columns: &'a [BloomFilterColumn],
     row_groups: &[usize],
+    wanted: &(dyn Fn(usize, usize) -> bool + Sync),
     statistics: &mut [BloomFilterStatistics],
 ) -> Vec<(usize, &'a BloomFilterColumn)> {
     let mut probed =
-        probe_bloom_filters(reader, metadata, guarantees, columns, row_groups).await;
+        probe_bloom_filters(reader, metadata, guarantees, columns, row_groups, wanted)
+            .await;
     let mut unprobed = vec![];
     for &row_group in row_groups {
-        for column in columns {
+        for column in columns.iter().filter(|column| wanted(row_group, column.1)) {
             let (name, index, physical_type, type_length) = column;
             match probed.remove(&(row_group, *index)) {
                 Some(filter) => statistics[row_group].insert_probed(
@@ -221,6 +226,82 @@ pub(crate) async fn load_probed<'a>(
         }
     }
     unprobed
+}
+
+/// The most bytes of whole Bloom filters that one request reads together.
+const WHOLE_FILTERS_PER_READ_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Reads the whole Bloom filters of `chunks`, each a row group and one of its columns,
+/// together rather than one after another: those whose offset and length the metadata
+/// records, in requests of at most [`WHOLE_FILTERS_PER_READ_BYTES`] through
+/// [`AsyncFileReader::get_metadata_ranges`], whose ranges a reader may fetch at once.
+/// Adds each filter it reads to `statistics`, counts in `errors` those a request
+/// failed for, and returns the chunks it leaves to read one by one: those whose
+/// filter's length the metadata does not record, or whose bytes are not a filter of
+/// exactly that length.
+pub(crate) async fn load_whole<'a>(
+    reader: &mut dyn AsyncFileReader,
+    metadata: &ParquetMetaData,
+    chunks: Vec<(usize, &'a BloomFilterColumn)>,
+    statistics: &mut [BloomFilterStatistics],
+    errors: &Count,
+) -> Vec<(usize, &'a BloomFilterColumn)> {
+    let mut left = vec![];
+    let mut located = vec![];
+    for (row_group, column) in chunks {
+        let chunk = metadata.row_group(row_group).column(column.1);
+        let range = chunk
+            .bloom_filter_offset()
+            .zip(chunk.bloom_filter_length())
+            .and_then(|(offset, length)| {
+                let offset = u64::try_from(offset).ok()?;
+                Some(offset..offset.checked_add(u64::try_from(length).ok()?)?)
+            });
+        match range {
+            Some(range) => located.push((row_group, column, range)),
+            None => left.push((row_group, column)),
+        }
+    }
+    let mut rest = located.as_slice();
+    while !rest.is_empty() {
+        let mut bytes = 0;
+        let len = rest
+            .iter()
+            .take_while(|(_, _, range)| {
+                bytes += range.end - range.start;
+                bytes <= WHOLE_FILTERS_PER_READ_BYTES
+            })
+            .count()
+            .max(1);
+        let (batch, after) = rest.split_at(len);
+        rest = after;
+        let ranges = batch.iter().map(|(_, _, range)| range.clone()).collect();
+        match reader.get_metadata_ranges(ranges).await {
+            Ok(read) if read.len() == batch.len() => {
+                for ((row_group, column, _), bytes) in batch.iter().zip(read) {
+                    match Sbbf::from_bytes(&bytes) {
+                        Ok(filter) => statistics[*row_group].insert(
+                            column.0.as_str(),
+                            filter,
+                            column.2,
+                            column.3,
+                        ),
+                        Err(_) => left.push((*row_group, *column)),
+                    }
+                }
+            }
+            Ok(_) => left.extend(
+                batch
+                    .iter()
+                    .map(|(row_group, column, _)| (*row_group, *column)),
+            ),
+            Err(e) => {
+                debug!("Ignoring error reading bloom filters: {e}");
+                errors.add(batch.len());
+            }
+        }
+    }
+    left
 }
 
 /// Return true if the probed Bloom filters of every row group rule out `predicate`.
@@ -260,6 +341,7 @@ pub async fn bloom_filters_rule_out_file(
         predicate.literal_guarantees(),
         &columns,
         &row_groups,
+        &|_, _| true,
         &mut statistics,
     )
     .await;
@@ -413,6 +495,7 @@ mod tests {
                 &[equal_to(values.iter().copied())],
                 &columns,
                 &[0],
+                &|_, _| true,
             )
             .await;
             let probed = &probed[&(0, 0)];
@@ -439,6 +522,7 @@ mod tests {
             &[equal_to([5])],
             &columns,
             &[0],
+            &|_, _| true,
         )
         .await;
         assert!(probed.is_empty());
@@ -450,6 +534,7 @@ mod tests {
             &[equal_to(0..(MAX_PROBED_VALUES as i64 + 1))],
             &columns,
             &[0],
+            &|_, _| true,
         )
         .await;
         assert!(probed.is_empty());
