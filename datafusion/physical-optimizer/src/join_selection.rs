@@ -104,6 +104,11 @@ pub(crate) fn should_swap_join_order(
 /// slot, tag and chain link, which are built and probed at random.
 const HASH_TABLE_ROW_BYTES: usize = 32;
 
+/// The table of a shared build may grow by this much for each probe stream
+/// that uses it (up to 32 streams) and still be cheaper than repartitioning
+/// both inputs on a key with few values.
+const PARALLEL_PROBE_BYTES_PER_STREAM: usize = 1 << 20;
+
 /// The bytes a hash join's build side takes, its rows' and its hash table's,
 /// if the rows' bytes are known.
 fn build_size(bytes: &Precision<usize>, rows: &Precision<usize>) -> Option<usize> {
@@ -279,10 +284,7 @@ fn parallel_probe_is_cheaper(
         .map(|f| f.data_type().primitive_width())
         .sum::<Option<usize>>()?;
     let bytes = rows.checked_mul(width.checked_add(HASH_TABLE_ROW_BYTES)?)?;
-    let limit = config
-        .optimizer
-        .hash_join_single_partition_threshold
-        .saturating_mul(streams.min(32));
+    let limit = PARALLEL_PROBE_BYTES_PER_STREAM.saturating_mul(streams.min(32));
     let probe_stats = get_stats(probe, context).ok()?;
     Some(bytes <= limit.min(32 << 20) && *probe_stats.num_rows.get_value()? >= rows)
 }

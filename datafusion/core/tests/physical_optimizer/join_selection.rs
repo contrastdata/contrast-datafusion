@@ -278,6 +278,8 @@ async fn test_compressed_byte_size_does_not_collect_many_rows() {
 #[case(8, 32, 600_000, false, PartitionMode::CollectLeft)]
 #[case(128, 32, 600_000, false, PartitionMode::Partitioned)]
 #[case(8, 4, 600_000, false, PartitionMode::Partitioned)]
+// 24 MB of table is more than 1 MiB for each of 16 probe streams.
+#[case(8, 16, 600_000, false, PartitionMode::Partitioned)]
 #[case(8, 32, 2_000_000, false, PartitionMode::Partitioned)]
 #[case(8, 32, 600_000, true, PartitionMode::Partitioned)]
 fn shared_build_for_repeated_keys(
