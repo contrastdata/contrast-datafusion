@@ -2888,6 +2888,11 @@ impl ExecutionPlan for HashJoinExec {
                                 self.null_equality,
                                 self.null_aware,
                                 self.bloom_max_size(context.session_config().options()),
+                                context
+                                    .session_config()
+                                    .options()
+                                    .optimizer
+                                    .hash_join_inlist_pushdown_max_distinct_values,
                                 MemoryConsumer::new("HashJoinBloom")
                                     .register(context.memory_pool()),
                                 MetricBuilder::new(&self.metrics)
