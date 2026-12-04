@@ -41,9 +41,10 @@ use crate::joins::hash_join::partitioned_lookup::{
 use crate::metrics::Time;
 use crate::repartition::RangeExpr;
 use crate::statistics::{StatisticsArgs, StatisticsContext};
-use arrow::array::ArrayRef;
+use arrow::array::{ArrayRef, AsArray};
 use arrow::datatypes::{DataType, Field, Schema};
 use datafusion_common::config::ConfigOptions;
+use datafusion_common::hash_utils::create_hashes;
 use datafusion_common::instant::Instant;
 use datafusion_common::key_summary::{DEFAULT_MAX_INTERVALS, KeySummary};
 use datafusion_common::{
@@ -484,6 +485,9 @@ pub(crate) struct SharedBuildAccumulator {
     /// The largest bloom filter to publish, 0 for none. A bloom over the build's
     /// hashes needs probe keys that hash as the build's keys do.
     bloom_max_size: usize,
+    /// The most keys a dynamic filter lists in an IN list
+    /// (`optimizer.hash_join_inlist_pushdown_max_distinct_values`).
+    in_list_max_distinct: usize,
     /// The memory of the published bloom filter.
     bloom_reservation: MemoryReservation,
     /// The published bloom filter, let go with the build side's maps.
@@ -604,6 +608,7 @@ impl SharedBuildAccumulator {
         null_equality: NullEquality,
         null_aware: bool,
         bloom_max_size: usize,
+        in_list_max_distinct: usize,
         bloom_reservation: MemoryReservation,
         publish_time: Time,
     ) -> Self {
@@ -654,6 +659,7 @@ impl SharedBuildAccumulator {
             null_equality,
             null_aware,
             bloom_max_size,
+            in_list_max_distinct,
             bloom_reservation,
             bloom: Mutex::new(None),
             probing: AtomicIsize::new(
@@ -1187,12 +1193,56 @@ impl SharedBuildAccumulator {
         if lists.is_empty() {
             return Ok(None);
         }
+        let union = arrow::compute::concat(&lists)?;
+        // Each partition lists its keys under the limit, but together they can be many
+        // times more: past the limit, a bloom filter checks them, as a collected build of
+        // as many keys would use one. Checking each row in a long IN list costs more,
+        // and so many values prune no more row groups.
+        if union.len() > self.in_list_max_distinct
+            && let Some(bloom) = self.bloom_of_values(&union)?
+        {
+            return Ok(Some(Arc::new(bloom)));
+        }
         create_membership_predicate(
             &self.on_right,
-            PushdownStrategy::InList(arrow::compute::concat(&lists)?),
+            PushdownStrategy::InList(union),
             &HASH_JOIN_SEED,
             self.probe_schema.as_ref(),
         )
+    }
+
+    /// A [`BloomLookupExpr`] over the listed key values `values` (a struct of the keys,
+    /// for more than one), if it fits both [`Self::bloom_max_size`] and the memory pool.
+    fn bloom_of_values(&self, values: &ArrayRef) -> Result<Option<BloomLookupExpr>> {
+        if self.bloom_max_size == 0 {
+            return Ok(None);
+        }
+        let Some(size) =
+            JoinBloomFilter::capped_size_for(values.len(), self.bloom_max_size)
+        else {
+            return Ok(None);
+        };
+        if self.bloom_reservation.try_grow_optional(size).is_err() {
+            return Ok(None);
+        }
+        let keys: Vec<ArrayRef> = if self.on_right.len() == 1 {
+            vec![Arc::clone(values)]
+        } else {
+            values.as_struct().columns().to_vec()
+        };
+        let mut hashes = vec![0; values.len()];
+        create_hashes(&keys, HASH_JOIN_SEED.random_state(), &mut hashes)?;
+        let mut filter = JoinBloomFilter::with_size(size);
+        for hash in hashes {
+            filter.insert(hash);
+        }
+        let bloom = BuildLookup::new(Arc::new(filter));
+        *self.bloom.lock() = Some(Arc::clone(&bloom));
+        Ok(Some(BloomLookupExpr::new(
+            self.on_right.clone(),
+            HASH_JOIN_SEED,
+            bloom,
+        )))
     }
 
     /// A check of each probe row against the partitions' hash tables, within the
@@ -1412,6 +1462,7 @@ pub(super) fn make_partitioned_accumulator_for_test(
         null_equality: NullEquality::NullEqualsNothing,
         null_aware: false,
         bloom_max_size: 0,
+        in_list_max_distinct: 150,
         bloom_reservation: test_bloom_reservation(),
         bloom: Mutex::new(None),
         probing: AtomicIsize::new(1),
@@ -1485,6 +1536,7 @@ mod tests {
             null_equality: NullEquality::NullEqualsNothing,
             null_aware: false,
             bloom_max_size: 0,
+            in_list_max_distinct: 150,
             bloom_reservation: test_bloom_reservation(),
             bloom: Mutex::new(None),
             probing: AtomicIsize::new(1),
@@ -1986,6 +2038,33 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn partitioned_in_lists_past_the_limit_check_a_bloom_filter() -> Result<()> {
+        let mut acc = make_partitioned_expr_accumulator_for_test(3);
+        acc.bloom_max_size = usize::MAX;
+        acc.in_list_max_distinct = 3;
+        acc.build_filter(FinalizeInput::Partitioned(vec![
+            reported(in_list(&[1, 5]), bounds(1, 5)),
+            reported(PushdownStrategy::Empty, no_bounds()),
+            reported(in_list(&[20, 30]), bounds(20, 30)),
+        ]))?;
+        let expr = current_expr(&acc);
+        assert!(expr.to_string().contains("bloom_lookup"), "{expr}");
+        assert!(!expr.to_string().contains("IN (SET)"), "{expr}");
+        let batch = RecordBatch::try_new(
+            test_probe_schema(),
+            vec![Arc::new(Int32Array::from(vec![1, 5, 20, 30, 40]))],
+        )?;
+        let result = expr.evaluate(&batch)?.into_array(batch.num_rows())?;
+        let result = result.as_any().downcast_ref::<BooleanArray>().unwrap();
+        // Every listed key passes; a bloom filter may also pass others within the bounds.
+        assert_eq!(
+            result.iter().collect::<Vec<_>>(),
+            [true, true, true, true, false].map(Some)
+        );
+        Ok(())
+    }
+
     /// The filter of a probe side in key groups, which no expression routes rows by, checked
     /// against each probe key: whatever partition a key is in, it passes if any partition holds it.
     fn unrouted_filter_results(partitions: Vec<PartitionStatus>) -> Result<Vec<bool>> {
@@ -2302,6 +2381,7 @@ mod tests {
             null_equality,
             null_aware,
             bloom_max_size: 0,
+            in_list_max_distinct: 150,
             bloom_reservation: test_bloom_reservation(),
             bloom: Mutex::new(None),
             probing: AtomicIsize::new(1),
