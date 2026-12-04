@@ -9,8 +9,8 @@ use std::sync::Arc;
 use arrow::array::{ArrayRef, Int64Array};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
+use datafusion_common::Result;
 use datafusion_common::test_util::batches_to_string;
-use datafusion_common::{DataFusionError, Result};
 use datafusion_execution::TaskContext;
 use datafusion_execution::config::SessionConfig;
 use datafusion_execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
@@ -228,20 +228,5 @@ pub(super) async fn assert_output_unchanged_under_limit(
     let (actual, _) =
         collect_with_held_memory(plan, Arc::new(GreedyMemoryPool::new(limit))).await?;
     assert_eq!(batches_to_string(&actual), batches_to_string(&expected));
-    Ok(())
-}
-
-/// Runs `plan` under `limit`, where emitting completed groups cannot bring the
-/// table under the limit, so the refused reservation must be returned.
-pub(super) async fn assert_resources_exhausted_under_limit(
-    plan: &AggregateExec,
-    limit: usize,
-) -> Result<()> {
-    let result =
-        collect_with_held_memory(plan, Arc::new(GreedyMemoryPool::new(limit))).await;
-    assert!(
-        matches!(result, Err(DataFusionError::ResourcesExhausted(_))),
-        "expected ResourcesExhausted, got {result:?}"
-    );
     Ok(())
 }

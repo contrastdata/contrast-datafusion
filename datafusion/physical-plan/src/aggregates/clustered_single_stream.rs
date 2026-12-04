@@ -16,7 +16,7 @@ use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use futures::stream::{Stream, StreamExt};
 
 use super::aggregate_hash_table::{ClusteredAggregateTable, SingleMarker};
-use super::order::GroupClusteringMode;
+use super::order::{GroupClustering, GroupClusteringMode};
 use super::spill::AggregateSpill;
 use super::{AggregateExec, create_schema};
 use crate::aggregates::AggregateMode;
@@ -69,9 +69,9 @@ use crate::{RecordBatchStream, SendableRecordBatchStream};
 /// only the current group remains active after completed groups are emitted, and
 /// memory usage does not grow with the total number of groups.
 ///
-/// If the reservation after an input batch fails, `ClusteredSingleAggregateStream`
-/// still emits the completed groups, and returns the error only when no group is
-/// complete.
+/// The table then holds only the groups still open, a bounded amount: if the
+/// reservation after an input batch fails, `ClusteredSingleAggregateStream`
+/// counts the table rather than failing, and emits the completed groups.
 ///
 /// ## Partial group clustering
 ///
@@ -255,10 +255,9 @@ impl ClusteredSingleAggregateStream {
                 next_state: Box::new(next_state),
             }),
             Err(DataFusionError::ResourcesExhausted(_)) => {
-                // Only the retained table needs to remain reserved.
-                if let Err(e) = self.reservation.try_resize(table_memory) {
-                    return Self::break_with_err(e);
-                }
+                // Only the retained table needs to remain reserved; what emitting leaves
+                // is counted, not refused: it hands the batch on.
+                self.reservation.resize(table_memory);
                 ControlFlow::Break((
                     Poll::Ready(Some(Ok(batch.record_output(&self.baseline_metrics)))),
                     next_state,
@@ -325,8 +324,19 @@ impl ClusteredSingleAggregateStream {
                         match spill_context {
                             Some(spill_context) => {
                                 if table.is_empty() {
-                                    return Self::break_with_internal_err(
-                                        "Clustered single aggregate ran out of memory with no aggregated groups",
+                                    // With nothing to spill, the batch's groups are
+                                    // counted: the next refusal spills them.
+                                    self.reservation.resize(
+                                        Self::reservation_size_for_table(
+                                            &table,
+                                            Some(&spill_context),
+                                        ),
+                                    );
+                                    return ControlFlow::Continue(
+                                        ClusteredSingleAggregateState::ReadingInput {
+                                            table,
+                                            spill_context: Some(spill_context),
+                                        },
                                     );
                                 }
                                 return ControlFlow::Continue(
@@ -335,6 +345,19 @@ impl ClusteredSingleAggregateStream {
                                         spill_context,
                                     },
                                 );
+                            }
+                            // Over input sorted on all the group keys the table holds
+                            // only the groups still open: it is counted, not refused,
+                            // and emits what closed.
+                            None if matches!(
+                                table.group_clustering(),
+                                GroupClustering::Full(_)
+                            ) =>
+                            {
+                                self.reservation.resize(
+                                    Self::reservation_size_for_table(&table, None),
+                                );
+                                None
                             }
                             // Spilling is not supported, see comments at
                             // `ClusteredSingleAggregateState` for details.
@@ -763,8 +786,8 @@ mod tests {
     use crate::aggregates::PhysicalGroupBy;
     use crate::aggregates::clustered_test_util::{
         assert_completed_groups_emitted_under_limit, assert_output_unchanged_under_limit,
-        assert_resources_exhausted_under_limit, distinct_key_batches, full_batches,
-        held_memory, single_key_batches, sum_over_sorted_input,
+        distinct_key_batches, full_batches, held_memory, single_key_batches,
+        sum_over_sorted_input,
     };
     use crate::collect;
     use crate::test::TestMemoryExec;
@@ -875,12 +898,13 @@ mod tests {
     }
 
     /// A single key never completes a group before the input ends. The limit
-    /// fits only the initial table.
+    /// fits only the initial table. Over input sorted on all the group keys the
+    /// table holds only the groups still open: it is counted, not refused.
     #[tokio::test]
     async fn memory_pressure_without_completed_groups() -> Result<()> {
         let plan =
             sum_over_sorted_input(AggregateMode::Single, &["k"], single_key_batches())?;
         let limit = held_memory(&plan).await?;
-        assert_resources_exhausted_under_limit(&plan, limit).await
+        assert_output_unchanged_under_limit(&plan, limit).await
     }
 }

@@ -999,10 +999,9 @@ async fn clustered_spills_then_replays() -> Result<()> {
 
 /// Full clustering: a limit too small for even one group. None of the streams
 /// spills under full clustering and the one group never completes. In the
-/// fork ClusteredPartial and ClusteredFinal count a table of only its open
-/// group rather than failing (refusals that cannot free memory are counted);
-/// ClusteredSingle, which upstream added, returns the refusal as upstream does
-/// (#26628).
+/// fork every clustered stream counts a table of only its open group rather
+/// than failing (refusals that cannot free memory are counted, #52), where
+/// upstream returns the refusal (#26628).
 #[tokio::test]
 async fn full_clustering_refusal_of_one_group() -> Result<()> {
     let _bound = hide_byte_counts().bind_to_scope();
@@ -1043,9 +1042,11 @@ async fn full_clustering_refusal_of_one_group() -> Result<()> {
     ClusteredSingleAggregateStream[0] register can_spill=false
     ClusteredSingleAggregateStream[0] try_grow [bytes]
     ClusteredSingleAggregateStream[0] try_grow [bytes] -> refused
+    ClusteredSingleAggregateStream[0] grow [bytes]
+    ClusteredSingleAggregateStream[0] shrink [bytes]
     ClusteredSingleAggregateStream[0] shrink [bytes]
     ClusteredSingleAggregateStream[0] unregister
-    => Err(Resources exhausted: Failed to allocate additional [bytes] for ClusteredSingleAggregateStream[0] with [bytes] already allocated for this reservation - [bytes] remain available for the total memory pool: greedy(used: [bytes], pool_size: [bytes]))
+    => Ok(1 rows in 1 batches)
     ");
     Ok(())
 }
