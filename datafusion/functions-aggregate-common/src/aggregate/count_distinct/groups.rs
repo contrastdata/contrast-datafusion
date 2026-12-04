@@ -169,7 +169,7 @@ fn prefetch<T>(pointer: *const T) {
     #[cfg(target_arch = "x86_64")]
     unsafe {
         use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
-        _mm_prefetch(pointer as *const i8, _MM_HINT_T0);
+        _mm_prefetch(pointer.cast::<i8>(), _MM_HINT_T0);
     }
     #[cfg(target_arch = "aarch64")]
     unsafe {
