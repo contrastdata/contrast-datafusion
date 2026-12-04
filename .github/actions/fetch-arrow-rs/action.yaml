@@ -22,18 +22,13 @@ runs:
   steps:
     - name: Fetch the arrow-rs fork
       shell: bash
-      # contrastdata/arrow-rs is private and this workflow's token reads this repository only,
-      # so its source comes from the `arrow-rs-fork` release here, which Lakeserve's
-      # ci/publish-fork-source.sh attaches.
+      # The fork is public (contrastdata/contrast-arrow-rs); ARROW_RS_REF is the tag of its
+      # `lakeserve` line that this branch builds against.
       env:
-        GH_TOKEN: ${{ github.token }}
-        REPO: ${{ github.repository }}
+        ARROW_RS_REF: lakeserve-60
       run: |
         set -euo pipefail
-        api=https://api.github.com/repos/$REPO/releases/tags/arrow-rs-fork
-        asset=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" "$api" \
-          | grep -o '"url": *"[^"]*/releases/assets/[0-9]*"' | head -1 | sed 's/.*"\(http[^"]*\)"/\1/')
         cd "$GITHUB_WORKSPACE/.."
-        curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/octet-stream" "$asset" \
-          | tar -xzf -
+        git clone --quiet --depth 1 --branch "$ARROW_RS_REF" \
+          https://github.com/contrastdata/contrast-arrow-rs.git arrow-rs
         ls -d arrow-rs/parquet
