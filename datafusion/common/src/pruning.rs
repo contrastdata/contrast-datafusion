@@ -366,6 +366,10 @@ impl PrunableStatistics {
         get_stat: impl Fn(&ColumnStatistics) -> &Precision<ScalarValue>,
     ) -> Option<ArrayRef> {
         let index = self.schema.index_of(column.name()).ok()?;
+        // A container without a usable value is a null of the column's type, which the values
+        // of the others share.
+        let null =
+            ScalarValue::try_new_null(self.schema.field(index).data_type()).ok()?;
         let mut has_value = false;
         match ScalarValue::iter_to_array(self.statistics.iter().map(|s| {
             s.column_statistics
@@ -381,7 +385,7 @@ impl PrunableStatistics {
                     }
                     _ => None,
                 })
-                .unwrap_or(ScalarValue::Null)
+                .unwrap_or_else(|| null.clone())
         })) {
             // If there is any non-null value and no errors, return the array
             Ok(array) => has_value.then_some(array),
@@ -1292,5 +1296,40 @@ mod tests {
             ]);
         });
         assert!(result.is_err());
+    }
+
+    /// Containers whose bound is unknown, beside others whose bound is known, hold nulls of the
+    /// column's type, so that the others' bounds prune.
+    #[test]
+    fn test_prunable_statistics_with_some_bounds_unknown() {
+        let statistics = vec![
+            Arc::new(
+                Statistics::default()
+                    .add_column_statistics(
+                        ColumnStatistics::new_unknown()
+                            .with_min_value(Precision::Exact(ScalarValue::from(10i64)))
+                            .with_max_value(Precision::Exact(ScalarValue::from(20i64))),
+                    )
+                    .with_num_rows(Precision::Exact(10)),
+            ),
+            Arc::new(
+                Statistics::default()
+                    .add_column_statistics(
+                        ColumnStatistics::new_unknown()
+                            .with_min_value(Precision::Inexact(ScalarValue::from(30i64)))
+                            .with_max_value(Precision::Inexact(ScalarValue::from(40i64))),
+                    )
+                    .with_num_rows(Precision::Exact(10)),
+            ),
+        ];
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, true)]));
+        let column = Column::new_unqualified("a");
+        let exact = PrunableStatistics::new(statistics.clone(), Arc::clone(&schema));
+        let min = exact.min_values(&column).unwrap();
+        assert_eq!(min.data_type(), &DataType::Int64);
+        assert_eq!(min.null_count(), 1);
+        let bounded =
+            PrunableStatistics::new(statistics, schema).with_inexact_bounds(true);
+        assert_eq!(bounded.max_values(&column).unwrap().null_count(), 0);
     }
 }
