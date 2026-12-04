@@ -319,7 +319,8 @@ pub(crate) struct FinalHashAggregateStream {
     spill_context: Option<Box<AggregateSpill>>,
 
     /// The partitions of groups and the files of those spilled, if the aggregation spills by
-    /// partition; deep in splitting, it spills sorted runs instead.
+    /// partition; deep in splitting, or once the groups of a spilled partition do not split,
+    /// it spills sorted runs instead.
     partition_spill: Option<PartitionSpill>,
     /// What aggregates the spilled partitions once the table is emitted.
     replay: Option<PartitionReplay>,
@@ -1660,7 +1661,8 @@ impl FinalHashAggregateStream {
             converted = hash_table.make_states(partition_spill, &self.reservation)?;
             self.take_states_of_input();
         }
-        let result = match &mut self.partition_spill {
+        // The arms return the state of a spilled partition whose groups do not split.
+        let unsplit = match &mut self.partition_spill {
             // What the table of states kept fits: no more partitions go.
             Some(partition_spill)
                 if converted
@@ -1674,21 +1676,24 @@ impl FinalHashAggregateStream {
                             )
                             .is_ok()) =>
             {
-                Ok(())
+                Ok(None)
             }
             // The largest partitions go to disk and the rest back into the
             // emptied table, until what the table keeps fits its reservation.
             Some(partition_spill) => (|| loop {
                 partition_spill.write_all_gathered()?;
                 let Some(state) = hash_table.take_state_batch()? else {
-                    return Ok(());
+                    return Ok(None);
                 };
+                if !partition_spill.splits(&state)? {
+                    return Ok(Some(state));
+                }
                 let reservation = &self.reservation;
                 let Some(kept) = partition_spill.spill_state(&state, |bytes| {
                     reservation.try_grow_ahead(bytes).is_ok()
                 })?
                 else {
-                    return Ok(());
+                    return Ok(None);
                 };
                 // The copy of the kept rows is made.
                 self.reservation.backed(usize::MAX);
@@ -1698,14 +1703,25 @@ impl FinalHashAggregateStream {
                 if size <= self.reservation.size()
                     || self.reservation.try_resize(size).is_ok()
                 {
-                    return Ok(());
+                    return Ok(None);
                 }
             })(),
             // Sorts and spills one complete in-memory state run
             None => hash_table
                 .take_state_batch()
-                .and_then(|batch| spill_context.sort_and_spill(batch)),
+                .and_then(|batch| spill_context.sort_and_spill(batch))
+                .map(|()| None),
         };
+        // Spilled again, groups that do not split would be read back at the next level as they
+        // are: the aggregation stops splitting and spills sorted runs, as it does at the
+        // deepest level.
+        let result = unsplit.and_then(|unsplit| match unsplit {
+            Some(state) => {
+                self.partition_spill = None;
+                spill_context.sort_and_spill(Some(state))
+            }
+            None => Ok(()),
+        });
 
         // Spilling empties the aggregate table and releases its
         // accumulated memory. Only shrink the reservation: the
