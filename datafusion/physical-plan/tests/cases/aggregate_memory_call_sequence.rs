@@ -492,6 +492,14 @@ async fn run_final_and_single_apart(
     Ok((final_run, single_run))
 }
 
+/// Whether hashes spread groups over partitions. The traces of the Final and Single streams,
+/// which spill by partition of the group keys, are pinned for spread hashes; colliding hashes put
+/// every group in one partition, so those streams make other calls (their outputs are still
+/// checked).
+fn hashes_spread() -> bool {
+    !cfg!(feature = "force_hash_collisions")
+}
+
 /// The rows of `batches` as strings, sorted: streams that spill by partition
 /// emit their groups in another order.
 fn sorted_rows(batches: &[RecordBatch]) -> Vec<String> {
@@ -565,50 +573,52 @@ async fn spills_twice_then_replays() -> Result<()> {
     assert_eq!(run.clustering, GroupClusteringMode::None);
     assert!(run.spill_count() > 0);
     assert!(single.spill_count() > 0);
-    assert_snapshot!(run.snapshot, @"
-    FinalHashAggregateStream[0] register can_spill=true
-    FinalHashAggregateStream[0] try_grow [bytes]
-    FinalHashAggregateStream[0] try_grow [bytes]
-    FinalHashAggregateStream[0] try_grow [bytes] -> refused
-    FinalHashAggregateStream[0] try_grow [bytes]
-    FinalHashAggregateStream[0] try_grow [bytes]
-    FinalHashAggregateStream[0] shrink [bytes]
-    FinalHashAggregateStream[0] try_grow [bytes] -> refused
-    FinalHashAggregateStream[0] shrink [bytes]
-    FinalHashAggregateStream[0] try_grow [bytes] -> refused
-    FinalHashAggregateStream[0] try_grow [bytes]
-    FinalHashAggregateStream[0] try_grow [bytes]
-    FinalHashAggregateStream[0] try_grow [bytes] -> refused
-    FinalHashAggregateStream[0] try_grow [bytes]
-    FinalHashAggregateStream[0] shrink [bytes]
-    FinalHashAggregateStream[0] try_grow [bytes] -> refused
-    FinalHashAggregateStream[0] try_grow [bytes]
-    FinalHashAggregateStream[0] shrink [bytes]
-    FinalHashAggregateStream[0] try_grow [bytes] -> refused
-    FinalHashAggregateStream[0] try_grow [bytes]
-    FinalHashAggregateStream[0] shrink [bytes]
-    FinalHashAggregateStream[0] shrink [bytes]
-    FinalHashAggregateStream[0] unregister
-    => Ok(768 rows in 13 batches)
-    ");
-    assert_snapshot!(single.snapshot, @"
-    SingleHashAggregateStream[0] register can_spill=true
-    SingleHashAggregateStream[0] try_grow [bytes]
-    SingleHashAggregateStream[0] grow [bytes]
-    SingleHashAggregateStream[0] try_grow [bytes]
-    SingleHashAggregateStream[0] grow [bytes]
-    SingleHashAggregateStream[0] shrink [bytes]
-    SingleHashAggregateStream[0] try_grow [bytes] -> refused
-    SingleHashAggregateStream[0] try_grow [bytes] -> refused
-    SingleHashAggregateStream[0] shrink [bytes]
-    SingleHashAggregateStream[0] try_grow [bytes] -> refused
-    SingleHashAggregateStream[0] try_grow [bytes] -> refused
-    SingleHashAggregateStream[0] try_grow [bytes] -> refused
-    SingleHashAggregateStream[0] try_grow [bytes] -> refused
-    SingleHashAggregateStream[0] shrink [bytes]
-    SingleHashAggregateStream[0] unregister
-    => Ok(768 rows in 16 batches)
-    ");
+    if hashes_spread() {
+        assert_snapshot!(run.snapshot, @"
+        FinalHashAggregateStream[0] register can_spill=true
+        FinalHashAggregateStream[0] try_grow [bytes]
+        FinalHashAggregateStream[0] try_grow [bytes]
+        FinalHashAggregateStream[0] try_grow [bytes] -> refused
+        FinalHashAggregateStream[0] try_grow [bytes]
+        FinalHashAggregateStream[0] try_grow [bytes]
+        FinalHashAggregateStream[0] shrink [bytes]
+        FinalHashAggregateStream[0] try_grow [bytes] -> refused
+        FinalHashAggregateStream[0] shrink [bytes]
+        FinalHashAggregateStream[0] try_grow [bytes] -> refused
+        FinalHashAggregateStream[0] try_grow [bytes]
+        FinalHashAggregateStream[0] try_grow [bytes]
+        FinalHashAggregateStream[0] try_grow [bytes] -> refused
+        FinalHashAggregateStream[0] try_grow [bytes]
+        FinalHashAggregateStream[0] shrink [bytes]
+        FinalHashAggregateStream[0] try_grow [bytes] -> refused
+        FinalHashAggregateStream[0] try_grow [bytes]
+        FinalHashAggregateStream[0] shrink [bytes]
+        FinalHashAggregateStream[0] try_grow [bytes] -> refused
+        FinalHashAggregateStream[0] try_grow [bytes]
+        FinalHashAggregateStream[0] shrink [bytes]
+        FinalHashAggregateStream[0] shrink [bytes]
+        FinalHashAggregateStream[0] unregister
+        => Ok(768 rows in 13 batches)
+        ");
+        assert_snapshot!(single.snapshot, @"
+        SingleHashAggregateStream[0] register can_spill=true
+        SingleHashAggregateStream[0] try_grow [bytes]
+        SingleHashAggregateStream[0] grow [bytes]
+        SingleHashAggregateStream[0] try_grow [bytes]
+        SingleHashAggregateStream[0] grow [bytes]
+        SingleHashAggregateStream[0] shrink [bytes]
+        SingleHashAggregateStream[0] try_grow [bytes] -> refused
+        SingleHashAggregateStream[0] try_grow [bytes] -> refused
+        SingleHashAggregateStream[0] shrink [bytes]
+        SingleHashAggregateStream[0] try_grow [bytes] -> refused
+        SingleHashAggregateStream[0] try_grow [bytes] -> refused
+        SingleHashAggregateStream[0] try_grow [bytes] -> refused
+        SingleHashAggregateStream[0] try_grow [bytes] -> refused
+        SingleHashAggregateStream[0] shrink [bytes]
+        SingleHashAggregateStream[0] unregister
+        => Ok(768 rows in 16 batches)
+        ");
+    }
     Ok(())
 }
 
@@ -663,28 +673,30 @@ async fn output_materialization_refused() -> Result<()> {
     let (run, single) = run_final_and_single_apart(padded).await?;
     assert!(run.spill_count() > 0);
     assert!(single.spill_count() > 0);
-    assert_snapshot!(run.snapshot, @"
-    FinalHashAggregateStream[0] register can_spill=true
-    FinalHashAggregateStream[0] try_grow [bytes]
-    FinalHashAggregateStream[0] try_grow [bytes]
-    FinalHashAggregateStream[0] try_grow [bytes] -> refused
-    FinalHashAggregateStream[0] try_grow [bytes] -> refused
-    FinalHashAggregateStream[0] shrink [bytes]
-    FinalHashAggregateStream[0] shrink [bytes]
-    FinalHashAggregateStream[0] unregister
-    => Ok(256 rows in 16 batches)
-    ");
-    assert_snapshot!(single.snapshot, @"
-    SingleHashAggregateStream[0] register can_spill=true
-    SingleHashAggregateStream[0] try_grow [bytes]
-    SingleHashAggregateStream[0] grow [bytes]
-    SingleHashAggregateStream[0] try_grow [bytes] -> refused
-    SingleHashAggregateStream[0] grow [bytes]
-    SingleHashAggregateStream[0] shrink [bytes]
-    SingleHashAggregateStream[0] shrink [bytes]
-    SingleHashAggregateStream[0] unregister
-    => Ok(256 rows in 16 batches)
-    ");
+    if hashes_spread() {
+        assert_snapshot!(run.snapshot, @"
+        FinalHashAggregateStream[0] register can_spill=true
+        FinalHashAggregateStream[0] try_grow [bytes]
+        FinalHashAggregateStream[0] try_grow [bytes]
+        FinalHashAggregateStream[0] try_grow [bytes] -> refused
+        FinalHashAggregateStream[0] try_grow [bytes] -> refused
+        FinalHashAggregateStream[0] shrink [bytes]
+        FinalHashAggregateStream[0] shrink [bytes]
+        FinalHashAggregateStream[0] unregister
+        => Ok(256 rows in 16 batches)
+        ");
+        assert_snapshot!(single.snapshot, @"
+        SingleHashAggregateStream[0] register can_spill=true
+        SingleHashAggregateStream[0] try_grow [bytes]
+        SingleHashAggregateStream[0] grow [bytes]
+        SingleHashAggregateStream[0] try_grow [bytes] -> refused
+        SingleHashAggregateStream[0] grow [bytes]
+        SingleHashAggregateStream[0] shrink [bytes]
+        SingleHashAggregateStream[0] shrink [bytes]
+        SingleHashAggregateStream[0] unregister
+        => Ok(256 rows in 16 batches)
+        ");
+    }
 
     let run = Case {
         spill_enabled: false,

@@ -2802,7 +2802,14 @@ mod tests {
 
     #[tokio::test]
     async fn final_hash_spill_replay_with_other_partitions_holding_state() -> Result<()> {
-        for spills in [1, 2, 3] {
+        // A spill counts the files of the partitions it spills. Colliding hashes put every group
+        // in one partition, whose file takes the rest of the input: it spills once.
+        let spill_counts: &[usize] = if cfg!(feature = "force_hash_collisions") {
+            &[1]
+        } else {
+            &[1, 2, 3]
+        };
+        for &spills in spill_counts {
             run_shared_pool_case(spills, Some(1024 * 1024), Finish::Collect).await?;
         }
         // Collision-mode scratch can exceed a fixed reference budget. Use an
