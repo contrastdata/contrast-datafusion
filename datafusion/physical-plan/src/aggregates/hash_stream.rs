@@ -515,8 +515,9 @@ impl PartialHashAggregateStream {
         );
 
         // Reserve memory for the initial hash table. that we hold for the lifetime of the stream.
-        // The groups an earlier run reached may be reserved and allocated already.
-        reservation.try_resize(hash_table.memory_size())?;
+        // The groups an earlier run reached may be reserved and allocated already; a table that
+        // allocates them as it fills keeps what was reserved for them.
+        reservation.try_resize(hash_table.memory_size().max(reservation.size()))?;
 
         Ok(Self {
             schema,
@@ -975,15 +976,16 @@ impl FinalHashAggregateStream {
         );
 
         // Reserve memory for the initial hash table. that we hold for the lifetime of the stream.
-        // The groups an earlier run reached may be reserved and allocated already. A handed
-        // reservation keeps the bytes it holds.
+        // The groups an earlier run reached may be reserved and allocated already (a table that
+        // allocates them as it fills keeps what was reserved for them). A handed reservation
+        // keeps the bytes it holds.
         let size = hash_table.memory_size();
         // An aggregation that takes over from one that no longer fit, or of a spilled partition
         // whose handed reservation holds less, counts its empty table rather than refusing it.
         if count_initial_table || handoff.is_some() {
             reservation.resize(size.max(reservation.size()));
         } else {
-            reservation.try_resize(size)?;
+            reservation.try_resize(size.max(reservation.size()))?;
         }
 
         Ok(Self {

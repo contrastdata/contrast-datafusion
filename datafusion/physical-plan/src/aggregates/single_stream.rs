@@ -262,8 +262,9 @@ impl SingleHashAggregateStream {
         );
 
         // Reserve memory for the initial hash table. that we hold for the lifetime of the stream.
-        // The groups an earlier run reached may be reserved and allocated already.
-        reservation.try_resize(hash_table.memory_size())?;
+        // The groups an earlier run reached may be reserved and allocated already; a table that
+        // allocates them as it fills keeps what was reserved for them.
+        reservation.try_resize(hash_table.memory_size().max(reservation.size()))?;
 
         Ok(Self {
             reservation,
