@@ -889,6 +889,13 @@ config_namespace! {
         /// See <https://github.com/apache/datafusion/issues/22710> for details.
         pub enable_migration_aggregate: bool, default = true
 
+        /// When set to true, a partial aggregation over grouping sets (`GROUPING SETS`,
+        /// `ROLLUP`, `CUBE`) that includes the set of all its group expressions aggregates
+        /// its input rows once, into that set, and computes every other set by merging the
+        /// partial states of a finer set, instead of aggregating every input row once for
+        /// each set.
+        pub enable_grouping_set_cascade: bool, default = true
+
         /// Sets the compression codec used when spilling data to disk.
         ///
         /// Since datafusion writes spill files using the Arrow IPC Stream format,

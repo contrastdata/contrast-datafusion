@@ -236,6 +236,14 @@ enum CacheFlushState {
 }
 
 impl CacheFlush {
+    /// A table that grows as it needs and never emits to stay in the cache.
+    fn growable() -> Self {
+        Self {
+            rows: 0,
+            state: CacheFlushState::Growable,
+        }
+    }
+
     /// Records `rows` more rows aggregated into a table of `groups` groups;
     /// returns whether the table emits its groups now.
     fn emits_after(&mut self, rows: usize, groups: usize) -> bool {
@@ -886,8 +894,13 @@ impl PartialHashAggregateStream {
                 let skipped_aggregation_rows = MetricBuilder::new(&agg.metrics)
                     .with_category(MetricCategory::Rows)
                     .counter("skipped_aggregation_rows", partition);
+                let probe_rows = options.skip_partial_aggregation_probe_rows_threshold;
                 Some(SkipAggregationProbe::new(
-                    options.skip_partial_aggregation_probe_rows_threshold,
+                    if agg.states_merged_again {
+                        probe_rows.saturating_mul(super::MERGED_AGAIN_PROBE_FACTOR)
+                    } else {
+                        probe_rows
+                    },
                     probe_ratio_threshold,
                     skipped_aggregation_rows,
                 ))
@@ -922,7 +935,11 @@ impl PartialHashAggregateStream {
             group_counts: Arc::clone(&agg.group_counts),
             partition,
             emitted_early: false,
-            cache_flush: CacheFlush::default(),
+            cache_flush: if agg.states_merged_again {
+                CacheFlush::growable()
+            } else {
+                CacheFlush::default()
+            },
             state: Some(PartialHashAggregateState::ReadingInput { hash_table }),
         })
     }

@@ -210,6 +210,7 @@ mod group_counts;
 pub mod group_values;
 mod grouped_hash_stream;
 mod grouped_topk_stream;
+mod grouping_set_cascade;
 mod grouping_set_states;
 mod hash_stream;
 pub mod order;
@@ -684,6 +685,8 @@ enum StreamType {
     OrderedPartialAggregate(OrderedPartialAggregateStream),
     /// Final stage of aggregation for ordered input.
     OrderedFinalAggregate(OrderedFinalAggregateStream),
+    /// Partial stage over grouping sets, each set computed from a finer set's states.
+    GroupingSetCascade(grouping_set_cascade::GroupingSetCascadeStream),
     /// Hash aggregation reused for multiple stages
     ///
     /// Note this is being incrementally migrated to dedicated streams like
@@ -711,6 +714,7 @@ impl From<StreamType> for SendableRecordBatchStream {
             StreamType::SingleHash(stream) => Box::pin(stream),
             StreamType::OrderedPartialAggregate(stream) => stream.into_stream(),
             StreamType::OrderedFinalAggregate(stream) => Box::pin(stream),
+            StreamType::GroupingSetCascade(stream) => Box::pin(stream),
             StreamType::GroupedHash(stream) => Box::pin(stream),
             StreamType::GroupedPriorityQueue(stream) => Box::pin(stream),
         }
@@ -835,6 +839,10 @@ impl LimitOptions {
     }
 }
 
+/// How many times the session's `skip_partial_aggregation_probe_rows_threshold` rows a partial
+/// aggregation whose states other aggregations merge again probes before it stops aggregating.
+const MERGED_AGAIN_PROBE_FACTOR: usize = 10;
+
 /// Hash aggregate execution plan
 #[derive(Debug, Clone)]
 pub struct AggregateExec {
@@ -881,6 +889,15 @@ pub struct AggregateExec {
     /// A single aggregation's final counterpart, built once for its partitions: see
     /// [`Self::final_counterpart`].
     final_counterpart: Arc<OnceLock<FinalCounterpart>>,
+    /// A partial aggregation over grouping sets that the grouping set cascade runs: the
+    /// partial aggregation of its root set, built once for its partitions: see
+    /// [`Self::grouping_set_cascade_root`].
+    cascade_root: Arc<OnceLock<Arc<AggregateExec>>>,
+    /// Whether other aggregations merge this partial aggregation's states again before they
+    /// leave the operator: set on the root of a grouping set cascade. Its table then grows as
+    /// it needs rather than emitting its groups each time it outgrows the cache, and it probes
+    /// [`MERGED_AGAIN_PROBE_FACTOR`] times as many rows before it stops aggregating.
+    states_merged_again: bool,
 }
 
 /// What a single aggregation whose groups do not fit becomes: the final aggregation of the
@@ -919,6 +936,8 @@ impl AggregateExec {
             dynamic_filter: self.dynamic_filter.clone(),
             group_counts: Default::default(),
             final_counterpart: Default::default(),
+            cascade_root: Default::default(),
+            states_merged_again: false,
         }
     }
 
@@ -941,6 +960,8 @@ impl AggregateExec {
             dynamic_filter: self.dynamic_filter.clone(),
             group_counts: Default::default(),
             final_counterpart: Default::default(),
+            cascade_root: Default::default(),
+            states_merged_again: false,
         }
     }
 
@@ -986,6 +1007,61 @@ impl AggregateExec {
         self.final_counterpart
             .get()
             .ok_or_else(|| internal_datafusion_err!("final counterpart was not kept"))
+    }
+
+    /// The partial aggregation of the root set of this partial aggregation over grouping sets,
+    /// a plain `GROUP BY` of all its group expressions over the same input, built on first use
+    /// and shared by its partitions. Its metrics are this plan's.
+    pub(super) fn grouping_set_cascade_root(&self) -> Result<&Arc<AggregateExec>> {
+        if let Some(root) = self.cascade_root.get() {
+            return Ok(root);
+        }
+        let mut root = AggregateExec::try_new(
+            AggregateMode::Partial,
+            PhysicalGroupBy::new_single(self.group_by.expr().to_vec()),
+            self.aggr_expr.to_vec(),
+            self.filter_expr.to_vec(),
+            Arc::clone(&self.input),
+            Arc::clone(&self.input_schema),
+        )?;
+        root.metrics = self.metrics.clone();
+        // Every state the root emits is merged again by the other sets and, on a cluster,
+        // shuffled. Input sorted by another column can make groups look as many as rows at
+        // first and repeat later, as an inventory sorted by date lists every item on each date
+        // (TPC-DS q22): the root keeps its groups past the cache and looks further before it
+        // stops aggregating, where groups as many as rows persist (q67's ROLLUP).
+        root.states_merged_again = true;
+        // A partition that built it first wins; the others' copies are dropped.
+        let _ = self.cascade_root.set(Arc::new(root));
+        self.cascade_root.get().ok_or_else(|| {
+            internal_datafusion_err!("grouping set cascade root was not kept")
+        })
+    }
+
+    /// Whether this partial aggregation over grouping sets runs the grouping set cascade:
+    /// its input rows aggregated once, into the set of all its group expressions, and every
+    /// other set from a finer set's states. See [`grouping_set_cascade`].
+    fn should_use_grouping_set_cascade(&self, context: &TaskContext) -> bool {
+        let groups = self.group_by.groups();
+        context
+            .session_config()
+            .options()
+            .execution
+            .enable_grouping_set_cascade
+            && self.mode == AggregateMode::Partial
+            && self.group_by.has_grouping_set()
+            && groups.len() > 1
+            && grouping_set_cascade::root_set(groups).is_some()
+            && max_duplicate_ordinal(groups) == 0
+            && self.limit_options.is_none()
+            && self.dynamic_filter.is_none()
+            && self.input_order_mode == InputOrderMode::Linear
+            // States of order-sensitive and distinct aggregates merge too, but nothing here
+            // needs them, and they keep the path they had.
+            && self
+                .aggr_expr
+                .iter()
+                .all(|expr| !expr.is_distinct() && expr.order_bys().is_empty())
     }
 
     /// Create a new hash aggregate execution plan
@@ -1160,6 +1236,8 @@ impl AggregateExec {
             dynamic_filter: None,
             group_counts: Default::default(),
             final_counterpart: Default::default(),
+            cascade_root: Default::default(),
+            states_merged_again: false,
         };
 
         exec.init_dynamic_filter();
@@ -1277,6 +1355,14 @@ impl AggregateExec {
         {
             return Ok(StreamType::GroupedPriorityQueue(
                 GroupedTopKAggregateStream::new(self, context, partition, config.limit)?,
+            ));
+        }
+
+        if self.should_use_grouping_set_cascade(context) {
+            return Ok(StreamType::GroupingSetCascade(
+                grouping_set_cascade::GroupingSetCascadeStream::new(
+                    self, context, partition,
+                )?,
             ));
         }
 
@@ -2119,6 +2205,8 @@ impl ExecutionPlan for AggregateExec {
             dynamic_filter,
             group_counts: _,
             final_counterpart: _,
+            cascade_root: _,
+            states_merged_again: _,
         } = self;
         let PhysicalGroupBy {
             expr,
@@ -2513,6 +2601,8 @@ impl ExecutionPlan for AggregateExec {
             // Runtime execution state, rebuilt empty on decode.
             group_counts: _,
             final_counterpart: _,
+            cascade_root: _,
+            states_merged_again: _,
         } = self;
 
         let input = ctx.encode_child(input)?;
@@ -3708,7 +3798,19 @@ mod tests {
 
         let task_ctx = if spill {
             // adjust the max memory size to have the partial aggregate result for spill mode.
-            new_spill_ctx(4, 500)
+            // The snapshot below is the early emits of the stream that aggregates every set from
+            // rows; the grouping set cascade splits states differently. The final aggregation
+            // further down runs the cascade and must answer the same.
+            let task_ctx = new_spill_ctx(4, 500);
+            let config = task_ctx
+                .session_config()
+                .clone()
+                .set_bool("datafusion.execution.enable_grouping_set_cascade", false);
+            Arc::new(
+                TaskContext::default()
+                    .with_session_config(config)
+                    .with_runtime(task_ctx.runtime_env()),
+            )
         } else {
             Arc::new(TaskContext::default())
         };
