@@ -1955,7 +1955,8 @@ impl RowGroupsPrunedParquetOpen {
     /// the current pruning predicate and row group access plan.
     ///
     /// Offset indexes also allow an existing row selection to skip data pages,
-    /// even without a predicate or when row-group statistics fully match it.
+    /// even without a predicate, when row-group statistics fully match it or
+    /// when `enable_page_index` is off (which turns off page pruning only).
     /// Otherwise, the page index is useful for predicate-based pruning when:
     ///
     /// 1. There is at least one row group that may have filtered rows
@@ -1964,9 +1965,6 @@ impl RowGroupsPrunedParquetOpen {
     /// 2. There is a page index for at least one predicate column (some
     ///    parquet writers do not write the page index).
     fn should_load_page_index(&mut self) -> Result<bool> {
-        if !self.prepared.loaded.prepared.enable_page_index {
-            return Ok(false);
-        }
         let row_groups = &self.row_groups;
         let parquet_metadata = self.prepared.loaded.reader_metadata.metadata();
         // External row selections need offset indexes to skip pages without
@@ -2020,6 +2018,9 @@ impl RowGroupsPrunedParquetOpen {
             }) {
                 return Ok(true);
             }
+        }
+        if !self.prepared.loaded.prepared.enable_page_index {
+            return Ok(false);
         }
         let Some(page_pruning_predicate) = self.prepared.pruning.pages.as_ref() else {
             return Ok(false);
@@ -7827,9 +7828,10 @@ mod test {
                 assert_eq!(result, values[9_900..]);
                 bytes_scanned.push(counter_metric_value(&metrics, "bytes_scanned"));
             }
+            // The offset index serves the selection with page pruning off too.
             assert!(
-                bytes_scanned[1] < bytes_scanned[0],
-                "offset indexes should reduce I/O: {bytes_scanned:?}"
+                bytes_scanned.iter().all(|&bytes| bytes * 10 < data_len),
+                "offset indexes should reduce I/O: {bytes_scanned:?} of {data_len}"
             );
         }
         // Filter columns still read pages when the output projection is empty.
@@ -7883,7 +7885,10 @@ mod test {
                 }
                 bytes_scanned.push(counter_metric_value(&metrics, "bytes_scanned"));
             }
-            assert!(bytes_scanned[1] < bytes_scanned[0], "{bytes_scanned:?}");
+            assert!(
+                bytes_scanned.iter().all(|&bytes| bytes * 10 < data_len),
+                "{bytes_scanned:?} of {data_len}"
+            );
         }
     }
 
@@ -8099,7 +8104,8 @@ mod test {
                 .with_store(Arc::clone(&store))
                 .with_schema(Arc::clone(&schema))
                 .with_projection_indices(&[0])
-                .with_enable_page_index(true)
+                // Off: the offset index serves the selection all the same.
+                .with_enable_page_index(false)
                 .with_metrics(metrics.clone())
                 .build();
             let file = PartitionedFile::new(
