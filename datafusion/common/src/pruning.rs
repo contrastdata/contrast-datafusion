@@ -93,6 +93,23 @@ pub trait PruningStatistics {
     /// [`UInt64Array`]: arrow::array::UInt64Array
     fn null_counts(&self, column: &Column) -> Option<ArrayRef>;
 
+    /// Return the number of NaN values for the named column as an
+    /// [`UInt64Array`]
+    ///
+    /// Only meaningful for floating-point columns, whose minimum and maximum
+    /// values may leave NaNs out. A container whose NaN count is not known
+    /// may hold NaNs.
+    ///
+    /// See [`Self::min_values`] for when to return `None` and null values.
+    /// The default returns `None`.
+    ///
+    /// Note: the returned array must contain [`Self::num_containers`] rows
+    ///
+    /// [`UInt64Array`]: arrow::array::UInt64Array
+    fn nan_counts(&self, _column: &Column) -> Option<ArrayRef> {
+        None
+    }
+
     /// Return the number of rows in each container as an [`UInt64Array`].
     ///
     /// Row counts are container-level (not column-specific) — the value
@@ -510,6 +527,15 @@ impl PruningStatistics for CompositePruningStatistics {
     fn null_counts(&self, column: &Column) -> Option<ArrayRef> {
         for stats in &self.statistics {
             if let Some(array) = stats.null_counts(column) {
+                return Some(array);
+            }
+        }
+        None
+    }
+
+    fn nan_counts(&self, column: &Column) -> Option<ArrayRef> {
+        for stats in &self.statistics {
+            if let Some(array) = stats.nan_counts(column) {
                 return Some(array);
             }
         }

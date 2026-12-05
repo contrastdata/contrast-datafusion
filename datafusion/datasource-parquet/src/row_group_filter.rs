@@ -742,6 +742,13 @@ impl PruningStatistics for RowGroupPruningStatistics<'_> {
             .map(|counts| Arc::new(counts) as ArrayRef)
     }
 
+    fn nan_counts(&self, column: &Column) -> Option<ArrayRef> {
+        self.statistics_converter(column)
+            .and_then(|c| Ok(c.row_group_nan_counts(self.metadata_iter())?))
+            .ok()
+            .map(|counts| Arc::new(counts) as ArrayRef)
+    }
+
     fn row_counts(&self) -> Option<ArrayRef> {
         // Row counts are container-level — read directly from row group metadata.
         let counts: UInt64Array = self
@@ -1012,6 +1019,147 @@ mod tests {
             &metrics,
         );
         assert_pruned(row_groups, ExpectedPruning::Some(vec![1]))
+    }
+
+    #[test]
+    fn row_group_pruning_float_gt_by_nan_counts() {
+        use datafusion_expr::{col, lit};
+        use parquet::file::statistics::ValueStatistics;
+        let schema =
+            Arc::new(Schema::new(vec![Field::new("f", DataType::Float64, false)]));
+        let field = PrimitiveTypeField::new("f", PhysicalType::DOUBLE);
+        let schema_descr = get_test_schema_descr(vec![field]);
+        let double = |min: f64, max: f64, nan_count: Option<u64>| {
+            get_row_group_meta_data(
+                &schema_descr,
+                vec![ParquetStatistics::Double(
+                    ValueStatistics::new(Some(min), Some(max), None, Some(0), false)
+                        .with_nan_count(nan_count),
+                )],
+            )
+        };
+        let groups = [
+            double(1.0, 3.0, None),
+            double(1.0, 3.0, Some(0)),
+            double(1.0, 3.0, Some(2)),
+            double(6.0, 9.0, Some(0)),
+            double(1.0, 1.0, Some(0)),
+            double(1.0, 1.0, None),
+        ];
+
+        // Only a NaN count of zero lets the maximum prune
+        for (expr, kept) in [
+            (col("f").gt(lit(5.0)), vec![0, 2, 3, 5]),
+            (col("f").gt_eq(lit(5.0)), vec![0, 2, 3, 5]),
+            (col("f").not_eq(lit(1.0)), vec![0, 1, 2, 3, 5]),
+            (col("f").lt(lit(5.0)), vec![0, 1, 2, 4, 5]),
+        ] {
+            let expr = logical2physical(&expr, &schema);
+            let pruning_predicate =
+                build_test_pruning_predicate(expr, Arc::clone(&schema));
+            let mut row_groups =
+                RowGroupAccessPlanFilter::new(ParquetAccessPlan::new_all(groups.len()));
+            row_groups.prune_by_statistics(
+                &schema,
+                &schema_descr,
+                &groups,
+                &pruning_predicate,
+                &parquet_file_metrics(),
+            );
+            assert_pruned(row_groups, ExpectedPruning::Some(kept));
+        }
+    }
+
+    #[test]
+    fn row_group_pruning_float_gt_keeps_file_without_nan_counts() {
+        use arrow::array::Float64Array;
+        use arrow::record_batch::RecordBatch;
+        use datafusion_expr::{col, lit};
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::metadata::ParquetMetaDataReader;
+        use parquet::file::properties::WriterProperties;
+
+        let schema =
+            Arc::new(Schema::new(vec![Field::new("f", DataType::Float64, true)]));
+        let mut buffer = vec![];
+        let properties = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(2))
+            .build();
+        let mut writer =
+            ArrowWriter::try_new(&mut buffer, Arc::clone(&schema), Some(properties))
+                .unwrap();
+        let values = Float64Array::from(vec![1.0, 3.0, 6.0, 9.0]);
+        writer
+            .write(
+                &RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(values)])
+                    .unwrap(),
+            )
+            .unwrap();
+        writer.close().unwrap();
+        let metadata = ParquetMetaDataReader::new()
+            .parse_and_finish(&bytes::Bytes::from(buffer))
+            .unwrap();
+        let schema_descr = metadata.file_metadata().schema_descr_ptr();
+        let groups = metadata.row_groups().to_vec();
+        assert_eq!(groups.len(), 2);
+
+        let expr = logical2physical(&col("f").gt(lit(5.0)), &schema);
+        let pruning_predicate = build_test_pruning_predicate(expr, Arc::clone(&schema));
+        let prune = |groups: &[RowGroupMetaData]| {
+            let mut row_groups =
+                RowGroupAccessPlanFilter::new(ParquetAccessPlan::new_all(groups.len()));
+            row_groups.prune_by_statistics(
+                &schema,
+                &schema_descr,
+                groups,
+                &pruning_predicate,
+                &parquet_file_metrics(),
+            );
+            row_groups
+        };
+
+        // The writer counts no NaN, so the maximum of the first row group prunes it
+        for group in &groups {
+            let statistics = group.column(0).statistics().unwrap();
+            assert_eq!(statistics.nan_count_opt(), Some(0));
+        }
+        assert_pruned(prune(&groups), ExpectedPruning::Some(vec![1]));
+
+        // Without NaN counts its maximum does not prove that it holds no NaN
+        let stripped: Vec<RowGroupMetaData> = groups
+            .into_iter()
+            .map(|group| {
+                let columns = group
+                    .columns()
+                    .iter()
+                    .map(|column| {
+                        let statistics = match column.statistics().unwrap().clone() {
+                            ParquetStatistics::Double(statistics) => {
+                                ParquetStatistics::Double(statistics.with_nan_count(None))
+                            }
+                            other => panic!("unexpected statistics {other:?}"),
+                        };
+                        column
+                            .clone()
+                            .into_builder()
+                            .set_statistics(statistics)
+                            .build()
+                            .unwrap()
+                    })
+                    .collect();
+                group
+                    .into_builder()
+                    .set_column_metadata(columns)
+                    .build()
+                    .unwrap()
+            })
+            .collect();
+        for group in &stripped {
+            let statistics = group.column(0).statistics().unwrap();
+            assert_eq!(statistics.nan_count_opt(), None);
+            assert!(statistics.max_bytes_opt().is_some());
+        }
+        assert_pruned(prune(&stripped), ExpectedPruning::None);
     }
 
     #[test]

@@ -240,6 +240,11 @@ use crate::key_set_range::KeySetRangeExpr;
 /// `x IS NULL`  | `x_null_count > 0`
 /// `x IS NOT NULL`  | `x_null_count != row_count`
 /// `CAST(x as int) = 5` | `x_null_count != x_row_count (CAST(x_min as int) <= 5 AND 5 <= CAST(x_max as int))`
+/// `x > 5.0` (float `x`) | `x_null_count != x_row_count AND (x_nan_count IS NULL OR x_nan_count > 0 OR x_max > 5.0)`
+///
+/// For floating-point columns `x_nan_count`, from [`PruningStatistics::nan_counts`],
+/// is the number of NaNs that the bounds may leave out. `>`, `>=` and `!=` prune
+/// by the bounds only where it is known to be zero.
 ///
 /// ## Predicate Evaluation
 /// The PruningPredicate works in two passes
@@ -972,6 +977,7 @@ impl RequiredColumns {
             StatisticsType::Min => format!("{column_name}_min"),
             StatisticsType::Max => format!("{column_name}_max"),
             StatisticsType::NullCount => format!("{column_name}_null_count"),
+            StatisticsType::NanCount => format!("{column_name}_nan_count"),
             StatisticsType::RowCount => "row_count".to_string(),
         };
 
@@ -1016,6 +1022,16 @@ impl RequiredColumns {
         field: &Field,
     ) -> Result<Arc<dyn PhysicalExpr>> {
         self.stat_column_expr(column, column_expr, field, StatisticsType::NullCount)
+    }
+
+    /// rewrite col --> col_nan_count
+    fn nan_count_column_expr(
+        &mut self,
+        column: &phys_expr::Column,
+        column_expr: &Arc<dyn PhysicalExpr>,
+        field: &Field,
+    ) -> Result<Arc<dyn PhysicalExpr>> {
+        self.stat_column_expr(column, column_expr, field, StatisticsType::NanCount)
     }
 
     /// rewrite col --> col_row_count
@@ -1076,6 +1092,7 @@ fn build_statistics_record_batch<S: PruningStatistics + ?Sized>(
             StatisticsType::Min => statistics.min_values(&column),
             StatisticsType::Max => statistics.max_values(&column),
             StatisticsType::NullCount => statistics.null_counts(&column),
+            StatisticsType::NanCount => statistics.nan_counts(&column),
             StatisticsType::RowCount => statistics.row_counts(),
         };
         let array = array.unwrap_or_else(|| new_null_array(data_type, num_containers));
@@ -1219,6 +1236,21 @@ impl<'a> PruningExpressionBuilder<'a> {
             &self.column,
             &column_expr,
             null_count_field,
+        )
+    }
+
+    /// Returns the `nan_count` physical expression of the source column, as
+    /// [`Self::null_count_column_expr`] does for the null count
+    ///
+    /// i.e., x > 5 => x_nan_count,
+    ///       cast(x as double) > 5.0 => x_nan_count
+    fn nan_count_column_expr(&mut self) -> Result<Arc<dyn PhysicalExpr>> {
+        let column_expr = Arc::new(self.column.clone()) as _;
+        let nan_count_field = &Field::new(self.field.name(), DataType::UInt64, true);
+        self.required_columns.nan_count_column_expr(
+            &self.column,
+            &column_expr,
+            nan_count_field,
         )
     }
 
@@ -2320,27 +2352,23 @@ fn build_statistics_expr(
                 "LIKE expression with wildcard at the beginning is not supported"
             )
         })?,
-        // Parquet writers leave NaNs out of float bounds, and NaN sorts above every
-        // other value, so a container whose maximum is below the literal may
-        // still hold rows that match.
-        Operator::Gt | Operator::GtEq if expr_builder.may_hold_nan() => {
-            Arc::new(phys_expr::Literal::new(ScalarValue::Boolean(Some(true))))
-        }
         Operator::Gt => {
             // column > literal => (min, max) > literal => max > literal
-            Arc::new(phys_expr::BinaryExpr::new(
+            let bounds_expr = Arc::new(phys_expr::BinaryExpr::new(
                 expr_builder.max_column_expr()?,
                 Operator::Gt,
                 Arc::clone(expr_builder.scalar_expr()),
-            ))
+            ));
+            wrap_nan_count_check_expr(bounds_expr, expr_builder)?
         }
         Operator::GtEq => {
             // column >= literal => (min, max) >= literal => max >= literal
-            Arc::new(phys_expr::BinaryExpr::new(
+            let bounds_expr = Arc::new(phys_expr::BinaryExpr::new(
                 expr_builder.max_column_expr()?,
                 Operator::GtEq,
                 Arc::clone(expr_builder.scalar_expr()),
-            ))
+            ));
+            wrap_nan_count_check_expr(bounds_expr, expr_builder)?
         }
         Operator::Lt => {
             // column < literal => (min, max) < literal => min < literal
@@ -2429,16 +2457,9 @@ fn build_eq_statistics_expr(
 fn build_ne_statistics_expr(
     expr_builder: &mut PruningExpressionBuilder,
 ) -> Result<Arc<dyn PhysicalExpr>> {
-    // Equal float bounds do not make a container constant: its NaNs, which the
-    // bounds may leave out, differ from the literal.
-    if expr_builder.may_hold_nan() {
-        return Ok(Arc::new(phys_expr::Literal::new(ScalarValue::Boolean(
-            Some(true),
-        ))));
-    }
     let min_column_expr = expr_builder.min_column_expr()?;
     let max_column_expr = expr_builder.max_column_expr()?;
-    Ok(or_expr(
+    let bounds_expr = or_expr(
         binary_expr(
             min_column_expr,
             Operator::NotEq,
@@ -2449,7 +2470,41 @@ fn build_ne_statistics_expr(
             Operator::NotEq,
             max_column_expr,
         ),
-    ))
+    );
+    // Equal float bounds do not make a container constant: its NaNs, which the
+    // bounds may leave out, differ from the literal.
+    wrap_nan_count_check_expr(bounds_expr, expr_builder)
+}
+
+/// Keep a container whose compared values may be NaN unless it is known to hold none.
+///
+/// Parquet writers leave NaNs out of float bounds, while NaN sorts above every
+/// other value and equals none, so bounds alone cannot rule out a match for
+/// `>`, `>=` and `!=`. A NaN count of zero makes them reliable; an unknown
+/// count does not:
+///
+/// ```sql
+/// x_nan_count IS NULL OR x_nan_count > 0 OR <bounds_expr>
+/// ```
+///
+/// Expressions over other types are returned unchanged.
+fn wrap_nan_count_check_expr(
+    bounds_expr: Arc<dyn PhysicalExpr>,
+    expr_builder: &mut PruningExpressionBuilder,
+) -> Result<Arc<dyn PhysicalExpr>> {
+    if !expr_builder.may_hold_nan() {
+        return Ok(bounds_expr);
+    }
+    let nan_count_expr = expr_builder.nan_count_column_expr()?;
+    let may_hold_nans_expr = or_expr(
+        Arc::new(phys_expr::IsNullExpr::new(Arc::clone(&nan_count_expr))),
+        binary_expr(
+            nan_count_expr,
+            Operator::Gt,
+            Arc::new(phys_expr::Literal::new(ScalarValue::UInt64(Some(0)))),
+        ),
+    );
+    Ok(or_expr(may_hold_nans_expr, bounds_expr))
 }
 
 fn column_has_nulls_expr(
@@ -2756,6 +2811,7 @@ pub(crate) enum StatisticsType {
     Min,
     Max,
     NullCount,
+    NanCount,
     RowCount,
 }
 
@@ -2805,6 +2861,7 @@ mod tests {
         max: Option<ArrayRef>,
         /// Optional values
         null_counts: Option<ArrayRef>,
+        nan_counts: Option<ArrayRef>,
         row_counts: Option<ArrayRef>,
         /// Optional known values (e.g. mimic a bloom filter)
         /// (value, contained)
@@ -2903,6 +2960,10 @@ mod tests {
             self.null_counts.clone()
         }
 
+        fn nan_counts(&self) -> Option<ArrayRef> {
+            self.nan_counts.clone()
+        }
+
         fn row_counts(&self) -> Option<ArrayRef> {
             self.row_counts.clone()
         }
@@ -2918,6 +2979,7 @@ mod tests {
                 self.min.clone(),
                 self.max.clone(),
                 self.null_counts.clone(),
+                self.nan_counts.clone(),
                 self.row_counts.clone(),
             ]
             .into_iter()
@@ -2974,6 +3036,20 @@ mod tests {
 
             self.assert_invariants();
             self.null_counts = Some(null_counts);
+            self
+        }
+
+        /// Add NaN counts. There must be the same number of NaN counts as
+        /// there are containers
+        fn with_nan_counts(
+            mut self,
+            counts: impl IntoIterator<Item = Option<u64>>,
+        ) -> Self {
+            let nan_counts: ArrayRef =
+                Arc::new(counts.into_iter().collect::<UInt64Array>());
+
+            self.assert_invariants();
+            self.nan_counts = Some(nan_counts);
             self
         }
 
@@ -3132,6 +3208,12 @@ mod tests {
                 .get(column)
                 .map(|container_stats| container_stats.null_counts())
                 .unwrap_or(None)
+        }
+
+        fn nan_counts(&self, column: &Column) -> Option<ArrayRef> {
+            self.stats
+                .get(column)
+                .and_then(|container_stats| container_stats.nan_counts())
         }
 
         fn row_counts(&self) -> Option<ArrayRef> {
@@ -4427,10 +4509,16 @@ mod tests {
             let predicate = large_in_list_pruning_predicate(expr, Arc::clone(&schema))?;
             if negated {
                 // Each `c1 != v` keeps a container that may hold NaN, which float
-                // bounds leave out: the bounds take no part.
+                // bounds leave out: its bounds take part only where its NaN count
+                // is known to be zero.
                 let display = predicate.predicate_expr().to_string();
                 assert!(!display.contains("NOT_IN_SET_MAY_MATCH"), "{display}");
-                assert!(!display.contains("_min") && !display.contains("_max"));
+                assert!(
+                    display.contains(
+                        "c1_nan_count@2 IS NULL OR c1_nan_count@2 > 0 OR c1_min@0 != 0"
+                    ),
+                    "{display}"
+                );
                 continue;
             }
             assert_per_value_fallback(
@@ -5991,43 +6079,53 @@ mod tests {
     /// [6, 9]
     /// [NULL, NULL] (all rows null)
     fn float_setup() -> (SchemaRef, TestStatistics) {
+        float_setup_with_nan_counts(None)
+    }
+
+    /// [`float_setup`] whose columns both have `nan_counts`, if any
+    fn float_setup_with_nan_counts(
+        nan_counts: Option<[Option<u64>; 3]>,
+    ) -> (SchemaRef, TestStatistics) {
         let schema = Arc::new(Schema::new(vec![
             Field::new("f32", DataType::Float32, true),
             Field::new("f64", DataType::Float64, true),
         ]));
         let null_counts = [Some(0), Some(0), Some(10)];
         let row_counts = [Some(10), Some(10), Some(10)];
+        let with_nan_counts = |stats: ContainerStats| match nan_counts {
+            Some(nan_counts) => stats.with_nan_counts(nan_counts),
+            None => stats,
+        };
         let statistics = TestStatistics::new()
             .with(
                 "f32",
-                ContainerStats::new_f32(
-                    vec![Some(1.0), Some(6.0), None], // min
-                    vec![Some(3.0), Some(9.0), None], // max
-                )
-                .with_null_counts(null_counts)
-                .with_row_counts(row_counts),
+                with_nan_counts(
+                    ContainerStats::new_f32(
+                        vec![Some(1.0), Some(6.0), None], // min
+                        vec![Some(3.0), Some(9.0), None], // max
+                    )
+                    .with_null_counts(null_counts)
+                    .with_row_counts(row_counts),
+                ),
             )
             .with(
                 "f64",
-                ContainerStats::new_f64(
-                    vec![Some(1.0), Some(6.0), None], // min
-                    vec![Some(3.0), Some(9.0), None], // max
-                )
-                .with_null_counts(null_counts)
-                .with_row_counts(row_counts),
+                with_nan_counts(
+                    ContainerStats::new_f64(
+                        vec![Some(1.0), Some(6.0), None], // min
+                        vec![Some(3.0), Some(9.0), None], // max
+                    )
+                    .with_null_counts(null_counts)
+                    .with_row_counts(row_counts),
+                ),
             );
         (schema, statistics)
     }
 
-    #[test]
-    fn prune_float_col_gt_keeps_nan() {
-        let (schema, statistics) = float_setup();
-
-        // A NaN in [1, 3] passes "x > 5" and "x >= 5", so only the all-null
-        // container can be pruned.
-        let expected_ret = &[true, true, false];
-
-        for expr in [
+    /// `>` and `>=` expressions over the float columns of [`float_setup`],
+    /// each equivalent to `x > 5` or `x >= 5`
+    fn float_gt_exprs() -> Vec<Expr> {
+        vec![
             col("f32").gt(lit(5.0f32)),
             col("f32").gt_eq(lit(5.0f32)),
             lit(5.0f32).lt(col("f32")),
@@ -6039,8 +6137,71 @@ mod tests {
             lit(5.0).lt_eq(col("f64")),
             // -f64 < -5 => f64 > 5
             Expr::Negative(Box::new(col("f64"))).lt(lit(-5.0)),
-        ] {
+        ]
+    }
+
+    #[test]
+    fn prune_float_col_gt_keeps_nan() {
+        let (schema, statistics) = float_setup();
+
+        // A NaN in [1, 3] passes "x > 5" and "x >= 5", so only the all-null
+        // container can be pruned.
+        let expected_ret = &[true, true, false];
+
+        for expr in float_gt_exprs() {
             prune_with_expr(expr, &schema, &statistics, expected_ret);
+        }
+    }
+
+    #[test]
+    fn prune_float_col_gt_without_nans() {
+        // [1, 3] holds no NaN, so its maximum proves "x > 5" and "x >= 5" false
+        let (schema, statistics) =
+            float_setup_with_nan_counts(Some([Some(0), Some(0), Some(0)]));
+        for expr in float_gt_exprs() {
+            prune_with_expr(expr, &schema, &statistics, &[false, true, false]);
+        }
+    }
+
+    #[test]
+    fn prune_float_col_gt_keeps_counted_or_unknown_nans() {
+        // [1, 3] holds NaNs, or its NaN count is unknown
+        for nan_counts in [[Some(2), Some(0), Some(0)], [None, Some(0), None]] {
+            let (schema, statistics) = float_setup_with_nan_counts(Some(nan_counts));
+            for expr in float_gt_exprs() {
+                prune_with_expr(expr, &schema, &statistics, &[true, true, false]);
+            }
+        }
+    }
+
+    #[test]
+    fn float_col_gt_statistics_expr() {
+        let (schema, _) = float_setup();
+        let cases = [
+            (
+                col("f64").gt(lit(5.0)),
+                "f64_null_count@2 != row_count@3 AND (f64_nan_count@1 IS NULL OR f64_nan_count@1 > 0 OR f64_max@0 > 5)",
+            ),
+            (
+                col("f64").gt_eq(lit(5.0)),
+                "f64_null_count@2 != row_count@3 AND (f64_nan_count@1 IS NULL OR f64_nan_count@1 > 0 OR f64_max@0 >= 5)",
+            ),
+            (
+                cast(col("f32"), DataType::Float64).gt(lit(5.0)),
+                "f32_null_count@2 != row_count@3 AND (f32_nan_count@1 IS NULL OR f32_nan_count@1 > 0 OR CAST(f32_max@0 AS Float64;N) > 5)",
+            ),
+            (
+                col("f64").not_eq(lit(5.0)),
+                "f64_null_count@3 != row_count@4 AND (f64_nan_count@2 IS NULL OR f64_nan_count@2 > 0 OR f64_min@0 != 5 OR 5 != f64_max@1)",
+            ),
+        ];
+        for (expr, expected) in cases {
+            let expr = logical2physical(&expr, &schema);
+            let p = PruningPredicateBuilder::new()
+                .with_file_schema(Arc::clone(&schema))
+                .try_build(expr)
+                .unwrap();
+            assert_eq!(p.predicate_expr.to_string(), expected);
         }
     }
 
@@ -6065,42 +6226,86 @@ mod tests {
         }
     }
 
-    #[test]
-    fn prune_float_col_not_eq_keeps_nan() {
+    /// Statistics of float columns `f32` and `f64` for two containers, [5, 5]
+    /// and [1, 9], whose columns both have `nan_counts`, if any
+    fn float_ne_setup(
+        nan_counts: Option<[Option<u64>; 2]>,
+    ) -> (SchemaRef, TestStatistics) {
         let schema = Arc::new(Schema::new(vec![
             Field::new("f32", DataType::Float32, true),
             Field::new("f64", DataType::Float64, true),
         ]));
+        let with_nan_counts = |stats: ContainerStats| match nan_counts {
+            Some(nan_counts) => stats.with_nan_counts(nan_counts),
+            None => stats,
+        };
         let statistics = TestStatistics::new()
             .with(
                 "f32",
-                ContainerStats::new_f32(
-                    vec![Some(5.0), Some(1.0)],
-                    vec![Some(5.0), Some(9.0)],
-                )
-                .with_null_counts([Some(0), Some(0)])
-                .with_row_counts([Some(2), Some(2)]),
+                with_nan_counts(
+                    ContainerStats::new_f32(
+                        vec![Some(5.0), Some(1.0)],
+                        vec![Some(5.0), Some(9.0)],
+                    )
+                    .with_null_counts([Some(0), Some(0)])
+                    .with_row_counts([Some(2), Some(2)]),
+                ),
             )
             .with(
                 "f64",
-                ContainerStats::new_f64(
-                    vec![Some(5.0), Some(1.0)],
-                    vec![Some(5.0), Some(9.0)],
-                )
-                .with_null_counts([Some(0), Some(0)])
-                .with_row_counts([Some(2), Some(2)]),
+                with_nan_counts(
+                    ContainerStats::new_f64(
+                        vec![Some(5.0), Some(1.0)],
+                        vec![Some(5.0), Some(9.0)],
+                    )
+                    .with_null_counts([Some(0), Some(0)])
+                    .with_row_counts([Some(2), Some(2)]),
+                ),
             );
+        (schema, statistics)
+    }
+
+    /// `!=` expressions over the float columns of [`float_ne_setup`]
+    fn float_ne_exprs() -> Vec<Expr> {
+        vec![
+            col("f32").not_eq(lit(5.0f32)),
+            cast(col("f32"), DataType::Float64).not_eq(lit(5.0)),
+            col("f64").not_eq(lit(5.0)),
+            lit(5.0).not_eq(col("f64")),
+            Expr::Negative(Box::new(col("f64"))).not_eq(lit(-5.0)),
+            is_distinct_from(col("f64"), lit(5.0)),
+            col("f64").in_list(vec![lit(5.0), lit(6.0)], true),
+        ]
+    }
+
+    #[test]
+    fn prune_float_col_not_eq_keeps_nan() {
+        let (schema, statistics) = float_ne_setup(None);
 
         // A NaN in [5, 5] differs from 5
         let expected_ret = &[true, true];
 
-        for expr in [
-            col("f32").not_eq(lit(5.0f32)),
-            col("f64").not_eq(lit(5.0)),
-            is_distinct_from(col("f64"), lit(5.0)),
-            col("f64").in_list(vec![lit(5.0), lit(6.0)], true),
-        ] {
+        for expr in float_ne_exprs() {
             prune_with_expr(expr, &schema, &statistics, expected_ret);
+        }
+    }
+
+    #[test]
+    fn prune_float_col_not_eq_without_nans() {
+        // [5, 5] holds no NaN, so every row equals 5
+        let (schema, statistics) = float_ne_setup(Some([Some(0), Some(0)]));
+        for expr in float_ne_exprs() {
+            prune_with_expr(expr, &schema, &statistics, &[false, true]);
+        }
+    }
+
+    #[test]
+    fn prune_float_col_not_eq_keeps_counted_or_unknown_nans() {
+        for nan_counts in [[Some(1), Some(0)], [None, Some(0)]] {
+            let (schema, statistics) = float_ne_setup(Some(nan_counts));
+            for expr in float_ne_exprs() {
+                prune_with_expr(expr, &schema, &statistics, &[true, true]);
+            }
         }
     }
 
