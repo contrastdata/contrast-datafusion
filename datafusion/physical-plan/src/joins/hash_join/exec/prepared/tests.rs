@@ -875,6 +875,91 @@ async fn prepared_inlist_lists_each_key_once() -> Result<()> {
     Ok(())
 }
 
+/// A large prepared build is built on several threads, into the table and the
+/// batch that a build on one thread makes, and holds the same memory.
+#[tokio::test]
+async fn prepared_build_on_several_threads_matches_one_thread() -> Result<()> {
+    let rows: i64 = 300_000;
+    // Sparse keys, which a hash table indexes, many of them repeated.
+    let key = |i: i64| match i % 97 {
+        0 => None,
+        r if r < 30 => Some(i % 1_000 * 1_000_003),
+        _ => Some(i * 1_000_003),
+    };
+    let build = batch((0..rows).map(key).collect());
+    let batches: Vec<RecordBatch> = (0..build.num_rows())
+        .step_by(8_192)
+        .map(|offset| build.slice(offset, 8_192.min(build.num_rows() - offset)))
+        .collect();
+    // Forced hash collisions match every probe row to every build row.
+    let probe = if cfg!(feature = "force_hash_collisions") {
+        batch((0..20).map(key).collect())
+    } else {
+        batch((0..1_100).chain(rows..rows + 100).map(key).collect())
+    };
+    let base = join(build.schema(), probe)?;
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 30));
+    let mut prepared = vec![];
+    for partitions in [1, 8] {
+        let mut config = ConfigOptions::default();
+        config.execution.target_partitions = partitions;
+        prepared.push(
+            base.prepare_build(
+                input(batches.clone(), build.schema()),
+                Arc::clone(&pool),
+                Arc::new(config),
+            )
+            .await?,
+        );
+    }
+    let threads = parallel_build::build_threads(build.num_rows(), 8);
+    assert!(threads > 1 || std::thread::available_parallelism()?.get() == 1);
+    let (serial, parallel) = (&prepared[0], &prepared[1]);
+    assert!(matches!(parallel.build.map.as_ref(), Map::HashMap(_)));
+    assert_eq!(parallel.build.batch, serial.build.batch);
+    assert_eq!(parallel.build.batch.num_rows(), build.num_rows());
+    // What preparing on threads held besides the build is released.
+    assert_eq!(
+        pool.reserved(),
+        serial.reserved_bytes() + parallel.reserved_bytes()
+    );
+
+    let output = |prepared: &Arc<PreparedHashJoinBuild>| {
+        let task = base
+            .builder()
+            .with_prepared_build(Arc::clone(prepared))
+            .build();
+        async move {
+            let task = task?;
+            let output = run(&task).await?;
+            Ok::<_, DataFusionError>(concat_batches(&task.schema(), &output)?)
+        }
+    };
+    let ordinary = base
+        .builder()
+        .reset_state()
+        .with_new_children(vec![
+            TestMemoryExec::try_new_exec(
+                std::slice::from_ref(&batches),
+                build.schema(),
+                None,
+            )?,
+            Arc::clone(base.right()),
+        ])?
+        .build()?;
+    let expected = output(serial).await?;
+    assert!(expected.num_rows() > 0);
+    // The same rows match each probe row, in the same order.
+    assert_eq!(output(parallel).await?, expected);
+    assert_eq!(
+        batches_to_sort_string(&[expected]),
+        batches_to_sort_string(&run(&ordinary).await?)
+    );
+    drop(prepared);
+    assert_eq!(pool.reserved(), 0);
+    Ok(())
+}
+
 #[test]
 fn prepared_concat_rejects_under_admission_without_shrinking() -> Result<()> {
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024));

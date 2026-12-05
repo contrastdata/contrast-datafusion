@@ -5281,16 +5281,16 @@ fn build_in_memory(
                         room.as_deref(),
                         partition,
                     )?;
-                    // A prepared build (shared by other joins) is built on one thread.
-                    let threads = if prepared {
-                        None
+                    // A prepared build is built before the joins that probe it, whose
+                    // streams are not known yet: on as many threads as a query has
+                    // partitions.
+                    let probe_threads = if prepared {
+                        config.execution.target_partitions
                     } else {
-                        parallel_build_threads(
-                            num_rows,
-                            probe_threads_count,
-                            &reservation,
-                        )
+                        probe_threads_count
                     };
+                    let threads =
+                        parallel_build_threads(num_rows, probe_threads, &reservation);
                     let (hashmap, batch): (Box<dyn JoinHashMapType>, RecordBatch) =
                         match threads {
                             Some(threads) => {
@@ -5298,42 +5298,50 @@ fn build_in_memory(
                                 // concatenates them, which threads of its own make
                                 // meanwhile.
                                 let mut map = None;
-                                let batch = concat_build_batches_funded_with(
-                                    batches,
-                                    input_bytes,
-                                    &mut reservation,
-                                    metrics,
-                                    &mut headroom,
-                                    room.as_deref(),
-                                    partition,
-                                    give_back.as_deref(),
-                                    |batches| {
-                                        let ordered: Vec<&RecordBatch> =
-                                            batches.iter().collect();
-                                        std::thread::scope(|scope| {
-                                            let concat = scope.spawn(|| {
-                                                concat_build_batches_in_parallel(
-                                                    schema, &ordered, threads,
-                                                )
-                                            });
-                                            map = Some(parallel_build::build_map(
-                                                on_left,
-                                                batches,
-                                                random_state,
-                                                null_equality,
-                                                threads,
-                                            ));
-                                            concat.join().expect(
-                                                "concatenating the build side panicked",
+                                let mut build = |batches: &[RecordBatch]| {
+                                    let ordered: Vec<&RecordBatch> =
+                                        batches.iter().collect();
+                                    std::thread::scope(|scope| {
+                                        let concat = scope.spawn(|| {
+                                            concat_build_batches_in_parallel(
+                                                schema, &ordered, threads,
                                             )
-                                        })
-                                    },
-                                );
+                                        });
+                                        map = Some(parallel_build::build_map(
+                                            on_left,
+                                            batches,
+                                            random_state,
+                                            null_equality,
+                                            threads,
+                                        ));
+                                        concat.join().expect(
+                                            "concatenating the build side panicked",
+                                        )
+                                    })
+                                };
+                                // A prepared build reserved its copy before.
+                                let batch = if prepared {
+                                    build(batches.as_slice())
+                                } else {
+                                    concat_build_batches_funded_with(
+                                        batches,
+                                        input_bytes,
+                                        &mut reservation,
+                                        metrics,
+                                        &mut headroom,
+                                        room.as_deref(),
+                                        partition,
+                                        give_back.as_deref(),
+                                        build,
+                                    )
+                                };
                                 reservation
                                     .shrink(parallel_build::transient_size(num_rows));
+                                // The copy may have been refused before the map was built.
+                                let batch = batch?;
                                 let map =
                                     map.expect("the build map is built with its batch");
-                                (Box::new(map?), batch?)
+                                (Box::new(map?), batch)
                             }
                             None => {
                                 let mut hashmap = empty_join_hashmap(num_rows);
