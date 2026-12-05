@@ -26,6 +26,7 @@ use datafusion_common::pruning::PruningStatistics;
 use datafusion_common::{Column, ScalarValue};
 use parquet::basic::Type;
 use parquet::bloom_filter::Sbbf;
+use parquet::schema::types::{ColumnDescPtr, ColumnDescriptor};
 
 /// In memory Parquet Split Block Bloom Filters (SBBF).
 ///
@@ -41,10 +42,8 @@ pub struct BloomFilterStatistics {
 struct ColumnBloomFilter {
     /// The Bloom filter, whole or the blocks the predicate's literals map to.
     filter: ColumnFilter,
-    /// Parquet physical [`Type`] needed to evaluate literals against the filter.
-    physical_type: Type,
-    /// Type length from the Parquet column descriptor.
-    type_length: i32,
+    /// The column whose values the filter hashes, as the column stores them.
+    column: ColumnDescPtr,
 }
 
 #[derive(Debug, Clone)]
@@ -118,20 +117,18 @@ impl BloomFilterStatistics {
     }
 
     /// Add a Bloom filter for the specified column, along with the column's
-    /// Parquet physical [`Type`] and type length from the column descriptor.
+    /// Parquet descriptor, which says how the column stores the values it hashes.
     pub fn insert(
         &mut self,
         column: impl Into<String>,
         sbbf: Sbbf,
-        ty: Type,
-        type_length: i32,
+        descriptor: ColumnDescPtr,
     ) {
         self.column_sbbf.insert(
             column.into(),
             ColumnBloomFilter {
                 filter: ColumnFilter::Whole(sbbf),
-                physical_type: ty,
-                type_length,
+                column: descriptor,
             },
         );
     }
@@ -146,30 +143,58 @@ impl BloomFilterStatistics {
         &mut self,
         column: impl Into<String>,
         probed: ProbedBloomFilter,
-        ty: Type,
-        type_length: i32,
+        descriptor: ColumnDescPtr,
     ) {
         self.column_sbbf.insert(
             column.into(),
             ColumnBloomFilter {
                 filter: ColumnFilter::Probed(probed),
-                physical_type: ty,
-                type_length,
+                column: descriptor,
             },
         );
     }
 
-    /// The Parquet plain encoding of `value` in a column of `parquet_type`, which a
+    /// The Parquet plain encoding of `value` as `column` stores it, which the column's
     /// Bloom filter hashes; `None` for values a filter cannot be asked about.
+    ///
+    /// A column may store a value narrower than its table reads it: an int column that a
+    /// table reads as long after Iceberg widened its type, or a decimal in the fewest digits
+    /// its values take, as Snowflake stores a `NUMBER` of `decimal(38, 0)`. A value that the
+    /// column's type holds exactly is encoded as that type. One that it does not hold, or of
+    /// a type the column does not store (another decimal scale, a long in a float column),
+    /// is not asked about: hashed as it is, it would be wrongly ruled out.
     pub(crate) fn plain_encode(
         value: &ScalarValue,
-        parquet_type: &Type,
-        type_length: i32,
+        column: &ColumnDescriptor,
     ) -> Option<Vec<u8>> {
-        // A filter hashes values as the column stores them: a value of another physical
-        // type, such as a long looked up in a column written as int before the type was
-        // widened, hashes differently and would be wrongly ruled out.
-        let stored_as = |physical: Type| (*parquet_type == physical).then_some(());
+        let physical_type = column.physical_type();
+        let stored_as = |physical: Type| (physical_type == physical).then_some(());
+        // An integer as an int or long column stores it, if the column holds it.
+        let integer = |value: i128| -> Option<Vec<u8>> {
+            match physical_type {
+                Type::INT32 => Some(i32::try_from(value).ok()?.to_le_bytes().to_vec()),
+                Type::INT64 => Some(i64::try_from(value).ok()?.to_le_bytes().to_vec()),
+                _ => None,
+            }
+        };
+        // DECIMAL annotates int32 for precision 1-9, int64 for 1-18, and fixed-length
+        // byte arrays (big-endian) of the column's length, each of the unscaled value:
+        // https://github.com/apache/parquet-format/blob/eb4b31c1d64a01088d02a2f9aefc6c17c54cc6fc/Encodings.md?plain=1#L35-L42
+        let decimal = |value: i128, scale: i8| -> Option<Vec<u8>> {
+            if i32::from(scale) != column.type_scale() {
+                return None;
+            }
+            match physical_type {
+                Type::FIXED_LEN_BYTE_ARRAY => {
+                    let length = usize::try_from(column.type_length())
+                        .ok()
+                        .filter(|length| (1..=16).contains(length))?;
+                    let bytes = value.to_be_bytes();
+                    Some(bytes[(bytes.len() - length)..].to_vec())
+                }
+                _ => integer(value),
+            }
+        };
         Some(match value {
             ScalarValue::Utf8(Some(v))
             | ScalarValue::Utf8View(Some(v))
@@ -193,13 +218,21 @@ impl BloomFilterStatistics {
             }
             // A filter hashes a float by its bits, while SQL equality holds between the two
             // zeros and, in Spark, between NaNs of any payload: those values are not asked
-            // about, and every other float equals only the value of its bits.
+            // about, and every other float equals only the value of its bits. A double that
+            // a float holds exactly is that float in a float column.
             ScalarValue::Float64(Some(v)) => {
-                stored_as(Type::DOUBLE)?;
                 if *v == 0.0 || v.is_nan() {
                     return None;
                 }
-                v.to_le_bytes().to_vec()
+                match physical_type {
+                    Type::DOUBLE => v.to_le_bytes().to_vec(),
+                    Type::FLOAT => {
+                        let float = *v as f32;
+                        (f64::from(float) == *v).then_some(())?;
+                        float.to_le_bytes().to_vec()
+                    }
+                    _ => return None,
+                }
             }
             ScalarValue::Float32(Some(v)) => {
                 stored_as(Type::FLOAT)?;
@@ -208,44 +241,24 @@ impl BloomFilterStatistics {
                 }
                 v.to_le_bytes().to_vec()
             }
-            ScalarValue::Int64(Some(v)) => {
-                stored_as(Type::INT64)?;
-                v.to_le_bytes().to_vec()
-            }
-            ScalarValue::Int32(Some(v)) => {
-                stored_as(Type::INT32)?;
-                v.to_le_bytes().to_vec()
-            }
-            ScalarValue::UInt64(Some(v)) => {
-                stored_as(Type::INT64)?;
-                v.to_le_bytes().to_vec()
-            }
-            ScalarValue::UInt32(Some(v)) => {
-                stored_as(Type::INT32)?;
-                v.to_le_bytes().to_vec()
-            }
-            //https://github.com/apache/parquet-format/blob/eb4b31c1d64a01088d02a2f9aefc6c17c54cc6fc/Encodings.md?plain=1#L35-L42
-            // DECIMAL annotates int32 for precision 1-9, int64 for 1-18, and
-            // fixed-length byte arrays (big-endian) of the column's length.
-            ScalarValue::Decimal128(Some(v), p, _) => match parquet_type {
-                Type::INT32 if *p <= 9 => (*v as i32).to_le_bytes().to_vec(),
-                Type::INT64 if *p <= 18 => (*v as i64).to_le_bytes().to_vec(),
-                Type::FIXED_LEN_BYTE_ARRAY => {
-                    let type_length = usize::try_from(type_length)
-                        .ok()
-                        .filter(|length| (1..=16).contains(length))?;
-                    let b = v.to_be_bytes();
-                    b[(b.len() - type_length)..].to_vec()
-                }
-                _ => return None,
-            },
-            ScalarValue::Decimal64(Some(v), _, _) => match parquet_type {
-                Type::INT32 => i32::try_from(*v).ok()?.to_le_bytes().to_vec(),
+            ScalarValue::Int64(Some(v)) => integer(i128::from(*v))?,
+            ScalarValue::Int32(Some(v)) => integer(i128::from(*v))?,
+            // Unsigned columns store the bits of their values in ints and longs.
+            ScalarValue::UInt64(Some(v)) => match physical_type {
                 Type::INT64 => v.to_le_bytes().to_vec(),
+                Type::INT32 => u32::try_from(*v).ok()?.to_le_bytes().to_vec(),
                 _ => return None,
             },
+            ScalarValue::UInt32(Some(v)) => match physical_type {
+                Type::INT32 => v.to_le_bytes().to_vec(),
+                Type::INT64 => u64::from(*v).to_le_bytes().to_vec(),
+                _ => return None,
+            },
+            ScalarValue::Decimal128(Some(v), _, scale) => decimal(*v, *scale)?,
+            ScalarValue::Decimal64(Some(v), _, scale) => decimal(i128::from(*v), *scale)?,
+            ScalarValue::Decimal32(Some(v), _, scale) => decimal(i128::from(*v), *scale)?,
             ScalarValue::Dictionary(_, inner) => {
-                return Self::plain_encode(inner, parquet_type, type_length);
+                return Self::plain_encode(inner, column);
             }
             _ => return None,
         })
@@ -258,11 +271,9 @@ impl BloomFilterStatistics {
     fn check_scalar(
         filter: &ColumnFilter,
         value: &ScalarValue,
-        parquet_type: &Type,
-        type_length: i32,
+        column: &ColumnDescriptor,
     ) -> bool {
-        Self::plain_encode(value, parquet_type, type_length)
-            .is_none_or(|encoded| filter.check(&encoded))
+        Self::plain_encode(value, column).is_none_or(|encoded| filter.check(&encoded))
     }
 }
 
@@ -310,8 +321,7 @@ impl PruningStatistics for BloomFilterStatistics {
                 BloomFilterStatistics::check_scalar(
                     &column_bloom_filter.filter,
                     value,
-                    &column_bloom_filter.physical_type,
-                    column_bloom_filter.type_length,
+                    &column_bloom_filter.column,
                 )
             })
             // The row group doesn't contain any of the values if
@@ -569,15 +579,13 @@ mod tests {
         let double = |value: f64| {
             BloomFilterStatistics::plain_encode(
                 &ScalarValue::Float64(Some(value)),
-                &Type::DOUBLE,
-                0,
+                &column_of(DataType::Float64),
             )
         };
         let float = |value: f32| {
             BloomFilterStatistics::plain_encode(
                 &ScalarValue::Float32(Some(value)),
-                &Type::FLOAT,
-                0,
+                &column_of(DataType::Float32),
             )
         };
         // -0.0 = 0.0 in SQL, but a filter that holds the bits of one does not hold the other.
@@ -592,25 +600,74 @@ mod tests {
         assert_eq!(float(-2.25), Some((-2.25f32).to_le_bytes().to_vec()));
     }
 
+    /// The descriptor of a column of `data_type` as an Arrow writer stores it.
+    fn column_of(data_type: DataType) -> ColumnDescPtr {
+        let schema = Schema::new(vec![Field::new("c", data_type, true)]);
+        parquet::arrow::ArrowSchemaConverter::new()
+            .convert(&schema)
+            .unwrap()
+            .column(0)
+    }
+
     #[test]
-    fn test_plain_encode_decimal64() {
-        let encode = |value: i64, parquet_type: Type| {
-            BloomFilterStatistics::plain_encode(
-                &ScalarValue::Decimal64(Some(value), 15, 2),
-                &parquet_type,
-                0,
-            )
+    fn test_plain_encode_values_as_their_column_stores_them() {
+        let encode = |value: ScalarValue, data_type: DataType| {
+            BloomFilterStatistics::plain_encode(&value, &column_of(data_type))
         };
+        let decimal64 = |value: i64| ScalarValue::Decimal64(Some(value), 15, 2);
         assert_eq!(
-            encode(-500, Type::INT64),
+            encode(decimal64(-500), DataType::Decimal128(15, 2)),
             Some((-500i64).to_le_bytes().to_vec())
         );
         assert_eq!(
-            encode(-500, Type::INT32),
+            encode(decimal64(-500), DataType::Decimal128(9, 2)),
             Some((-500i32).to_le_bytes().to_vec())
         );
-        assert_eq!(encode(i64::from(i32::MAX) + 1, Type::INT32), None);
-        assert_eq!(encode(500, Type::FIXED_LEN_BYTE_ARRAY), None);
+        assert_eq!(
+            encode(
+                decimal64(i64::from(i32::MAX) + 1),
+                DataType::Decimal128(9, 2)
+            ),
+            None
+        );
+        // Snowflake stores a `NUMBER` of `decimal(38, 0)` in the fewest digits its values
+        // take: a key of the table's type is hashed as the int the column holds.
+        let number =
+            |value: i128, scale: i8| ScalarValue::Decimal128(Some(value), 38, scale);
+        assert_eq!(
+            encode(number(18_869_634, 0), DataType::Decimal128(8, 0)),
+            Some(18_869_634i32.to_le_bytes().to_vec())
+        );
+        // Another scale is another value.
+        assert_eq!(encode(number(5, 2), DataType::Decimal128(8, 0)), None);
+        // Fixed-length columns hold the value's low bytes, big-endian.
+        assert_eq!(
+            encode(number(-500, 2), DataType::Decimal128(20, 2)),
+            Some((-500i128).to_be_bytes()[7..].to_vec())
+        );
+        // A long in an int column that Iceberg widened, and a double in a float column.
+        assert_eq!(
+            encode(ScalarValue::Int64(Some(5)), DataType::Int32),
+            Some(5i32.to_le_bytes().to_vec())
+        );
+        assert_eq!(
+            encode(ScalarValue::Int64(Some(i64::MAX)), DataType::Int32),
+            None
+        );
+        assert_eq!(
+            encode(ScalarValue::Int32(Some(-7)), DataType::Int64),
+            Some((-7i64).to_le_bytes().to_vec())
+        );
+        assert_eq!(
+            encode(ScalarValue::Float64(Some(1.5)), DataType::Float32),
+            Some(1.5f32.to_le_bytes().to_vec())
+        );
+        assert_eq!(
+            encode(ScalarValue::Float64(Some(0.1)), DataType::Float32),
+            None
+        );
+        assert_eq!(encode(ScalarValue::Int64(Some(5)), DataType::Float64), None);
+        assert_eq!(encode(number(5, 0), DataType::Int64), None);
     }
 
     #[tokio::test]
@@ -818,8 +875,7 @@ mod tests {
                 Some((
                     column_name.to_string(),
                     column_idx,
-                    builder.parquet_schema().column(column_idx).physical_type(),
-                    builder.parquet_schema().column(column_idx).type_length(),
+                    builder.parquet_schema().column(column_idx),
                 ))
             })
             .collect::<Vec<_>>();
@@ -832,8 +888,7 @@ mod tests {
         for idx in pruned_row_groups.row_group_indexes() {
             let mut bloom_filters =
                 BloomFilterStatistics::with_capacity(parquet_columns.len());
-            for (column_name, column_idx, physical_type, type_length) in &parquet_columns
-            {
+            for (column_name, column_idx, descriptor) in &parquet_columns {
                 let bf = match builder
                     .get_row_group_column_bloom_filter(idx, *column_idx)
                     .await
@@ -846,12 +901,7 @@ mod tests {
                         continue;
                     }
                 };
-                bloom_filters.insert(
-                    column_name.clone(),
-                    bf,
-                    *physical_type,
-                    *type_length,
-                );
+                bloom_filters.insert(column_name.clone(), bf, Arc::clone(descriptor));
             }
             row_group_bloom_filters[idx] = bloom_filters;
         }
