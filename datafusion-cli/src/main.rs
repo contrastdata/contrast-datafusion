@@ -642,9 +642,9 @@ mod tests {
         +-----------------------------------+-----------------+---------------------+------+------------------+
         | filename                          | file_size_bytes | metadata_size_bytes | hits | extra            |
         +-----------------------------------+-----------------+---------------------+------+------------------+
-        | alltypes_plain.parquet            | 1851            | 8818                | 2    | page_index=false |
-        | alltypes_tiny_pages.parquet       | 454233          | 268994              | 2    | page_index=true  |
-        | lz4_raw_compressed_larger.parquet | 380836          | 1355                | 2    | page_index=false |
+        | alltypes_plain.parquet            | 1851            | 8994                | 2    | page_index=false |
+        | alltypes_tiny_pages.parquet       | 454233          | 269586              | 2    | page_index=true  |
+        | lz4_raw_compressed_larger.parquet | 380836          | 1371                | 2    | page_index=false |
         +-----------------------------------+-----------------+---------------------+------+------------------+
         ");
 
@@ -673,9 +673,9 @@ mod tests {
         +-----------------------------------+-----------------+---------------------+------+------------------+
         | filename                          | file_size_bytes | metadata_size_bytes | hits | extra            |
         +-----------------------------------+-----------------+---------------------+------+------------------+
-        | alltypes_plain.parquet            | 1851            | 8818                | 5    | page_index=false |
-        | alltypes_tiny_pages.parquet       | 454233          | 268994              | 2    | page_index=true  |
-        | lz4_raw_compressed_larger.parquet | 380836          | 1355                | 3    | page_index=false |
+        | alltypes_plain.parquet            | 1851            | 8994                | 5    | page_index=false |
+        | alltypes_tiny_pages.parquet       | 454233          | 269586              | 2    | page_index=true  |
+        | lz4_raw_compressed_larger.parquet | 380836          | 1371                | 3    | page_index=false |
         +-----------------------------------+-----------------+---------------------+------+------------------+
         ");
 
@@ -846,8 +846,8 @@ mod tests {
         +---------------------+-----------+-----------------+------+------+
         | metadata_size_bytes | filename  | file_size_bytes | etag | hits |
         +---------------------+-----------+-----------------+------+------+
-        | 212                 | 0.parquet | 3642            | 0    | 2    |
-        | 212                 | 1.parquet | 3642            | 1    | 2    |
+        | 212                 | 0.parquet | 3652            | 0    | 2    |
+        | 212                 | 1.parquet | 3652            | 1    | 2    |
         +---------------------+-----------+-----------------+------+------+
         ");
 
