@@ -5488,9 +5488,9 @@ fn build_in_memory(
         // listing each key once. If it's too big we fall back to pushing down a reference
         // to the hash table. See `PushdownStrategy` for more details.
         //
-        // A prepared build's IN list shares the build's key columns, which its
-        // reservation already covers, so it lists every row's key.
-        let distinct = !prepared && map.num_of_distinct_key() < num_rows;
+        // A prepared build lists its keys once too, for every join that probes it:
+        // the copy is charged to the build's own reservation, as the table is.
+        let distinct = map.num_of_distinct_key() < num_rows;
         let listed = if left_values.is_empty()
             || left_values[0].is_empty()
             || config.optimizer.hash_join_inlist_pushdown_max_size == 0
@@ -5571,8 +5571,9 @@ fn build_in_memory(
 
     if prepared {
         batches.clear();
-        // Prepared keys are direct columns. IN-list arrays share these batch
-        // buffers, including through multi-key StructArray children.
+        // Prepared keys are direct columns. An IN list of every row's key shares
+        // these batch buffers, including through multi-key StructArray children;
+        // one of distinct keys is a copy, charged above.
         let retained = RecordBatchMemoryCounter::new().count_batch(&batch);
         prepared::reconcile_prepared_copy_reservation(
             &reservation,

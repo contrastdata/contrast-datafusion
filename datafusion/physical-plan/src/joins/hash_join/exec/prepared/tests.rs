@@ -17,11 +17,12 @@ use crate::{
     test::TestMemoryExec,
 };
 use arrow::array::{
-    BooleanArray, FixedSizeBinaryArray, Int64Array, NullArray, StringArray,
+    AsArray, BooleanArray, FixedSizeBinaryArray, Int64Array, NullArray, StringArray,
     StringViewArray, StructArray,
 };
 use arrow::buffer::Buffer;
 use arrow::compute::kernels::sort::SortOptions;
+use arrow::datatypes::Int64Type;
 use arrow_schema::Field;
 use datafusion_common::test_util::batches_to_sort_string;
 use datafusion_common::{DataFusionError, assert_batches_eq};
@@ -728,7 +729,8 @@ fn prepared_concat_admits_validity_for_non_nullable_input_arrays() -> Result<()>
 
 #[tokio::test]
 async fn prepared_inlist_shares_accounted_build_buffers() -> Result<()> {
-    let build = batch(vec![Some(1), Some(1_000_000), None, Some(1)]);
+    // Distinct keys: the IN list is the build's own key column.
+    let build = batch(vec![Some(1), Some(1_000_000), Some(7), Some(2)]);
     for keys in [1, 2] {
         let on = (0..keys)
             .map(|index| {
@@ -793,6 +795,82 @@ async fn prepared_inlist_shares_accounted_build_buffers() -> Result<()> {
             drop(lease);
             assert_eq!(pool.reserved(), 0);
         }
+    }
+    Ok(())
+}
+
+/// A prepared build lists each of its keys once, in a copy charged to the
+/// build's own reservation, which every join that probes it shares.
+#[tokio::test]
+async fn prepared_inlist_lists_each_key_once() -> Result<()> {
+    let build = batch(vec![
+        Some(1),
+        Some(1_000_000),
+        None,
+        Some(1),
+        Some(1_000_000),
+    ]);
+    let base = join(build.schema(), build.clone())?;
+    for batches in [
+        vec![build.clone()],
+        vec![build.slice(0, 2), build.slice(2, 3)],
+    ] {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+        let prepared = prepare(&base, batches.clone(), Arc::clone(&pool)).await?;
+        let PushdownStrategy::InList(values) = &prepared.build.membership else {
+            panic!("expected IN-list membership");
+        };
+        // The same build without an IN list, which holds what this one does
+        // but for the list (and a pruning bitmap, if it earns one).
+        let mut config = ConfigOptions::default();
+        config.optimizer.hash_join_inlist_pushdown_max_size = 0;
+        let map = base
+            .prepare_build(
+                input(batches, build.schema()),
+                Arc::clone(&pool),
+                Arc::new(config),
+            )
+            .await?;
+        let PushdownStrategy::Map(_, bitmap) = &map.build.membership else {
+            panic!("expected hash-map membership");
+        };
+        let without_list =
+            map.reserved_bytes() - bitmap.as_ref().map_or(0, |bitmap| bitmap.size());
+        if cfg!(feature = "force_hash_collisions") {
+            // Keys that share a hash cannot be told apart: every row's key is
+            // listed, sharing the build's column.
+            assert!(Arc::ptr_eq(values, &prepared.build.batch.columns()[0]));
+            assert_eq!(prepared.reserved_bytes(), without_list);
+        } else {
+            let mut keys: Vec<Option<i64>> =
+                values.as_primitive::<Int64Type>().iter().collect();
+            keys.sort_unstable();
+            assert_eq!(keys, vec![Some(1), Some(1_000_000)]);
+            assert_eq!(
+                prepared.reserved_bytes(),
+                without_list + values.get_array_memory_size()
+            );
+        }
+        assert_eq!(
+            pool.reserved(),
+            prepared.reserved_bytes() + map.reserved_bytes()
+        );
+        drop(map);
+
+        // Joins that probe the build filter their probe sides with the list.
+        for _ in 0..2 {
+            let task = with_probe_filter(base.builder().reset_state().build()?)?
+                .builder()
+                .with_prepared_build(Arc::clone(&prepared))
+                .build()?;
+            let output = run(&task).await?;
+            assert_eq!(output.iter().map(RecordBatch::num_rows).sum::<usize>(), 8);
+            let filter = &task.dynamic_filter.as_ref().unwrap().filter;
+            assert!(futures::poll!(Box::pin(filter.wait_complete())).is_ready());
+        }
+        assert_eq!(pool.reserved(), prepared.reserved_bytes());
+        drop(prepared);
+        assert_eq!(pool.reserved(), 0);
     }
     Ok(())
 }
