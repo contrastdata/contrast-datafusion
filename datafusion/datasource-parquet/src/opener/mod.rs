@@ -106,12 +106,12 @@ use parquet::arrow::arrow_reader::{
 };
 use parquet::arrow::async_reader::AsyncFileReader;
 use parquet::arrow::parquet_column;
-use parquet::basic::Type;
 use parquet::bloom_filter::Sbbf;
 use parquet::file::metadata::{
     ColumnChunkMask, PageIndexPolicy, ParquetMetaData, ParquetMetaDataPushDecoder,
     RowGroupMetaData,
 };
+use parquet::schema::types::ColumnDescPtr;
 
 /// Morselizer-level state for virtual columns, precomputed once per scan
 /// partition so each file skips the validator walks, `null_replacements`
@@ -1695,7 +1695,7 @@ impl RowGroupsPrunedParquetOpen {
             let reader_metadata = self.prepared.loaded.reader_metadata.clone();
             let physical_file_schema =
                 &self.prepared.loaded.prepared.physical_file_schema;
-            let parquet_columns: Vec<(String, usize, Type, i32)> =
+            let parquet_columns: Vec<(String, usize, ColumnDescPtr)> =
                 bloom_columns(predicate)
                     .filter_map(|column_name| {
                         let parquet_schema = reader_metadata.parquet_schema();
@@ -1707,8 +1707,7 @@ impl RowGroupsPrunedParquetOpen {
                         Some((
                             column_name.to_owned(),
                             column_idx,
-                            parquet_schema.column(column_idx).physical_type(),
-                            parquet_schema.column(column_idx).type_length(),
+                            parquet_schema.column(column_idx),
                         ))
                     })
                     .collect();
@@ -1780,9 +1779,7 @@ impl RowGroupsPrunedParquetOpen {
                     mem::replace(&mut prepared.async_file_reader, replacement_reader),
                     reader_metadata,
                 );
-                for (idx, (column_name, column_idx, physical_type, type_length)) in
-                    unprobed
-                {
+                for (idx, (column_name, column_idx, descriptor)) in unprobed {
                     let bf: Sbbf = match builder
                         .get_row_group_column_bloom_filter(idx, *column_idx)
                         .await
@@ -1798,8 +1795,7 @@ impl RowGroupsPrunedParquetOpen {
                     row_group_bloom_filters[idx].insert(
                         column_name,
                         bf,
-                        *physical_type,
-                        *type_length,
+                        Arc::clone(descriptor),
                     );
                 }
             }
@@ -2597,7 +2593,7 @@ fn cached_without_filters(
     file: &PartitionedFile,
     metadata: &ParquetMetaData,
     read: &[usize],
-    columns: &[(String, usize, Type, i32)],
+    columns: &[(String, usize, ColumnDescPtr)],
     row_groups: &[usize],
 ) -> HashSet<(usize, usize)> {
     let mut unread = HashSet::new();
@@ -2609,7 +2605,7 @@ fn cached_without_filters(
         // The filters of the columns, with the range of each whose length is known.
         let filters: Vec<(usize, Option<Range<u64>>)> = columns
             .iter()
-            .filter_map(|(_, column, _, _)| {
+            .filter_map(|(_, column, _)| {
                 let chunk = group.column(*column);
                 let offset = u64::try_from(chunk.bloom_filter_offset()?).ok()?;
                 let range = chunk
