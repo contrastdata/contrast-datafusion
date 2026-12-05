@@ -1450,6 +1450,12 @@ impl Stream for NestedLoopJoinStream {
                 NLJState::ProbeRight => {
                     debug!("[NLJState] Entering: {:?}", self.state);
 
+                    // Joining one right batch with every buffered left row may take long
+                    // without returning a batch, as when the filter rejects every pair:
+                    // each step spends the task's budget, so that it yields to others.
+                    let budget = std::task::ready!(tokio::task::coop::poll_proceed(cx));
+                    budget.made_progress();
+
                     // stop on drop
                     let join_metric = self.metrics.join_metrics.join_time.clone();
                     let _join_timer = join_metric.timer();
@@ -3945,6 +3951,61 @@ pub(crate) mod tests {
             .with_runtime(runtime)
             .with_session_config(cfg);
         Ok(Arc::new(task_ctx))
+    }
+
+    /// A right batch that no left row matches is probed in steps that spend the task's
+    /// budget: polled by a task, the join yields before it has probed every left row.
+    #[tokio::test]
+    async fn probing_a_batch_that_matches_nothing_yields() -> Result<()> {
+        let rows = (0..1000).collect::<Vec<i32>>();
+        let left = build_table(("a1", &rows), ("b1", &rows), ("c1", &rows), None, vec![]);
+        let right =
+            build_table(("a2", &rows), ("b2", &rows), ("c2", &rows), None, vec![]);
+        // left.b1 > right.b2 + 5000, which no pair satisfies.
+        let filter = JoinFilter::new(
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("x", 0)),
+                Operator::Gt,
+                Arc::new(BinaryExpr::new(
+                    Arc::new(Column::new("x", 1)),
+                    Operator::Plus,
+                    Arc::new(Literal::new(ScalarValue::Int32(Some(5000)))),
+                )),
+            )),
+            vec![
+                ColumnIndex {
+                    index: 1,
+                    side: JoinSide::Left,
+                },
+                ColumnIndex {
+                    index: 1,
+                    side: JoinSide::Right,
+                },
+            ],
+            Arc::new(Schema::new(vec![
+                Field::new("x", DataType::Int32, true),
+                Field::new("x", DataType::Int32, true),
+            ])),
+        );
+        let join = NestedLoopJoinExec::try_new(
+            left,
+            right,
+            Some(filter),
+            &JoinType::Inner,
+            None,
+        )?;
+        let mut stream = join.execute(0, Arc::new(TaskContext::default()))?;
+        let (first, stream) = datafusion_common_runtime::SpawnedTask::spawn(async move {
+            let first = futures::poll!(stream.next()).is_pending();
+            (first, stream)
+        })
+        .join()
+        .await
+        .unwrap();
+        assert!(first, "the join probed every left row in one poll");
+        let batches = common::collect(stream).await?;
+        assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 0);
+        Ok(())
     }
 
     #[tokio::test]
