@@ -43,11 +43,13 @@ use datafusion_datasource::morsel::Morselizer;
 use arrow::array::timezone::Tz;
 use arrow::datatypes::TimeUnit;
 use datafusion_common::DataFusionError;
+use datafusion_common::Statistics;
 use datafusion_common::config::{ConfigField, TableParquetOptions, Visit};
+use datafusion_common::pruning::PrunableStatistics;
 use datafusion_common::tree_node::TreeNodeRecursion;
-use datafusion_datasource::TableSchema;
 use datafusion_datasource::file::FileSource;
 use datafusion_datasource::file_scan_config::FileScanConfig;
+use datafusion_datasource::{PartitionedFile, TableSchema};
 use datafusion_functions::core::file_row_index::FileRowIndexFunc;
 use datafusion_physical_expr::expressions::{Column, DynamicFilterTracking};
 use datafusion_physical_expr::projection::ProjectionExprs;
@@ -67,6 +69,7 @@ use datafusion_physical_plan::filter_pushdown::{
 use datafusion_physical_plan::metrics::Count;
 use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion_physical_plan::metrics::{MetricBuilder, MetricCategory};
+use datafusion_pruning::PruningPredicateBuilder;
 use log::warn;
 
 #[cfg(feature = "parquet_encryption")]
@@ -442,6 +445,44 @@ impl ParquetSource {
     #[deprecated(since = "50.2.0", note = "use `filter` instead")]
     pub fn predicate(&self) -> Option<&Arc<dyn PhysicalExpr>> {
         self.predicate.as_ref()
+    }
+
+    /// Which of `files` the source's predicate, as it stands, rules out by their statistics,
+    /// which hold their partition values as exact bounds: those whose rows none of it keeps, as
+    /// the scan finds when it opens them. A scan fed its files as they become known can leave
+    /// such files out before it plans them. One pruning predicate, of the current value of any
+    /// dynamic filter in the predicate, tests them all at once; inexact bounds count where
+    /// [`Self::with_statistics_bounds`] says they bound every value.
+    pub fn rules_out(
+        &self,
+        files: &[PartitionedFile],
+    ) -> datafusion_common::Result<Vec<bool>> {
+        let kept = || Ok(vec![false; files.len()]);
+        let Some(predicate) = &self.predicate else {
+            return kept();
+        };
+        let schema = Arc::clone(self.table_schema.table_schema());
+        let Some(pruning) = PruningPredicateBuilder::new()
+            .with_file_schema(Arc::clone(&schema))
+            .build(Arc::clone(predicate))
+        else {
+            return kept();
+        };
+        let statistics = files
+            .iter()
+            .map(|file| {
+                file.statistics
+                    .clone()
+                    .unwrap_or_else(|| Arc::new(Statistics::new_unknown(&schema)))
+            })
+            .collect();
+        let statistics = PrunableStatistics::new(statistics, schema)
+            .with_inexact_bounds(self.statistics_bounds);
+        Ok(pruning
+            .prune(&statistics)?
+            .into_iter()
+            .map(|may_match| !may_match)
+            .collect())
     }
 
     /// return the optional file reader factory
@@ -869,10 +910,7 @@ impl FileSource for ParquetSource {
         Some(Arc::new(source))
     }
 
-    fn reorder_files(
-        &self,
-        files: Vec<datafusion_datasource::PartitionedFile>,
-    ) -> Vec<datafusion_datasource::PartitionedFile> {
+    fn reorder_files(&self, files: Vec<PartitionedFile>) -> Vec<PartitionedFile> {
         if self.prefer_extremum
             && let Some(order) = self.sort_order_for_reorder.as_ref()
         {
@@ -2785,5 +2823,72 @@ mod tests {
         let source = prop.updated_node.unwrap();
         let source = source.downcast_ref::<ParquetSource>().unwrap();
         assert!(source.adaptive_row_filters());
+    }
+
+    /// A source fed its files rules out those its predicate keeps no row of, by their
+    /// statistics and partition values, and by inexact bounds only where they bound every value.
+    #[test]
+    fn files_are_ruled_out_by_their_statistics_and_partition_values() {
+        use datafusion_common::stats::Precision;
+        use datafusion_common::{ColumnStatistics, Statistics};
+        use datafusion_expr::Operator;
+
+        let file_schema =
+            Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, true)]));
+        let table_schema = TableSchema::builder(Arc::clone(&file_schema))
+            .with_table_partition_cols(vec![Arc::new(Field::new(
+                "p",
+                DataType::Int32,
+                false,
+            ))])
+            .build();
+        let equals =
+            |column: &str, index: usize, value: ScalarValue| -> Arc<dyn PhysicalExpr> {
+                Arc::new(BinaryExpr::new(
+                    Arc::new(Column::new(column, index)),
+                    Operator::Eq,
+                    lit(value),
+                ))
+            };
+        let file = |bound: fn(ScalarValue) -> Precision<ScalarValue>, p: i32| {
+            let mut file = PartitionedFile::new("f.parquet", 100);
+            file.partition_values = vec![ScalarValue::Int32(Some(p))];
+            file.with_statistics(Arc::new(Statistics {
+                num_rows: Precision::Exact(10),
+                total_byte_size: Precision::Exact(100),
+                column_statistics: vec![ColumnStatistics {
+                    min_value: bound(ScalarValue::Int64(Some(10))),
+                    max_value: bound(ScalarValue::Int64(Some(20))),
+                    null_count: Precision::Exact(0),
+                    ..ColumnStatistics::new_unknown()
+                }],
+            }))
+        };
+        let files = [
+            file(Precision::Exact, 1),
+            file(Precision::Inexact, 1),
+            file(Precision::Exact, 2),
+        ];
+        let rules_out = |predicate: Arc<dyn PhysicalExpr>, bounds: bool| {
+            ParquetSource::new(table_schema.clone())
+                .with_predicate(predicate)
+                .with_statistics_bounds(bounds)
+                .rules_out(&files)
+                .unwrap()
+        };
+        let a = |value| equals("a", 0, ScalarValue::Int64(Some(value)));
+        assert_eq!(rules_out(a(5), false), [true, false, true]);
+        assert_eq!(rules_out(a(5), true), [true, true, true]);
+        assert_eq!(rules_out(a(15), true), [false, false, false]);
+        // The partition column is the file's value.
+        let p = |value| equals("p", 1, ScalarValue::Int32(Some(value)));
+        assert_eq!(rules_out(p(2), false), [true, true, false]);
+        // No predicate rules nothing out.
+        assert_eq!(
+            ParquetSource::new(table_schema.clone())
+                .rules_out(&files)
+                .unwrap(),
+            [false, false, false]
+        );
     }
 }

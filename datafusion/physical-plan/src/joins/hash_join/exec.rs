@@ -378,7 +378,7 @@ pub(super) struct JoinBuild {
     bounds: Option<PartitionBounds>,
     /// The most intervals of the summaries of the keys in `bounds`, if the
     /// keys were summarized.
-    summary_intervals: Option<usize>,
+    summary_shape: Option<SummaryShape>,
     /// Membership testing strategy for filter pushdown
     /// Contains either InList values for small build sides or hash table reference for large build sides
     membership: PushdownStrategy,
@@ -386,14 +386,43 @@ pub(super) struct JoinBuild {
     elapsed: Duration,
 }
 
-/// The most intervals of the summaries of the join keys `on_left` that a join
-/// under `config` pushes down with its dynamic filter, if it summarizes them.
-fn key_summary_intervals(
+/// How a join summarizes the values of its build keys (see [`KeySummary`]): in at most
+/// `max_intervals` intervals each, leaving out only gaps between keys at least as wide as the
+/// key's entry of `min_gaps` (see [`HashJoinExec::key_summary_min_gaps`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SummaryShape {
+    max_intervals: usize,
+    min_gaps: Vec<u64>,
+}
+
+impl SummaryShape {
+    /// The summary of the values `arrays` of the key at `key`.
+    fn summarize(
+        &self,
+        key: usize,
+        arrays: &[ArrayRef],
+    ) -> Result<Option<Arc<KeySummary>>> {
+        let min_gap = self.min_gaps.get(key).copied().map_or(0, u128::from);
+        KeySummary::try_new_with_min_gap(arrays, self.max_intervals, min_gap)
+            .map(|summary| summary.map(Arc::new))
+    }
+}
+
+/// How a join under `config` with the join keys `on_left` summarizes them for its dynamic
+/// filter, if it does: if `key_summaries`, leaving out gaps narrower than `min_gaps`.
+fn key_summary_shape(
     config: &ConfigOptions,
     on_left: &[PhysicalExprRef],
-) -> Option<usize> {
-    (config.optimizer.hash_join_key_summary_pushdown && !on_left.iter().any(is_volatile))
-        .then_some(config.optimizer.hash_join_key_summary_max_intervals)
+    key_summaries: bool,
+    min_gaps: &[u64],
+) -> Option<SummaryShape> {
+    (key_summaries
+        && config.optimizer.hash_join_key_summary_pushdown
+        && !on_left.iter().any(is_volatile))
+    .then(|| SummaryShape {
+        max_intervals: config.optimizer.hash_join_key_summary_max_intervals,
+        min_gaps: min_gaps.to_vec(),
+    })
 }
 
 /// The arrays of `list`, the values of an IN list of `keys` join keys for a
@@ -510,7 +539,7 @@ impl JoinBuild {
             batch,
             values: keys,
             bounds,
-            summary_intervals,
+            summary_shape,
             membership,
             elapsed,
         } = self;
@@ -579,36 +608,36 @@ impl JoinBuild {
             batch,
             values,
             bounds,
-            summary_intervals,
+            summary_shape,
             membership,
             elapsed,
         })
     }
 
     /// The bounds of the keys of the build for an execution that pushes them
-    /// down if `with_bounds`, with summaries of the keys in at most
-    /// `summary_intervals` intervals, if any: those the build made, or made
-    /// again of its keys for an execution that summarizes them otherwise, as
-    /// one that takes the build from the artifacts of another session.
+    /// down if `with_bounds`, with summaries of the keys of `summary_shape`,
+    /// if any: those the build made, or made again of its keys for an
+    /// execution that summarizes them otherwise, as one that takes the build
+    /// from the artifacts of another session.
     fn bounds_for(
         &self,
         with_bounds: bool,
-        summary_intervals: Option<usize>,
+        summary_shape: Option<&SummaryShape>,
     ) -> Result<Option<PartitionBounds>> {
         let Some(bounds) = self.bounds.as_ref().filter(|_| with_bounds) else {
             return Ok(None);
         };
-        if summary_intervals == self.summary_intervals {
+        if summary_shape == self.summary_shape.as_ref() {
             return Ok(Some(bounds.clone()));
         }
-        let summaries = match summary_intervals {
-            Some(max_intervals) => {
+        let summaries = match summary_shape {
+            Some(shape) => {
                 let summaries = self
                     .values
                     .iter()
-                    .map(|values| {
-                        KeySummary::try_new(std::slice::from_ref(values), max_intervals)
-                            .map(|summary| summary.map(Arc::new))
+                    .enumerate()
+                    .map(|(key, values)| {
+                        shape.summarize(key, std::slice::from_ref(values))
                     })
                     .collect::<Result<Vec<_>>>()?;
                 summaries.iter().any(Option::is_some).then_some(summaries)
@@ -648,7 +677,7 @@ impl JoinBuild {
             format!("{} rows kept and {} built", kept.rows(), again.rows())
         } else if kept != again {
             format!("{} rows of other values or keys", kept.rows())
-        } else if self.bounds_for(true, built.summary_intervals)? != built.bounds {
+        } else if self.bounds_for(true, built.summary_shape.as_ref())? != built.bounds {
             "other bounds of the keys".to_string()
         } else {
             return Ok(());
@@ -1201,8 +1230,8 @@ impl JoinLeftData {
     /// The data of an execution that probes `build`: with a bitmap of the
     /// build rows that probes matched if `with_visited_indices_bitmap`, for
     /// `probe_threads_count` probes, and with the bounds of the join keys if
-    /// `with_bounds`, with summaries of the keys in at most
-    /// `summary_intervals` intervals if any (see [`JoinBuild::bounds_for`]).
+    /// `with_bounds`, with summaries of the keys of `summary_shape` if any
+    /// (see [`JoinBuild::bounds_for`]).
     /// The `reservation` holds the memory of the execution, which builds the
     /// table of `partition` if any.
     #[expect(clippy::too_many_arguments)]
@@ -1213,7 +1242,7 @@ impl JoinLeftData {
         with_visited_indices_bitmap: bool,
         probe_threads_count: usize,
         with_bounds: bool,
-        summary_intervals: Option<usize>,
+        summary_shape: Option<&SummaryShape>,
         partition: Option<&PartitionBuild>,
     ) -> Result<Self> {
         // Reserve additional memory for visited indices bitmap and create shared builder
@@ -1232,7 +1261,7 @@ impl JoinLeftData {
         Ok(Self {
             cached_membership: matches!(build.membership, PushdownStrategy::Map(_))
                 .then(|| PushdownStrategy::Map(BuildLookup::new(Arc::clone(&build.map)))),
-            bounds: build.bounds_for(with_bounds, summary_intervals)?,
+            bounds: build.bounds_for(with_bounds, summary_shape)?,
             build,
             spilled: None,
             funded_by: None,
@@ -1353,6 +1382,8 @@ impl HashJoinExecBuilder {
                 column_indices: vec![],
                 null_equality: NullEquality::NullEqualsNothing,
                 null_aware: false,
+                key_summaries: true,
+                key_summary_min_gaps: vec![],
                 dynamic_filter: None,
                 spill_level: None,
                 build_room: None,
@@ -1414,6 +1445,20 @@ impl HashJoinExecBuilder {
     /// Set null aware property.
     pub fn with_null_aware(mut self, null_aware: bool) -> Self {
         self.exec.null_aware = null_aware;
+        self
+    }
+
+    /// Set whether the join's dynamic filter carries summaries of its build keys (see
+    /// [`HashJoinExec::key_summaries`]).
+    pub fn with_key_summaries(mut self, key_summaries: bool) -> Self {
+        self.exec.key_summaries = key_summaries;
+        self
+    }
+
+    /// Set the narrowest gap between build keys that the summaries of each key leave out
+    /// (see [`HashJoinExec::key_summary_min_gaps`]).
+    pub fn with_key_summary_min_gaps(mut self, min_gaps: Vec<u64>) -> Self {
+        self.exec.key_summary_min_gaps = min_gaps;
         self
     }
 
@@ -1511,6 +1556,8 @@ impl HashJoinExecBuilder {
             projection,
             null_equality,
             null_aware,
+            key_summaries,
+            key_summary_min_gaps,
             dynamic_filter,
             fetch,
             spill_level,
@@ -1567,6 +1614,8 @@ impl HashJoinExecBuilder {
             column_indices,
             null_equality,
             null_aware,
+            key_summaries,
+            key_summary_min_gaps,
             cache: Arc::new(cache),
             dynamic_filter,
             fetch,
@@ -1628,6 +1677,8 @@ impl From<&HashJoinExec> for HashJoinExecBuilder {
                 column_indices: exec.column_indices.clone(),
                 null_equality: exec.null_equality,
                 null_aware: exec.null_aware,
+                key_summaries: exec.key_summaries,
+                key_summary_min_gaps: exec.key_summary_min_gaps.clone(),
                 cache: Arc::clone(&exec.cache),
                 dynamic_filter: exec.dynamic_filter.clone(),
                 fetch: exec.fetch,
@@ -1872,6 +1923,15 @@ pub struct HashJoinExec {
     pub null_equality: NullEquality,
     /// Flag to indicate if this is a null-aware anti or mark join
     pub null_aware: bool,
+    /// Whether the join's dynamic filter carries summaries of its build keys, with
+    /// `datafusion.optimizer.hash_join_key_summary_pushdown`: a planner turns them off for a
+    /// join whose probe side has no statistics they could prune by.
+    pub key_summaries: bool,
+    /// For each build key, the fewest missing values that a gap between its keys that its
+    /// summary leaves out spans; none for keys past the end. A planner that knows the bounds
+    /// of the probe side's narrowest units, its pages, sets it: a unit fits only in a gap as
+    /// wide as it, so narrower gaps prune nothing and only make the summary larger.
+    pub key_summary_min_gaps: Vec<u64>,
     /// Cache holding plan properties like equivalences, output partitioning etc.
     cache: Arc<PlanProperties>,
     /// Dynamic filter for pushing down to the probe side
@@ -2568,6 +2628,13 @@ impl DisplayAs for HashJoinExec {
                     .map_or_else(String::new, |f| format!(", fetch={f}"));
                 let display_null_aware =
                     if self.null_aware { ", null_aware" } else { "" };
+                let display_key_summaries = if !self.key_summaries {
+                    ", key_summaries=off".to_string()
+                } else if !self.key_summary_min_gaps.is_empty() {
+                    format!(", key_summary_min_gaps={:?}", self.key_summary_min_gaps)
+                } else {
+                    String::new()
+                };
                 let on = self
                     .on
                     .iter()
@@ -2576,7 +2643,7 @@ impl DisplayAs for HashJoinExec {
                     .join(", ");
                 write!(
                     f,
-                    "HashJoinExec: mode={:?}, join_type={:?}, on=[{}]{}{}{}{}{}",
+                    "HashJoinExec: mode={:?}, join_type={:?}, on=[{}]{}{}{}{}{}{}",
                     self.mode,
                     self.join_type,
                     on,
@@ -2585,6 +2652,7 @@ impl DisplayAs for HashJoinExec {
                     display_null_equality,
                     display_fetch,
                     display_null_aware,
+                    display_key_summaries,
                 )
             }
             DisplayFormatType::TreeRender => {
@@ -2609,6 +2677,12 @@ impl DisplayAs for HashJoinExec {
 
                 if self.null_aware {
                     writeln!(f, "null_aware")?;
+                }
+
+                if !self.key_summaries {
+                    writeln!(f, "key_summaries=off")?;
+                } else if !self.key_summary_min_gaps.is_empty() {
+                    writeln!(f, "key_summary_min_gaps={:?}", self.key_summary_min_gaps)?;
                 }
 
                 if let Some(filter) = self.filter.as_ref() {
@@ -2652,6 +2726,9 @@ impl ExecutionPlan for HashJoinExec {
             projection,
             null_equality,
             null_aware,
+            // Summaries of the build keys prune what the probe side reads, not its rows.
+            key_summaries: _,
+            key_summary_min_gaps: _,
             cache: _,
             dynamic_filter,
             fetch,
@@ -2908,7 +2985,8 @@ impl ExecutionPlan for HashJoinExec {
                                     .options()
                                     .optimizer
                                     .hash_join_key_summary_max_intervals,
-                            ),
+                            )
+                            .with_key_summary_min_gaps(self.key_summary_min_gaps.clone()),
                         )
                     })))
                 })
@@ -2993,10 +3071,13 @@ impl ExecutionPlan for HashJoinExec {
                                 with_visited_indices_bitmap,
                                 probe_threads_count,
                                 enable_dynamic_filter_pushdown,
-                                key_summary_intervals(
+                                key_summary_shape(
                                     context.session_config().options(),
                                     &on_left,
-                                ),
+                                    self.key_summaries,
+                                    &self.key_summary_min_gaps,
+                                )
+                                .as_ref(),
                                 None,
                             ))));
                         }
@@ -3017,6 +3098,12 @@ impl ExecutionPlan for HashJoinExec {
                         self.null_equality,
                         array_map_created_count,
                         1,
+                        key_summary_shape(
+                            context.session_config().options(),
+                            &on_left,
+                            self.key_summaries,
+                            &self.key_summary_min_gaps,
+                        ),
                         reuse,
                         spill.clone(),
                         self.build_room.clone(),
@@ -3060,10 +3147,13 @@ impl ExecutionPlan for HashJoinExec {
                             with_visited_indices_bitmap,
                             1,
                             enable_dynamic_filter_pushdown,
-                            key_summary_intervals(
+                            key_summary_shape(
                                 context.session_config().options(),
                                 &on_left,
-                            ),
+                                self.key_summaries,
+                                &self.key_summary_min_gaps,
+                            )
+                            .as_ref(),
                             None,
                         );
                         let data = data.map(|data| data.taken_as(reuse.into_partition()));
@@ -3085,6 +3175,12 @@ impl ExecutionPlan for HashJoinExec {
                             self.null_equality,
                             array_map_created_count,
                             self.left.output_partitioning().partition_count(),
+                            key_summary_shape(
+                                context.session_config().options(),
+                                &on_left,
+                                self.key_summaries,
+                                &self.key_summary_min_gaps,
+                            ),
                             reuse,
                             spill.clone(),
                             self.build_room.clone(),
@@ -3463,6 +3559,8 @@ impl ExecutionPlan for HashJoinExec {
                             Some(v) => v.iter().map(|x| *x as u32).collect(),
                         },
                         null_aware: self.null_aware,
+                        without_key_summaries: !self.key_summaries,
+                        key_summary_min_gaps: self.key_summary_min_gaps.clone(),
                         dynamic_filter,
                         fetch: self.fetch.map(|f| f as u64),
                     },
@@ -3583,6 +3681,8 @@ impl HashJoinExec {
             .with_partition_mode(partition_mode)
             .with_null_equality(null_equality)
             .with_null_aware(hashjoin.null_aware)
+            .with_key_summaries(!hashjoin.without_key_summaries)
+            .with_key_summary_min_gaps(hashjoin.key_summary_min_gaps.clone())
             .with_fetch(fetch)
             .build()?;
 
@@ -3816,8 +3916,10 @@ fn should_collect_min_max_for_perfect_hash(
     Ok(ArrayMap::is_supported_type(&data_type))
 }
 
-/// Builds of at least this many rows summarize their keys on a thread of their own, beside the
-/// building of the hash table; smaller ones in line, which costs less than starting a thread.
+/// A build of at least this many rows that is the join's only one summarizes its keys on a
+/// thread of its own, beside the building of the hash table; smaller ones in line, which costs
+/// less than starting a thread, as do the builds of a partitioned join, which build at once on
+/// the threads that run the query: a thread more for each would only take turns with them.
 const SUMMARY_BESIDE_BUILD_ROWS: usize = 1 << 16;
 
 /// Adds `batch` to a build side, spilling by group once its reservation is refused, if the join
@@ -3989,6 +4091,7 @@ async fn collect_left_input(
     null_equality: NullEquality,
     array_map_created_count: Count,
     build_partitions: usize,
+    summary_shape: Option<SummaryShape>,
     reuse: Option<BuildReuse>,
     spill: Option<JoinSpill>,
     room: Option<Arc<Room>>,
@@ -4166,12 +4269,9 @@ async fn collect_left_input(
     // them, for those that push them down, as it has the bounds of its keys.
     let summarize_keys = should_compute_dynamic_filters
         || (reuse.as_ref().is_some_and(BuildReuse::needs_bounds) && room.is_none());
-    let summary_intervals = if summarize_keys && spilled.is_none() && num_rows > 0 {
-        key_summary_intervals(&config, &on_left)
-    } else {
-        None
-    };
-    let summary_inputs = match summary_intervals {
+    let summary_shape =
+        summary_shape.filter(|_| summarize_keys && spilled.is_none() && num_rows > 0);
+    let summary_inputs = match summary_shape {
         Some(_) => on_left
             .iter()
             .map(|key| {
@@ -4183,22 +4283,21 @@ async fn collect_left_input(
             .collect::<Result<Vec<_>>>()?,
         None => vec![],
     };
-    let summarize = |max_intervals: usize| -> Result<Option<KeySummaries>> {
+    let summarize = |shape: &SummaryShape| -> Result<Option<KeySummaries>> {
         let summaries = summary_inputs
             .iter()
-            .map(|arrays| {
-                KeySummary::try_new(arrays, max_intervals)
-                    .map(|summary| summary.map(Arc::new))
-            })
+            .enumerate()
+            .map(|(key, arrays)| shape.summarize(key, arrays))
             .collect::<Result<Vec<_>>>()?;
         Ok(summaries.iter().any(Option::is_some).then_some(summaries))
     };
     let (built, summaries) = std::thread::scope(|scope| {
-        let beside = summary_intervals
-            .filter(|_| num_rows >= SUMMARY_BESIDE_BUILD_ROWS)
-            .and_then(|max_intervals| {
+        let beside = summary_shape
+            .as_ref()
+            .filter(|_| num_rows >= SUMMARY_BESIDE_BUILD_ROWS && build_partitions == 1)
+            .and_then(|shape| {
                 std::thread::Builder::new()
-                    .spawn_scoped(scope, move || summarize(max_intervals))
+                    .spawn_scoped(scope, move || summarize(shape))
                     .ok()
             });
         let built = (|| -> Result<_> {
@@ -4308,11 +4407,11 @@ async fn collect_left_input(
                 },
             )
         })();
-        let summaries = match (beside, summary_intervals) {
+        let summaries = match (beside, summary_shape.as_ref()) {
             (Some(beside), _) => beside.join().unwrap_or_else(|_| {
                 datafusion_common::internal_err!("summarizing the build keys panicked")
             }),
-            (None, Some(max_intervals)) => summarize(max_intervals),
+            (None, Some(shape)) => summarize(shape),
             (None, None) => Ok(None),
         };
         (built, summaries)
@@ -4416,7 +4515,7 @@ async fn collect_left_input(
         batch,
         values: left_values,
         bounds,
-        summary_intervals,
+        summary_shape: summary_shape.clone(),
         membership,
         elapsed: started.elapsed(),
     };
@@ -4432,7 +4531,8 @@ async fn collect_left_input(
     }
     let data = JoinLeftData {
         cached_membership: None,
-        bounds: build.bounds_for(should_compute_dynamic_filters, summary_intervals)?,
+        bounds: build
+            .bounds_for(should_compute_dynamic_filters, summary_shape.as_ref())?,
         build,
         held_as: None,
         taken_as: None,
@@ -4574,7 +4674,7 @@ mod tests {
             values,
             bounds: None,
             membership,
-            summary_intervals: None,
+            summary_shape: None,
             elapsed: Duration::ZERO,
         })
     }
@@ -8750,24 +8850,27 @@ mod tests {
 
     /// A join's dynamic filter carries the summary of its build keys, collected or
     /// partitioned, beyond the IN list's 150 keys and within it, and none when the option is
-    /// off; its display is the join's own test of its keys.
+    /// off, or the join's own switch; its display is the join's own test of its keys.
     #[tokio::test]
     async fn test_dynamic_filter_carries_key_summaries() -> Result<()> {
         use crate::repartition::RepartitionExec;
-        for (mode, keys, on) in [
+        for (mode, keys, option, switch) in [
             // Summarized beside the hash table's build.
-            (PartitionMode::CollectLeft, 70_000, true),
-            (PartitionMode::CollectLeft, 300, true),
-            (PartitionMode::CollectLeft, 20, true),
-            (PartitionMode::CollectLeft, 300, false),
-            (PartitionMode::Partitioned, 300, true),
-            (PartitionMode::Partitioned, 300, false),
+            (PartitionMode::CollectLeft, 70_000, true, true),
+            (PartitionMode::CollectLeft, 300, true, true),
+            (PartitionMode::CollectLeft, 20, true, true),
+            (PartitionMode::CollectLeft, 300, false, true),
+            (PartitionMode::CollectLeft, 300, true, false),
+            (PartitionMode::Partitioned, 300, true, true),
+            (PartitionMode::Partitioned, 300, false, true),
+            (PartitionMode::Partitioned, 300, true, false),
         ] {
+            let on = option && switch;
             let mut session_config = SessionConfig::default();
             session_config
                 .options_mut()
                 .optimizer
-                .hash_join_key_summary_pushdown = on;
+                .hash_join_key_summary_pushdown = option;
             let task_ctx =
                 Arc::new(TaskContext::default().with_session_config(session_config));
             let values: Vec<i32> = (0..keys).map(|key| key * 10).collect();
@@ -8807,6 +8910,13 @@ mod tests {
                 JoinType::Inner,
                 mode,
             )?;
+            let join = join.builder().with_key_summaries(switch).build()?;
+            if !switch {
+                let shown = crate::display::DisplayableExecutionPlan::new(&join)
+                    .one_line()
+                    .to_string();
+                assert!(shown.contains("key_summaries=off"), "{shown}");
+            }
             tokio::time::timeout(
                 Duration::from_secs(10),
                 crate::execution_plan::collect(Arc::new(join), Arc::clone(&task_ctx)),
@@ -8835,6 +8945,96 @@ mod tests {
                 // Keys 10 apart: more runs than intervals.
                 assert!(!summary.is_exact());
                 assert_eq!(summary.num_intervals(), budget);
+            }
+        }
+        Ok(())
+    }
+
+    /// A join's summaries leave out only gaps between its keys as wide as its least gap, built
+    /// whole or by partition: keys 10 apart in two clusters make two intervals, and a least
+    /// gap wider than the gap between the clusters makes one, which the filter does not carry.
+    /// Nor does it carry two intervals whose gap, less the least gap, holds less than a tenth
+    /// of their range: 7,009 values less 6,000 of 12,991.
+    #[tokio::test]
+    async fn test_key_summary_min_gaps_join_narrow_gaps() -> Result<()> {
+        use crate::repartition::RepartitionExec;
+        for mode in [PartitionMode::CollectLeft, PartitionMode::Partitioned] {
+            for (min_gap, intervals) in
+                [(0, Some(600)), (10, Some(2)), (6000, None), (8000, None)]
+            {
+                let mut session_config = SessionConfig::default();
+                session_config
+                    .options_mut()
+                    .optimizer
+                    .hash_join_key_summary_pushdown = true;
+                let task_ctx =
+                    Arc::new(TaskContext::default().with_session_config(session_config));
+                let values: Vec<i32> = (0..300)
+                    .map(|key| key * 10)
+                    .chain((0..300).map(|key| 10_000 + key * 10))
+                    .collect();
+                let table = |values: &[i32]| {
+                    build_table_i32(
+                        ("a1", &values.to_vec()),
+                        ("b1", &values.to_vec()),
+                        ("c1", &values.to_vec()),
+                    )
+                };
+                let build = table(&values);
+                let schema = build.schema();
+                let b1: Arc<dyn PhysicalExpr> =
+                    Arc::new(Column::new_with_schema("b1", &schema)?);
+                let side = |batch: RecordBatch| -> Result<Arc<dyn ExecutionPlan>> {
+                    let scan = TestMemoryExec::try_new_exec(
+                        &[vec![batch]],
+                        Arc::clone(&schema),
+                        None,
+                    )?;
+                    Ok(match mode {
+                        PartitionMode::Partitioned => Arc::new(RepartitionExec::try_new(
+                            scan,
+                            Partitioning::Hash(vec![Arc::clone(&b1)], 2),
+                        )?),
+                        _ => scan,
+                    })
+                };
+                let (join, dynamic_filter) = hash_join_with_dynamic_filter_and_mode(
+                    side(build)?,
+                    side(table(&[5, 10, 2990]))?,
+                    vec![(Arc::clone(&b1), Arc::clone(&b1))],
+                    JoinType::Inner,
+                    mode,
+                )?;
+                let join = join
+                    .builder()
+                    .with_key_summary_min_gaps(vec![min_gap])
+                    .build()?;
+                if min_gap > 0 {
+                    let shown = crate::display::DisplayableExecutionPlan::new(&join)
+                        .one_line()
+                        .to_string();
+                    assert!(
+                        shown.contains(&format!("key_summary_min_gaps=[{min_gap}]")),
+                        "{shown}"
+                    );
+                }
+                crate::execution_plan::collect(Arc::new(join), Arc::clone(&task_ctx))
+                    .await?;
+                let current = dynamic_filter.current()?;
+                let summaries = key_summaries_in(&current);
+                match intervals {
+                    Some(intervals) => {
+                        let summaries =
+                            summaries.unwrap_or_else(|| panic!("{mode:?}: {current}"));
+                        let summary = summaries[0].as_ref().unwrap();
+                        assert_eq!(
+                            summary.num_intervals(),
+                            intervals,
+                            "{mode:?} {min_gap}"
+                        );
+                    }
+                    None => assert!(summaries.is_none(), "{mode:?}: {current}"),
+                }
             }
         }
         Ok(())
@@ -10269,7 +10469,7 @@ mod tests {
                 values: vec![Arc::clone(batch.column(0))],
                 bounds: Some(PartitionBounds::new(vec![bounds])),
                 membership: PushdownStrategy::Empty,
-                summary_intervals: None,
+                summary_shape: None,
                 elapsed: Duration::ZERO,
             }
         };

@@ -152,6 +152,7 @@ fn union_key_summaries(
     partitions: &[&PartitionData],
     keys: usize,
     max_intervals: usize,
+    min_gaps: &[u64],
 ) -> Option<KeySummaries> {
     let mut parts = Vec::with_capacity(partitions.len());
     for partition in partitions {
@@ -163,7 +164,33 @@ fn union_key_summaries(
                 .iter()
                 .map(|part| part.get(key)?.as_deref())
                 .collect::<Option<Vec<&KeySummary>>>()?;
-            KeySummary::union(&summaries, max_intervals).map(Arc::new)
+            let min_gap = min_gaps.get(key).copied().map_or(0, u128::from);
+            KeySummary::union_with_min_gap(&summaries, max_intervals, min_gap)
+                .map(Arc::new)
+        })
+        .collect();
+    informative(summaries, min_gaps)
+}
+
+/// The least share of its range that a summary's gaps hold beyond the narrowest gap it leaves
+/// out (see [`KeySummary::gap_share`]) for the filter to carry it. A summary that rules out less
+/// of the probe side than that, beyond the bounds of its keys, costs the scans more in loading
+/// and testing their page indexes than it saves them.
+const MIN_GAP_SHARE: f64 = 0.1;
+
+/// `summaries` without those that prune too little beyond the bounds of their keys, if any is
+/// left: a summary of one interval, from the least key to the greatest, prunes nothing more, and
+/// one whose gaps, less `min_gaps` each, hold less than [`MIN_GAP_SHARE`] of its range little.
+/// The summary of a build without keys stays: it rules every unit out.
+fn informative(summaries: KeySummaries, min_gaps: &[u64]) -> Option<KeySummaries> {
+    let summaries: KeySummaries = summaries
+        .into_iter()
+        .enumerate()
+        .map(|(key, summary)| {
+            let min_gap = min_gaps.get(key).copied().map_or(0, u128::from);
+            summary.filter(|summary| {
+                summary.is_empty() || summary.gap_share(min_gap) >= MIN_GAP_SHARE
+            })
         })
         .collect();
     summaries.iter().any(Option::is_some).then_some(summaries)
@@ -497,6 +524,9 @@ pub(crate) struct SharedBuildAccumulator {
     probing: AtomicIsize,
     /// The most intervals of the union of the partitions' summaries of a key.
     key_summary_max_intervals: usize,
+    /// The narrowest gap between the keys of each key that the union leaves out (see
+    /// [`super::HashJoinExec::key_summary_min_gaps`]).
+    key_summary_min_gaps: Vec<u64>,
 }
 
 /// Strategy for filter pushdown (decided at collection time)
@@ -666,12 +696,20 @@ impl SharedBuildAccumulator {
                 right_child.output_partitioning().partition_count() as isize,
             ),
             key_summary_max_intervals: DEFAULT_MAX_INTERVALS,
+            key_summary_min_gaps: vec![],
         }
     }
 
     /// The most intervals of the union of the partitions' summaries of a key.
     pub(crate) fn with_key_summary_max_intervals(mut self, max_intervals: usize) -> Self {
         self.key_summary_max_intervals = max_intervals;
+        self
+    }
+
+    /// The narrowest gap between the keys of each key that the union of the partitions'
+    /// summaries leaves out.
+    pub(crate) fn with_key_summary_min_gaps(mut self, min_gaps: Vec<u64>) -> Self {
+        self.key_summary_min_gaps = min_gaps;
         self
     }
 
@@ -909,17 +947,18 @@ impl SharedBuildAccumulator {
                         }
                         None => lookup()?,
                     };
-                    let membership_expr =
-                        match (membership_expr, partition_data.bounds.summaries()) {
-                            (Some(membership), Some(summaries)) => {
-                                Some(with_key_summaries(
-                                    membership,
-                                    &self.on_right,
-                                    summaries.clone(),
-                                )?)
-                            }
-                            (membership, _) => membership,
-                        };
+                    let summaries =
+                        partition_data.bounds.summaries().and_then(|summaries| {
+                            informative(summaries.clone(), &self.key_summary_min_gaps)
+                        });
+                    let membership_expr = match (membership_expr, summaries) {
+                        (Some(membership), Some(summaries)) => Some(with_key_summaries(
+                            membership,
+                            &self.on_right,
+                            summaries,
+                        )?),
+                        (membership, _) => membership,
+                    };
                     let bounds_expr = create_bounds_predicate(
                         &self.on_right,
                         &partition_data.bounds,
@@ -1128,6 +1167,7 @@ impl SharedBuildAccumulator {
                     &reported,
                     self.on_right.len(),
                     self.key_summary_max_intervals,
+                    &self.key_summary_min_gaps,
                 ) {
                     Some(summaries) if !has_canceled_unknown && !reported.is_empty() => {
                         with_key_summaries(filter_expr, &self.on_right, summaries)?
@@ -1467,6 +1507,7 @@ pub(super) fn make_partitioned_accumulator_for_test(
         bloom: Mutex::new(None),
         probing: AtomicIsize::new(1),
         key_summary_max_intervals: DEFAULT_MAX_INTERVALS,
+        key_summary_min_gaps: vec![],
     }
 }
 
@@ -1541,6 +1582,7 @@ mod tests {
             bloom: Mutex::new(None),
             probing: AtomicIsize::new(1),
             key_summary_max_intervals: DEFAULT_MAX_INTERVALS,
+            key_summary_min_gaps: vec![],
         }
     }
 
@@ -2386,6 +2428,7 @@ mod tests {
             bloom: Mutex::new(None),
             probing: AtomicIsize::new(1),
             key_summary_max_intervals: DEFAULT_MAX_INTERVALS,
+            key_summary_min_gaps: vec![],
         }
     }
 

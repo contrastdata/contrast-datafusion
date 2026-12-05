@@ -9064,6 +9064,12 @@ impl serde::Serialize for HashJoinExecNode {
         if self.fetch.is_some() {
             len += 1;
         }
+        if self.without_key_summaries {
+            len += 1;
+        }
+        if !self.key_summary_min_gaps.is_empty() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("datafusion.HashJoinExecNode", len)?;
         if let Some(v) = self.left.as_ref() {
             struct_ser.serialize_field("left", v)?;
@@ -9106,6 +9112,12 @@ impl serde::Serialize for HashJoinExecNode {
             #[allow(clippy::needless_borrows_for_generic_args)]
             struct_ser.serialize_field("fetch", ToString::to_string(&v).as_str())?;
         }
+        if self.without_key_summaries {
+            struct_ser.serialize_field("withoutKeySummaries", &self.without_key_summaries)?;
+        }
+        if !self.key_summary_min_gaps.is_empty() {
+            struct_ser.serialize_field("keySummaryMinGaps", &self.key_summary_min_gaps.iter().map(ToString::to_string).collect::<Vec<_>>())?;
+        }
         struct_ser.end()
     }
 }
@@ -9132,6 +9144,10 @@ impl<'de> serde::Deserialize<'de> for HashJoinExecNode {
             "dynamic_filter",
             "dynamicFilter",
             "fetch",
+            "without_key_summaries",
+            "withoutKeySummaries",
+            "key_summary_min_gaps",
+            "keySummaryMinGaps",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -9147,6 +9163,8 @@ impl<'de> serde::Deserialize<'de> for HashJoinExecNode {
             NullAware,
             DynamicFilter,
             Fetch,
+            WithoutKeySummaries,
+            KeySummaryMinGaps,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -9179,6 +9197,8 @@ impl<'de> serde::Deserialize<'de> for HashJoinExecNode {
                             "nullAware" | "null_aware" => Ok(GeneratedField::NullAware),
                             "dynamicFilter" | "dynamic_filter" => Ok(GeneratedField::DynamicFilter),
                             "fetch" => Ok(GeneratedField::Fetch),
+                            "withoutKeySummaries" | "without_key_summaries" => Ok(GeneratedField::WithoutKeySummaries),
+                            "keySummaryMinGaps" | "key_summary_min_gaps" => Ok(GeneratedField::KeySummaryMinGaps),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -9209,6 +9229,8 @@ impl<'de> serde::Deserialize<'de> for HashJoinExecNode {
                 let mut null_aware__ = None;
                 let mut dynamic_filter__ = None;
                 let mut fetch__ = None;
+                let mut without_key_summaries__ = None;
+                let mut key_summary_min_gaps__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Left => {
@@ -9282,6 +9304,21 @@ impl<'de> serde::Deserialize<'de> for HashJoinExecNode {
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }
+                        GeneratedField::WithoutKeySummaries => {
+                            if without_key_summaries__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("withoutKeySummaries"));
+                            }
+                            without_key_summaries__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::KeySummaryMinGaps => {
+                            if key_summary_min_gaps__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("keySummaryMinGaps"));
+                            }
+                            key_summary_min_gaps__ = 
+                                Some(map_.next_value::<Vec<::pbjson::private::NumberDeserialize<_>>>()?
+                                    .into_iter().map(|x| x.0).collect())
+                            ;
+                        }
                     }
                 }
                 Ok(HashJoinExecNode {
@@ -9296,6 +9333,8 @@ impl<'de> serde::Deserialize<'de> for HashJoinExecNode {
                     null_aware: null_aware__.unwrap_or_default(),
                     dynamic_filter: dynamic_filter__,
                     fetch: fetch__,
+                    without_key_summaries: without_key_summaries__.unwrap_or_default(),
+                    key_summary_min_gaps: key_summary_min_gaps__.unwrap_or_default(),
                 })
             }
         }
