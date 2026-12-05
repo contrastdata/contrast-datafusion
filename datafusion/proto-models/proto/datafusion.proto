@@ -1341,6 +1341,11 @@ message HashJoinExecNode {
   // turning old plans into empty results. With `optional`, absent decodes to
   // `None`, which is the correct reading of an older message.
   optional uint64 fetch = 12;
+  // Whether the join's dynamic filter leaves out the summaries of its build keys
+  // (`HashJoinExec::key_summaries` off): absent, as from older senders, it carries them.
+  bool without_key_summaries = 13;
+  // The narrowest gap between the build keys of each key that its summary leaves out.
+  repeated uint64 key_summary_min_gaps = 14;
 }
 
 enum StreamPartitionMode {

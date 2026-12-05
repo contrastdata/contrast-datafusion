@@ -2052,6 +2052,13 @@ pub struct HashJoinExecNode {
     /// `None`, which is the correct reading of an older message.
     #[prost(uint64, optional, tag = "12")]
     pub fetch: ::core::option::Option<u64>,
+    /// Whether the join's dynamic filter leaves out the summaries of its build keys
+    /// (`HashJoinExec::key_summaries` off): absent, as from older senders, it carries them.
+    #[prost(bool, tag = "13")]
+    pub without_key_summaries: bool,
+    /// The narrowest gap between the build keys of each key that its summary leaves out.
+    #[prost(uint64, repeated, tag = "14")]
+    pub key_summary_min_gaps: ::prost::alloc::vec::Vec<u64>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SymmetricHashJoinExecNode {
