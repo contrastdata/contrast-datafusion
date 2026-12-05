@@ -21,6 +21,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::sync::Arc;
 
 use crate::bloom_filter::{
     BLOOM_FILTER_BLOCK_BYTES, BloomFilterStatistics, ProbedBloomFilter,
@@ -34,10 +35,9 @@ use datafusion_pruning::PruningPredicate;
 use log::debug;
 use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use parquet::arrow::async_reader::AsyncFileReader;
-use parquet::basic::Type;
 use parquet::bloom_filter::Sbbf;
 use parquet::file::metadata::{ColumnChunkMetaData, ParquetMetaData};
-use parquet::schema::types::SchemaDescriptor;
+use parquet::schema::types::{ColumnDescPtr, SchemaDescriptor};
 
 /// Filters at most this large are read whole: a block or the whole filter is one request.
 const PROBE_ABOVE_BYTES: i32 = 64 * 1024;
@@ -45,8 +45,8 @@ const PROBE_ABOVE_BYTES: i32 = 64 * 1024;
 const MAX_PROBED_VALUES: usize = 64;
 
 /// A column with a Bloom filter that a predicate's literals may be checked against:
-/// its name, leaf index, physical type and type length.
-type BloomFilterColumn = (String, usize, Type, i32);
+/// its name, leaf index and descriptor.
+type BloomFilterColumn = (String, usize, ColumnDescPtr);
 
 /// A Bloom filter can establish absence. For a negative membership predicate
 /// pruning would require establishing that every row has an excluded value.
@@ -104,7 +104,7 @@ async fn probe_bloom_filters(
 ) -> HashMap<(usize, usize), ProbedBloomFilter> {
     let mut ranges = vec![];
     let mut probes = vec![];
-    for (name, column, physical_type, type_length) in columns {
+    for (name, column, descriptor) in columns {
         let Some(values) = guarantees
             .iter()
             .find(|g| g.guarantee == Guarantee::In && g.column.name() == name)
@@ -114,9 +114,7 @@ async fn probe_bloom_filters(
         };
         let encoded: Vec<Vec<u8>> = values
             .iter()
-            .filter_map(|v| {
-                BloomFilterStatistics::plain_encode(v, physical_type, *type_length)
-            })
+            .filter_map(|v| BloomFilterStatistics::plain_encode(v, descriptor))
             .collect();
         if encoded.is_empty()
             || encoded.len() != values.len()
@@ -205,13 +203,12 @@ pub(crate) async fn load_probed<'a>(
     let mut unprobed = vec![];
     for &row_group in row_groups {
         for column in columns.iter().filter(|column| wanted(row_group, column.1)) {
-            let (name, index, physical_type, type_length) = column;
+            let (name, index, descriptor) = column;
             match probed.remove(&(row_group, *index)) {
                 Some(filter) => statistics[row_group].insert_probed(
                     name,
                     filter,
-                    *physical_type,
-                    *type_length,
+                    Arc::clone(descriptor),
                 ),
                 None if metadata
                     .row_group(row_group)
@@ -283,8 +280,7 @@ pub(crate) async fn load_whole<'a>(
                         Ok(filter) => statistics[*row_group].insert(
                             column.0.as_str(),
                             filter,
-                            column.2,
-                            column.3,
+                            Arc::clone(&column.2),
                         ),
                         Err(_) => left.push((*row_group, *column)),
                     }
@@ -321,13 +317,7 @@ pub async fn bloom_filters_rule_out_file(
         .filter_map(|name| {
             let field = file_schema.field_with_name(name).ok()?;
             let index = top_level_leaf(parquet_schema, field)?;
-            let column = parquet_schema.column(index);
-            Some((
-                name.to_owned(),
-                index,
-                column.physical_type(),
-                column.type_length(),
-            ))
+            Some((name.to_owned(), index, parquet_schema.column(index)))
         })
         .collect();
     if columns.is_empty() {
@@ -403,8 +393,6 @@ fn header_num_bytes(header: &[u8]) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    use std::sync::Arc;
 
     use arrow::array::{ArrayRef, Int32Array, Int64Array, RecordBatch};
     use arrow::datatypes::DataType;
@@ -484,7 +472,11 @@ mod tests {
         let chunk = metadata.row_group(0).column(0);
         assert!(chunk.bloom_filter_length().unwrap() > PROBE_ABOVE_BYTES);
         let whole = Sbbf::read_from_column_chunk(chunk, &data).unwrap().unwrap();
-        let columns = [("a".to_string(), 0, Type::INT64, -1)];
+        let columns = [(
+            "a".to_string(),
+            0,
+            metadata.file_metadata().schema_descr().column(0),
+        )];
         // Present values, absent ones, and absent ones the filter wrongly keeps alike.
         let mut kept_absent = 0;
         for start in (0..20_000i64).step_by(64) {
@@ -515,10 +507,15 @@ mod tests {
     #[tokio::test]
     async fn test_probe_bloom_filters_skips_small_filters_and_many_values() {
         let data = file_with_bloom_filter((0..1000).collect(), 1000);
-        let columns = [("a".to_string(), 0, Type::INT64, -1)];
+        let metadata = parse_metadata(&data);
+        let columns = [(
+            "a".to_string(),
+            0,
+            metadata.file_metadata().schema_descr().column(0),
+        )];
         let probed = probe_bloom_filters(
             &mut std::io::Cursor::new(data.to_vec()),
-            &parse_metadata(&data),
+            &metadata,
             &[equal_to([5])],
             &columns,
             &[0],
@@ -609,17 +606,17 @@ mod tests {
             Field::new("a", DataType::Int32, false),
             Arc::new(Int32Array::from_iter_values(0..200_000)),
         );
-        // Present, and absent: neither is ruled out, since the values hash as longs.
+        // A long of a column that Iceberg widened from int hashes as the int the file
+        // stores: present, it is kept, and absent, ruled out.
         assert!(!rules_out(ints.clone(), long_table.clone(), 1234).await);
-        assert!(!rules_out(ints, long_table, 900_000).await);
-        assert_eq!(
-            BloomFilterStatistics::plain_encode(
-                &ScalarValue::Int64(Some(5)),
-                &Type::INT32,
-                -1
-            ),
-            None
-        );
+        let int_filter = Sbbf::read_from_column_chunk(
+            parse_metadata(&ints).row_group(0).column(0),
+            &ints,
+        )
+        .unwrap()
+        .unwrap();
+        let absent_int = (300_000..).find(|v: &i32| !int_filter.check(v)).unwrap();
+        assert!(rules_out(ints, long_table, i64::from(absent_int)).await);
 
         let longs = write(
             with_id("1"),
