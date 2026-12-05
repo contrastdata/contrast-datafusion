@@ -16,7 +16,7 @@ use std::hash::Hash;
 use std::sync::Arc;
 
 use arrow::array::*;
-use arrow::buffer::NullBuffer;
+use arrow::buffer::{BooleanBuffer, MutableBuffer, NullBuffer};
 use arrow::compute::kernels::boolean::{and_kleene, or_kleene};
 use arrow::compute::kernels::concat_elements::concat_elements_dyn;
 use arrow::compute::{SlicesIterator, cast, filter, filter_record_batch};
@@ -1369,6 +1369,23 @@ fn pre_selection_scatter(
     let mut right_array_pos = 0;
     let mut last_end = 0;
     match right_result {
+        // Unless the mask selects most rows, set the selected rows one at a
+        // time: a mask of scattered rows has about as many runs as rows, and
+        // copying a run costs more than setting a bit. Arrow's filter kernel
+        // picks between runs and indices on the same selectivity.
+        Some(right_result)
+            if mask.true_count() as f64
+                <= SCATTER_SLICES_SELECTIVITY_THRESHOLD * result_len as f64 =>
+        {
+            let mask = mask.values();
+            let values = scatter_bits(mask, right_result.values(), fill_value);
+            let nulls = right_result
+                .nulls()
+                .map(|nulls| NullBuffer::new(scatter_bits(mask, nulls.inner(), true)));
+            return Ok(ColumnarValue::Array(Arc::new(BooleanArray::new(
+                values, nulls,
+            ))));
+        }
         Some(right_result) => {
             // Borrow the RHS buffers once. `BooleanArray::slice` clones and
             // drops an `Arc` for every run, which dominates this loop when the
@@ -1440,6 +1457,32 @@ fn pre_selection_scatter(
     let boolean_result = result_array_builder.finish();
 
     Ok(ColumnarValue::Array(Arc::new(boolean_result)))
+}
+
+/// Share of selected rows above which [`pre_selection_scatter`] copies runs of
+/// selected rows rather than setting the rows one at a time, as in arrow's
+/// filter kernel.
+const SCATTER_SLICES_SELECTIVITY_THRESHOLD: f64 = 0.8;
+
+/// Sets the `i`-th selected bit of `mask` to the `i`-th bit of `values`, and
+/// every unselected bit to `fill_value`.
+fn scatter_bits(
+    mask: &BooleanBuffer,
+    values: &BooleanBuffer,
+    fill_value: bool,
+) -> BooleanBuffer {
+    let len = mask.len();
+    let mut bits = MutableBuffer::new_null(len);
+    if fill_value {
+        bits.as_slice_mut().fill(u8::MAX);
+    }
+    let bytes = bits.as_slice_mut();
+    for (index, value) in mask.set_indices().zip(values.iter()) {
+        if value != fill_value {
+            bytes[index / 8] ^= 1 << (index % 8);
+        }
+    }
+    BooleanBuffer::new(bits.into(), 0, len)
 }
 
 /// Selects undecided rows when some are false, at most
@@ -6338,6 +6381,53 @@ mod tests {
             Some(false),
         ]);
         assert_eq!(result.into_array(5).unwrap().as_boolean(), &expected);
+    }
+
+    /// Both ways of scattering (one row at a time for sparse masks, runs for
+    /// dense ones) match a row-by-row scatter, with and without nulls on the
+    /// right side, for masks and right sides that start at an offset.
+    #[test]
+    fn test_pre_selection_scatter_matches_row_by_row() {
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for percent in [0, 3, 20, 50, 79, 81, 95, 100] {
+            for (fill_value, with_nulls) in
+                [(false, false), (false, true), (true, false), (true, true)]
+            {
+                let mask: BooleanArray = (0..203)
+                    .map(|_| Some(next() % 100 < percent))
+                    .collect::<BooleanArray>()
+                    .slice(3, 200);
+                let selected = mask.true_count();
+                let right: BooleanArray = (0..selected + 5)
+                    .map(|_| {
+                        let value = next();
+                        (!with_nulls || value % 7 != 0).then_some(value % 2 == 0)
+                    })
+                    .collect::<BooleanArray>()
+                    .slice(5, selected);
+                let mut right_rows = right.iter();
+                let expected: BooleanArray = mask
+                    .iter()
+                    .map(|selected| match selected {
+                        Some(true) => right_rows.next().unwrap(),
+                        _ => Some(fill_value),
+                    })
+                    .collect();
+                let result =
+                    pre_selection_scatter(&mask, Some(&right), fill_value).unwrap();
+                assert_eq!(
+                    result.into_array(mask.len()).unwrap().as_boolean(),
+                    &expected,
+                    "{percent}% selected, fill {fill_value}, nulls {with_nulls}"
+                );
+            }
+        }
     }
 
     /// Tests [`pre_selection_scatter`] with non-empty, null-free, mixed masks.
