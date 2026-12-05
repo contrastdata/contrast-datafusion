@@ -415,8 +415,8 @@ incremental = false
 inherits = "ci"
 opt-level = 1
 [patch.crates-io]
-# Arrow and Parquet come from Lakeserve's fork of arrow-rs (contrastdata/arrow-rs, branch
-# `lakeserve-60`, based on 60.1.0), checked out next to this repository: its Parquet reader takes a
+# Arrow and Parquet come from Lakeserve's fork of arrow-rs (contrastdata/contrast-arrow-rs, branch
+# `lakeserve`, based on 60.1.0), checked out next to this repository: its Parquet reader takes a
 # cache of decompressed pages. Every Arrow crate is patched, so no second copy is linked.
 arrow = { path = "../arrow-rs/arrow" }
 arrow-arith = { path = "../arrow-rs/arrow-arith" }
