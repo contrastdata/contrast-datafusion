@@ -702,6 +702,10 @@ impl CrossJoinStream {
     ) -> Result<()> {
         while let Some(right_batch) = self.fetch_probe_batch().await? {
             for left_index in 0..self.left_data.num_rows() {
+                // A probe batch makes a batch for every build row, which a consumer that
+                // drops them all, as a filter that rejects every row, may pull without end:
+                // each spends the task's budget, so that it yields.
+                tokio::task::coop::consume_budget().await;
                 let join_timer = self.join_metrics.join_time.timer();
                 let result =
                     build_batch(left_index, &right_batch, &self.left_data, &self.schema)?;
@@ -726,6 +730,38 @@ mod tests {
     use datafusion_common::{assert_contains, test_util::batches_to_sort_string};
     use datafusion_execution::runtime_env::RuntimeEnvBuilder;
     use insta::assert_snapshot;
+    use std::task::Poll;
+
+    /// Each batch of a probe batch's product spends the task's budget, so that a consumer that
+    /// drops every batch, as a filter that rejects every row, yields while it pulls them.
+    #[tokio::test]
+    async fn the_batches_of_a_product_yield() -> Result<()> {
+        let rows = (0..1000).collect::<Vec<i32>>();
+        let few = (0..10).collect::<Vec<i32>>();
+        let left = build_table_scan_i32(("a1", &rows), ("b1", &rows), ("c1", &rows));
+        let right = build_table_scan_i32(("a2", &few), ("b2", &few), ("c2", &few));
+        let join = CrossJoinExec::new(left, right);
+        let mut stream = join.execute(0, Arc::new(TaskContext::default()))?;
+        let (ready, stream) = datafusion_common_runtime::SpawnedTask::spawn(async move {
+            let mut ready = 0;
+            while let Poll::Ready(Some(batch)) = futures::poll!(stream.next()) {
+                batch.unwrap();
+                ready += 1;
+            }
+            (ready, stream)
+        })
+        .join()
+        .await
+        .unwrap();
+        assert!(ready < 1000, "{ready} batches came in one run of the task");
+        let rest = common::collect(stream).await?;
+        assert_eq!(
+            rest.iter().map(|b| b.num_rows()).sum::<usize>() + ready * 10,
+            10_000
+        );
+        Ok(())
+    }
+
 
     async fn join_collect(
         left: Arc<dyn ExecutionPlan>,
