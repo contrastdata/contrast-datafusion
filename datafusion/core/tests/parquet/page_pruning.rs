@@ -20,7 +20,7 @@ use std::sync::Arc;
 use crate::parquet::Unit::Page;
 use crate::parquet::{ContextWithParquet, Scenario};
 
-use arrow::array::{Int32Array, RecordBatch};
+use arrow::array::{ArrayRef, Float64Array, Int32Array, RecordBatch};
 use arrow::datatypes::{DataType, Field, Schema};
 use datafusion::datasource::file_format::FileFormat;
 use datafusion::datasource::file_format::parquet::ParquetFormat;
@@ -765,16 +765,60 @@ async fn prune_f64_lt() {
 #[tokio::test]
 async fn prune_f64_scalar_fun_and_gt() {
     // result of sql "SELECT * FROM t where abs(f - 1) <= 0.000001  and f >= 0.1"
-    // "f >= 0.1" does not prune: float statistics leave out NaN, which passes it
+    // only use "f >= 0" to prune
     test_prune(
         Scenario::Float64,
         "SELECT * FROM t where abs(f - 1) <= 0.000001  and f >= 0.1",
         Some(0),
-        Some(0),
+        Some(10),
         1,
         5,
     )
     .await;
+}
+
+#[tokio::test]
+async fn prune_f64_pages_keep_nan() -> datafusion_common::error::Result<()> {
+    // One row group of three pages: [1.0, NaN], [6.0, 9.0] and [-3.0, -1.0].
+    // The page holding a NaN is kept for `f > 5.0`, the NaN-free page below
+    // 5.0 is pruned.
+    let schema = Arc::new(Schema::new(vec![Field::new("f", DataType::Float64, true)]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(Float64Array::from(vec![
+            1.0,
+            f64::NAN,
+            6.0,
+            9.0,
+            -3.0,
+            -1.0,
+        ])) as ArrayRef],
+    )?;
+
+    let output = ContextWithParquet::with_custom_data(
+        Scenario::Float64,
+        crate::parquet::Unit::RowGroupAndPage(6, 2),
+        Arc::clone(&schema),
+        vec![batch],
+    )
+    .await
+    .query("SELECT f FROM t WHERE f > 5.0")
+    .await;
+    assert_eq!(output.result_rows, 3, "{}", output.description());
+    assert_eq!(
+        output.row_groups_matched_statistics(),
+        Some(1),
+        "{}",
+        output.description()
+    );
+    assert_eq!(
+        output.row_pages_pruned(),
+        Some(2),
+        "{}",
+        output.description()
+    );
+
+    Ok(())
 }
 
 #[tokio::test]
