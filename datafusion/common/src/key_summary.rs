@@ -21,6 +21,8 @@
 //! dense, a sort when the keys are few, or else buckets of the range that keep each bucket's
 //! smallest and largest key. No large build is sorted.
 
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::fmt;
 use std::sync::Arc;
 
@@ -724,15 +726,18 @@ impl KeySummary {
             }
             kind => kind.clone(),
         };
-        let mut all: Vec<(u128, u128)> = vec![];
+        // Each summary's intervals ascend and are disjoint: merged as they come, rather than
+        // sorted together, the intervals of every summary make runs in one pass.
         let mut exact = true;
+        let mut lists: Vec<Vec<(u128, u128)>> = Vec::with_capacity(summaries.len());
         for summary in summaries {
             exact &= summary.exact;
             match (&summary.kind, &kind) {
                 (KeyKind::Bytes(from), KeyKind::Bytes(to))
                     if from != to && !summary.intervals.is_empty() =>
                 {
-                    // `to` is a prefix of `from`: the bytes of `from` after it come first.
+                    // `to` is a prefix of `from`: the bytes of `from` after it come first, which
+                    // keeps the intervals in order.
                     let extra = &from[to.len()..];
                     let rebase = |ordinal: u128| {
                         let mut bytes = extra.to_vec();
@@ -740,24 +745,35 @@ impl KeySummary {
                         bytes_ordinal(&[], &bytes)
                     };
                     exact = false;
-                    all.extend(
+                    lists.push(
                         summary
                             .intervals
                             .iter()
-                            .map(|&(start, end)| (rebase(start), rebase(end))),
+                            .map(|&(start, end)| (rebase(start), rebase(end)))
+                            .collect(),
                     );
                 }
-                _ => all.extend_from_slice(&summary.intervals),
+                _ => lists.push(summary.intervals.clone()),
             }
         }
-        all.sort_unstable();
-        let mut runs: Vec<(u128, u128)> = Vec::with_capacity(all.len());
-        for (start, end) in all {
+        let mut heads: BinaryHeap<Reverse<((u128, u128), usize, usize)>> = lists
+            .iter()
+            .enumerate()
+            .filter_map(|(list, intervals)| {
+                intervals.first().map(|&first| Reverse((first, list, 0)))
+            })
+            .collect();
+        let mut runs: Vec<(u128, u128)> =
+            Vec::with_capacity(lists.iter().map(Vec::len).max().unwrap_or(0));
+        while let Some(Reverse(((start, end), list, index))) = heads.pop() {
             match runs.last_mut() {
                 Some((_, last)) if start <= last.saturating_add(1) => {
                     *last = (*last).max(end);
                 }
                 _ => runs.push((start, end)),
+            }
+            if let Some(&next) = lists[list].get(index + 1) {
+                heads.push(Reverse((next, list, index + 1)));
             }
         }
         let Some(&(least, _)) = runs.first() else {
