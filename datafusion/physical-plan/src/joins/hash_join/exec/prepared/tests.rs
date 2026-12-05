@@ -28,6 +28,7 @@ use datafusion_common::test_util::batches_to_sort_string;
 use datafusion_common::{DataFusionError, assert_batches_eq};
 use datafusion_common_runtime::SpawnedTask;
 use datafusion_execution::memory_pool::GreedyMemoryPool;
+use datafusion_execution::runtime_env::RuntimeEnvBuilder;
 use datafusion_expr::Operator;
 use datafusion_physical_expr::expressions::BinaryExpr;
 use datafusion_physical_expr::{LexOrdering, PhysicalSortExpr};
@@ -957,6 +958,263 @@ async fn prepared_build_on_several_threads_matches_one_thread() -> Result<()> {
     );
     drop(prepared);
     assert_eq!(pool.reserved(), 0);
+    Ok(())
+}
+
+/// Batches of 1000 rows `rows` with keys from `keys` keys, NULL now and then.
+fn keyed_batches(rows: std::ops::Range<i64>, keys: i64) -> Vec<RecordBatch> {
+    rows.clone()
+        .step_by(1000)
+        .map(|start| {
+            batch(
+                (start..(start + 1000).min(rows.end))
+                    .map(|row| (row % 97 != 0).then_some(row * 7919 % keys))
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+/// A join over the rows of `probe`'s partitions that may spill.
+fn spilling_join(build_schema: SchemaRef, probe: Vec<Vec<RecordBatch>>) -> HashJoinExec {
+    let schema = probe[0][0].schema();
+    let right = TestMemoryExec::try_new_exec(&probe, schema, None).unwrap();
+    HashJoinExecBuilder::new(
+        Arc::new(EmptyExec::new(build_schema)),
+        right,
+        vec![(
+            Arc::new(Column::new("key", 0)),
+            Arc::new(Column::new("key", 0)),
+        )],
+        JoinType::Inner,
+    )
+    .with_partition_mode(PartitionMode::CollectLeft)
+    .with_spill_level(Some(0))
+    .build()
+    .unwrap()
+}
+
+/// The rows of every partition of `join`, executed with `context`.
+async fn run_in(
+    join: &HashJoinExec,
+    context: &Arc<TaskContext>,
+) -> Result<Vec<RecordBatch>> {
+    let partitions = (0..join.properties().output_partitioning().partition_count()).map(
+        |partition| async move {
+            common::collect(join.execute(partition, Arc::clone(context))?).await
+        },
+    );
+    Ok(futures::future::try_join_all(partitions)
+        .await?
+        .into_iter()
+        .flatten()
+        .collect())
+}
+
+/// A task context whose pool holds `memory` bytes.
+fn context_of(memory: usize) -> Result<Arc<TaskContext>> {
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::new(GreedyMemoryPool::new(memory)))
+        .build_arc()?;
+    Ok(Arc::new(TaskContext::default().with_runtime(runtime)))
+}
+
+/// A build prepared in less memory than it needs writes groups of its rows to
+/// disk once, and every join that probes it, at once, joins its own probe rows
+/// of those groups with the shared files, in memory of its own that may spill
+/// again: each gives the rows of an ordinary join.
+#[tokio::test]
+async fn prepared_build_spills_for_every_join_that_probes_it() -> Result<()> {
+    // Forced hash collisions put every row in one group, and match every probe
+    // row to every build row of a table.
+    let (rows, keys) = if cfg!(feature = "force_hash_collisions") {
+        (4_000, 1_000)
+    } else {
+        (20_000, 5_000)
+    };
+    let build = keyed_batches(0..rows, keys);
+    let schema = build[0].schema();
+    let probes: Vec<Vec<Vec<RecordBatch>>> = vec![
+        vec![
+            keyed_batches(0..rows / 4, keys),
+            keyed_batches(rows..rows * 5 / 4, keys),
+        ],
+        vec![keyed_batches(rows / 2..rows, keys * 2)],
+        vec![
+            keyed_batches(0..rows / 10, keys),
+            keyed_batches(rows..rows * 11 / 10, keys),
+            keyed_batches(0..rows / 10, keys / 2),
+        ],
+    ];
+    let base = spilling_join(Arc::clone(&schema), probes[0].clone());
+    let unlimited: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 30));
+    let whole = base
+        .prepare_spilling_build(
+            input(build.clone(), Arc::clone(&schema)),
+            Arc::clone(&unlimited),
+            Arc::new(ConfigOptions::default()),
+            Arc::new(RuntimeEnv::default()),
+        )
+        .await?;
+    assert!(!whole.is_spilled());
+    assert_eq!(whole.spilled_rows(), 0);
+    let needed = whole.reserved_bytes();
+    drop(whole);
+    assert_eq!(unlimited.reserved(), 0);
+
+    // Part of the build, and almost none of it, kept in memory.
+    for memory in [needed / 3, 1] {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(memory));
+        let runtime = Arc::new(RuntimeEnv::default());
+        let prepared = base
+            .prepare_spilling_build(
+                input(build.clone(), Arc::clone(&schema)),
+                Arc::clone(&pool),
+                Arc::new(ConfigOptions::default()),
+                Arc::clone(&runtime),
+            )
+            .await?;
+        assert!(prepared.is_spilled(), "{memory} bytes");
+        assert!(prepared.spilled_rows() > 0, "{memory} bytes");
+        assert_eq!(prepared.num_rows(), rows as usize);
+        assert!(runtime.disk_manager.used_disk_space() > 0);
+        assert_eq!(pool.reserved(), prepared.reserved_bytes());
+
+        let mut joins = vec![];
+        let mut expected = vec![];
+        for (index, probe) in probes.iter().enumerate() {
+            let join = spilling_join(Arc::clone(&schema), probe.clone());
+            let ordinary = join
+                .builder()
+                .reset_state()
+                .with_new_children(vec![
+                    TestMemoryExec::try_new_exec(
+                        std::slice::from_ref(&build),
+                        Arc::clone(&schema),
+                        None,
+                    )?,
+                    Arc::clone(join.right()),
+                ])?
+                .with_spill_level(None)
+                .build()?;
+            expected.push(batches_to_sort_string(&run(&ordinary).await?));
+            // One join filters its probe side with its own dynamic filter, which
+            // a spilled build lets every row through.
+            let join = if index == 1 {
+                with_probe_filter(join)?
+            } else {
+                join
+            };
+            let join = join
+                .builder()
+                .with_prepared_build(Arc::clone(&prepared))
+                .build()?;
+            // Memory for a few groups, or for one group's rows only, which
+            // spills again.
+            let context = context_of(if index == 0 { 1 << 30 } else { needed / 16 })?;
+            joins.push((Arc::new(join), context));
+        }
+        // The joins' files of the build outlive the caller's handle.
+        let lease = Arc::clone(&prepared);
+        drop(prepared);
+        let start = Arc::new(tokio::sync::Barrier::new(joins.len()));
+        let tasks = joins.iter().map(|(join, context)| {
+            let (join, context) = (Arc::clone(join), Arc::clone(context));
+            let start = Arc::clone(&start);
+            SpawnedTask::spawn(async move {
+                start.wait().await;
+                run_in(&join, &context).await
+            })
+        });
+        let output = futures::future::join_all(tasks)
+            .await
+            .into_iter()
+            .map(|task| task.expect("probe task panicked"))
+            .collect::<Result<Vec<_>>>()?;
+        for (index, ((join, context), output)) in joins.iter().zip(output).enumerate() {
+            assert_eq!(
+                batches_to_sort_string(&output),
+                expected[index],
+                "join {index} at {memory} bytes"
+            );
+            let metrics = join.metrics().unwrap();
+            assert!(
+                metrics.spilled_rows().unwrap() > 0,
+                "join {index} wrote no probe rows"
+            );
+            assert_eq!(context.runtime_env().memory_pool.reserved(), 0);
+        }
+        // The build is the same for all of them, and holds what it held.
+        assert_eq!(pool.reserved(), lease.reserved_bytes());
+        drop(joins);
+        assert!(runtime.disk_manager.used_disk_space() > 0);
+        drop(lease);
+        assert_eq!(pool.reserved(), 0);
+        assert_eq!(runtime.disk_manager.used_disk_space(), 0);
+    }
+    Ok(())
+}
+
+/// A join that may not spill cannot probe a build that spilled, and one that
+/// may can probe a build that fit.
+#[tokio::test]
+async fn prepared_spilled_build_requires_joins_that_may_spill() -> Result<()> {
+    let build = keyed_batches(0..4_000, 1_000);
+    let schema = build[0].schema();
+    let base = spilling_join(Arc::clone(&schema), vec![keyed_batches(0..1_000, 1_000)]);
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1));
+    let spilled = base
+        .prepare_spilling_build(
+            input(build.clone(), Arc::clone(&schema)),
+            Arc::clone(&pool),
+            Arc::new(ConfigOptions::default()),
+            Arc::new(RuntimeEnv::default()),
+        )
+        .await?;
+    assert!(spilled.spilled_rows() > 0);
+    for join in [
+        base.builder().with_spill_level(None).build()?,
+        base.builder().with_fetch(Some(10)).build()?,
+    ] {
+        let error = join
+            .builder()
+            .with_prepared_build(Arc::clone(&spilled))
+            .build()
+            .unwrap_err();
+        assert!(error.to_string().contains("requires a join that may spill"));
+    }
+
+    // A build that fits needs no join that spills.
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 30));
+    let fit = base
+        .prepare_spilling_build(
+            input(build.clone(), Arc::clone(&schema)),
+            Arc::clone(&pool),
+            Arc::new(ConfigOptions::default()),
+            Arc::new(RuntimeEnv::default()),
+        )
+        .await?;
+    assert!(!fit.is_spilled());
+    let join = base
+        .builder()
+        .with_spill_level(None)
+        .build()?
+        .builder()
+        .with_prepared_build(fit)
+        .build()?;
+    let ordinary = base
+        .builder()
+        .reset_state()
+        .with_new_children(vec![
+            TestMemoryExec::try_new_exec(&[build], Arc::clone(&schema), None)?,
+            Arc::clone(base.right()),
+        ])?
+        .with_spill_level(None)
+        .build()?;
+    assert_eq!(
+        batches_to_sort_string(&run(&join).await?),
+        batches_to_sort_string(&run(&ordinary).await?)
+    );
     Ok(())
 }
 

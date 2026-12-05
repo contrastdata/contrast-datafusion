@@ -459,6 +459,61 @@ impl SpilledBuild {
     }
 }
 
+/// The groups a prepared build spilled, which the joins that probe the build share: each joins
+/// them with its own probe rows, by joins of its own over the same build files, which live as
+/// long as one of those joins or the build holds them.
+pub(super) struct SharedSpill {
+    level: usize,
+    spilled: Vec<bool>,
+    build_files: Vec<Option<Arc<dyn SpillFile>>>,
+    sizes: Vec<(usize, usize)>,
+}
+
+impl SpilledBuild {
+    /// The groups this build side spilled, without what one join's probe streams keep of them:
+    /// the room of its table goes back to the pool, as no join takes the table's place.
+    pub(super) fn into_shared(self) -> SharedSpill {
+        SharedSpill {
+            level: self.spill.level,
+            spilled: self.spilled,
+            build_files: self.build_files,
+            sizes: self.sizes,
+        }
+    }
+}
+
+impl SharedSpill {
+    /// The build rows on disk.
+    pub(super) fn rows(&self) -> usize {
+        self.sizes.iter().map(|(_, rows)| rows).sum()
+    }
+
+    /// The spilled groups as one join sees them, which writes its probe rows of them with
+    /// `spill`'s managers from `streams` probe streams, and whose joins of the groups take their
+    /// bytes from `room`. The table that the groups kept in memory stays for the other joins, so
+    /// this join leaves no room to join the groups in: it joins them one at a time.
+    pub(super) fn probed_by(
+        &self,
+        spill: JoinSpill,
+        streams: usize,
+        room: Arc<Room>,
+    ) -> SpilledBuild {
+        SpilledBuild {
+            spill: JoinSpill {
+                level: self.level,
+                ..spill
+            },
+            spilled: self.spilled.clone(),
+            build_files: self.build_files.clone(),
+            probe_files: Mutex::new(vec![vec![]; GROUPS]),
+            streams: AtomicUsize::new(streams),
+            parallelism: 1,
+            sizes: self.sizes.clone(),
+            room,
+        }
+    }
+}
+
 /// The probe rows of one stream that hash to spilled groups, written to files by group.
 pub(super) struct SpillingProbe {
     keys: Vec<PhysicalExprRef>,

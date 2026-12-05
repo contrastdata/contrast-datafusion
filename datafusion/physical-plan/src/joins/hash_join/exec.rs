@@ -1218,6 +1218,9 @@ pub(super) struct JoinLeftData {
     /// The bounds of the join keys that this execution pushes down, if it does and the build
     /// side has rows: see [`JoinBuild::bounds_for`].
     bounds: Option<PartitionBounds>,
+    /// The groups a prepared build spilled, as this execution joins them with its probe rows;
+    /// the build's own groups for any other build.
+    spilled: Option<SpilledBuild>,
     // Drop the reservation after the mutable state it also accounts for.
     build: Arc<JoinBuildData>,
 }
@@ -1278,6 +1281,7 @@ impl JoinLeftData {
             visited_indices_bitmap: Mutex::new(visited_indices_bitmap),
             probe_completion: ProbeCompletion::new(probe_threads_count),
             bounds: build.bounds_for(with_bounds, summary_intervals, on_left)?,
+            spilled: None,
             build: Arc::new(JoinBuildData {
                 build,
                 spilled: None,
@@ -1330,7 +1334,7 @@ impl JoinLeftData {
 
     /// The groups of the build side the join spilled, if it did.
     pub(super) fn spilled(&self) -> Option<&SpilledBuild> {
-        self.build.spilled.as_ref()
+        self.spilled.as_ref().or(self.build.spilled.as_ref())
     }
 
     /// returns a reference to the visited indices bitmap
@@ -2281,6 +2285,13 @@ impl HashJoinExec {
         self.spill_level
     }
 
+    /// Whether this join spills what does not fit: one with a spill level, unless it is
+    /// null-aware, as its result depends on every build row, or has a fetch, as its streams
+    /// may stop before all of them hand their spilled rows over.
+    fn may_spill(&self) -> bool {
+        self.spill_level.is_some() && !self.null_aware && self.fetch.is_none()
+    }
+
     /// Returns the dynamic filter expression produced by this hash join, if set.
     #[deprecated(
         since = "55.0.0",
@@ -3150,14 +3161,17 @@ impl ExecutionPlan for HashJoinExec {
             .flatten()
             .flatten();
 
-        // A join that may spill writes what does not fit to disk. A null-aware join, whose
-        // result depends on every build row, does not spill, nor does one with a fetch, whose
-        // streams may stop before all of them hand their spilled rows over, nor one probing a
-        // prepared build, which other joins share.
+        // A join that may spill writes what does not fit to disk. One probing a prepared
+        // build, which other joins share, writes only its probe rows of the groups that the
+        // build spilled when it was prepared, if it did.
         let spill = self
             .spill_level
             .filter(|_| {
-                !self.null_aware && self.fetch.is_none() && self.prepared_build.is_none()
+                self.may_spill()
+                    && self
+                        .prepared_build
+                        .as_ref()
+                        .is_none_or(|prepared| prepared.is_spilled())
             })
             .map(|level| {
                 let metrics = SpillMetrics::new(&self.metrics, partition);
@@ -3199,9 +3213,21 @@ impl ExecutionPlan for HashJoinExec {
                 // Public join fields can change after builder validation.
                 prepared.validate(self)?;
                 let prepared = Arc::clone(prepared);
-                self.left_fut.try_once(|| {
-                    Ok(async move { Ok(prepared.probe_data(right_partitions)) })
-                })?
+                let probe = || {
+                    let data = prepared.probe_data(
+                        right_partitions,
+                        spill.clone(),
+                        context.memory_pool(),
+                    )?;
+                    Ok(async move { Ok(data) })
+                };
+                // A join that joins groups the build spilled holds memory for them, which
+                // goes once its streams are done, as an ordinary build side does.
+                if spill.is_some() {
+                    self.left_fut.try_once_for(right_partitions, probe)?
+                } else {
+                    self.left_fut.try_once(probe)?
+                }
             }
             // The build side is shared by every probe partition, and lives only as long as their
             // streams hold it.
@@ -5035,11 +5061,15 @@ async fn collect_left_input(
         None => None,
     };
     if prepared && state.batches.is_empty() {
-        // Even empty UTF-8 output retains an offset buffer.
+        // Even empty UTF-8 output retains an offset buffer. A build that spilled
+        // all its groups holds those few bytes regardless, as its empty table.
         let empty = RecordBatch::new_empty(Arc::clone(&schema));
-        state
-            .reservation
-            .try_grow(state.memory_counter.count_batch(&empty))?;
+        let bytes = state.memory_counter.count_batch(&empty);
+        if funded {
+            state.reservation.grow(bytes);
+        } else {
+            state.reservation.try_grow(bytes)?;
+        }
         state.batches.push(empty);
     }
     let mut input_bytes = state.memory_counter.memory_usage();
@@ -5065,13 +5095,17 @@ async fn collect_left_input(
     }
 
     // Admit concatenation copies while the original batches are retained.
-    // Arrow keeps a single batch as an inexpensive slice.
-    let copy_bytes = if prepared && batches.len() > 1 {
-        let copy_bytes = prepared::prepared_copy_bytes(&batches)?;
-        reservation.try_grow(copy_bytes)?;
-        copy_bytes
-    } else {
-        0
+    // Arrow keeps a single batch as an inexpensive slice. A prepared build that
+    // may spill reserved room for its copy and table ahead, as an ordinary one
+    // does, and is funded as one.
+    let copy_bytes = match (prepared && !funded, batches.len() > 1) {
+        (true, true) => {
+            let copy_bytes = prepared::prepared_copy_bytes(&batches)?;
+            reservation.try_grow(copy_bytes)?;
+            Some(copy_bytes)
+        }
+        (true, false) => Some(0),
+        (false, _) => None,
     };
 
     // Compute bounds
@@ -5142,7 +5176,7 @@ fn build_in_memory(
     num_rows: usize,
     max_batch_rows: usize,
     input_bytes: usize,
-    copy_bytes: usize,
+    copy_bytes: Option<usize>,
     on_left: &[PhysicalExprRef],
     metrics: &BuildProbeJoinMetrics,
     mut reservation: MemoryReservation,
@@ -5245,7 +5279,7 @@ fn build_in_memory(
                     null_equality,
                     build_partitions,
                 )? {
-                    let batch = if prepared {
+                    let batch = if copy_bytes.is_some() {
                         concat_batches(schema, batches.iter())?
                     } else {
                         concat_build_batches_funded(
@@ -5320,7 +5354,7 @@ fn build_in_memory(
                                     })
                                 };
                                 // A prepared build reserved its copy before.
-                                let batch = if prepared {
+                                let batch = if copy_bytes.is_some() {
                                     build(batches.as_slice())
                                 } else {
                                     concat_build_batches_funded_with(
@@ -5347,7 +5381,7 @@ fn build_in_memory(
                                 let mut hashmap = empty_join_hashmap(num_rows);
 
                                 let scratch_reservation = reservation.new_empty();
-                                if prepared {
+                                if copy_bytes.is_some() {
                                     scratch_reservation.try_grow(
                                         prepared::prepared_scratch_bytes(
                                             max_batch_rows,
@@ -5382,7 +5416,7 @@ fn build_in_memory(
                                 }
 
                                 // Merge all batches into a single batch, so we can directly index into the arrays
-                                let batch = if prepared {
+                                let batch = if copy_bytes.is_some() {
                                     concat_batches(schema, batches.iter())?
                                 } else {
                                     concat_build_batches_funded(
@@ -5577,7 +5611,7 @@ fn build_in_memory(
         bounds = None;
     }
 
-    if prepared {
+    if let Some(copy_bytes) = copy_bytes {
         batches.clear();
         // Prepared keys are direct columns. An IN list of every row's key shares
         // these batch buffers, including through multi-key StructArray children;
@@ -5649,6 +5683,7 @@ fn build_in_memory(
         not_in,
         visited_indices_bitmap: Mutex::new(visited_indices_bitmap),
         probe_completion: ProbeCompletion::new(probe_threads_count),
+        spilled: None,
     };
 
     Ok(data)

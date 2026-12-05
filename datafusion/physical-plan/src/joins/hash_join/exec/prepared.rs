@@ -5,9 +5,11 @@
 //! Explicit immutable build reuse for embedding executors.
 
 use super::*;
+use crate::joins::hash_join::spill::SharedSpill;
 use crate::spill::spill_manager::GetSlicedSize;
 use datafusion_common::exec_datafusion_err;
 use datafusion_execution::memory_pool::MemoryPool;
+use datafusion_execution::runtime_env::RuntimeEnv;
 
 /// An immutable, fully prepared broadcast build, independent of any probe task.
 ///
@@ -16,8 +18,13 @@ use datafusion_execution::memory_pool::MemoryPool;
 /// This object retains its input buffers and memory reservation until its last
 /// lease is dropped; it never retains an input stream or task context. Prepared
 /// builds support fixed-width and UTF-8 build columns, with direct-column keys
-/// and non-spilling INNER joins. Residual conditions belong to each consuming
-/// join; null-aware joins remain unsupported.
+/// and INNER joins. Residual conditions belong to each consuming join;
+/// null-aware joins remain unsupported.
+///
+/// A build prepared by [`HashJoinExec::prepare_spilling_build`] that does not
+/// fit writes groups of its rows to disk, which it shares as it shares its
+/// table: each join that probes it writes its own probe rows of those groups
+/// and joins them itself, so only joins that may spill can probe it.
 ///
 /// Hash-join gathers copy supported build columns into output buffers,
 /// including contiguous selections. Output batches can therefore outlive this
@@ -26,6 +33,8 @@ use datafusion_execution::memory_pool::MemoryPool;
 /// use hash-table membership filters instead of copying range or IN-list values.
 pub struct PreparedHashJoinBuild {
     build: Arc<JoinBuildData>,
+    /// The groups of rows the build wrote to disk, if it did.
+    spill: Option<SharedSpill>,
     keys: Vec<usize>,
     null_equality: NullEquality,
 }
@@ -37,6 +46,7 @@ impl fmt::Debug for PreparedHashJoinBuild {
             .field("schema", &self.build.batch.schema())
             .field("keys", &self.keys)
             .field("rows", &self.num_rows())
+            .field("spilled_rows", &self.spilled_rows())
             .field("reserved_bytes", &self.reserved_bytes())
             .finish()
     }
@@ -48,21 +58,55 @@ impl PreparedHashJoinBuild {
         self.build.reservation.size()
     }
 
-    /// Return the complete build row count, including duplicate and null keys.
+    /// Return the complete build row count, including duplicate and null keys
+    /// and rows written to disk.
     pub fn num_rows(&self) -> usize {
-        self.build.batch.num_rows()
+        self.build.batch.num_rows() + self.spilled_rows()
     }
 
-    /// Create independent mutable state for one consuming join.
-    pub(super) fn probe_data(&self, probe_threads: usize) -> JoinLeftData {
-        JoinLeftData {
+    /// Return the build rows written to disk.
+    pub fn spilled_rows(&self) -> usize {
+        self.spill.as_ref().map_or(0, SharedSpill::rows)
+    }
+
+    /// Return whether the build wrote groups of its rows to disk, which only
+    /// joins that may spill can probe (see [`HashJoinExec::prepare_spilling_build`]).
+    pub fn is_spilled(&self) -> bool {
+        self.spill.is_some()
+    }
+
+    /// Create independent mutable state for one consuming join, which writes its
+    /// probe rows of the groups the build spilled with `spill`, and joins those
+    /// groups with memory from `pool`.
+    pub(super) fn probe_data(
+        &self,
+        probe_threads: usize,
+        spill: Option<JoinSpill>,
+        pool: &Arc<dyn MemoryPool>,
+    ) -> Result<JoinLeftData> {
+        let spilled = match (&self.spill, spill) {
+            (Some(shared), Some(spill)) => {
+                let room = Room::new(
+                    MemoryConsumer::new("PreparedHashJoinSpilledGroups").register(pool),
+                );
+                Some(shared.probed_by(spill, probe_threads, room))
+            }
+            (Some(_), None) => {
+                return plan_err!(
+                    "A prepared hash-join build that spilled requires a join that may spill"
+                );
+            }
+            (None, _) => None,
+        };
+        Ok(JoinLeftData {
             bounds: self.build.bounds.clone(),
+            spilled,
             build: Arc::clone(&self.build),
             // Prepared builds exclude null-aware joins.
             not_in: None,
             visited_indices_bitmap: Mutex::new(BooleanBufferBuilder::new(0)),
             probe_completion: ProbeCompletion::new(probe_threads),
-        }
+        })
     }
 
     /// Validate the build descriptor and current execution restrictions without
@@ -75,6 +119,12 @@ impl PreparedHashJoinBuild {
         {
             return plan_err!(
                 "Prepared hash-join build does not match schema, keys or null equality"
+            );
+        }
+        // Only a join that may spill joins the groups the build wrote to disk.
+        if self.is_spilled() && !join.may_spill() {
+            return plan_err!(
+                "A prepared hash-join build that spilled requires a join that may spill"
             );
         }
         if let Some(filter) = &join.dynamic_filter {
@@ -143,6 +193,37 @@ impl HashJoinExec {
         pool: Arc<dyn MemoryPool>,
         config: Arc<ConfigOptions>,
     ) -> Result<Arc<PreparedHashJoinBuild>> {
+        self.prepare(input, pool, config, None).await
+    }
+
+    /// Prepare the supplied build snapshot as [`Self::prepare_build`] does, but
+    /// write groups of its rows to disk through `runtime`'s disk manager when
+    /// `pool` refuses them, as a join that may spill does (see
+    /// [`HashJoinExecBuilder::with_spill_level`]), instead of failing.
+    ///
+    /// A build that spilled can only be probed by joins that may spill: each
+    /// writes its own probe rows of the spilled groups and joins those groups by
+    /// joins of its own over the shared build files, with its task's memory.
+    /// Attaching it to another join fails; [`PreparedHashJoinBuild::is_spilled`]
+    /// tells whether it spilled. The files are deleted once the build and every
+    /// join that reads them are gone.
+    pub async fn prepare_spilling_build(
+        &self,
+        input: SendableRecordBatchStream,
+        pool: Arc<dyn MemoryPool>,
+        config: Arc<ConfigOptions>,
+        runtime: Arc<RuntimeEnv>,
+    ) -> Result<Arc<PreparedHashJoinBuild>> {
+        self.prepare(input, pool, config, Some(runtime)).await
+    }
+
+    async fn prepare(
+        &self,
+        input: SendableRecordBatchStream,
+        pool: Arc<dyn MemoryPool>,
+        config: Arc<ConfigOptions>,
+        runtime: Option<Arc<RuntimeEnv>>,
+    ) -> Result<Arc<PreparedHashJoinBuild>> {
         let keys = prepared_key_indices(self)?;
         let schema = self.left.schema();
         if input.schema() != schema {
@@ -169,8 +250,29 @@ impl HashJoinExec {
         let metrics = BuildProbeJoinMetrics::new(0, &metrics_set);
         let count = MetricBuilder::new(&metrics_set)
             .counter(ARRAY_MAP_CREATED_COUNT_METRIC_NAME, 0);
-        let reservation = MemoryConsumer::new("PreparedHashJoinBuild").register(&pool);
-        let data = collect_left_input(
+        let spill = runtime.map(|runtime| {
+            let metrics = SpillMetrics::new(&metrics_set, 0);
+            let compression = config.execution.spill_compression;
+            JoinSpill {
+                level: self.spill_level.unwrap_or(0),
+                build: SpillManager::new(
+                    Arc::clone(&runtime),
+                    metrics.clone(),
+                    Arc::clone(&schema),
+                )
+                .with_compression_type(compression),
+                probe: SpillManager::new(runtime, metrics, self.right.schema())
+                    .with_compression_type(compression),
+            }
+        });
+        let parking = spill.as_ref().and_then(|_| build_parking());
+        let reservation = build_consumer(
+            "PreparedHashJoinBuild".to_string(),
+            spill.is_some(),
+            parking.as_ref(),
+        )
+        .register(&pool);
+        let mut data = collect_left_input(
             self.random_state.random_state().clone(),
             input,
             self.on.iter().map(|(left, _)| Arc::clone(left)).collect(),
@@ -186,13 +288,20 @@ impl HashJoinExec {
             BuildMode::Prepared,
             1,
             None,
+            spill,
             None,
-            None,
-            None,
+            parking,
         )
         .await?;
+        // The spilled groups are the joins' to join: the build keeps their files only.
+        let spill = Arc::get_mut(&mut data.build)
+            .ok_or_else(|| internal_datafusion_err!("a prepared build is in use"))?
+            .spilled
+            .take()
+            .map(SpilledBuild::into_shared);
         Ok(Arc::new(PreparedHashJoinBuild {
             build: data.build,
+            spill,
             keys,
             null_equality: self.null_equality,
         }))
