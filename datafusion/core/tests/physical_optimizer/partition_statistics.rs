@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 #[cfg(test)]
 mod test {
@@ -1595,14 +1582,15 @@ mod test {
 
         // For collect left mode, the min/max values are from the entire left table and the specific partition of the right table.
         // The join's output is estimated at 2 rows, and each column's statistics are scaled to
-        // them: none is exact, and no column has more distinct values than the output rows.
+        // them: none is exact but the null counts of the inputs' columns without nulls, and no
+        // column has more distinct values than the output rows.
         let expected_p0_statistics = Statistics {
             num_rows: Precision::Inexact(2),
             total_byte_size: Precision::Inexact(32),
             column_statistics: vec![
                 // Left id column: all partitions (id 1..4)
                 ColumnStatistics {
-                    null_count: Precision::Inexact(0),
+                    null_count: Precision::Exact(0),
                     max_value: Precision::Inexact(ScalarValue::Int32(Some(4))),
                     min_value: Precision::Inexact(ScalarValue::Int32(Some(1))),
                     sum_value: Precision::Absent,
@@ -1611,7 +1599,7 @@ mod test {
                 },
                 // Left date column: all partitions (2025-03-01..2025-03-04)
                 ColumnStatistics {
-                    null_count: Precision::Inexact(0),
+                    null_count: Precision::Exact(0),
                     max_value: Precision::Inexact(ScalarValue::Date32(Some(
                         DATE_2025_03_04,
                     ))),
@@ -1624,7 +1612,7 @@ mod test {
                 },
                 // Right id column: partition 0 only (id 3..4)
                 ColumnStatistics {
-                    null_count: Precision::Inexact(0),
+                    null_count: Precision::Exact(0),
                     max_value: Precision::Inexact(ScalarValue::Int32(Some(4))),
                     min_value: Precision::Inexact(ScalarValue::Int32(Some(3))),
                     sum_value: Precision::Absent,
@@ -1633,7 +1621,7 @@ mod test {
                 },
                 // Right date column: partition 0 only (2025-03-01..2025-03-02)
                 ColumnStatistics {
-                    null_count: Precision::Inexact(0),
+                    null_count: Precision::Exact(0),
                     max_value: Precision::Inexact(ScalarValue::Date32(Some(
                         DATE_2025_03_02,
                     ))),
@@ -1681,7 +1669,7 @@ mod test {
             column_statistics: vec![
                 // Left id column: partition 0 only (id 3..4)
                 ColumnStatistics {
-                    null_count: Precision::Inexact(0),
+                    null_count: Precision::Exact(0),
                     max_value: Precision::Inexact(ScalarValue::Int32(Some(4))),
                     min_value: Precision::Inexact(ScalarValue::Int32(Some(3))),
                     sum_value: Precision::Absent,
@@ -1690,7 +1678,7 @@ mod test {
                 },
                 // Left date column: partition 0 only (2025-03-01..2025-03-02)
                 ColumnStatistics {
-                    null_count: Precision::Inexact(0),
+                    null_count: Precision::Exact(0),
                     max_value: Precision::Inexact(ScalarValue::Date32(Some(
                         DATE_2025_03_02,
                     ))),
@@ -1703,7 +1691,7 @@ mod test {
                 },
                 // Right id column: partition 0 only (id 3..4)
                 ColumnStatistics {
-                    null_count: Precision::Inexact(0),
+                    null_count: Precision::Exact(0),
                     max_value: Precision::Inexact(ScalarValue::Int32(Some(4))),
                     min_value: Precision::Inexact(ScalarValue::Int32(Some(3))),
                     sum_value: Precision::Absent,
@@ -1712,7 +1700,7 @@ mod test {
                 },
                 // Right date column: partition 0 only (2025-03-01..2025-03-02)
                 ColumnStatistics {
-                    null_count: Precision::Inexact(0),
+                    null_count: Precision::Exact(0),
                     max_value: Precision::Inexact(ScalarValue::Date32(Some(
                         DATE_2025_03_02,
                     ))),
@@ -1760,7 +1748,7 @@ mod test {
             column_statistics: vec![
                 // Left id column: all partitions (id 1..4)
                 ColumnStatistics {
-                    null_count: Precision::Inexact(0),
+                    null_count: Precision::Exact(0),
                     max_value: Precision::Inexact(ScalarValue::Int32(Some(4))),
                     min_value: Precision::Inexact(ScalarValue::Int32(Some(1))),
                     sum_value: Precision::Absent,
@@ -1769,7 +1757,7 @@ mod test {
                 },
                 // Left date column: all partitions (2025-03-01..2025-03-04)
                 ColumnStatistics {
-                    null_count: Precision::Inexact(0),
+                    null_count: Precision::Exact(0),
                     max_value: Precision::Inexact(ScalarValue::Date32(Some(
                         DATE_2025_03_04,
                     ))),
@@ -1782,7 +1770,7 @@ mod test {
                 },
                 // Right id column: all partitions (id 1..4)
                 ColumnStatistics {
-                    null_count: Precision::Inexact(0),
+                    null_count: Precision::Exact(0),
                     max_value: Precision::Inexact(ScalarValue::Int32(Some(4))),
                     min_value: Precision::Inexact(ScalarValue::Int32(Some(1))),
                     sum_value: Precision::Absent,
@@ -1791,7 +1779,7 @@ mod test {
                 },
                 // Right date column: all partitions (2025-03-01..2025-03-04)
                 ColumnStatistics {
-                    null_count: Precision::Inexact(0),
+                    null_count: Precision::Exact(0),
                     max_value: Precision::Inexact(ScalarValue::Date32(Some(
                         DATE_2025_03_04,
                     ))),

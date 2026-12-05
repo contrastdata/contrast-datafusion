@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! An open-addressing table from the hashes of build-side join keys to the
 //! chains of their rows.
@@ -26,8 +13,9 @@ use arrow::buffer::{BooleanBuffer, NullBuffer};
 use arrow::datatypes::ArrowNativeType;
 
 use crate::common::prefetch;
-use crate::joins::MapOffset;
 use crate::joins::chain::traverse_chain;
+use crate::joins::join_hash_map::ProbeOffset;
+use crate::joins::join_hash_map::ProbeOffset::{AtRow, MidChain};
 
 /// Slots in a group, whose tags fill one word.
 const GROUP_SLOTS: usize = 8;
@@ -119,7 +107,7 @@ fn empty_groups<T: ArrowNativeType>(len: usize) -> Vec<[Slot<T>; GROUP_SLOTS]> {
         if groups.is_null() {
             std::alloc::handle_alloc_error(layout);
         }
-        Vec::from_raw_parts(groups, len, len)
+        Box::from_raw(std::ptr::slice_from_raw_parts_mut(groups, len)).into_vec()
     }
 }
 
@@ -628,20 +616,18 @@ where
         hash_values: &[u64],
         valid_keys: Option<&NullBuffer>,
         limit: usize,
-        offset: MapOffset,
+        offset: ProbeOffset,
         input_indices: &mut Vec<u32>,
         match_indices: &mut Vec<u64>,
-    ) -> Option<MapOffset> {
+    ) -> Option<ProbeOffset> {
         input_indices.clear();
         match_indices.clear();
         let mut remaining = limit;
         let rows = hash_values.len();
 
         let mut from = match offset {
-            (row, None) => row,
-            // The chain of `row` ended where the last call stopped.
-            (row, Some(0)) => row + 1,
-            (row, Some(next)) => {
+            AtRow { row } => row,
+            MidChain { row, next } => {
                 if let Some(offset) = traverse_chain(
                     &self.next,
                     row,
@@ -684,7 +670,7 @@ where
                     match_indices.push((slot.first - one).into());
                     remaining -= 1;
                     if remaining == 0 {
-                        return (!is_last).then_some((row, Some(0)));
+                        return (!is_last).then_some(AtRow { row: row + 1 });
                     }
                 }
             }
@@ -726,7 +712,7 @@ where
                     match_indices.push((first - one).into());
                     remaining -= 1;
                     if remaining == 0 {
-                        return (!is_last).then_some((row, Some(0)));
+                        return (!is_last).then_some(AtRow { row: row + 1 });
                     }
                 }
             }
@@ -893,7 +879,7 @@ mod tests {
     ) -> Vec<(u32, u64)> {
         let (mut input, mut matched) = (vec![], vec![]);
         let mut pairs = vec![];
-        let mut offset = Some((0, None));
+        let mut offset = Some(AtRow { row: 0 });
         while let Some(from) = offset {
             offset = table.matched_indices_with_limit_offset(
                 probe,
@@ -987,7 +973,8 @@ mod tests {
         let rows = hashes.iter().enumerate().map(|(row, hash)| (row + 2, hash));
         table.extend(rows, 2);
 
-        let (input, matched) = table.matched_indices([7].iter().enumerate(), Some(2));
+        let (input, matched) =
+            table.matched_indices(std::iter::once(&7).enumerate(), Some(2));
         assert_eq!((input, matched), (vec![0, 0, 0], vec![3, 2, 0]));
     }
 
@@ -995,14 +982,15 @@ mod tests {
     fn test_hashes_of_one_group_spill_into_the_next() {
         // The top bits of these hashes pick the first group of a table of
         // several, and they share a tag.
-        let hashes: Vec<u64> = (0..3 * GROUP_SLOTS as u64).map(|i| i << 8 | 7).collect();
+        let hashes: Vec<u64> =
+            (0..3 * GROUP_SLOTS as u64).map(|i| (i << 8) | 7).collect();
         let mut table = JoinHashTable::<u32>::with_capacity(4 * hashes.len());
         assert!(table.tags.len() > 3);
         table.extend(hashes.iter().enumerate(), 0);
         assert!(hashes.iter().all(|&hash| table.first_group(hash) == 0));
         assert_eq!(table.len(), hashes.len());
 
-        let probe: Vec<u64> = (0..4 * GROUP_SLOTS as u64).map(|i| i << 8 | 7).collect();
+        let probe: Vec<u64> = (0..4 * GROUP_SLOTS as u64).map(|i| (i << 8) | 7).collect();
         let found = table.contain_hashes(&probe);
         for (row, hash) in probe.iter().enumerate() {
             assert_eq!(found.value(row), hashes.contains(hash), "hash {hash}");

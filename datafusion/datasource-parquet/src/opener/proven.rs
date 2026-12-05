@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Conjuncts of a scan's filter that the statistics of the rows an opening of a file reads prove
 //! every row satisfies, which then need not be evaluated on its rows. An opening that reads some
@@ -36,6 +23,7 @@ use parquet::arrow::arrow_reader::statistics::StatisticsConverter;
 use parquet::file::metadata::ParquetMetaData;
 
 use crate::adaptive_row_filter::ConjunctProofs;
+use crate::metadata::{has_untrusted_byte_array_stats, has_untrusted_min_max_order};
 use crate::{ParquetAccessPlan, RowGroupAccess};
 
 /// The `conjuncts`, some of those of `predicate` over the file's `schema`, but those that the
@@ -188,30 +176,32 @@ fn column_bounds(
     .ok()?
     .with_missing_null_counts_as_zero(false);
     let leaf = converter.parquet_column_index()?;
+    let file_metadata = metadata.file_metadata();
+    // Bounds not in Arrow's order prove nothing.
+    if has_untrusted_min_max_order(
+        file_metadata.schema_descr(),
+        file_metadata.column_orders().map(Vec::as_slice),
+        leaf,
+    ) {
+        return None;
+    }
     let mut bounds = Bounds::default();
     for (row_group, rows, ranges) in read {
         let whole = matches!(ranges.as_slice(), [range] if *range == (0..*rows));
         let pages = metadata
-            .column_index()
-            .zip(metadata.offset_index())
-            .filter(|_| !whole)
-            .and_then(|(column_index, offset_index)| {
-                let locations = offset_index.get(*row_group)?.get(leaf)?.page_locations();
-                // A page index loaded for other columns leaves this one without pages.
-                if locations.is_empty() {
-                    return None;
-                }
+            .page_index()
+            .filter(|page_index| !whole && page_index.is_complete())
+            .and_then(|page_index| {
+                let page_index = page_index.as_ref();
+                let locations =
+                    page_index.offset_index(*row_group, leaf)?.page_locations();
                 let row_groups = [row_group];
                 Some((
                     locations,
+                    converter.data_page_mins(page_index, row_groups).ok()?,
+                    converter.data_page_maxes(page_index, row_groups).ok()?,
                     converter
-                        .data_page_mins(column_index, offset_index, row_groups)
-                        .ok()?,
-                    converter
-                        .data_page_maxes(column_index, offset_index, row_groups)
-                        .ok()?,
-                    converter
-                        .data_page_null_counts(column_index, offset_index, row_groups)
+                        .data_page_null_counts(page_index, row_groups)
                         .ok()?,
                 ))
             });
@@ -233,6 +223,13 @@ fn column_bounds(
             }
             None => {
                 let row_group = [&metadata.row_groups()[*row_group]];
+                if has_untrusted_byte_array_stats(
+                    file_metadata.schema_descr(),
+                    Some(leaf),
+                    row_group,
+                ) {
+                    return None;
+                }
                 let mins = converter.row_group_mins(row_group).ok()?;
                 let maxes = converter.row_group_maxes(row_group).ok()?;
                 let nulls = converter.row_group_null_counts(row_group).ok()?;
@@ -360,7 +357,7 @@ mod tests {
     }
 
     /// Exact statistics: `d` in [100, 200] and `i` in [10, 20] without nulls, `f` in [1, 2]
-    /// without nulls, `s` in ["b", "c"] with one null.
+    /// without nulls, `s` in `["b", "c"]` with one null.
     fn statistics() -> Statistics {
         let column = |min: ScalarValue, max: ScalarValue, nulls| ColumnStatistics {
             null_count: Precision::Exact(nulls),
@@ -778,7 +775,7 @@ mod tests {
 
     fn file_without_page_index() -> (ParquetMetaData, SchemaRef) {
         let (metadata, schema) = file(false);
-        assert!(metadata.column_index().is_none());
+        assert!(metadata.page_index().is_none());
         (metadata, schema)
     }
 }

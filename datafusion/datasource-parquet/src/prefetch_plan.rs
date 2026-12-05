@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! What a file scan prefetches beyond the byte ranges its decoder asks for.
 //!
@@ -98,6 +85,9 @@ pub(crate) struct PrefetchPlan {
     current: Option<(usize, Vec<Range<u64>>)>,
     /// Whether each row group's late columns were prefetched, by position.
     speculated: Vec<bool>,
+    /// The leaf columns the decoder last asked for first of a row group whose
+    /// other columns it read after its filter.
+    filtered_first: Option<Vec<usize>>,
 }
 
 /// What [`PrefetchPlan::after`] would prefetch, to be [committed] once the
@@ -115,13 +105,12 @@ pub(crate) struct Beyond {
 
 impl PrefetchPlan {
     /// The plan of a scan of `row_groups` of the file of `metadata`, in order,
-    /// keeping the rows of `selection` over them, through `mask`, learning from
-    /// and adding to `late`; `None` if `reach` prefetches nothing beyond what
-    /// the decoder asks for.
+    /// each with the selection of its rows it keeps (`None` for every row),
+    /// through `mask`, learning from and adding to `late`; `None` if `reach`
+    /// prefetches nothing beyond what the decoder asks for.
     pub(crate) fn try_new(
         metadata: Arc<ParquetMetaData>,
-        row_groups: &[usize],
-        selection: Option<&RowSelection>,
+        row_groups: Vec<(usize, Option<RowSelection>)>,
         mask: &ProjectionMask,
         reach: PrefetchReach,
         late: Arc<LateReads>,
@@ -129,21 +118,13 @@ impl PrefetchPlan {
         if reach == PrefetchReach::default() {
             return None;
         }
-        let mut rest = selection.cloned();
-        let planned = row_groups
-            .iter()
-            .map(|&index| {
-                let rows = metadata.row_group(index).num_rows() as usize;
-                PlannedRowGroup {
-                    index,
-                    selection: rest.as_mut().map(|rest| rest.split_off(rows)),
-                }
-            })
+        let speculated = vec![false; row_groups.len()];
+        let planned = (row_groups.into_iter())
+            .map(|(index, selection)| PlannedRowGroup { index, selection })
             .collect();
         let leaves = (0..metadata.file_metadata().schema_descr().num_columns())
             .filter(|&leaf| mask.leaf_included(leaf))
             .collect();
-        let speculated = vec![false; row_groups.len()];
         Some(Self {
             metadata,
             planned,
@@ -154,6 +135,7 @@ impl PrefetchPlan {
             next: 0,
             ahead: VecDeque::new(),
             current: None,
+            filtered_first: None,
         })
     }
 
@@ -192,6 +174,9 @@ impl PrefetchPlan {
                 .offered
                 .fetch_add(bytes(&eligible), Ordering::Relaxed);
         }
+        if !late.is_empty() {
+            self.filtered_first = Some(asked.clone());
+        }
         self.ahead.retain(|&(p, _)| p > pos);
 
         let mut beyond = Beyond::default();
@@ -229,6 +214,45 @@ impl PrefetchPlan {
         beyond
     }
 
+    /// What to prefetch of row group `index`, which the decoder reads next but
+    /// cannot ask for yet: the row filter toggles at its boundary, between a
+    /// row group statistics prove fully matched and one it filters. Unfiltered,
+    /// the decoder reads all its columns at once; filtered, the columns the
+    /// last filtered row group read first, with its other columns if the scan
+    /// speculates. The prefetch is taken to start on all of it.
+    pub(crate) fn before_toggle(
+        &mut self,
+        index: usize,
+        filtered: bool,
+    ) -> Vec<Range<u64>> {
+        let from = self.current.as_ref().map_or(0, |(pos, _)| *pos);
+        let Some(pos) =
+            (from..self.planned.len()).find(|&pos| self.planned[pos].index == index)
+        else {
+            return vec![];
+        };
+        if !filtered {
+            return (self.leaves.iter())
+                .flat_map(|&leaf| self.column_ranges(&self.planned[pos], leaf))
+                .collect();
+        }
+        let Some(first) = &self.filtered_first else {
+            return vec![];
+        };
+        let mut ranges: Vec<_> = (first.iter())
+            .flat_map(|&leaf| self.column_ranges(&self.planned[pos], leaf))
+            .collect();
+        let speculative =
+            self.reach.speculative_chunk_bytes > 0 && self.late.speculates();
+        if speculative && !self.speculated[pos] {
+            for &leaf in self.leaves.iter().filter(|leaf| !first.contains(leaf)) {
+                ranges.extend(self.speculative_ranges(pos, leaf));
+            }
+            self.speculated[pos] = true;
+        }
+        ranges
+    }
+
     /// Records that the prefetch started on all of `beyond`.
     pub(crate) fn commit(&mut self, beyond: Beyond) {
         if let Some(&(last, _)) = beyond.ahead.last() {
@@ -240,6 +264,14 @@ impl PrefetchPlan {
         for pos in beyond.speculated {
             self.speculated[pos] = true;
         }
+    }
+
+    /// Whether `ranges`, which the decoder asks for, are the first of a row group
+    /// other than the one it reads: one it reaches without a look-ahead.
+    pub(crate) fn starts_row_group(&self, ranges: &[Range<u64>]) -> bool {
+        let current = self.current.as_ref().map(|(pos, _)| *pos);
+        self.position_of(ranges)
+            .is_some_and(|pos| Some(pos) != current)
     }
 
     /// Counts `ranges`, which the decoder asked for after the first of its row
@@ -298,10 +330,8 @@ impl PrefetchPlan {
         if !selection.selects_any() {
             return vec![];
         }
-        let pages = (self.metadata.offset_index())
-            .and_then(|index| index.get(planned.index))
-            .and_then(|columns| columns.get(leaf))
-            .map(|column| column.page_locations());
+        let page_index = self.metadata.page_index_for_row_group(planned.index);
+        let pages = (page_index.offset_index(leaf)).map(|column| column.page_locations());
         let Some(pages) = pages.filter(|pages| !pages.is_empty()) else {
             return vec![chunk];
         };
@@ -414,6 +444,22 @@ mod tests {
         Arc::new(late)
     }
 
+    /// `row_groups` of `md` with the parts of `selection`, over all of them in
+    /// order, that select their rows.
+    fn split(
+        md: &ParquetMetaData,
+        row_groups: &[usize],
+        selection: Option<&RowSelection>,
+    ) -> Vec<(usize, Option<RowSelection>)> {
+        let mut rest = selection.cloned();
+        (row_groups.iter())
+            .map(|&index| {
+                let rows = md.row_group(index).num_rows() as usize;
+                (index, rest.as_mut().map(|rest| rest.split_off(rows)))
+            })
+            .collect()
+    }
+
     fn plan(
         md: &Arc<ParquetMetaData>,
         row_groups: &[usize],
@@ -422,8 +468,8 @@ mod tests {
         reach: PrefetchReach,
         late: Arc<LateReads>,
     ) -> PrefetchPlan {
-        PrefetchPlan::try_new(Arc::clone(md), row_groups, selection, &mask, reach, late)
-            .unwrap()
+        let row_groups = split(md, row_groups, selection);
+        PrefetchPlan::try_new(Arc::clone(md), row_groups, &mask, reach, late).unwrap()
     }
 
     const SPECULATE: PrefetchReach = PrefetchReach {
@@ -436,8 +482,7 @@ mod tests {
         let md = metadata(true);
         let none = PrefetchPlan::try_new(
             Arc::clone(&md),
-            &[0, 1],
-            None,
+            vec![(0, None), (1, None)],
             &ProjectionMask::all(),
             PrefetchReach::default(),
             Arc::default(),
@@ -560,7 +605,8 @@ mod tests {
             read_all(),
         );
         let beyond = p.after(&[chunk(&md, 0, 0)]);
-        let page = &md.offset_index().unwrap()[0][1].page_locations()[2];
+        let index = md.page_index_for_row_group(0);
+        let page = &index.offset_index(1).unwrap().page_locations()[2];
         let wanted =
             page.offset as u64..page.offset as u64 + page.compressed_page_size as u64;
         assert!(
@@ -570,7 +616,7 @@ mod tests {
         );
         // The dictionary page of `d`, before its first data page.
         let d = chunk(&md, 0, 3);
-        let first = md.offset_index().unwrap()[0][3].page_locations()[0].offset as u64;
+        let first = index.offset_index(3).unwrap().page_locations()[0].offset as u64;
         assert!(first > d.start);
         assert!(beyond.ranges.contains(&(d.start..first)));
         assert!(bytes(&beyond.ranges) < bytes(&[chunk(&md, 0, 1), chunk(&md, 0, 2)]) / 5);
@@ -681,6 +727,33 @@ mod tests {
             beyond.ranges,
             vec![chunk(&md, 2, 1), chunk(&md, 2, 2), chunk(&md, 2, 3)]
         );
+    }
+
+    #[test]
+    fn a_toggled_row_group_takes_its_columns_by_its_filter() {
+        let md = metadata(true);
+        let mut p = plan(
+            &md,
+            &[0, 1, 2],
+            None,
+            ProjectionMask::all(),
+            SPECULATE,
+            read_all(),
+        );
+        // Nothing known of the filter yet: all of an unfiltered row group only.
+        assert!(p.before_toggle(1, true).is_empty());
+        let all = |rg| (0..4).map(|leaf| chunk(&md, rg, leaf)).collect::<Vec<_>>();
+        assert_eq!(p.before_toggle(0, false), all(0));
+        let beyond = p.after(&all(0));
+        p.commit(beyond);
+        // Row group 1 filtered by `a`, its other columns speculated.
+        let beyond = p.after(&[chunk(&md, 1, 0)]);
+        assert_eq!(beyond.ranges, all(1)[1..].to_vec());
+        p.commit(beyond);
+        p.read(&all(1)[1..]);
+        assert_eq!(p.before_toggle(2, true), all(2));
+        // Its late columns are prefetched once.
+        assert!(p.after(&[chunk(&md, 2, 0)]).ranges.is_empty());
     }
 
     #[test]

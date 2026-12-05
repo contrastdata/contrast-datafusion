@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! The number of groups earlier runs of an aggregation reached, so that a run
 //! of the same aggregation allocates its hash table at that size at once
@@ -25,6 +12,7 @@
 
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hash, Hasher};
+use std::ops::Deref;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use datafusion_common::tree_node::TreeNodeRecursion;
@@ -48,6 +36,33 @@ static GROUPS: LazyLock<Mutex<HashMap<u64, usize>>> = LazyLock::new(Default::def
 
 /// Hashes plans, with one seed for the whole process.
 static PLAN_HASHER: LazyLock<DefaultHashBuilder> = LazyLock::new(Default::default);
+
+/// The [`GroupCounts`] of one [`AggregateExec`], shared with its streams. A
+/// copy of the plan, which may differ from it (in its children, expressions
+/// or limit), starts with its own.
+#[derive(Debug, Default)]
+pub(super) struct PlanGroupCounts(Arc<GroupCounts>);
+
+impl Clone for PlanGroupCounts {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl PlanGroupCounts {
+    /// The counts, for a stream of the plan to record into.
+    pub(super) fn shared(&self) -> Arc<GroupCounts> {
+        Arc::clone(&self.0)
+    }
+}
+
+impl Deref for PlanGroupCounts {
+    type Target = GroupCounts;
+
+    fn deref(&self) -> &GroupCounts {
+        &self.0
+    }
+}
 
 /// The groups each partition of an [`AggregateExec`] reached, and the hash of
 /// its plan that keys them across runs.

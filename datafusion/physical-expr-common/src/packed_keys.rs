@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Keys of several fixed-width columns packed into one integer, so that rows
 //! are grouped or looked up by a single comparison, as ClickHouse's `keys64`
@@ -580,12 +567,12 @@ fn unpack_strings<K: PackedKey>(
         match packed.data_type {
             DataType::Utf8View => std::sync::Arc::new(StringViewArray::new_unchecked(
                 views.into(),
-                vec![],
+                Vec::new().into(),
                 nulls,
             )),
             _ => std::sync::Arc::new(BinaryViewArray::new_unchecked(
                 views.into(),
-                vec![],
+                Vec::new().into(),
                 nulls,
             )),
         }

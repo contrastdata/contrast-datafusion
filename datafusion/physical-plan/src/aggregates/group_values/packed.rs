@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! A [`GroupValues`] for several fixed-width columns, which packs each row's
 //! values into one integer key and groups the keys as a single column.
@@ -355,11 +342,10 @@ impl GroupValues for PackedGroupValues {
 
     fn size_to_reserve(&self, groups: usize) -> usize {
         if self.groups_by_columns_ahead(groups) {
-            // What the groups by columns hold empty, as their string builders
-            // do, and then for the groups.
-            return GroupValuesColumn::<false>::try_new(Arc::clone(&self.schema))
-                .map_or(0, |columns| columns.size())
-                + GroupValuesColumn::<false>::size_for_groups(groups);
+            // The keys by columns as they start, before their map is resized.
+            let columns = GroupValuesColumn::<false>::try_new(Arc::clone(&self.schema))
+                .map_or(0, |columns| columns.size());
+            return columns + GroupValuesColumn::<false>::size_for_groups(groups);
         }
         self.values.size_to_reserve(groups)
     }
@@ -489,7 +475,8 @@ impl<K: TableKey> GroupValues for GroupValuesPacked<K> {
     }
 
     fn size(&self) -> usize {
-        self.map.allocated_size()
+        size_of::<Self>()
+            + self.map.allocated_size()
             + self.keys.allocated_size()
             + self.batch.allocated_size()
             + self.hashes.allocated_size()
@@ -499,7 +486,8 @@ impl<K: TableKey> GroupValues for GroupValuesPacked<K> {
         let groups = self.len.saturating_add(num_rows);
         // The keys apart, or those emitting places in the order of the groups.
         let keys = estimate_peak_capacity(self.keys.capacity(), groups);
-        self.map.size_to_hold(groups)
+        size_of::<Self>()
+            + self.map.size_to_hold(groups)
             + keys * size_of::<K>()
             + estimate_peak_capacity(self.batch.capacity(), num_rows) * size_of::<K>()
             + estimate_peak_capacity(self.hashes.capacity(), num_rows) * size_of::<u64>()

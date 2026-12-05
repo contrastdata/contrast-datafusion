@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Evaluating a scan's filters while decoding only where that pays.
 //!
@@ -57,15 +44,10 @@ use datafusion_pruning::PruningPredicate;
 use futures::stream::BoxStream;
 use futures::{StreamExt, ready};
 use parking_lot::Mutex;
-use parquet::arrow::arrow_reader::{ArrowPredicate, RowFilter};
 use parquet::file::metadata::ParquetMetaData;
 
 use self::counted::{BaselineExpr, CountedExpr, Counts, DeferredExpr};
-use crate::ParquetFileMetrics;
-use crate::row_filter::{
-    RowFilterGenerator, build_row_filter_around, is_row_filter_candidate,
-    root_column_bytes,
-};
+use crate::row_filter::{is_row_filter_candidate, root_column_bytes};
 use crate::row_group_filter::{proven_by_statistics, proving_predicate};
 
 /// Files a scan opens after a filter proved not to pay before it is sampled
@@ -80,10 +62,9 @@ const PROMISING_RATIO: f64 = 4.0;
 const MAX_TRAILED_KEPT: f64 = 1.0 / 16.0;
 
 /// The filters one file evaluates.
-#[derive(Default)]
-pub(crate) struct FileFilters {
+pub(crate) struct FileFilters<R> {
     /// Evaluated while decoding.
-    pub(crate) row_filter: Option<RowFilter>,
+    pub(crate) row_filter: Option<R>,
     /// Evaluated on each decoded batch.
     pub(crate) after_decoding: Option<Arc<dyn PhysicalExpr>>,
     /// Evaluated on each decoded batch after `after_decoding`, when the file
@@ -108,6 +89,17 @@ pub(crate) enum Recording {
     /// On the decoded batches, after the static conjuncts there and before
     /// the dynamic ones: the row filter has only static ones.
     AfterDecoding,
+}
+
+impl<R> Default for FileFilters<R> {
+    fn default() -> Self {
+        Self {
+            row_filter: None,
+            after_decoding: None,
+            dynamic_after_decoding: None,
+            records: Recording::None,
+        }
+    }
 }
 
 /// A static filter's counts if the next file evaluates it, and its counts so far.
@@ -177,19 +169,25 @@ impl AdaptiveRowFilters {
 
     /// The row filter and after-decoding filter one file evaluates of
     /// `conjuncts`, the [`unproven_conjuncts`] of the scan's predicate.
+    /// `row_filter` builds the row filter over the conjunction to evaluate while
+    /// decoding, in the order to evaluate them, with a predicate and the
+    /// conjunction after it if it goes in between.
     ///
     /// With a `recording` predicate, the file notes the rows its static
     /// conjuncts keep where its order of evaluation lets it: see
     /// [`FileFilters::records`].
-    pub(crate) fn file_filters(
+    pub(crate) fn file_filters<R, P>(
         &self,
         conjuncts: &[Arc<dyn PhysicalExpr>],
         file_schema: &SchemaRef,
         metadata: &ParquetMetaData,
         projected: &[usize],
-        metrics: &ParquetFileMetrics,
-        recording: Option<Box<dyn ArrowPredicate>>,
-    ) -> Result<FileFilters> {
+        recording: Option<P>,
+        mut row_filter: impl FnMut(
+            &Arc<dyn PhysicalExpr>,
+            Option<(P, Option<&Arc<dyn PhysicalExpr>>)>,
+        ) -> Option<R>,
+    ) -> Result<FileFilters<R>> {
         if conjuncts.is_empty() {
             return Ok(FileFilters::default());
         }
@@ -242,19 +240,15 @@ impl AdaptiveRowFilters {
         // have left out. If a dynamic filter comes first, nothing ahead of it
         // to note, the file records nothing, as ClickHouse writes no entry for
         // a filter that other filters dropped rows ahead of.
-        let (row_filter, records) = match (recording, first_dynamic) {
+        let (recording_filter, records) = match (recording, first_dynamic) {
             (Some(recording), Some(position)) if position > 0 => {
                 let after = while_decoding.split_off(position);
-                let row_filter = build_row_filter_around(
+                let recording_filter = row_filter(
                     &conjunction(while_decoding.clone()),
-                    recording,
-                    Some(&conjunction(after.clone())),
-                    file_schema,
-                    metadata,
-                    metrics,
-                )?;
+                    Some((recording, Some(&conjunction(after.clone())))),
+                );
                 while_decoding.extend(after);
-                match row_filter {
+                match recording_filter {
                     Some(row_filter) => (Some(row_filter), Recording::WhileDecoding),
                     None => (None, Recording::None),
                 }
@@ -262,20 +256,15 @@ impl AdaptiveRowFilters {
             (Some(_), None) => (None, Recording::AfterDecoding),
             _ => (None, Recording::None),
         };
-        let row_filter = match row_filter {
-            Some(row_filter) => Some(row_filter),
+        let row_filter = match recording_filter {
+            Some(recording_filter) => Some(recording_filter),
             None => {
                 let row_predicate =
                     (!while_decoding.is_empty()).then(|| conjunction(while_decoding));
                 // The filters come in the order they are to be evaluated.
-                RowFilterGenerator::new(
-                    row_predicate.as_ref(),
-                    file_schema,
-                    metadata,
-                    false,
-                    metrics,
-                )
-                .next_filter()
+                row_predicate
+                    .as_ref()
+                    .and_then(|predicate| row_filter(predicate, None))
             }
         };
         // A static filter evaluated while decoding is checked after decoding
@@ -755,12 +744,7 @@ pub(crate) fn unproven_conjuncts(
         .zip(proofs)
         .filter(|(_, proof)| {
             !proof.as_ref().is_some_and(|proving| {
-                proven_by_statistics(
-                    proving,
-                    file_schema,
-                    metadata.file_metadata().schema_descr(),
-                    metadata.row_groups(),
-                )
+                proven_by_statistics(proving, file_schema, metadata)
             })
         })
         .map(|(conjunct, _)| Arc::clone(conjunct))
@@ -1018,6 +1002,7 @@ mod tests {
                 vec![Arc::clone(&key)],
                 HASH_JOIN_SEED,
                 BuildLookup::new(Arc::new(JoinBloomFilter::with_keys(1))),
+                None,
             )
             .with_verification(compare(&schema, Operator::Lt, 0)),
         );
@@ -1034,6 +1019,7 @@ mod tests {
                 vec![Arc::clone(&repeated_key), Arc::clone(&repeated_key)],
                 HASH_JOIN_SEED,
                 BuildLookup::new(Arc::new(JoinBloomFilter::with_keys(1))),
+                None,
             )
             .with_verification(compare(&schema, Operator::Lt, 0)),
         );
@@ -1117,6 +1103,7 @@ mod tests {
                 vec![Arc::clone(&key)],
                 HASH_JOIN_SEED,
                 BuildLookup::new(Arc::new(JoinBloomFilter::with_keys(1))),
+                None,
             )
             .with_verification(compare(&schema, Operator::Lt, 0)),
         );
@@ -1275,13 +1262,17 @@ mod tests {
 
     #[test]
     fn recording_follows_static_prefix_without_reordering_dynamic_filters() {
+        use crate::ParquetFileMetrics;
+        use crate::row_filter::{
+            prebuild_row_filter_candidates, predicates_from_prebuilt,
+        };
         use arrow::compute::filter_record_batch;
         use bytes::Bytes;
         use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
         use parquet::arrow::ArrowWriter;
         use parquet::arrow::ProjectionMask;
         use parquet::arrow::arrow_reader::{
-            ArrowPredicateFn, ParquetRecordBatchReaderBuilder,
+            ArrowPredicate, ArrowPredicateFn, ParquetRecordBatchReaderBuilder, RowFilter,
         };
 
         let schema = schema();
@@ -1372,8 +1363,30 @@ mod tests {
                     &schema,
                     builder.metadata(),
                     &[0, 1],
-                    &metrics,
-                    Some(Box::new(recording)),
+                    Some(Box::new(recording) as Box<dyn ArrowPredicate>),
+                    |predicate, around| {
+                        let predicates = |expr: &Arc<dyn PhysicalExpr>| {
+                            prebuild_row_filter_candidates(
+                                expr,
+                                &schema,
+                                builder.metadata(),
+                            )
+                            .unwrap()
+                            .map(|prebuilt| {
+                                predicates_from_prebuilt(&prebuilt, false, &metrics)
+                            })
+                            .unwrap_or_default()
+                        };
+                        let mut filters = predicates(predicate);
+                        if filters.is_empty() {
+                            return None;
+                        }
+                        if let Some((recording, after)) = around {
+                            filters.push(recording);
+                            filters.extend(after.map(predicates).unwrap_or_default());
+                        }
+                        Some(RowFilter::new(filters))
+                    },
                 )
                 .unwrap();
             assert_eq!(records, expected_recording);

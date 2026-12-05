@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! What a scan learns of its filter on a file, kept in a
 //! [`ConditionCache`](datafusion_execution::cache::condition_cache::ConditionCache):
@@ -225,6 +212,8 @@ fn conjunct_hash(conjunct: &Arc<dyn PhysicalExpr>, schema: &Schema) -> Option<u6
                     .config_options()
                     .execution
                     .time_zone
+                    .as_ref()
+                    .map(|time_zone| time_zone.as_str())
                     .hash(&mut hasher);
             }
             Ok(TreeNodeRecursion::Continue)
@@ -518,6 +507,7 @@ impl ConditionRecorder {
 /// Notes, while decoding, the rows that the predicates of a row filter ahead
 /// of it keep, by the row numbers the decoder gives the rows of each
 /// predicate, and keeps them all.
+#[derive(Clone)]
 pub(crate) struct RecordingPredicate {
     recorder: Arc<ConditionRecorder>,
     /// The virtual column of the row numbers.

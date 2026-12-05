@@ -1,24 +1,10 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Read-only index for a retained dimension with a unique hash for every row.
-use super::{
-    BooleanArray, BooleanBuffer, JoinHashMapType, MapOffset, NullBuffer, RowsByHash,
-};
+use super::ProbeOffset::{self, AtRow, MidChain};
+use super::{BooleanArray, BooleanBuffer, JoinHashMapType, NullBuffer, RowsByHash};
 use crate::joins::join_hash_table::JoinHashTable;
 
 pub(super) struct Packed {
@@ -123,13 +109,17 @@ impl JoinHashMapType for Packed {
         hashes: &[u64],
         valid: Option<&NullBuffer>,
         limit: usize,
-        offset: MapOffset,
+        offset: ProbeOffset,
         inputs: &mut Vec<u32>,
         rows: &mut Vec<u64>,
-    ) -> Option<MapOffset> {
+    ) -> Option<ProbeOffset> {
         inputs.clear();
         rows.clear();
-        let start = offset.0 + usize::from(offset.1.is_some());
+        // Every hash has one row, so no chain is ever left part way.
+        let start = match offset {
+            AtRow { row } => row,
+            MidChain { row, .. } => row + 1,
+        };
         for (i, &h) in hashes.iter().enumerate().skip(start) {
             if valid.is_some_and(|v| v.is_null(i)) {
                 continue;
@@ -138,7 +128,7 @@ impl JoinHashMapType for Packed {
                 inputs.push(i as u32);
                 rows.push(row);
                 if rows.len() == limit {
-                    return (i + 1 < hashes.len()).then_some((i, Some(0)));
+                    return (i + 1 < hashes.len()).then_some(AtRow { row: i + 1 });
                 }
             }
         }
@@ -215,7 +205,7 @@ mod tests {
             assert!(grouped.others.is_empty() && grouped.owners.is_empty());
             let nulls = NullBuffer::from(vec![true, false, true, true, true, true]);
             for limit in 1..=probe.len() {
-                let mut offset = Some((0, None));
+                let mut offset = Some(AtRow { row: 0 });
                 while let Some(start) = offset {
                     let (mut a, mut b, mut c, mut d) = (vec![], vec![], vec![], vec![]);
                     offset = src.matched_indices_with_limit_offset(
