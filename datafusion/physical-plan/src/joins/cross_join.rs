@@ -708,6 +708,11 @@ impl<T: BatchTransformer> CrossJoinStream<T> {
                     handle_state!(ready!(self.fetch_probe_batch(cx)))
                 }
                 CrossJoinStreamState::BuildBatches(_) => {
+                    // A probe batch makes a batch for every build row, which a consumer
+                    // that drops them all, as a filter that rejects every row, may pull
+                    // without end: each spends the task's budget, so that it yields.
+                    let budget = ready!(tokio::task::coop::poll_proceed(cx));
+                    budget.made_progress();
                     let poll = handle_state!(self.build_batches());
                     self.join_metrics.baseline.record_poll(poll)
                 }
@@ -819,6 +824,35 @@ mod tests {
         let metrics = join.metrics().unwrap();
 
         Ok((columns_header, batches, metrics))
+    }
+
+    /// Each batch of a probe batch's product spends the task's budget, so that a consumer that
+    /// drops every batch, as a filter that rejects every row, yields while it pulls them.
+    #[tokio::test]
+    async fn the_batches_of_a_product_yield() -> Result<()> {
+        let rows = (0..1000).collect::<Vec<i32>>();
+        let few = (0..10).collect::<Vec<i32>>();
+        let left = build_table_scan_i32(("a1", &rows), ("b1", &rows), ("c1", &rows));
+        let right = build_table_scan_i32(("a2", &few), ("b2", &few), ("c2", &few));
+        let join = CrossJoinExec::new(left, right);
+        let mut stream = join.execute(0, Arc::new(TaskContext::default()))?;
+        let (ready, stream) = tokio::spawn(async move {
+            let mut ready = 0;
+            while let Poll::Ready(Some(batch)) = futures::poll!(stream.next()) {
+                batch.unwrap();
+                ready += 1;
+            }
+            (ready, stream)
+        })
+        .await
+        .unwrap();
+        assert!(ready < 1000, "{ready} batches came in one run of the task");
+        let rest = common::collect(stream).await?;
+        assert_eq!(
+            rest.iter().map(|b| b.num_rows()).sum::<usize>() + ready * 10,
+            10_000
+        );
+        Ok(())
     }
 
     #[tokio::test]
