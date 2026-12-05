@@ -836,7 +836,7 @@ mod tests {
         let right = build_table_scan_i32(("a2", &few), ("b2", &few), ("c2", &few));
         let join = CrossJoinExec::new(left, right);
         let mut stream = join.execute(0, Arc::new(TaskContext::default()))?;
-        let (ready, stream) = tokio::spawn(async move {
+        let (ready, stream) = datafusion_common_runtime::SpawnedTask::spawn(async move {
             let mut ready = 0;
             while let Poll::Ready(Some(batch)) = futures::poll!(stream.next()) {
                 batch.unwrap();
@@ -844,6 +844,7 @@ mod tests {
             }
             (ready, stream)
         })
+        .join()
         .await
         .unwrap();
         assert!(ready < 1000, "{ready} batches came in one run of the task");
