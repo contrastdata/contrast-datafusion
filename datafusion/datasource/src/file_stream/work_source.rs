@@ -47,23 +47,17 @@ impl WorkSource {
         }
     }
 
-    /// Pop a file to plan ahead of the one being read.
+    /// Pop a file to plan ahead of the one being read, by a stream that holds `ahead` files
+    /// ahead of it already.
     ///
-    /// A shared queue gives one only while a file is left for every other
-    /// sibling stream, so that planning ahead never takes the file a sibling
-    /// would read next.
-    pub(super) fn pop_ahead(&mut self) -> Option<PartitionedFile> {
+    /// A shared queue gives one only while as many files as the stream would then hold ahead
+    /// are left for every sibling stream, so that planning ahead never takes the file a sibling
+    /// would read next, and no stream holds more than its share of the files left: files
+    /// planned ahead are read by the stream that planned them, however long its siblings wait.
+    pub(super) fn pop_ahead(&mut self, ahead: usize) -> Option<PartitionedFile> {
         match self {
             Self::Local(files) => files.pop_front(),
-            Self::Shared(shared) => shared.pop_ahead(),
-        }
-    }
-
-    /// Whether sibling streams take files from this source too.
-    pub(super) fn has_siblings(&self) -> bool {
-        match self {
-            Self::Local(_) => false,
-            Self::Shared(shared) => shared.inner.streams > 1,
+            Self::Shared(shared) => shared.pop_ahead(ahead),
         }
     }
 
@@ -190,15 +184,17 @@ impl SharedWorkSource {
         state.files.pop_front()
     }
 
-    /// Pop the next file if the files left after it are one for every sibling. While a fed
-    /// queue is open, more files arrive: the next is given if one is left for every sibling
-    /// that waits for one.
-    fn pop_ahead(&self) -> Option<PartitionedFile> {
+    /// Pop the next file for a stream that holds `ahead` files ahead of the one it reads, if
+    /// the files left after it are `ahead + 1` for every sibling: as many as the stream would
+    /// then hold. While a fed queue is open, more files arrive: the next is given if one is left
+    /// for every sibling that waits for one.
+    fn pop_ahead(&self, ahead: usize) -> Option<PartitionedFile> {
         let mut state = self.inner.state.lock();
         let ahead = if state.open {
             state.files.len() > state.waiting.len()
         } else {
-            state.files.len() >= self.inner.streams
+            let siblings = self.inner.streams.saturating_sub(1);
+            state.files.len() > siblings.saturating_mul(ahead + 1)
         };
         if state.error.is_none() && ahead {
             state.files.pop_front()
@@ -287,5 +283,48 @@ impl Drop for FileFeed {
                     .to_string(),
             ))));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn files(n: usize) -> Vec<PartitionedFile> {
+        (0..n)
+            .map(|i| PartitionedFile::new(format!("file{i}.parquet"), 10))
+            .collect()
+    }
+
+    /// A stream plans its k-th file ahead only while k files are left for every
+    /// sibling, so that none holds more than its share of the files left.
+    #[test]
+    fn files_ahead_are_a_share_of_the_files_left() {
+        let source = SharedWorkSource::new(files(12), 4);
+        // Each of the three siblings keeps as many files as the stream would hold: a
+        // first file ahead leaves 11 of 12 (at least 3 × 1), a second 10 (3 × 2), a third
+        // 9 (3 × 3); a fourth would leave 8, short of 3 × 4.
+        assert!(source.pop_ahead(0).is_some());
+        assert!(source.pop_ahead(1).is_some());
+        assert!(source.pop_ahead(2).is_some());
+        assert!(source.pop_ahead(3).is_none());
+        // Of the 9 left, a stream with two ahead takes no third; one with none takes one.
+        assert!(source.pop_ahead(2).is_none());
+        assert!(source.pop_ahead(0).is_some());
+        // Reads are never held back.
+        for _ in 0..8 {
+            assert!(source.pop_front().is_some());
+        }
+        assert!(source.pop_front().is_none());
+    }
+
+    /// A stream without siblings plans as far ahead as it likes.
+    #[test]
+    fn a_lone_stream_plans_every_file_ahead() {
+        let source = SharedWorkSource::new(files(3), 1);
+        assert!(source.pop_ahead(0).is_some());
+        assert!(source.pop_ahead(1).is_some());
+        assert!(source.pop_ahead(2).is_some());
+        assert!(source.pop_ahead(3).is_none());
     }
 }
