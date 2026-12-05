@@ -238,6 +238,49 @@ fn roundtrip_hash_join_fetch() -> Result<()> {
     Ok(())
 }
 
+/// A join with the summaries of its build keys turned off keeps them off across
+/// a round trip, and one without the switch set keeps them on.
+#[test]
+fn roundtrip_hash_join_key_summaries() -> Result<()> {
+    let field_a = Field::new("col", DataType::Int64, false);
+    let schema_left = Arc::new(Schema::new(vec![field_a.clone()]));
+    let schema_right = Arc::new(Schema::new(vec![field_a]));
+    let on = vec![(
+        Arc::new(Column::new("col", schema_left.index_of("col")?)) as _,
+        Arc::new(Column::new("col", schema_right.index_of("col")?)) as _,
+    )];
+    for (key_summaries, min_gaps) in
+        [(true, vec![]), (false, vec![]), (true, vec![0, 4096])]
+    {
+        let join = HashJoinExec::try_new(
+            Arc::new(EmptyExec::new(Arc::clone(&schema_left))),
+            Arc::new(EmptyExec::new(Arc::clone(&schema_right))),
+            on.clone(),
+            None,
+            &JoinType::Inner,
+            None,
+            PartitionMode::Partitioned,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?
+        .builder()
+        .with_key_summaries(key_summaries)
+        .with_key_summary_min_gaps(min_gaps.clone())
+        .build()?;
+        let ctx = SessionContext::new();
+        let codec = DefaultPhysicalExtensionCodec {};
+        let proto_converter = DefaultPhysicalProtoConverter {};
+        let deserialized =
+            roundtrip_test_and_return(Arc::new(join), &ctx, &codec, &proto_converter)?;
+        let deserialized_join = deserialized
+            .downcast_ref::<HashJoinExec>()
+            .expect("should be a HashJoinExec");
+        assert_eq!(deserialized_join.key_summaries, key_summaries);
+        assert_eq!(deserialized_join.key_summary_min_gaps, min_gaps);
+    }
+    Ok(())
+}
+
 /// Same regression coverage for `NestedLoopJoinExec`, which shares the
 /// `repeated uint32 projection` proto field shape with `HashJoinExec`.
 #[test]

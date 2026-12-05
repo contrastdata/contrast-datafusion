@@ -272,10 +272,17 @@ impl HashJoinExec {
             parking.as_ref(),
         )
         .register(&pool);
+        let on_left: Vec<_> = self.on.iter().map(|(left, _)| Arc::clone(left)).collect();
+        let summary_shape = key_summary_shape(
+            &config,
+            &on_left,
+            self.key_summaries,
+            &self.key_summary_min_gaps,
+        );
         let mut data = collect_left_input(
             self.random_state.random_state().clone(),
             input,
-            self.on.iter().map(|(left, _)| Arc::clone(left)).collect(),
+            on_left,
             metrics,
             reservation,
             false,
@@ -287,6 +294,7 @@ impl HashJoinExec {
             count,
             BuildMode::Prepared,
             1,
+            summary_shape,
             None,
             spill,
             None,

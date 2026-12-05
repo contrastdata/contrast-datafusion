@@ -21,8 +21,6 @@
 //! dense, a sort when the keys are few, or else buckets of the range that keep each bucket's
 //! smallest and largest key. No large build is sorted.
 
-use std::cmp::Reverse;
-use std::collections::BinaryHeap;
 use std::fmt;
 use std::sync::Arc;
 
@@ -434,6 +432,10 @@ const MIN_BITMAP_BITS: u128 = 1 << 19;
 const BITMAP_BITS_PER_KEY: u128 = 64;
 /// 32 MiB of bits.
 const MAX_BITMAP_BITS: u128 = 1 << 28;
+/// A union's bitmap has at most this many bits per interval it joins, and at most
+/// [`MAX_BITMAP_BITS`]: cells finer than half the mean gap between the intervals, which
+/// leaves a gap out only if it is among the smallest, and a cover cuts the largest.
+const UNION_BITS_PER_INTERVAL: u128 = 4;
 /// Sparse keys no more than this many are sorted rather than bucketed.
 const MAX_SORTED_KEYS: usize = 1 << 13;
 /// Sparse keys are placed in at most this many buckets of their range.
@@ -500,19 +502,64 @@ impl Runs for BitmapRuns {
     }
 }
 
+/// Sets the bits of `words` from position `from` to `to`, both included.
+fn set_bits(words: &mut [u64], from: usize, to: usize) {
+    let (first, last) = (from >> 6, to >> 6);
+    let low = u64::MAX << (from & 63);
+    let high = u64::MAX >> (63 - (to & 63));
+    if first == last {
+        words[first] |= low & high;
+        return;
+    }
+    words[first] |= low;
+    words[first + 1..last].fill(u64::MAX);
+    words[last] |= high;
+}
+
+/// The runs of the cells of `2^shift` values of a range of `span + 1` values whose bits are set.
+struct CellRuns {
+    bits: BitmapRuns,
+    shift: u32,
+    span: u128,
+}
+
+impl Runs for CellRuns {
+    fn each(&self, f: &mut dyn FnMut(u128, u128)) {
+        let (shift, span) = (self.shift, self.span);
+        let cell = (1u128 << shift) - 1;
+        self.bits
+            .each(&mut |start, end| f(start << shift, ((end << shift) | cell).min(span)));
+    }
+}
+
 /// The intervals that cover `runs` in at most `max` intervals, cut at the largest gaps between
-/// them, shifted by `base`; and whether every run kept its own interval.
-fn cover(runs: &dyn Runs, max: usize, base: u128) -> (Vec<(u128, u128)>, bool) {
+/// them of at least `min_gap` missing values, shifted by `base`; and whether every run kept its
+/// own interval.
+fn cover(
+    runs: &dyn Runs,
+    max: usize,
+    base: u128,
+    min_gap: u128,
+) -> (Vec<(u128, u128)>, bool) {
     let max = max.max(1);
+    // The number of runs, and of intervals if every gap that may be cut is.
+    let mut runs_count = 0usize;
     let mut count = 0usize;
     let mut classes = vec![0usize; GAP_CLASSES];
     let mut last: Option<u128> = None;
     runs.each(&mut |start, end| {
-        if let Some(last) = last {
-            classes[gap_class(start - last - 1)] += 1;
+        match last {
+            Some(last) => {
+                let gap = start - last - 1;
+                if gap >= min_gap {
+                    classes[gap_class(gap)] += 1;
+                    count += 1;
+                }
+            }
+            None => count += 1,
         }
         last = Some(end);
-        count += 1;
+        runs_count += 1;
     });
     // Cut the gaps of the classes from `threshold` up: as many of the largest as fit in `max`,
     // and with what is left, gaps of the class below, the first that come.
@@ -532,8 +579,10 @@ fn cover(runs: &dyn Runs, max: usize, base: u128) -> (Vec<(u128, u128)>, bool) {
     runs.each(&mut |start, end| {
         current = Some(match current {
             Some((first, last)) => {
-                let class = gap_class(start - last - 1);
-                let cut = class >= threshold || (ties > 0 && class + 1 == threshold);
+                let gap = start - last - 1;
+                let class = gap_class(gap);
+                let cut = gap >= min_gap
+                    && (class >= threshold || (ties > 0 && class + 1 == threshold));
                 if cut && class < threshold {
                     ties -= 1;
                 }
@@ -548,12 +597,33 @@ fn cover(runs: &dyn Runs, max: usize, base: u128) -> (Vec<(u128, u128)>, bool) {
         });
     });
     intervals.extend(current);
-    let exact = intervals.len() == count;
+    let exact = intervals.len() == runs_count;
     for interval in &mut intervals {
         interval.0 += base;
         interval.1 += base;
     }
     (intervals, exact)
+}
+
+/// The number of values from `lo` to `hi` beyond `lo`, as a [`KeySummary`] of keys of their
+/// type counts the gaps between keys: for the least gap that a unit with these bounds fits in
+/// (see [`KeySummary::try_new_with_min_gap`]). `None` for strings and binary, whose ordinals
+/// depend on the keys, for types without summaries, and if `hi` is below `lo` or either is
+/// null.
+pub fn ordinal_distance(lo: &ScalarValue, hi: &ScalarValue) -> Option<u128> {
+    let kind = KeyKind::of(&lo.data_type())?;
+    if matches!(kind, KeyKind::Bytes(_))
+        || KeyKind::of(&hi.data_type()) != Some(kind.clone())
+    {
+        return None;
+    }
+    let ordinal = |value: &ScalarValue| {
+        let array = unpacked(&value.to_array().ok()?).ok()?;
+        let mut ordinal = None;
+        visit(array.as_ref(), &kind, |_, value| ordinal = Some(value)).then_some(())?;
+        ordinal
+    };
+    ordinal(hi)?.checked_sub(ordinal(lo)?)
 }
 
 /// A cover of a set of join keys by at most a given number of intervals, to test the bounds of
@@ -597,6 +667,18 @@ impl KeySummary {
     /// `max_intervals` intervals; `None` if keys of that type have no summary (see
     /// [`KeyKind::of`]) or `arrays` is empty.
     pub fn try_new(arrays: &[ArrayRef], max_intervals: usize) -> Result<Option<Self>> {
+        Self::try_new_with_min_gap(arrays, max_intervals, 0)
+    }
+
+    /// [`Self::try_new`], leaving out only gaps of at least `min_gap` missing values: the
+    /// fewest values that the bounds of a unit to prune span, as of the narrowest pages of the
+    /// probe side. A unit fits only in a gap at least as wide as it, so narrower gaps prune
+    /// nothing, and a build whose keys leave none has one interval.
+    pub fn try_new_with_min_gap(
+        arrays: &[ArrayRef],
+        max_intervals: usize,
+        min_gap: u128,
+    ) -> Result<Option<Self>> {
         let Some(first) = arrays.first() else {
             return Ok(None);
         };
@@ -637,7 +719,7 @@ impl KeySummary {
                     words[offset >> 6] |= 1 << (offset & 63);
                 });
             }
-            cover(&BitmapRuns(words), max_intervals, least)
+            cover(&BitmapRuns(words), max_intervals, least, min_gap)
         } else if keys <= MAX_SORTED_KEYS {
             let mut values = Vec::with_capacity(keys);
             for array in &arrays {
@@ -654,7 +736,7 @@ impl KeySummary {
                     _ => runs.push((value, value)),
                 }
             }
-            cover(&runs, max_intervals, least)
+            cover(&runs, max_intervals, least, min_gap)
         } else {
             // Buckets of 2^shift values, at most `MAX_BUCKETS` of them and at least 16 per
             // interval kept.
@@ -665,19 +747,37 @@ impl KeySummary {
                 shift += 1;
             }
             let buckets = (span >> shift) as usize + 1;
-            let mut lows = vec![u128::MAX; buckets];
-            let mut highs = vec![0u128; buckets];
-            for array in &arrays {
-                visit(array.as_ref(), &kind, |_, ordinal| {
-                    let offset = ordinal - least;
-                    let bucket = (offset >> shift) as usize;
-                    lows[bucket] = lows[bucket].min(offset);
-                    highs[bucket] = highs[bucket].max(offset);
-                });
-            }
+            // Each bucket's least and greatest offset, side by side: of 64 bits when the
+            // range allows, which keeps the buckets in a quarter of the memory.
+            let bounds: Vec<(u128, u128)> = if span <= u128::from(u64::MAX) {
+                let mut cells = vec![(u64::MAX, 0u64); buckets];
+                for array in &arrays {
+                    visit(array.as_ref(), &kind, |_, ordinal| {
+                        let offset = (ordinal - least) as u64;
+                        let cell = &mut cells[(offset >> shift) as usize];
+                        cell.0 = cell.0.min(offset);
+                        cell.1 = cell.1.max(offset);
+                    });
+                }
+                cells
+                    .into_iter()
+                    .map(|(low, high)| (u128::from(low), u128::from(high)))
+                    .collect()
+            } else {
+                let mut cells = vec![(u128::MAX, 0u128); buckets];
+                for array in &arrays {
+                    visit(array.as_ref(), &kind, |_, ordinal| {
+                        let offset = ordinal - least;
+                        let cell = &mut cells[(offset >> shift) as usize];
+                        cell.0 = cell.0.min(offset);
+                        cell.1 = cell.1.max(offset);
+                    });
+                }
+                cells
+            };
             let mut runs: Vec<(u128, u128)> = Vec::with_capacity(buckets);
             let mut singletons = true;
-            for (low, high) in lows.into_iter().zip(highs) {
+            for (low, high) in bounds {
                 // An empty bucket's low is above its high.
                 if low > high {
                     continue;
@@ -688,7 +788,7 @@ impl KeySummary {
                     _ => runs.push((low, high)),
                 }
             }
-            let (intervals, exact) = cover(&runs, max_intervals, least);
+            let (intervals, exact) = cover(&runs, max_intervals, least, min_gap);
             (intervals, exact && singletons)
         };
         Ok(Some(Self {
@@ -701,6 +801,16 @@ impl KeySummary {
     /// The union of `summaries`, of keys that compare, in at most `max_intervals` intervals;
     /// `None` if their keys do not compare.
     pub fn union(summaries: &[&KeySummary], max_intervals: usize) -> Option<Self> {
+        Self::union_with_min_gap(summaries, max_intervals, 0)
+    }
+
+    /// [`Self::union`], leaving out only gaps of at least `min_gap` missing values, as
+    /// [`Self::try_new_with_min_gap`] does.
+    pub fn union_with_min_gap(
+        summaries: &[&KeySummary],
+        max_intervals: usize,
+        min_gap: u128,
+    ) -> Option<Self> {
         let first = summaries.first()?;
         if summaries
             .iter()
@@ -756,38 +866,70 @@ impl KeySummary {
                 _ => lists.push(summary.intervals.clone()),
             }
         }
-        let mut heads: BinaryHeap<Reverse<((u128, u128), usize, usize)>> = lists
-            .iter()
-            .enumerate()
-            .filter_map(|(list, intervals)| {
-                intervals.first().map(|&first| Reverse((first, list, 0)))
-            })
-            .collect();
-        let mut runs: Vec<(u128, u128)> =
-            Vec::with_capacity(lists.iter().map(Vec::len).max().unwrap_or(0));
-        while let Some(Reverse(((start, end), list, index))) = heads.pop() {
-            match runs.last_mut() {
-                Some((_, last)) if start <= last.saturating_add(1) => {
-                    *last = (*last).max(end);
-                }
-                _ => runs.push((start, end)),
-            }
-            if let Some(&next) = lists[list].get(index + 1) {
-                heads.push(Reverse((next, list, index + 1)));
-            }
-        }
-        let Some(&(least, _)) = runs.first() else {
+        let (Some(least), Some(greatest)) = (
+            lists
+                .iter()
+                .filter_map(|list| list.first())
+                .map(|&(start, _)| start)
+                .min(),
+            lists
+                .iter()
+                .filter_map(|list| list.last())
+                .map(|&(_, end)| end)
+                .max(),
+        ) else {
             return Some(Self {
                 kind,
                 intervals: vec![],
                 exact: true,
             });
         };
-        for run in &mut runs {
-            run.0 -= least;
-            run.1 -= least;
+        // The summaries of the partitions of a hash join's build each hold every so many of
+        // its keys, without runs: many intervals, which a bitmap of their range joins in one
+        // pass, as `try_new` summarizes keys. A range wider than the bitmap is divided into
+        // as many cells, and a cell that an interval meets is covered whole.
+        let count: usize = lists.iter().map(Vec::len).sum();
+        let span = greatest - least;
+        let bitmap_bits = (count as u128 * UNION_BITS_PER_INTERVAL)
+            .clamp(MIN_BITMAP_BITS, MAX_BITMAP_BITS);
+        let mut shift = 0u32;
+        while (span >> shift) >= bitmap_bits {
+            shift += 1;
         }
-        let (intervals, kept) = cover(&runs, max_intervals, least);
+        let mut words = vec![0u64; ((span >> shift) as usize >> 6) + 1];
+        for &(start, end) in lists.iter().flatten() {
+            set_bits(
+                &mut words,
+                ((start - least) >> shift) as usize,
+                ((end - least) >> shift) as usize,
+            );
+        }
+        let (mut intervals, kept) = cover(
+            &CellRuns {
+                bits: BitmapRuns(words),
+                shift,
+                span,
+            },
+            max_intervals,
+            least,
+            min_gap,
+        );
+        if shift > 0 {
+            // Each interval holds whole intervals of the summaries, as their cells are runs of
+            // it: it starts at the first of them and ends at the last, as at keys.
+            let mut tight = vec![(u128::MAX, 0u128); intervals.len()];
+            for list in &lists {
+                let mut at = 0;
+                for &(start, end) in list {
+                    while intervals[at].1 < start {
+                        at += 1;
+                    }
+                    tight[at] = (tight[at].0.min(start), tight[at].1.max(end));
+                }
+            }
+            intervals = tight;
+        }
+        let kept = kept && shift == 0;
         Some(Self {
             kind,
             intervals,
@@ -902,6 +1044,24 @@ impl KeySummary {
     /// Whether every value the cover holds is a key: the summary is the exact set.
     pub fn is_exact(&self) -> bool {
         self.exact
+    }
+
+    /// The share of the summary's range, from its least value to its greatest, that its gaps
+    /// hold beyond `min_gap` values each: where a unit of values `min_gap` wide, such as a
+    /// page, can lie between keys, so that the summary rules it out and the keys' bounds do not.
+    /// 0 for a summary of fewer than two intervals.
+    pub fn gap_share(&self, min_gap: u128) -> f64 {
+        let (Some(first), Some(last)) = (self.intervals.first(), self.intervals.last())
+        else {
+            return 0.0;
+        };
+        let range = (last.1 - first.0).saturating_add(1) as f64;
+        let held: f64 = self
+            .intervals
+            .windows(2)
+            .map(|pair| (pair[1].0 - pair[0].1 - 1).saturating_sub(min_gap) as f64)
+            .sum();
+        held / range
     }
 
     /// The number of keys, if the summary is exact.
@@ -1547,6 +1707,29 @@ mod tests {
         assert!(KeySummary::try_from_bytes(&[]).is_err());
     }
 
+    /// The partitions of a hash join's build each hold every so many keys: their
+    /// summaries have an interval per key, and their union the runs of all of them.
+    #[test]
+    fn unions_of_interleaved_parts_join_their_runs() {
+        let parts: Vec<KeySummary> = (0..32u64)
+            .map(|part| {
+                let keys: Vec<u64> = (0..10_000u64)
+                    .filter(|key| key % 32 == part && key % 1000 != 999)
+                    .collect();
+                build(&[Arc::new(UInt64Array::from(keys)) as ArrayRef], 1 << 14)
+            })
+            .collect();
+        assert!(parts.iter().all(|part| part.num_intervals() > 100));
+        let union =
+            KeySummary::union(&parts.iter().collect::<Vec<_>>(), 1 << 14).unwrap();
+        assert!(union.is_exact());
+        // Runs of 999 keys, each ended by a missing one.
+        assert_eq!(union.num_intervals(), 10);
+        let narrow = KeySummary::union(&parts.iter().collect::<Vec<_>>(), 4).unwrap();
+        assert!(!narrow.is_exact());
+        assert_eq!(narrow.num_intervals(), 4);
+    }
+
     #[test]
     fn unions_cover_every_part() {
         let mut rng = Rng(99);
@@ -1604,5 +1787,132 @@ mod tests {
         // Keys that do not compare have no union.
         let ints = build(&[Arc::new(Int32Array::from(vec![1])) as ArrayRef], 10);
         assert!(KeySummary::union(&[&a, &ints], 10).is_none());
+    }
+
+    /// Gaps narrower than the least gap are never cut: keys that leave none have one
+    /// interval, and the gaps that are wide enough are cut as before.
+    #[test]
+    fn narrow_gaps_are_not_cut() {
+        let keys: Vec<u64> = (0..10)
+            .chain([20])
+            .chain(1000..1010)
+            .chain([1100])
+            .collect();
+        let array: ArrayRef = Arc::new(UInt64Array::from(keys.clone()));
+        let exact = build(std::slice::from_ref(&array), 16);
+        assert!(exact.is_exact());
+        assert_eq!(exact.num_intervals(), 4);
+        // Gaps of 10, 979 and 90 missing values.
+        for min_gap in [0, 9, 10] {
+            let summary = KeySummary::try_new_with_min_gap(
+                std::slice::from_ref(&array),
+                16,
+                min_gap,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(summary.intervals, exact.intervals, "min gap {min_gap}");
+        }
+        let wide = KeySummary::try_new_with_min_gap(std::slice::from_ref(&array), 16, 91)
+            .unwrap()
+            .unwrap();
+        assert!(!wide.is_exact());
+        let at = |value: i128| signed(value);
+        assert_eq!(wide.intervals, vec![(at(0), at(20)), (at(1000), at(1100))]);
+        let whole = KeySummary::try_new_with_min_gap(&[array], 16, 980)
+            .unwrap()
+            .unwrap();
+        assert_eq!(whole.num_intervals(), 1);
+        // Every path: sorted, bucketed and bitmapped keys.
+        let mut rng = Rng(7);
+        for (count, range) in [(3000, 1u64 << 40), (100_000, 1 << 40), (50_000, 100_000)]
+        {
+            let keys: Vec<u64> = (0..count).map(|_| rng.below(range)).collect();
+            let array: ArrayRef = Arc::new(UInt64Array::from(keys.clone()));
+            let ordinals: Vec<u128> =
+                keys.iter().map(|&v| signed(i128::from(v))).collect();
+            for min_gap in [range / 100_000, range / 1000] {
+                let summary = KeySummary::try_new_with_min_gap(
+                    std::slice::from_ref(&array),
+                    1024,
+                    u128::from(min_gap),
+                )
+                .unwrap()
+                .unwrap();
+                check_cover(&summary, &ordinals, 1024);
+                for pair in summary.intervals.windows(2) {
+                    assert!(pair[1].0 - pair[0].1 > u128::from(min_gap));
+                }
+            }
+        }
+    }
+
+    /// Unions cut only the gaps that are wide enough too, and a build whose parts leave no
+    /// such gap has one interval.
+    #[test]
+    fn unions_cut_only_wide_gaps() {
+        let parts: Vec<KeySummary> = (0..32u64)
+            .map(|part| {
+                let keys: Vec<u64> = (0..100_000u64)
+                    .filter(|key| key % 32 == part && !(50_000..60_000).contains(key))
+                    .collect();
+                build(&[Arc::new(UInt64Array::from(keys)) as ArrayRef], 1 << 14)
+            })
+            .collect();
+        let parts: Vec<&KeySummary> = parts.iter().collect();
+        let fine = KeySummary::union(&parts, 1 << 14).unwrap();
+        assert_eq!(fine.num_intervals(), 2);
+        let coarse = KeySummary::union_with_min_gap(&parts, 1 << 14, 5000).unwrap();
+        assert_eq!(coarse.intervals, fine.intervals);
+        let whole = KeySummary::union_with_min_gap(&parts, 1 << 14, 10_001).unwrap();
+        assert_eq!(whole.num_intervals(), 1);
+    }
+
+    #[test]
+    fn gap_shares() {
+        let summary = |values: Vec<i64>| {
+            let array: ArrayRef = Arc::new(Int64Array::from(values));
+            KeySummary::try_new(&[array], 16).unwrap().unwrap()
+        };
+        // Keys 0..=9 and 90..=99: a gap of 80 in a range of 100.
+        let two = summary((0..10).chain(90..100).collect());
+        assert_eq!(two.gap_share(0), 0.8);
+        assert_eq!(two.gap_share(30), 0.5);
+        assert_eq!(two.gap_share(80), 0.0);
+        assert_eq!(summary((0..10).collect()).gap_share(0), 0.0);
+        assert_eq!(summary(vec![]).gap_share(0), 0.0);
+    }
+
+    #[test]
+    fn ordinal_distances() {
+        use ScalarValue as S;
+        assert_eq!(
+            ordinal_distance(&S::Int32(Some(-5)), &S::Int64(Some(5))),
+            Some(10)
+        );
+        assert_eq!(
+            ordinal_distance(&S::Int32(Some(5)), &S::Int32(Some(-5))),
+            None
+        );
+        assert_eq!(
+            ordinal_distance(&S::Date32(Some(10)), &S::Date32(Some(40))),
+            Some(30)
+        );
+        assert_eq!(
+            ordinal_distance(
+                &S::Decimal128(Some(100), 10, 2),
+                &S::Decimal128(Some(350), 10, 2)
+            ),
+            Some(250)
+        );
+        assert_eq!(ordinal_distance(&S::Int32(None), &S::Int32(Some(5))), None);
+        assert_eq!(
+            ordinal_distance(&S::Utf8(Some("a".into())), &S::Utf8(Some("b".into()))),
+            None
+        );
+        assert_eq!(
+            ordinal_distance(&S::Date32(Some(1)), &S::Int32(Some(2))),
+            None
+        );
     }
 }
