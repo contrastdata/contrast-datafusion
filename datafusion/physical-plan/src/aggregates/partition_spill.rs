@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Final hash aggregation that spills by partition.
 //!
@@ -22,9 +9,10 @@
 //! the rest go back into the emptied table. Input rows of a spilled partition are written to its
 //! file from then on. Once the input is done, the table's groups are emitted, then each spilled
 //! partition is aggregated from its file by an aggregation of its own, which spills again on the
-//! next bits if a partition still does not fit. A group's rows all land in one partition, so each
-//! group is aggregated once; unlike spilling sorted runs, nothing is sorted or merged, and each
-//! spilled row is written and read once per level.
+//! next bits if a partition still does not fit, or spills sorted runs if its groups all fall in
+//! one partition again. A group's rows all land in one partition, so each group is aggregated
+//! once; unlike spilling sorted runs, nothing is sorted or merged, and each spilled row is written
+//! and read once per level.
 //!
 //! Every batch written is a message to encode, read back and decode. A batch of input that
 //! routes only a few rows to a partition does not write them as a message of their own: they are
@@ -124,6 +112,22 @@ impl PartitionSpill {
             .iter()
             .map(|hash| partition_of(*hash, self.level))
             .collect())
+    }
+
+    /// Whether spilling `state`, the table's state rows, splits its groups. The aggregation of
+    /// a spilled partition holds groups whose hashes agree in the bits of every level above; if
+    /// they all fall in one partition again, they agree in this level's too and likely collide
+    /// in all bits, so the next level would read the same groups back, as a hash join's batch
+    /// whose split moves no rows stops splitting. The input's aggregation always splits: few
+    /// groups may share a partition by chance, and a table of rows spills only by partition.
+    pub(super) fn splits(&mut self, state: &RecordBatch) -> Result<bool> {
+        if self.level == 0 || self.any_spilled() {
+            return Ok(true);
+        }
+        let partitions = self.partitions(state)?;
+        Ok(partitions
+            .first()
+            .is_none_or(|first| partitions.iter().any(|partition| partition != first)))
     }
 
     /// Writes the rows of `batch` in spilled partitions to their files; returns the rest.
@@ -279,7 +283,7 @@ impl PartitionSpill {
     pub(super) fn finish(&mut self) -> Result<Vec<Arc<dyn SpillFile>>> {
         self.write_all_gathered()?;
         let mut files = vec![];
-        for file in self.files.iter_mut().flat_map(Option::take) {
+        for file in self.files.iter_mut().filter_map(Option::take) {
             let mut file = file;
             if let Some(file) = file.finish()? {
                 files.push(file);
@@ -472,10 +476,28 @@ mod tests {
     }
 
     fn partition_spill(schema: SchemaRef) -> Result<PartitionSpill> {
+        partition_spill_at(schema, 0)
+    }
+
+    fn partition_spill_at(schema: SchemaRef, level: usize) -> Result<PartitionSpill> {
         let metrics = SpillMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
         let manager =
             SpillManager::new(RuntimeEnvBuilder::new().build_arc()?, metrics, schema);
-        Ok(PartitionSpill::new(0, 1, manager, 8192))
+        Ok(PartitionSpill::new(level, 1, manager, 8192))
+    }
+
+    #[test]
+    fn a_spilled_partition_whose_groups_share_a_partition_does_not_split() -> Result<()> {
+        let one_group = state(1)?;
+        assert!(partition_spill_at(one_group.schema(), 0)?.splits(&one_group)?);
+        assert!(!partition_spill_at(one_group.schema(), 1)?.splits(&one_group)?);
+        // Colliding hashes put every group in one partition.
+        let groups = state(10_000)?;
+        assert_eq!(
+            partition_spill_at(groups.schema(), 1)?.splits(&groups)?,
+            !cfg!(feature = "force_hash_collisions")
+        );
+        Ok(())
     }
 
     // Groups spread over partitions by their hashes, which colliding hashes do not.

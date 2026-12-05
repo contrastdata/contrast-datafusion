@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! An implementation of the [TDigest sketch algorithm] providing approximate
 //! quantile calculations.
@@ -218,7 +205,12 @@ impl TDigest {
         v.clamp(min, max)
     }
 
-    // public for testing in other modules
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
     pub fn merge_unsorted_f64(&self, unsorted_values: Vec<f64>) -> TDigest {
         let mut values = unsorted_values;
         values.sort_by(|a, b| a.total_cmp(b));
@@ -322,8 +314,9 @@ impl TDigest {
         first: usize,
         middle: usize,
         last: usize,
+        result: &mut Vec<Centroid>,
     ) {
-        let mut result: Vec<Centroid> = Vec::with_capacity(centroids.len());
+        result.clear();
 
         let mut i = first;
         let mut j = middle;
@@ -356,7 +349,7 @@ impl TDigest {
         }
 
         i = first;
-        for centroid in result.into_iter() {
+        for centroid in result.drain(..) {
             centroids[i] = centroid;
             i += 1;
         }
@@ -399,6 +392,7 @@ impl TDigest {
             return TDigest::default();
         }
 
+        let mut merge_buffer: Vec<Centroid> = Vec::with_capacity(centroids.len());
         let mut digests_per_block: usize = 1;
         while digests_per_block < starts.len() {
             for i in (0..starts.len()).step_by(digests_per_block * 2) {
@@ -412,7 +406,13 @@ impl TDigest {
                     };
 
                     debug_assert!(first <= middle && middle <= last);
-                    Self::external_merge(&mut centroids, first, middle, last);
+                    Self::external_merge(
+                        &mut centroids,
+                        first,
+                        middle,
+                        last,
+                        &mut merge_buffer,
+                    );
                 }
             }
 
@@ -706,12 +706,12 @@ impl TDigest {
         }
 
         Ok(Self {
+            centroids,
             max_size,
             sum,
             count,
             max,
             min,
-            centroids,
         })
     }
 }
@@ -779,7 +779,7 @@ mod tests {
     fn test_runs_of_equal_values_keep_their_value() {
         // Values not exact in binary: a centroid of one of them is exactly that value, where its
         // mean computed from sums drifts (0.05 became 0.04999999999999882).
-        let digest = digest_of_batches(&[0.05; 1_000_000]);
+        let digest = digest_of_batches(&vec![0.05; 1_000_000]);
         assert!(digest.centroids().iter().all(|c| c.mean() == 0.05));
         for q in [0.0, 0.01, 0.5, 0.99, 1.0] {
             assert_eq!(digest.estimate_quantile(q), 0.05, "quantile {q}");

@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! A hash table for the maps from group keys to group indices of hash
 //! aggregation, whose lookups prefetch their memory once it no longer stays in
@@ -401,6 +388,14 @@ impl<T: Copy> GroupHashTable<T> {
         }
     }
 
+    /// The entries the table holds without growing.
+    pub fn capacity(&self) -> usize {
+        match &self.inner {
+            Inner::Cached(table) => table.capacity(),
+            Inner::Prefetching(table) => table.capacity(),
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -484,6 +479,20 @@ impl<T: Copy> GroupHashTable<T> {
     /// Removes every entry, keeping room for `capacity` of them.
     pub fn clear_shrink(&mut self, capacity: usize) {
         *self = Self::with_capacity(capacity);
+    }
+
+    /// Releases the room the table holds beyond its entries; `hasher` gives
+    /// their hashes.
+    pub fn shrink_to_fit(&mut self, hasher: impl Fn(&T) -> u64) {
+        let shrunk = match &mut self.inner {
+            Inner::Cached(table) => return table.shrink_to_fit(hasher),
+            Inner::Prefetching(table) => {
+                let mut shrunk = Self::with_capacity(table.len());
+                table.for_each(|entry| shrunk.insert(hasher(entry), *entry, &hasher));
+                shrunk
+            }
+        };
+        *self = shrunk;
     }
 }
 

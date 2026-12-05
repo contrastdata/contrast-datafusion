@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! [`WindowTopN`] optimizer rule for per-partition top-K window queries.
 //!
@@ -26,7 +13,7 @@
 //! ) WHERE rn <= K;
 //! ```
 //!
-//! or with `RANK()` in place of `ROW_NUMBER()`:
+//! or with `RANK()` / `DENSE_RANK()` in place of `ROW_NUMBER()`:
 //!
 //! ```sql
 //! SELECT * FROM (
@@ -36,12 +23,14 @@
 //! ```
 //!
 //! And replaces the `FilterExec → BoundedWindowAggExec` pipeline with
-//! `BoundedWindowAggExec → PartitionedTopKExec(fetch=K)`, removing the
-//! `FilterExec` and inserting `PartitionedTopKExec` under the window.
+//! `PartitionedTopKExec(fetch=K)`, removing the `FilterExec`. When the window
+//! node holds a single ranking expression the operator emits that expression's
+//! column itself and the `BoundedWindowAggExec` is removed too; with two or
+//! more it is kept above the operator to compute its columns.
 //!
 //! The appropriate [`WindowFnKind`] is forwarded to `PartitionedTopKExec`.
-//! RANK requires a non-empty `ORDER BY` clause (otherwise all rows tie at
-//! rank 1 and the optimization is degenerate).
+//! `RANK` and `DENSE_RANK` require a non-empty `ORDER BY` clause (otherwise
+//! all rows tie at rank 1 and the optimization is degenerate).
 //!
 //! See [`PartitionedTopKExec`] for details on the replacement operator.
 //!
@@ -56,6 +45,8 @@ use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion_common::{Result, ScalarValue};
 use datafusion_expr::Operator;
+use datafusion_functions_window::rank::{dense_rank_udwf, rank_udwf};
+use datafusion_functions_window::row_number::row_number_udwf;
 use datafusion_physical_expr::expressions::{BinaryExpr, Column, Literal};
 use datafusion_physical_expr::window::StandardWindowExpr;
 use datafusion_physical_expr::{
@@ -71,9 +62,9 @@ use datafusion_physical_plan::sorts::partitioned_topk::{
 };
 use datafusion_physical_plan::windows::{BoundedWindowAggExec, WindowUDFExpr};
 
-/// Physical optimizer rule that converts per-partition `ROW_NUMBER` and
-/// `RANK` top-K queries into a more efficient plan using
-/// [`PartitionedTopKExec`].
+/// Physical optimizer rule that converts per-partition `ROW_NUMBER`,
+/// `RANK`, and `DENSE_RANK` top-K queries into a more efficient plan
+/// using [`PartitionedTopKExec`].
 ///
 /// # Pattern Detected
 ///
@@ -87,15 +78,30 @@ use datafusion_physical_plan::windows::{BoundedWindowAggExec, WindowUDFExpr};
 ///
 /// ```text
 /// [optional ProjectionExec]
-///   BoundedWindowAggExec(<ranking fn> PARTITION BY ... ORDER BY ...)
-///     PartitionedTopKExec(fn=<row_number|rank>, partition_keys, order_keys, fetch=K)
+///   PartitionedTopKExec(fn=<row_number|rank|dense_rank>, partition_keys, order_keys, fetch=K, emit=[<ranking fn> PARTITION BY ... ORDER BY ...])
 /// ```
 ///
-/// The bound is removed from the filter. The child of `BoundedWindowAggExec` is now
-/// `PartitionedTopKExec`, which maintains a per-partition top-K heap (and,
-/// for `RANK`, a sibling ties `Vec`) instead of sorting the whole dataset.
-/// The predicate's other conjuncts, and the filter's projection, stay in a
-/// filter (or a projection) above the rewritten plan.
+/// or, when the window node holds two or more window expressions and so still
+/// has columns to compute:
+///
+/// ```text
+/// [optional ProjectionExec]
+///   BoundedWindowAggExec(<ranking fns> PARTITION BY ... ORDER BY ...)
+///     PartitionedTopKExec(fn=<row_number|rank|dense_rank>, partition_keys, order_keys, fetch=K)
+/// ```
+///
+/// The `FilterExec` is removed entirely, and `PartitionedTopKExec` maintains
+/// per-partition top-K state (a heap for `ROW_NUMBER`, a heap plus boundary
+/// ties for `RANK`, a K-bounded distinct-ob map for `DENSE_RANK`) instead of
+/// sorting the whole dataset. In the first shape it also appends the ranking
+/// column, which it can derive from the retained rows as it emits them, so
+/// nothing is left for the window node to do and it is removed as well. The
+/// column keeps the window expression's name, not the query's alias (`rn`):
+/// the alias is applied by the `ProjectionExec` above.
+///
+/// The bound is removed from the filter. The predicate's other conjuncts, and
+/// the filter's projection, stay in a filter (or a projection) above the
+/// rewritten plan.
 ///
 /// # Supported Predicates
 ///
@@ -111,18 +117,27 @@ use datafusion_physical_plan::windows::{BoundedWindowAggExec, WindowUDFExpr};
 ///
 /// All of the following must be true:
 /// - Config flag `enable_window_topn` is `true`
-/// - The plan matches `FilterExec → [ProjectionExec | RepartitionExec]* →
-///   BoundedWindowAggExec`, the filter has no `fetch`, and the bounded column
-///   passes through the projections unchanged
-/// - The window function is `ROW_NUMBER` or `RANK` (not `DENSE_RANK`), and
-///   every window expression of the node is one of them over the same
-///   PARTITION BY and ORDER BY (others, such as `LEAD`, would see the pruned
-///   rows)
+/// - The plan matches `FilterExec → [ProjectionExec] → BoundedWindowAggExec`
+///   and the filter has no `fetch`
+/// - Every `ProjectionExec` between the filter and the window passes the
+///   filtered column through as a bare column, possibly at another position
+///   (as when a column the query no longer needs is dropped)
+/// - The window function is `ROW_NUMBER`, `RANK`, or `DENSE_RANK`
+/// - Every window expression in the `BoundedWindowAggExec` is `ROW_NUMBER`,
+///   `RANK`, or `DENSE_RANK` over the same `PARTITION BY` / `ORDER BY`. A
+///   sibling that reads pruned rows (e.g. `LEAD`, or an aggregate whose
+///   frame is not strictly backward-looking) would be computed over the
+///   pruned input and give wrong results.
 /// - The window function has a `PARTITION BY` clause (global top-K is
-///   already handled by `SortExec` with `fetch`) and an ORDER BY key beyond it
-///   (otherwise all rows tie at rank 1 — the optimization is useless and the
-///   boundary-tie storage would be unbounded)
-/// - The bound keeps at least one row
+///   already handled by `SortExec` with `fetch`)
+/// - At least one `ORDER BY` key survives past the `PARTITION BY` prefix
+///   (so the operator has a non-empty ORDER BY). This rejects both a
+///   missing `ORDER BY` and one fully covered by the partition prefix
+///   such as `PARTITION BY pk ORDER BY pk`; for `RANK` / `DENSE_RANK`
+///   such orderings also make every row tie at rank 1 (degenerate).
+/// - A conjunct of the filter predicate compares the window output column to
+///   an integer literal using `<=`, `<`, `>=`, `>` or `= 1`, and keeps at
+///   least one row
 ///
 /// [`PartitionedTopKExec`]: datafusion_physical_plan::sorts::partitioned_topk::PartitionedTopKExec
 #[derive(Default, Clone, Debug)]
@@ -143,9 +158,17 @@ impl WindowTopN {
         // Step 1: Match FilterExec at the top
         let filter = plan.downcast_ref::<FilterExec>()?;
 
-        // `fetch` is applied after the predicate, and a per-partition top-K is
-        // not a row limit over the filtered output: decline rather than return
-        // more rows than were asked for.
+        // The rewrite replaces the `FilterExec` entirely, so anything it
+        // carries beyond the predicate has to be reproduced or declined.
+        // `fetch` is applied by `FilterExec::execute` *after* the predicate,
+        // and the rewritten plan has nowhere to put it: a
+        // `PartitionedTopKExec` bounds rows per partition, which is not the
+        // same as a row limit over the filtered output. Declining keeps the
+        // rule from silently returning more rows than were asked for.
+        //
+        // The default rule list runs `LimitPushdown` after this rule, so no
+        // plan reaches here with a fetch today. The guard is cheap insurance
+        // for pipelines that reorder the two.
         if filter.fetch().is_some() {
             return None;
         }
@@ -157,15 +180,16 @@ impl WindowTopN {
         let input_field_count = window_exec_typed.input().schema().fields().len();
         let window_exprs = window_exec_typed.window_expr();
 
-        // Step 3: Find a conjunct of the predicate that bounds a ranking
-        // column (rn <= K, rn < K, rn = 1, ...). The other conjuncts stay in a
-        // filter above the rewritten plan.
+        // Step 3: Find a conjunct of the predicate that bounds a supported
+        // window function output column (rn <= K, rn < K, rn = 1, ...). The
+        // other conjuncts stay in a filter above the rewritten plan.
         let conjuncts = split_conjunction(filter.predicate());
         let (conjunct_idx, window_expr_idx, limit_n, fn_kind) =
             conjuncts.iter().enumerate().find_map(|(idx, conjunct)| {
                 let (col_idx, limit_n) = extract_window_limit(conjunct)?;
-                // `col_idx` indexes the filter's input; a projection in
-                // between can drop or reorder columns.
+                // `col_idx` indexes the filter's input; resolve it to the
+                // window's output first, since a projection in between can
+                // drop or reorder columns.
                 let col_idx = column_index_below(col_idx, &intermediates)?;
                 // A filter on an input column is not a window limit
                 let window_expr_idx = col_idx.checked_sub(input_field_count)?;
@@ -173,17 +197,27 @@ impl WindowTopN {
                 Some((idx, window_expr_idx, limit_n, fn_kind))
             })?;
 
-        // `rn < 1` keeps no row; `PartitionedTopKExec` needs K > 0, so let the
-        // filter return the empty result.
+        // A predicate such as `rn < 1` (or the flipped `1 > rn`) yields a fetch of
+        // 0. `ROW_NUMBER`/`RANK`/`DENSE_RANK` are always >= 1, so no row can satisfy
+        // it and the correct result is empty. `PartitionedTopKExec` requires `k > 0`
+        // and would panic on `k = 0`, so bail out here and let the regular
+        // `FilterExec` produce the (empty) result instead of rewriting.
         if limit_n == 0 {
             return None;
         }
 
-        // Every window expression of this node is evaluated over the pruned
-        // input, so each must give a retained row the value it had before:
-        // ranking functions over the same PARTITION BY and ORDER BY depend only
-        // on rows at or before the row, which are all retained. A sibling such
-        // as LEAD reads rows that the top-K drops.
+        // Tail-pruning drops the rows that rank after the retained top-K,
+        // and every window expression in this `BoundedWindowAggExec` is
+        // then evaluated over the *pruned* input. The rewrite is only valid
+        // if each expression's value for a *retained* row is unaffected by
+        // the dropped rows. ROW_NUMBER / RANK / DENSE_RANK over the same
+        // PARTITION BY / ORDER BY satisfy this — each depends only on rows
+        // at or before the current row in that order, all of which are
+        // retained. A sibling like `LEAD(x)` reads following (pruned) rows,
+        // so at the retained boundary it would resolve to a dropped row and
+        // give a wrong result. Bail out unless every window expression is a
+        // supported ranking function sharing the matched expression's
+        // partition/order keys.
         let matched_expr = &window_exprs[window_expr_idx];
         let all_prune_safe = window_exprs.iter().all(|e| {
             supported_window_fn(e).is_some()
@@ -212,15 +246,38 @@ impl WindowTopN {
             .chain(order_by.iter().cloned());
         let expr = LexOrdering::new(expr_iterator)?;
 
-        // The operator needs an ORDER BY key beyond the partition keys: without
-        // one (no ORDER BY, or ORDER BY keys that repeat PARTITION BY keys)
-        // every row ties at rank 1, the retained set is unbounded, and
-        // `PartitionedTopKExec` has no key to order by.
+        // `PartitionedTopKExec` derives its ORDER BY keys from the ordering
+        // *beyond* the partition prefix (`expr[partition_prefix_len..]`).
+        // That slice is empty in two cases:
+        //   * no ORDER BY at all (e.g. `ROW_NUMBER() OVER (PARTITION BY pk)`);
+        //   * ORDER BY keys fully covered by the partition prefix (e.g.
+        //     `DENSE_RANK() OVER (PARTITION BY pk ORDER BY pk)`, whose
+        //     deduplicated ordering is just `[pk]`).
+        // With zero order keys the operator panics on execution (it
+        // requires at least one), and for RANK / DENSE_RANK every row
+        // would tie at rank 1 (a degenerate, unbounded retained set).
+        // `order_by()` alone does not catch the second case — it reports
+        // `[pk]` even though no order key survives past the partition
+        // prefix — so guard on the effective order-key count instead.
         if expr.len() <= partition_prefix_len {
             return None;
         }
 
-        let partitioned_topk = PartitionedTopKExec::try_new(
+        // The operator can emit the ranking column itself, which makes the
+        // `BoundedWindowAggExec` above it redundant — see step 6. All three
+        // ranking functions are derivable from the retained set as it is
+        // emitted (`PartitionedTopKExec` documents how per policy), so the only
+        // condition is that there is exactly one window expression: the
+        // operator appends a single column, and it has to reproduce the whole
+        // of the window node's output schema. With two or more the window node
+        // stays and computes them as before.
+        let ranking_field = if window_exprs.len() == 1 {
+            Some(matched_expr.field().ok()?)
+        } else {
+            None
+        };
+
+        let mut partitioned_topk = PartitionedTopKExec::try_new(
             Arc::clone(window_exec_typed.input()),
             expr,
             partition_prefix_len,
@@ -228,11 +285,25 @@ impl WindowTopN {
             fn_kind,
         )
         .ok()?;
-
-        // Step 6: Rebuild window with PartitionedTopKExec as its child
-        let mut result =
-            replace_children_if_necessary(window_exec, vec![Arc::new(partitioned_topk)])
+        if let Some(field) = &ranking_field {
+            partitioned_topk = partitioned_topk
+                .with_ranking_field(Arc::clone(field))
                 .ok()?;
+        }
+
+        // Step 6: Rebuild the pipeline above the operator.
+        //
+        // When the operator emits the ranking column itself, the
+        // `BoundedWindowAggExec` has nothing left to compute: it would
+        // re-derive, over the retained rows, exactly the values already in
+        // that column. Its output schema is the input's fields followed by
+        // its window expressions' fields, which is what the operator now
+        // produces, so the nodes above it keep referencing the same column
+        // indices. Drop it.
+        let mut result: Arc<dyn ExecutionPlan> = Arc::new(partitioned_topk);
+        if ranking_field.is_none() {
+            result = replace_children_if_necessary(window_exec, vec![result]).ok()?;
+        }
 
         // Step 7: Rebuild intermediate nodes (ProjectionExec/RepartitionExec)
         for node in intermediates.into_iter().rev() {
@@ -381,21 +452,32 @@ fn scalar_to_usize(value: &ScalarValue) -> Option<usize> {
 
 /// Identify which supported ranking window function `expr` is.
 ///
-/// Downcasts through `StandardWindowExpr` → `WindowUDFExpr` and checks
-/// the UDF name. Returns:
-/// - `Some(WindowFnKind::RowNumber)` for `"row_number"`
-/// - `Some(WindowFnKind::Rank)` for `"rank"`
-/// - `None` for everything else (e.g. `dense_rank`)
+/// Downcasts through `StandardWindowExpr` → `WindowUDFExpr` and compares
+/// the UDF with the built-in one. Returns:
+/// - `Some(WindowFnKind::RowNumber)` for the built-in `row_number`
+/// - `Some(WindowFnKind::Rank)` for the built-in `rank`
+/// - `Some(WindowFnKind::DenseRank)` for the built-in `dense_rank`
+/// - `None` for everything else
+///
+/// The comparison is `WindowUDF` equality rather than the name: a user-defined
+/// function registered as `row_number` (say) can compute anything, and the
+/// rewrite both prunes its input and, with a single window expression, drops
+/// its evaluator.
 fn supported_window_fn(
     expr: &Arc<dyn datafusion_physical_expr::window::WindowExpr>,
 ) -> Option<WindowFnKind> {
     let swe = expr.as_any().downcast_ref::<StandardWindowExpr>()?;
     let swfe = swe.get_standard_func_expr();
     let udf = swfe.as_any().downcast_ref::<WindowUDFExpr>()?;
-    match udf.fun().name() {
-        "row_number" => Some(WindowFnKind::RowNumber),
-        "rank" => Some(WindowFnKind::Rank),
-        _ => None,
+    let fun = udf.fun();
+    if fun == &row_number_udwf() {
+        Some(WindowFnKind::RowNumber)
+    } else if fun == &rank_udwf() {
+        Some(WindowFnKind::Rank)
+    } else if fun == &dense_rank_udwf() {
+        Some(WindowFnKind::DenseRank)
+    } else {
+        None
     }
 }
 
@@ -405,14 +487,13 @@ type PlanAndIntermediates = (Arc<dyn ExecutionPlan>, Vec<Arc<dyn ExecutionPlan>>
 ///
 /// Handles sequences of `ProjectionExec` and `RepartitionExec`.
 /// This is safe because `PartitionedTopKExec` can be pushed below them:
-/// projections only provide aliases, and pushing the limit below repartitions
-/// is safe because the limit is computed per-partition.
+/// projections only rename, drop, reorder or compute over the window's
+/// columns (the filter's column is mapped back through them by
+/// [`column_index_below`]), and pushing the limit below repartitions is safe
+/// because the limit is computed per-partition.
 ///
 /// Returns the window exec and a list of intermediate nodes to rebuild,
 /// or `None` if no `BoundedWindowAggExec` is found.
-///
-/// A projection only renames, drops, reorders or computes over the window's
-/// columns; [`column_index_below`] maps the filter's column through it.
 fn find_window_below(plan: &Arc<dyn ExecutionPlan>) -> Option<PlanAndIntermediates> {
     let mut current = Arc::clone(plan);
     let mut intermediates = Vec::new();
@@ -433,10 +514,14 @@ fn find_window_below(plan: &Arc<dyn ExecutionPlan>) -> Option<PlanAndIntermediat
 }
 
 /// Maps `col_idx`, an index into the output of `intermediates[0]` (the
-/// filter's input), to the index of the same column in the output of the node
-/// below the last intermediate (the window). A `RepartitionExec` keeps its
-/// input's schema; a `ProjectionExec` must pass the column through as a bare
-/// [`Column`], since one it computes (`rn + 1`) has no single input column.
+/// filter's input), to the index of the same column in the output of the
+/// node below the last intermediate (the window).
+///
+/// `intermediates` is top-down, as [`find_window_below`] returns it, so each
+/// step reads an index into the node's output and yields one into its input.
+/// A `RepartitionExec` keeps its input's schema. A `ProjectionExec` must pass
+/// the column through as a bare [`Column`]: one it computes (e.g. `rn + 1`)
+/// has no single input column to follow, so this returns `None`.
 fn column_index_below(
     col_idx: usize,
     intermediates: &[Arc<dyn ExecutionPlan>],

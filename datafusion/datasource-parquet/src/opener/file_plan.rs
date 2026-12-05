@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! What opening a file derives from the scan and the file's schema alone,
 //! built once for the files of a scan that share a schema, and what the
@@ -40,10 +27,10 @@ use parquet::errors::ParquetError;
 use parquet::file::metadata::ParquetMetaData;
 
 use super::{build_page_pruning_predicate, build_pruning_predicates};
-use crate::RowGroupAccess;
 use crate::adaptive_row_filter::ConjunctProofs;
 use crate::page_filter::PagePruningAccessPlanFilter;
 use crate::row_group_filter::{FullyMatchedPredicate, StatisticsVerdict};
+use crate::{ParquetFileSchemaProvider, RowGroupAccess};
 
 /// The most file schemas a scan keeps plans for: files of further schemas
 /// open each on their own.
@@ -70,6 +57,9 @@ pub(crate) struct ScanInputs {
     pub(crate) filters_in_scan: bool,
     pub(crate) enable_page_index: bool,
     pub(crate) max_in_list_size: usize,
+    pub(crate) enable_rle_to_dictionary: bool,
+    /// `None` for the schemas the files hold.
+    pub(crate) schema_provider: Option<Arc<dyn ParquetFileSchemaProvider>>,
 }
 
 impl ScanInputs {
@@ -89,8 +79,14 @@ impl ScanInputs {
             (None, None) => true,
             _ => false,
         };
+        let same_provider = match (&self.schema_provider, &other.schema_provider) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
         same_expr(&self.predicate, &other.predicate)
             && same_adapter
+            && same_provider
             && self.projection == other.projection
             && self.table_schema.file_schema() == other.table_schema.file_schema()
             && self.table_schema.table_partition_cols()
@@ -101,6 +97,7 @@ impl ScanInputs {
             && self.filters_in_scan == other.filters_in_scan
             && self.enable_page_index == other.enable_page_index
             && self.max_in_list_size == other.max_in_list_size
+            && self.enable_rle_to_dictionary == other.enable_rle_to_dictionary
     }
 }
 
@@ -144,17 +141,19 @@ impl ScanFileSchemaPlans {
         self.planning.lock()
     }
 
-    /// The plan for files with the schema of `metadata` and the constant
-    /// columns `literals`, if one opened already.
+    /// The plan for files with the schema of `metadata`, the constant columns
+    /// `literals` and the Arrow schema a schema provider gave, if one opened
+    /// already.
     pub(super) fn get(
         &self,
         metadata: &ParquetMetaData,
         literals: &HashMap<String, ScalarValue>,
+        provided_schema: Option<&SchemaRef>,
     ) -> Option<Arc<FileSchemaPlan>> {
         self.plans
             .read()
             .iter()
-            .find(|plan| plan.is_for(metadata, literals))
+            .find(|plan| plan.is_for(metadata, literals, provided_schema))
             .cloned()
     }
 
@@ -163,10 +162,13 @@ impl ScanFileSchemaPlans {
     /// meanwhile.
     pub(super) fn insert(&self, plan: FileSchemaPlan) -> Arc<FileSchemaPlan> {
         let mut plans = self.plans.write();
-        if let Some(existing) = plans
-            .iter()
-            .find(|p| p.is_for(&plan.metadata, &plan.literals))
-        {
+        if let Some(existing) = plans.iter().find(|p| {
+            p.is_for(
+                &plan.metadata,
+                &plan.literals,
+                plan.provided_schema.as_ref(),
+            )
+        }) {
             return Arc::clone(existing);
         }
         let plan = Arc::new(plan);
@@ -187,6 +189,8 @@ pub(super) struct FileSchemaPlan {
     metadata: Arc<ParquetMetaData>,
     /// The partition values and constant columns of the files.
     literals: HashMap<String, ScalarValue>,
+    /// The Arrow schema that the scan's schema provider gave the files.
+    provided_schema: Option<SchemaRef>,
     /// The reader options that decode a file as `physical_file_schema`.
     pub(super) options: ArrowReaderOptions,
     pub(super) physical_file_schema: SchemaRef,
@@ -205,9 +209,14 @@ pub(super) struct FileSchemaPlan {
 }
 
 impl FileSchemaPlan {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the parts a plan of the files of one schema is made of"
+    )]
     pub(super) fn new(
         reader_metadata: &ArrowReaderMetadata,
         literals: HashMap<String, ScalarValue>,
+        provided_schema: Option<SchemaRef>,
         options: ArrowReaderOptions,
         physical_file_schema: SchemaRef,
         predicate: Option<Arc<dyn PhysicalExpr>>,
@@ -217,6 +226,7 @@ impl FileSchemaPlan {
         Self {
             metadata: Arc::clone(reader_metadata.metadata()),
             literals,
+            provided_schema,
             options,
             physical_file_schema,
             predicate,
@@ -229,16 +239,19 @@ impl FileSchemaPlan {
         }
     }
 
-    /// Whether a file with `metadata` and constant columns `literals` opens by
-    /// the plan: it has the plan's constants and schema, the Parquet schema and
-    /// the Arrow schema embedded in the file, which its Arrow schema derives
+    /// Whether a file with `metadata`, constant columns `literals` and the
+    /// Arrow schema `provided_schema` from a schema provider opens by the plan:
+    /// it has the plan's constants and schema, the Parquet schema and the Arrow
+    /// schema provided or embedded in the file, which its Arrow schema derives
     /// from.
     fn is_for(
         &self,
         metadata: &ParquetMetaData,
         literals: &HashMap<String, ScalarValue>,
+        provided_schema: Option<&SchemaRef>,
     ) -> bool {
         self.literals == *literals
+            && self.provided_schema.as_ref() == provided_schema
             && (std::ptr::eq(self.metadata.as_ref(), metadata)
                 || (self.metadata.file_metadata().schema_descr().root_schema()
                     == metadata.file_metadata().schema_descr().root_schema()
@@ -443,8 +456,11 @@ impl FilePruning {
             predicate
                 .filter(|_| options.enable_page_index)
                 .and_then(|predicate| {
-                    let pages =
-                        build_page_pruning_predicate(predicate, physical_file_schema);
+                    let pages = build_page_pruning_predicate(
+                        predicate,
+                        physical_file_schema,
+                        options.max_in_list_size,
+                    );
                     (pages.filter_number() > 0).then_some(pages)
                 });
         let generation = predicate.map_or(0, snapshot_generation);
@@ -636,6 +652,7 @@ mod tests {
         FileSchemaPlan::new(
             &reader_metadata(),
             HashMap::new(),
+            None,
             ArrowReaderOptions::new(),
             schema(),
             predicate,
@@ -658,6 +675,8 @@ mod tests {
             filters_in_scan: false,
             enable_page_index: true,
             max_in_list_size: 20,
+            enable_rle_to_dictionary: false,
+            schema_provider: None,
         }
     }
 
@@ -680,16 +699,22 @@ mod tests {
         let plans = ScanFileSchemaPlans::default();
         let none = HashMap::new();
         let first = reader_metadata();
-        assert!(plans.get(first.metadata(), &none).is_none());
+        assert!(plans.get(first.metadata(), &none, None).is_none());
         let kept = plans.insert(plan(None));
         // Another file of the schema, and the plan of a file that opened meanwhile.
-        let found = plans.get(reader_metadata().metadata(), &none).unwrap();
+        let found = plans
+            .get(reader_metadata().metadata(), &none, None)
+            .unwrap();
         assert!(Arc::ptr_eq(&kept, &found));
         assert!(Arc::ptr_eq(&kept, &plans.insert(plan(None))));
         assert_eq!(plans.len(), 1);
         // A file that holds one value in a column has a plan of its own.
         let constant = HashMap::from([("a".to_string(), ScalarValue::Int32(Some(1)))]);
-        assert!(plans.get(reader_metadata().metadata(), &constant).is_none());
+        assert!(
+            plans
+                .get(reader_metadata().metadata(), &constant, None)
+                .is_none()
+        );
     }
 
     fn object(name: &str) -> ObjectMeta {

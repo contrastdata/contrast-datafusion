@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! A generic stream over file format readers that can be used by
 //! any file format that read its files from start to end.
@@ -86,7 +73,7 @@ impl FileStream {
             FileStreamState::Error | FileStreamState::Done => {
                 // no effect as there are no more files to process
             }
-        };
+        }
         self
     }
 
@@ -96,7 +83,7 @@ impl FileStream {
                 FileStreamState::Scan { scan_state: queue } => {
                     let action = queue.poll_scan(cx);
                     match action {
-                        ScanAndReturn::Continue => continue,
+                        ScanAndReturn::Continue => {}
                         ScanAndReturn::Done(result) => {
                             self.state = FileStreamState::Done;
                             return Poll::Ready(result);
@@ -1676,6 +1663,42 @@ mod tests {
         (omitted due to with_file_stream_events(false))
         ");
 
+        Ok(())
+    }
+
+    /// Verifies that a stream whose shared file planning prunes does not plan
+    /// further ahead: the files it would take ahead are its siblings' to read.
+    #[tokio::test]
+    async fn morsel_pruned_shared_files_leave_siblings_their_files() -> Result<()> {
+        let mut test = FileStreamMorselTest::new().with_file_in_partition(
+            PartitionId(0),
+            MockPlanner::builder("file1.parquet").return_none(),
+        );
+        for i in 2..=7 {
+            test = test.with_file_in_partition(
+                PartitionId(1),
+                MockPlanner::builder(format!("file{i}.parquet"))
+                    .add_plan(
+                        MockPlanBuilder::new().with_morsel(MorselId(i), 100 + i as i32),
+                    )
+                    .return_none(),
+            );
+        }
+        let run = test
+            .with_max_lookahead(16)
+            .with_reads(vec![PartitionId(0)])
+            .with_file_stream_events(false)
+            .run()
+            .await?;
+        let batches = |partition: usize| {
+            run.split(&format!("----- Partition {partition} -----"))
+                .nth(1)
+                .and_then(|rest| rest.split("-----").next())
+                .map_or(0, |output| output.matches("Batch:").count())
+        };
+        // Partition 0, polled twice first, prunes file 1 and plans one file ahead of the one
+        // it reads, not every file but the one left for partition 1.
+        assert_eq!((batches(0), batches(1)), (4, 2), "{run}");
         Ok(())
     }
 
