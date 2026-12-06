@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Filter Pushdown Optimization Process
 //!
@@ -34,7 +21,7 @@
 //!
 //! See also datafusion/physical-optimizer/src/filter_pushdown.rs.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use arrow_schema::SchemaRef;
@@ -43,6 +30,7 @@ use datafusion_common::{
     tree_node::{Transformed, TreeNode},
 };
 use datafusion_physical_expr::expressions::Column;
+use datafusion_physical_expr::utils::collect_columns;
 use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,11 +110,24 @@ impl PushedDownPredicate {
 }
 
 /// Discriminant for the result of pushing down a filter into a child node.
+///
+/// This tells the parent whether it still has to evaluate the filter. It does
+/// not tell the parent how, or if, the child uses the filter.
+///
+/// For example, a child that replies [`PushedDown::No`] can still keep the
+/// filter and use it in an inexact way, such as to prune files, row groups or
+/// pages with statistics.
 #[derive(Debug, Clone, Copy)]
 pub enum PushedDown {
-    /// The predicate was successfully pushed down into the child node.
+    /// The child guarantees that it applies the predicate exactly: it never
+    /// produces a row for which the predicate is not true. The parent does
+    /// not need to evaluate the predicate again.
     Yes,
-    /// The predicate could not be pushed down into the child node.
+    /// The child does not guarantee that it applies the predicate exactly,
+    /// so the parent must still evaluate it.
+    ///
+    /// The child may ignore the predicate, or it may use it in an inexact
+    /// way, for example for statistics pruning.
     No,
 }
 
@@ -312,49 +313,72 @@ pub struct ChildFilterDescription {
     pub(crate) self_filters: Vec<Arc<dyn PhysicalExpr>>,
 }
 
-/// Remaps filter column references to a target schema.
+/// How a parent output position resolves to a child input position.
+enum ColumnMapping {
+    /// Output position `i` reads child position `i`, and the child field at
+    /// that position must carry the same name. Used by schema-preserving
+    /// nodes such as sort, repartition and coalesce.
+    Identity,
+    /// Explicit output -> input positions supplied by a node that projects,
+    /// reorders or pairs columns (joins, aggregates, projected filters).
+    /// Names may differ, so the caller is trusted.
+    Explicit(HashMap<usize, usize>),
+}
+
+/// Validates and remaps filter column references to a target schema in one step.
 ///
-/// A filter pushed from a parent to a child refers to columns of the parent's
-/// schema by index. `child_indices` maps each parent column a filter may
-/// reference to its index in the child's schema; a filter that references any
-/// other column cannot be pushed to that child. Columns are mapped by index,
-/// never by name: a schema may hold several columns of the same name (the two
-/// sides of a join both have an `id`), and a name names only the first.
+/// When pushing filters from a parent to a child node, we need to:
+/// 1. Verify that every column referenced by the filter is reachable in the child
+/// 2. Remap column indices to match the child schema
+///
+/// Columns are always resolved by position, never by name: a child schema can
+/// contain several fields with the same name (for example the output of nested
+/// joins), so a name lookup could silently redirect a predicate to the wrong
+/// column.
 pub(crate) struct FilterRemapper {
     /// The target schema to remap column indices into.
     child_schema: SchemaRef,
-    /// The index in the child's schema of each parent column that is reachable
-    /// in the child.
-    child_indices: HashMap<usize, usize>,
+    mapping: ColumnMapping,
 }
 
 impl FilterRemapper {
-    /// Create a remapper for a child whose schema is the parent's: every
-    /// column keeps its index.
+    /// Create a remapper for a node whose output has the same column positions
+    /// as `child_schema`. Each column is resolved to the same index, provided
+    /// the child field at that position has the same name.
     pub(crate) fn new(child_schema: SchemaRef) -> Self {
-        let child_indices = (0..child_schema.fields().len()).map(|i| (i, i)).collect();
         Self {
             child_schema,
-            child_indices,
+            mapping: ColumnMapping::Identity,
         }
     }
 
-    /// Create a remapper that maps the parent columns in `child_indices` to
-    /// the child columns they name.
-    pub(crate) fn with_child_indices(
+    /// Create a remapper with an explicit parent-output to child-input mapping.
+    pub(crate) fn with_column_mapping(
         child_schema: SchemaRef,
-        child_indices: HashMap<usize, usize>,
+        column_mapping: HashMap<usize, usize>,
     ) -> Self {
         Self {
             child_schema,
-            child_indices,
+            mapping: ColumnMapping::Explicit(column_mapping),
         }
     }
 
+    /// Resolve a parent column to its position in the child schema.
+    fn remap_column(&self, col: &Column) -> Option<Column> {
+        let index = match &self.mapping {
+            ColumnMapping::Identity => {
+                let field = self.child_schema.fields().get(col.index())?;
+                (field.name() == col.name()).then_some(col.index())?
+            }
+            ColumnMapping::Explicit(mapping) => *mapping.get(&col.index())?,
+        };
+        let field = self.child_schema.fields().get(index)?;
+        Some(Column::new(field.name(), index))
+    }
+
     /// Try to remap a filter's column references to the target schema.
-    ///
-    /// Returns `Some(remapped)` if every column the filter references maps to
-    /// a child column, or `None` if any does not.
+    /// Returns `Some(remapped)` if all columns are reachable, or `None` if any
+    /// column fails validation.
     pub(crate) fn try_remap(
         &self,
         filter: &Arc<dyn PhysicalExpr>,
@@ -362,10 +386,8 @@ impl FilterRemapper {
         let mut all_valid = true;
         let transformed = Arc::clone(filter).transform_down(|expr| {
             if let Some(col) = expr.downcast_ref::<Column>() {
-                if let Some(&index) = self.child_indices.get(&col.index())
-                    && let Some(field) = self.child_schema.fields().get(index)
-                {
-                    Ok(Transformed::yes(Arc::new(Column::new(field.name(), index))))
+                if let Some(remapped) = self.remap_column(col) {
+                    Ok(Transformed::yes(Arc::new(remapped)))
                 } else {
                     all_valid = false;
                     Ok(Transformed::complete(expr))
@@ -380,38 +402,79 @@ impl FilterRemapper {
 }
 
 impl ChildFilterDescription {
-    /// Build a child filter description by analyzing which parent filters can be pushed to a specific child.
+    /// Build a child filter description for a node whose output has the same
+    /// column positions as `child`, such as a filter, sort or repartition.
     ///
-    /// The child's schema must be the parent's: a filter can be pushed down
-    /// when every column it references is in it, at the same index.
+    /// Every column referenced by a filter is resolved at the same index in the
+    /// child schema, so same-named columns stay distinct. A filter is only
+    /// pushed down when all of its columns resolve. Nodes that project or
+    /// reorder columns must use [`Self::from_child_with_column_mapping`].
     ///
     /// See [`FilterDescription::from_children`] for more details
     pub fn from_child(
         parent_filters: &[Arc<dyn PhysicalExpr>],
         child: &Arc<dyn crate::ExecutionPlan>,
     ) -> Result<Self> {
+        if parent_filters.is_empty() {
+            return Ok(Self::empty());
+        }
         let remapper = FilterRemapper::new(child.schema());
         Self::remap_filters(parent_filters, &remapper)
     }
 
-    /// Like [`Self::from_child`], for a child whose schema differs from the
-    /// parent's.
+    /// Forwards filters whose columns all appear in `allowed_indices` and
+    /// resolve by name in the child schema.
     ///
-    /// `child_indices` maps the index of each column of the *parent* schema
-    /// that is reachable through this child to its index in the child's
-    /// schema. A filter is only eligible for pushdown when **every** column
-    /// index it references is in `child_indices`; its columns are then
-    /// rewritten to the child's.
-    ///
-    /// This keeps pushdown correct when the parent schema has columns with the
-    /// same name: a join whose sides both have a column `k` pushes a filter
-    /// on the right side's `k@2` to the right side only, to its own `k`.
-    pub fn from_child_with_indices(
+    /// Preserves the historical name-based resolution to the first matching
+    /// child field. This is ambiguous when the child has duplicate field names;
+    /// use [`Self::from_child_with_column_mapping`] to specify positions explicitly.
+    #[deprecated(
+        since = "56.0.0",
+        note = "use `from_child` for matching schemas or `from_child_with_column_mapping` when positions differ"
+    )]
+    pub fn from_child_with_allowed_indices(
         parent_filters: &[Arc<dyn PhysicalExpr>],
-        child_indices: HashMap<usize, usize>,
+        allowed_indices: HashSet<usize>,
         child: &Arc<dyn crate::ExecutionPlan>,
     ) -> Result<Self> {
-        let remapper = FilterRemapper::with_child_indices(child.schema(), child_indices);
+        if parent_filters.is_empty() {
+            return Ok(Self::empty());
+        }
+        // Keep legacy name resolution local to this deprecated API. New callers
+        // must supply positions explicitly to avoid ambiguous column names.
+        let child_schema = child.schema();
+        let column_mapping = parent_filters
+            .iter()
+            .flat_map(collect_columns)
+            .filter(move |col| allowed_indices.contains(&col.index()))
+            .filter_map(|col| {
+                child_schema
+                    .index_of(col.name())
+                    .ok()
+                    .map(|child_index| (col.index(), child_index))
+            })
+            .collect();
+        Self::from_child_with_column_mapping(parent_filters, column_mapping, child)
+    }
+
+    /// Remap parent filters using an explicit parent-output to child-input
+    /// column mapping. Columns absent from the mapping cannot be pushed down.
+    ///
+    /// Joins, aggregates and filters with an embedded projection use this:
+    /// their output positions differ from the child's, and a child can contain
+    /// duplicate field names, so positions cannot be recovered from names.
+    /// Join keys may also be mapped to a differently named column on the
+    /// other side.
+    pub fn from_child_with_column_mapping(
+        parent_filters: &[Arc<dyn PhysicalExpr>],
+        column_mapping: HashMap<usize, usize>,
+        child: &Arc<dyn crate::ExecutionPlan>,
+    ) -> Result<Self> {
+        if parent_filters.is_empty() {
+            return Ok(Self::empty());
+        }
+        let remapper =
+            FilterRemapper::with_column_mapping(child.schema(), column_mapping);
         Self::remap_filters(parent_filters, &remapper)
     }
 
@@ -433,6 +496,14 @@ impl ChildFilterDescription {
             parent_filters: child_parent_filters,
             self_filters: vec![],
         })
+    }
+
+    /// A description carrying no filters in either direction.
+    pub(crate) fn empty() -> Self {
+        Self {
+            parent_filters: vec![],
+            self_filters: vec![],
+        }
     }
 
     /// Mark all parent filters as unsupported for this child.

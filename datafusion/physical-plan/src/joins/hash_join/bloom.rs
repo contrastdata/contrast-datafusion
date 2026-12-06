@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! A bloom filter over a hash join's build-side key hashes, which the join's
 //! dynamic filter checks instead of the build side's hash tables.
@@ -33,13 +20,13 @@ use arrow::record_batch::RecordBatch;
 use datafusion_common::Result;
 use datafusion_common::hash_utils::with_hashes;
 use datafusion_expr::ColumnarValue;
-use datafusion_physical_expr_common::physical_expr::{
-    DynHash, PhysicalExpr, PhysicalExprRef,
-};
+use datafusion_expr_common::dyn_eq::DynHash;
+use datafusion_physical_expr_common::physical_expr::{PhysicalExpr, PhysicalExprRef};
 use datafusion_physical_expr_common::utils::evaluate_expressions_to_arrays;
 
 use crate::joins::hash_join::build_lookup::BuildLookup;
 use crate::joins::hash_join::partitioned_hash_eval::SeededRandomState;
+use crate::joins::key_range_bitmap::KeyRangeBitmap;
 
 /// The largest filter that stays in a core's L2 cache.
 const IN_CACHE_BYTES: usize = 1 << 20;
@@ -173,6 +160,9 @@ pub struct BloomLookupExpr {
     random_state: SeededRandomState,
     /// The filter, which the join lets go once its probe side is done
     bloom: Arc<BuildLookup<JoinBloomFilter>>,
+    /// Shared pruning-only view of the build side's key range, as
+    /// [`HashTableLookupExpr::pruning_bitmap`](crate::joins::HashTableLookupExpr::pruning_bitmap).
+    pruning_bitmap: Option<Arc<KeyRangeBitmap>>,
     /// Optional verification against the existing join build for selective readers.
     verification: Option<PhysicalExprRef>,
 }
@@ -182,13 +172,20 @@ impl BloomLookupExpr {
         on_columns: Vec<PhysicalExprRef>,
         random_state: SeededRandomState,
         bloom: Arc<BuildLookup<JoinBloomFilter>>,
+        pruning_bitmap: Option<Arc<KeyRangeBitmap>>,
     ) -> Self {
         Self {
             on_columns,
             random_state,
             bloom,
+            pruning_bitmap,
             verification: None,
         }
+    }
+
+    /// Which parts of this build side's key range hold keys, for container pruning.
+    pub fn pruning_bitmap(&self) -> Option<&Arc<KeyRangeBitmap>> {
+        self.pruning_bitmap.as_ref()
     }
 
     /// Attach the build's verifier only for a single join key. Composite keys
@@ -263,6 +260,7 @@ impl PhysicalExpr for BloomLookupExpr {
             children,
             self.random_state.clone(),
             Arc::clone(&self.bloom),
+            self.pruning_bitmap.clone(),
         );
         lookup.verification = verification;
         Ok(Arc::new(lookup))

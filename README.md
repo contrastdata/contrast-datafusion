@@ -17,7 +17,7 @@
   under the License.
 -->
 
-> **This is [Lakeserve](https://github.com/contrastdata/lakeserve)'s fork of Apache DataFusion.** Branch `lakeserve` is upstream 55.2.0 with the changes Lakeserve needs; Lakeserve builds against the tags of this branch that its `Cargo.toml` pins (such as `contrast-55.2.0-1`). For DataFusion itself, use [apache/datafusion](https://github.com/apache/datafusion). Changes to the fork go through pull requests against `lakeserve`; the rest of this README is upstream's.
+> **This is [Lakeserve](https://github.com/contrastdata/lakeserve)'s fork of Apache DataFusion.** Branch `lakeserve` is upstream 56.0.0 with the changes Lakeserve needs; Lakeserve builds against the tags of this branch that its `Cargo.toml` pins (such as `contrast-56.0.0-1`). For DataFusion itself, use [apache/datafusion](https://github.com/apache/datafusion). Changes to the fork go through pull requests against `lakeserve`; the rest of this README is upstream's.
 
 # Apache DataFusion
 
@@ -101,7 +101,7 @@ Here are links to important resources:
 - [Rust DataFrame API](https://datafusion.apache.org/user-guide/dataframe.html)
 - [Rust API docs](https://docs.rs/datafusion/latest/datafusion)
 - [Rust Examples](https://github.com/apache/datafusion/tree/main/datafusion-examples)
-- [Python DataFrame API](https://arrow.apache.org/datafusion-python/)
+- [Python DataFrame API](https://datafusion.apache.org/python/)
 - [Architecture](https://docs.rs/datafusion/latest/datafusion/index.html#architecture)
 
 ## What can you do with this crate?

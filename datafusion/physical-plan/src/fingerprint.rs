@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Fingerprints of plans: a digest for each node of a plan that two nodes
 //! share only if they return the same rows, whatever their order and however
@@ -790,6 +777,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(deprecated)]
     fn a_dynamic_filter_is_told_by_where_it_is_filled_and_read() {
         let dynamic = || {
             Arc::new(DynamicFilterPhysicalExpr::new(
@@ -996,9 +984,7 @@ mod tests {
             None,
         );
         let described = FieldMetadata::new(
-            [("unit".to_string(), "m".to_string())]
-                .into_iter()
-                .collect(),
+            std::iter::once(("unit".to_string(), "m".to_string())).collect(),
         );
         let returning = |data_type: DataType| -> Arc<dyn PhysicalExpr> {
             let function = Function {
@@ -1176,6 +1162,29 @@ mod tests {
         );
     }
 
+    /// How many keys of a null-aware join are the values of its `NOT IN`,
+    /// and which are the keys of its correlation, changes its rows.
+    #[test]
+    fn the_value_keys_of_a_null_aware_join_change_the_fingerprint() {
+        let with = |null_aware: bool, value_keys: usize| {
+            let on = vec![
+                (column("a", 0), column("c", 0)),
+                (column("b", 1), column("d", 1)),
+            ];
+            let (left, right) = (table(&["a", "b"]), table(&["c", "d"]));
+            let join = HashJoinExecBuilder::new(left, right, on, JoinType::LeftAnti)
+                .with_partition_mode(PartitionMode::CollectLeft)
+                .with_null_aware(null_aware)
+                .with_null_aware_value_keys(value_keys)
+                .build()
+                .unwrap();
+            of(&(Arc::new(join) as Plan)).fingerprint.unwrap()
+        };
+        let fingerprints = [with(false, 0), with(true, 1), with(true, 2)];
+        let distinct = fingerprints.iter().collect::<HashSet<_>>();
+        assert_eq!(distinct.len(), fingerprints.len());
+    }
+
     #[test]
     fn the_inputs_of_a_node_are_told_apart_and_in_their_order() {
         let ab = || table(&["a", "b"]);
@@ -1346,6 +1355,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(deprecated)]
     fn every_parameter_of_an_aggregation_changes_the_fingerprint() {
         let single = |function: Arc<AggregateUDF>, alias, distinct, filter| {
             let input = numbers(DataType::Int64);
@@ -1495,6 +1505,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(deprecated)]
     fn states_cut_short_by_a_limit_finish_as_one_of_several_valid_results() {
         let input_schema = numbers(DataType::Int64).schema();
         let groups = |mode: AggregateMode, limit: Option<usize>, input: Plan| -> Plan {
@@ -1827,6 +1838,67 @@ mod tests {
         // A subquery that returns one of several valid values.
         let limited: Plan = Arc::new(GlobalLimitExec::new(one(), 0, Some(1)));
         assert!(of(&plan(0, limited, other()).0).any_valid);
+    }
+
+    /// The field of the value of a subquery, as its metadata, is the field
+    /// of what reads it.
+    #[test]
+    fn a_scalar_subquery_is_told_by_the_metadata_of_its_value() {
+        let projected_value = |metadata: Option<FieldMetadata>| {
+            let results = ScalarSubqueryResults::new(1);
+            let value = ScalarValue::Int32(Some(1));
+            results.set(SubqueryIndex::new(0), value).unwrap();
+            let value = ScalarSubqueryExpr::new_with_metadata(
+                DataType::Int32,
+                true,
+                metadata,
+                SubqueryIndex::new(0),
+                results,
+            );
+            projected(Arc::new(value)).unwrap()
+        };
+        let described = FieldMetadata::new(
+            std::iter::once(("unit".to_string(), "m".to_string())).collect(),
+        );
+        assert_eq!(projected_value(None), projected_value(None));
+        assert_ne!(projected_value(None), projected_value(Some(described)));
+    }
+
+    /// Which groups a top-k aggregation keeps depends on where it places
+    /// the groups whose value is NULL.
+    #[test]
+    fn a_top_k_aggregation_is_told_by_where_its_nulls_go() {
+        let fields = ["a", "b"].map(|name| Field::new(name, DataType::Int64, false));
+        let input_schema = Arc::new(Schema::new(fields.to_vec()));
+        let top = |nulls_first: bool| {
+            let input: Plan = Arc::new(EmptyExec::new(Arc::clone(&input_schema)));
+            let min = AggregateExprBuilder::new(min_udaf(), vec![column("b", 1)])
+                .schema(Arc::clone(&input_schema))
+                .alias("m")
+                .build()
+                .unwrap();
+            let group_by =
+                PhysicalGroupBy::new_single(vec![(column("a", 0), "a".to_string())]);
+            let aggregate = AggregateExec::try_new(
+                AggregateMode::Single,
+                group_by,
+                vec![Arc::new(min)],
+                vec![None],
+                input,
+                Arc::clone(&input_schema),
+            )
+            .unwrap();
+            let options = SortOptions {
+                descending: false,
+                nulls_first,
+            };
+            let top = aggregate.try_optimize_topk(3, "m", options).unwrap().data;
+            of(&(Arc::new(top) as Plan))
+        };
+        let (first, last) = (top(true), top(false));
+        assert!(first.fingerprint.is_ok(), "{first:?}");
+        assert!(first.any_valid);
+        assert_ne!(first.fingerprint, last.fingerprint);
     }
 
     #[test]
@@ -2226,19 +2298,32 @@ mod tests {
     }
 
     #[test]
-    fn a_limit_is_told_by_the_order_it_needs_of_its_input() {
+    fn a_limit_is_told_by_the_order_of_its_input() {
+        // A table that keeps to the order of its rows without writing it, as
+        // a scan of files does.
+        let rows = |ordering: Option<LexOrdering>| -> Plan {
+            let rows = TestMemoryExec::try_new(&[vec![]], schema(&["a", "b"]), None)
+                .unwrap()
+                .try_with_sort_information(ordering.into_iter().collect())
+                .unwrap();
+            Arc::new(TestMemoryExec::update_cache(&Arc::new(rows)))
+        };
+        let of = |plan: Plan| {
+            let salt = Fingerprint::from_bytes([1; 16]);
+            let rule = |plan: &dyn ExecutionPlan, _: &mut Fingerprinter| {
+                plan.is::<TestMemoryExec>()
+                    .then_some(Ok(NodeFingerprint::Deterministic))
+            };
+            fingerprint_plan(plan.as_ref(), &salt, &rule)
+        };
         let global = |ordering: Option<LexOrdering>| {
-            let mut limit = GlobalLimitExec::new(table(&["a", "b"]), 0, Some(5));
-            limit.set_required_ordering(ordering);
-            of(&(Arc::new(limit) as Plan))
+            of(Arc::new(GlobalLimitExec::new(rows(ordering), 0, Some(5))))
         };
         let local = |ordering: Option<LexOrdering>, fetch: usize| {
-            let mut limit = LocalLimitExec::new(table(&["a", "b"]), fetch);
-            limit.set_required_ordering(ordering);
-            of(&(Arc::new(limit) as Plan))
+            of(Arc::new(LocalLimitExec::new(rows(ordering), fetch)))
         };
         // The first rows in an order are not the first rows in no order, nor
-        // those in another: the input has the order without writing it.
+        // those in another.
         let limits = [
             global(None),
             global(ordered_by("a", 0)),
@@ -2463,6 +2548,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(deprecated)]
     fn a_sort_and_an_aggregation_fill_the_filters_that_their_inputs_read() {
         let dynamic = |name: &str, index: usize| {
             Arc::new(DynamicFilterPhysicalExpr::new(

@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use datafusion_common::internal_datafusion_err;
 use std::collections::VecDeque;
@@ -52,7 +39,7 @@ const LIMIT_SCALE_UP: usize = 4;
 ///
 /// Files are planned in order, each with at most one planner I/O outstanding:
 /// [`Morselizer::files_ahead`] files ahead of the one being read, up to
-/// `max_lookahead` once planning prunes a file. Under a row limit nothing is planned ahead until
+/// `max_lookahead` once planning prunes a file of a queue no sibling shares. Under a row limit nothing is planned ahead until
 /// files come up short of it, and then in growing waves (see [`ScanState::wanted_under_limit`]).
 /// Nothing is planned ahead while the morselizer would plan a file differently later; from a queue
 /// shared with siblings, only while a file is left for each of them.
@@ -191,7 +178,7 @@ impl ScanState {
         loop {
             let before = self.files.len();
             self.files
-                .retain(|file| !(file.is_finished() && !file.has_data));
+                .retain(|file| !file.is_finished() || file.has_data);
             if self.remain.is_some() {
                 // A file pruned whole came up short of the limit.
                 self.short += before - self.files.len();
@@ -313,7 +300,15 @@ impl ScanState {
             }
             Ok(None) => {
                 self.metrics.files_processed.add(1);
-                if !file.has_data && file.is_finished() {
+                // A stream whose files planning prunes whole reads nothing meanwhile, and plans
+                // further ahead. Not from a queue shared with siblings: the files it would take
+                // ahead and find data in, it would read one after another while its siblings
+                // idle. Planning prunes a file range whose row groups are all pruned without a
+                // morsel (#26476), so a selective scan would hoard most of its files.
+                if !file.has_data
+                    && file.is_finished()
+                    && !self.work_source.has_siblings()
+                {
                     self.lookahead = self.max_lookahead;
                 }
             }

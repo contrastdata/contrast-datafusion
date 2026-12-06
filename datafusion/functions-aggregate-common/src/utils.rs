@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use arrow::array::{
     Array, ArrayRef, ArrowNativeTypeOp, ArrowPrimitiveType, PrimitiveArray,
@@ -23,10 +10,10 @@ use arrow::datatypes::{
     ArrowNativeType, DataType, DecimalType, Field, FieldRef, ToByteSlice,
 };
 use datafusion_common::cast::{as_list_array, as_primitive_array};
+use datafusion_common::float_semantics::normalize_floats_for_equality;
 use datafusion_common::hash_utils::RandomState;
 use datafusion_common::utils::SingleRowListArrayBuilder;
 use datafusion_common::utils::memory::estimate_memory_size;
-use datafusion_common::utils::normalize_float_for_equality;
 use datafusion_common::{
     HashSet, Result, ScalarValue, exec_err, internal_datafusion_err,
 };
@@ -235,13 +222,13 @@ impl<T: ArrowPrimitiveType> GenericDistinctBuffer<T> {
 
         // Floats are distinct under SQL equality, as grouping compares them:
         // -0.0 as +0.0 and every NaN as the canonical NaN.
-        let values = normalize_float_for_equality(&values[0]);
+        let values = normalize_floats_for_equality(&values[0]);
         let arr = as_primitive_array::<T>(&values)?;
         if arr.null_count() > 0 {
             self.values.extend(arr.iter().flatten().map(Hashable));
         } else {
             self.values
-                .extend(arr.values().iter().cloned().map(Hashable));
+                .extend(arr.values().iter().copied().map(Hashable));
         }
 
         Ok(())

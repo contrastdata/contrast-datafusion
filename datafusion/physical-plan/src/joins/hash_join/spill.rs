@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! A hash join that spills what does not fit (a hybrid hash join).
 //!
@@ -469,6 +456,61 @@ impl SpilledBuild {
                 probes: std::mem::take(&mut probe_files[group]),
             })
             .collect()
+    }
+}
+
+/// The groups a prepared build spilled, which the joins that probe the build share: each joins
+/// them with its own probe rows, by joins of its own over the same build files, which live as
+/// long as one of those joins or the build holds them.
+pub(super) struct SharedSpill {
+    level: usize,
+    spilled: Vec<bool>,
+    build_files: Vec<Option<Arc<dyn SpillFile>>>,
+    sizes: Vec<(usize, usize)>,
+}
+
+impl SpilledBuild {
+    /// The groups this build side spilled, without what one join's probe streams keep of them:
+    /// the room of its table goes back to the pool, as no join takes the table's place.
+    pub(super) fn into_shared(self) -> SharedSpill {
+        SharedSpill {
+            level: self.spill.level,
+            spilled: self.spilled,
+            build_files: self.build_files,
+            sizes: self.sizes,
+        }
+    }
+}
+
+impl SharedSpill {
+    /// The build rows on disk.
+    pub(super) fn rows(&self) -> usize {
+        self.sizes.iter().map(|(_, rows)| rows).sum()
+    }
+
+    /// The spilled groups as one join sees them, which writes its probe rows of them with
+    /// `spill`'s managers from `streams` probe streams, and whose joins of the groups take their
+    /// bytes from `room`. The table that the groups kept in memory stays for the other joins, so
+    /// this join leaves no room to join the groups in: it joins them one at a time.
+    pub(super) fn probed_by(
+        &self,
+        spill: JoinSpill,
+        streams: usize,
+        room: Arc<Room>,
+    ) -> SpilledBuild {
+        SpilledBuild {
+            spill: JoinSpill {
+                level: self.level,
+                ..spill
+            },
+            spilled: self.spilled.clone(),
+            build_files: self.build_files.clone(),
+            probe_files: Mutex::new(vec![vec![]; GROUPS]),
+            streams: AtomicUsize::new(streams),
+            parallelism: 1,
+            sizes: self.sizes.clone(),
+            room,
+        }
     }
 }
 

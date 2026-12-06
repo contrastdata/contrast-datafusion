@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! A partial aggregation over grouping sets that aggregates its input rows once, into the set
 //! of all its group expressions, and each other set from the states of a finer set.
@@ -56,12 +43,12 @@ use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion_expr::{EmitTo, GroupsAccumulator};
 use futures::stream::{Stream, StreamExt};
 
+use super::aggregate_hash_table::create_group_accumulator;
 use super::group_id_array;
-use super::group_values::{GroupValues, new_group_values};
-use super::grouped_hash_stream::create_group_accumulator;
-use super::order::GroupOrdering;
-use super::{AggregateExec, aggregate_expressions};
-use crate::metrics::{BaselineMetrics, Count, MetricBuilder};
+use super::group_values::{GroupValues, aggregate_sub_metrics, new_group_values};
+use super::order::GroupClustering;
+use super::{AggregateExec, aggregate_expressions, aggregate_metric_label};
+use crate::metrics::{BaselineMetrics, Count, ExecutionPlanMetricsSet, MetricBuilder};
 use crate::{ExecutionPlan, RecordBatchStream, SendableRecordBatchStream};
 
 /// The grouping set that holds every group expression, if `groups` has it, by its null mask.
@@ -152,15 +139,15 @@ impl GroupingSetCascadeStream {
         let root_agg = agg.grouping_set_cascade_root()?;
         let input = root_agg.execute(partition, Arc::clone(context))?;
         let schema = Arc::clone(&agg.schema);
-        let groups = agg.group_by.groups().to_vec();
+        let groups = agg.group_by().groups().to_vec();
         let root = root_set(&groups).ok_or_else(|| {
             internal_datafusion_err!("grouping sets without a root set")
         })?;
-        let num_keys = agg.group_by.expr().len();
+        let num_keys = agg.group_by().expr().len();
 
-        let mut state_columns = Vec::with_capacity(agg.aggr_expr.len());
+        let mut state_columns = Vec::with_capacity(agg.aggr_expr().len());
         let mut start = num_keys + 1;
-        for expr in agg.aggr_expr.iter() {
+        for expr in agg.aggr_expr().iter() {
             let len = expr.state_fields()?.len();
             state_columns.push(start..start + len);
             start += len;
@@ -203,7 +190,7 @@ impl GroupingSetCascadeStream {
             let group_values = if keys.is_empty() {
                 None
             } else {
-                Some(new_group_values(key_schema, &GroupOrdering::None)?)
+                Some(new_group_values(key_schema, &GroupClustering::None)?)
             };
             let index = tables.len();
             tables.push(SetTable {
@@ -211,10 +198,19 @@ impl GroupingSetCascadeStream {
                 keys,
                 group_values,
                 holds_empty_group: false,
+                // The merges' metrics are a set of their own, which no plan shows: the root
+                // set's partial aggregation shows the plan's.
                 accumulators: agg
-                    .aggr_expr
+                    .aggr_expr()
                     .iter()
-                    .map(create_group_accumulator)
+                    .zip(aggregate_sub_metrics(
+                        &ExecutionPlanMetricsSet::new(),
+                        partition,
+                        agg.aggr_expr()
+                            .iter()
+                            .map(|expr| aggregate_metric_label(expr)),
+                    ))
+                    .map(|(expr, metrics)| create_group_accumulator(expr, metrics))
                     .collect::<Result<_>>()?,
                 children: vec![],
             });
@@ -224,7 +220,7 @@ impl GroupingSetCascadeStream {
             }
         }
 
-        let null_arguments = aggregate_expressions(&agg.aggr_expr, &agg.mode, 0)?
+        let null_arguments = aggregate_expressions(agg.aggr_expr(), &agg.mode, 0)?
             .iter()
             .map(|arguments| {
                 arguments

@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! The one batch a hash join's build side is indexed in.
 //!
@@ -37,7 +24,7 @@ use datafusion_common::Result;
 
 /// The batches concatenated into one, with the values of a view column that
 /// holds much less than its buffers copied into buffers of its own.
-pub(super) fn concat_build_batches<'a>(
+pub(super) fn concat_compacted<'a>(
     schema: &SchemaRef,
     batches: impl IntoIterator<Item = &'a RecordBatch> + Clone,
 ) -> Result<RecordBatch> {
@@ -51,7 +38,7 @@ pub(super) fn concat_build_batches<'a>(
     Ok(RecordBatch::try_new(Arc::clone(schema), columns)?)
 }
 
-/// [`concat_build_batches`] on up to `threads` threads: each column on threads
+/// [`concat_compacted`] on up to `threads` threads: each column on threads
 /// of its own, and the rows of a fixed-width or view column split between them
 /// (see [`concat_column_in_parts`]).
 pub(super) fn concat_build_batches_in_parallel(
@@ -270,7 +257,7 @@ fn concat_views<T: ByteViewType>(
     Arc::new(unsafe {
         GenericByteViewArray::<T>::new_unchecked(
             ScalarBuffer::from(views),
-            buffers,
+            buffers.into(),
             nulls,
         )
     })
@@ -414,7 +401,7 @@ mod tests {
         for batches in [&parts, &gathered, &sliced, &mixed] {
             let schema = batches[0].schema();
             let refs: Vec<&RecordBatch> = batches.iter().collect();
-            let serial = concat_build_batches(&schema, batches).unwrap();
+            let serial = concat_compacted(&schema, batches).unwrap();
             for threads in [1, 2, 3, 8, 64] {
                 assert_eq!(
                     concat_build_batches_in_parallel(&schema, &refs, threads).unwrap(),
@@ -439,7 +426,7 @@ mod tests {
     fn batches_with_their_own_buffers_keep_them() {
         let schema = schema();
         let batches: Vec<_> = (0..4).map(|i| names(&schema, i * 100, 100)).collect();
-        let batch = concat_build_batches(&schema, &batches).unwrap();
+        let batch = concat_compacted(&schema, &batches).unwrap();
         let name = batch.column(1).as_string_view();
         let buffers: usize = batches
             .iter()
@@ -470,7 +457,7 @@ mod tests {
                 RecordBatch::try_new(Arc::clone(&schema), columns).unwrap()
             })
             .collect();
-        let batch = concat_build_batches(&schema, &gathered).unwrap();
+        let batch = concat_compacted(&schema, &gathered).unwrap();
         let name = batch.column(1).as_string_view();
         let retained: usize = name.data_buffers().iter().map(|b| b.capacity()).sum();
         let original: usize = build_buffers.iter().map(|b| b.capacity()).sum();
@@ -494,7 +481,7 @@ mod tests {
             .unwrap()
         };
         let batches = vec![short(0), short(3)];
-        let batch = concat_build_batches(&schema, &batches).unwrap();
+        let batch = concat_compacted(&schema, &batches).unwrap();
         assert_eq!(batch, concat_batches(&schema, &batches).unwrap());
         assert!(batch.column(1).as_string_view().data_buffers().is_empty());
     }

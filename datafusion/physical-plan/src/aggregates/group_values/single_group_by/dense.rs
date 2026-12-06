@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! A [`GroupValues`] for a single column of integers, which groups values
 //! within a small range by their distance above the smallest, and others in
@@ -35,7 +22,7 @@ use datafusion_common::utils::memory::estimate_peak_capacity;
 use datafusion_common::utils::split_vec_min_alloc;
 use datafusion_common::{Result, internal_err};
 use datafusion_execution::memory_pool::proxy::VecAllocExt;
-use datafusion_expr::EmitTo;
+use datafusion_expr::{EmitTo, GroupSelection};
 use datafusion_physical_expr_common::group_hash_table::GroupHashTable;
 use half::f16;
 use std::mem::size_of;
@@ -380,7 +367,8 @@ where
     }
 
     fn size(&self) -> usize {
-        self.table.size()
+        size_of::<Self>()
+            + self.table.size()
             + self.values.allocated_size()
             + self.hashes.allocated_size()
             + self.dense.as_ref().map_or(0, DenseIndex::size)
@@ -390,7 +378,8 @@ where
         // The table may index every value: it rebuilds from them once the dense
         // index gives up.
         let groups = self.values.len().saturating_add(num_rows);
-        self.table.size_to_hold(groups)
+        size_of::<Self>()
+            + self.table.size_to_hold(groups)
             + estimate_peak_capacity(self.values.capacity(), groups)
                 * size_of::<T::Native>()
             + estimate_peak_capacity(self.hashes.capacity(), num_rows) * size_of::<u64>()
@@ -463,6 +452,45 @@ where
         Ok(vec![Arc::new(array.with_data_type(self.data_type.clone()))])
     }
 
+    fn values_preserving(
+        &mut self,
+        selection: GroupSelection<'_>,
+    ) -> Result<Vec<ArrayRef>> {
+        selection.validate_num_groups(self.values.len())?;
+        let values: Vec<T::Native> =
+            selection.iter().map(|index| self.values[index]).collect();
+        let nulls = if let Some(null_group) = self.null_group {
+            let mut nulls = NullBufferBuilder::new(values.len());
+            for index in selection.iter() {
+                if index == null_group {
+                    nulls.append_null();
+                } else {
+                    nulls.append_non_null();
+                }
+            }
+            nulls.finish()
+        } else {
+            None
+        };
+        let array = PrimitiveArray::<T>::new(values.into(), nulls)
+            .with_data_type(self.data_type.clone());
+        Ok(vec![Arc::new(array)])
+    }
+
+    fn supports_values_preserving(&self) -> bool {
+        true
+    }
+
+    fn shrink_to_fit(&mut self) {
+        self.values.shrink_to_fit();
+        self.hashes = Vec::new();
+        // The groups left are indexed afresh in a table sized for them,
+        // unless the dense index holds them.
+        if self.dense.is_none() {
+            self.rebuild_table();
+        }
+    }
+
     fn clear_shrink(&mut self, num_rows: usize) {
         if let Some(dense) = &mut self.dense {
             *dense = DenseIndex::default();
@@ -477,6 +505,7 @@ where
             } else {
                 Table::Large(GroupHashTable::with_capacity(num_rows))
             };
+        self.null_group = None;
     }
 }
 
@@ -953,6 +982,72 @@ mod tests {
         Ok(())
     }
 
+    /// `size` counts the struct, the table, the values, the hashes and the
+    /// dense index, whichever of them holds the groups.
+    #[test]
+    fn size_counts_every_buffer() -> Result<()> {
+        let accounted = |gv: &GroupValuesDense<Int64Type>| {
+            size_of::<GroupValuesDense<Int64Type>>()
+                + gv.table.size()
+                + gv.values.allocated_size()
+                + gv.hashes.allocated_size()
+                + gv.dense.as_ref().map_or(0, DenseIndex::size)
+        };
+        let mut gv = GroupValuesDense::<Int64Type>::new(DataType::Int64);
+        let mut groups = vec![];
+        assert_eq!(gv.size(), accounted(&gv));
+        let dense: ArrayRef = Arc::new(Int64Array::from_iter_values(0..500));
+        gv.intern(&[dense], &mut groups)?;
+        assert!(gv.dense.is_some());
+        assert_eq!(gv.size(), accounted(&gv));
+        let wide: ArrayRef = Arc::new(Int64Array::from_iter_values(
+            (0..500).map(|v| v * 1_000_003),
+        ));
+        gv.intern(&[wide], &mut groups)?;
+        assert!(gv.dense.is_none());
+        assert_eq!(gv.size(), accounted(&gv));
+        gv.emit(EmitTo::First(200))?;
+        gv.shrink_to_fit();
+        assert_eq!(gv.size(), accounted(&gv));
+        gv.clear_shrink(16);
+        assert_eq!(gv.size(), accounted(&gv));
+        Ok(())
+    }
+
+    #[test]
+    fn clear_shrink_reset_null_group() -> Result<()> {
+        let mut gv = GroupValuesDense::<Int32Type>::new(DataType::Int32);
+        let mut groups = vec![];
+        let arr: ArrayRef = Arc::new(Int32Array::from(vec![Some(1), None, Some(2)]));
+        gv.intern(&[arr], &mut groups)?;
+        assert_eq!(groups, vec![0, 1, 2]);
+        gv.clear_shrink(0);
+        let arr: ArrayRef = Arc::new(Int32Array::from(vec![None::<i32>]));
+        gv.intern(&[arr], &mut groups)?;
+        assert_eq!(groups, vec![0]);
+        Ok(())
+    }
+
+    /// The values of selected groups are read without changing the groups.
+    #[test]
+    fn values_preserving_keeps_groups() -> Result<()> {
+        let mut gv = GroupValuesDense::<Int32Type>::new(DataType::Int32);
+        let mut groups = vec![];
+        let arr: ArrayRef = Arc::new(Int32Array::from(vec![Some(7), None, Some(3)]));
+        gv.intern(&[arr], &mut groups)?;
+        let selection = GroupSelection::try_from_indices(&[2, 1, 0], 3)?;
+        let values = gv.values_preserving(selection)?;
+        assert_eq!(
+            values[0].as_primitive::<Int32Type>(),
+            &Int32Array::from(vec![Some(3), None, Some(7)])
+        );
+        assert_eq!(gv.len(), 3);
+        let arr: ArrayRef = Arc::new(Int32Array::from(vec![Some(3), Some(7), None]));
+        gv.intern(&[arr], &mut groups)?;
+        assert_eq!(groups, vec![2, 0, 1]);
+        Ok(())
+    }
+
     /// Runs of equal values keep the group of their first value, across NULLs
     /// and batches, in the small and in the large table.
     #[test]
@@ -962,7 +1057,7 @@ mod tests {
             let mut expected = vec![0];
             for i in 0..distinct {
                 let value = Some(i as i64 * 7919 % 1_000_003);
-                for _ in 0..i % 4 + 1 {
+                for _ in 0..=(i % 4) {
                     rows.push(value);
                     expected.push(i + 1);
                 }

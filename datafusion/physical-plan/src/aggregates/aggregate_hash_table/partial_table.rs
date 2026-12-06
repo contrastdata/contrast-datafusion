@@ -1,34 +1,20 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use std::marker::PhantomData;
 use std::ops::Range;
 use std::sync::Arc;
 
+use crate::aggregates::group_values::{AccumulatorPhase, new_group_values};
+use crate::aggregates::order::GroupClustering;
+use crate::aggregates::{AggregateExec, evaluate_group_by};
 use arrow::array::{ArrayRef, UInt64Array};
 use arrow::compute::{partition, take};
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use datafusion_common::{Result, assert_eq_or_internal_err};
 use datafusion_expr::EmitTo;
-
-use crate::aggregates::AggregateExec;
-use crate::aggregates::group_values::new_group_values;
-use crate::aggregates::order::GroupOrdering;
 
 use super::common::{
     AggregateHashTable, AggregateHashTableBuffer, AggregateHashTableState,
@@ -55,7 +41,7 @@ impl AggregateHashTable<PartialMarker> {
             Arc::clone(&output_schema),
             output_schema,
             batch_size,
-            agg.filter_expr.iter().cloned().collect(),
+            agg.filter_expr().to_vec(),
         )
     }
 
@@ -68,7 +54,10 @@ impl AggregateHashTable<PartialMarker> {
     pub(in crate::aggregates) fn next_output_batch(
         &mut self,
     ) -> Result<Option<RecordBatch>> {
-        self.next_output_batch_inner(HashAggregateAccumulator::state)
+        self.next_output_batch_inner(
+            HashAggregateAccumulator::state,
+            AccumulatorPhase::State,
+        )
     }
 
     /// In skip-partial-aggregation optimization, when a decision has been made to skip
@@ -79,7 +68,7 @@ impl AggregateHashTable<PartialMarker> {
     ) -> Result<AggregateHashTable<PartialSkipMarker>> {
         let state = self.state.building();
         let group_schema = state.group_by.group_schema(&self.input_schema)?;
-        let group_values = new_group_values(group_schema, &GroupOrdering::None)?;
+        let group_values = new_group_values(group_schema, &GroupClustering::None)?;
         let accumulators = state
             .accumulators
             .iter()
@@ -88,6 +77,11 @@ impl AggregateHashTable<PartialMarker> {
 
         Ok(AggregateHashTable {
             group_by_metrics: self.group_by_metrics.clone(),
+            aggregate_argument_metrics: self.aggregate_argument_metrics.clone(),
+            aggregate_accumulator_metrics: Arc::clone(
+                &self.aggregate_accumulator_metrics,
+            ),
+            aggregate_submetrics: self.aggregate_submetrics.clone(),
             input_schema: Arc::clone(&self.input_schema),
             output_schema: Arc::clone(&self.output_schema),
             state_schema: Arc::clone(&self.state_schema),
@@ -110,7 +104,11 @@ impl AggregateHashTable<PartialMarker> {
         &mut self,
         batch: &RecordBatch,
     ) -> Result<()> {
-        self.aggregate_batch_inner::<true>(batch, HashAggregateAccumulator::update_batch)
+        self.aggregate_batch_inner::<true>(
+            batch,
+            HashAggregateAccumulator::update_batch,
+            AccumulatorPhase::Update,
+        )
     }
 
     pub(in crate::aggregates) fn start_output(&mut self) -> Result<()> {
@@ -125,20 +123,19 @@ impl AggregateHashTable<PartialSkipMarker> {
         &mut self,
         batch: &RecordBatch,
     ) -> Result<RecordBatch> {
-        let evaluated_batch = self.evaluate_batch(batch)?;
+        let state = self.state.building_mut();
+        let grouping_set_args = self
+            .group_by_metrics
+            .time_group_key_preparation(|| evaluate_group_by(&state.group_by, batch))?;
 
         assert_eq_or_internal_err!(
-            evaluated_batch.grouping_set_args.len(),
+            grouping_set_args.len(),
             1,
             "group_values expected to have single element"
         );
-        let mut output = evaluated_batch
-            .grouping_set_args
-            .into_iter()
-            .next()
-            .unwrap_or_default();
+        let mut output = grouping_set_args.into_iter().next().unwrap_or_default();
 
-        let state = self.state.building_mut();
+        let accumulator_metrics = Arc::clone(&self.aggregate_accumulator_metrics);
         if let Some(runs) = runs_of_equal_keys(&output, batch.num_rows()) {
             let groups = runs
                 .iter()
@@ -153,25 +150,36 @@ impl AggregateHashTable<PartialSkipMarker> {
                 .iter()
                 .map(|keys| take(keys.as_ref(), &starts, None))
                 .collect::<Result<Vec<_>, _>>()?;
-            for (acc, values) in state
-                .accumulators
-                .iter_mut()
-                .zip(evaluated_batch.accumulator_args.iter())
-            {
-                acc.update_batch(values, &groups, runs.len())?;
-                output.extend(acc.state(EmitTo::All)?);
+            for (idx, acc) in state.accumulators.iter_mut().enumerate() {
+                let values = self.group_by_metrics.time_aggregate_arguments(|| {
+                    self.aggregate_argument_metrics
+                        .time(idx, || acc.evaluate_compacted_args(batch))
+                })?;
+                accumulator_metrics.time(idx, AccumulatorPhase::Update, || {
+                    acc.update_batch(&values, &groups, runs.len())
+                })?;
+                output.extend(accumulator_metrics.time(
+                    idx,
+                    AccumulatorPhase::State,
+                    || acc.state(EmitTo::All),
+                )?);
             }
             return Ok(RecordBatch::try_new(
                 Arc::clone(&self.output_schema),
                 output,
             )?);
         }
-        for (acc, values) in state
-            .accumulators
-            .iter_mut()
-            .zip(evaluated_batch.accumulator_args.iter())
-        {
-            output.extend(acc.convert_to_state(values)?);
+        for (idx, acc) in state.accumulators.iter_mut().enumerate() {
+            let values = self.group_by_metrics.time_aggregate_arguments(|| {
+                self.aggregate_argument_metrics
+                    .time(idx, || acc.evaluate_row_aligned_args(batch))
+            })?;
+
+            output.extend(accumulator_metrics.time(
+                idx,
+                AccumulatorPhase::ConvertToState,
+                || acc.convert_to_state(&values),
+            )?);
         }
 
         Ok(RecordBatch::try_new(

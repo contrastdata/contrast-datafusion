@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Accumulation of a batch over few groups in lanes, partial states per group that
 //! consecutive rows update in turn so that no update waits on the previous one.
@@ -55,7 +42,7 @@ pub fn can_use_lanes(
 /// Adds one to the lane of each row's group in `lanes`, `group * LANES + row % LANES`.
 #[inline]
 pub fn count_lanes(group_indices: &[usize], lanes: &mut [i64]) {
-    for groups in group_indices.chunks_exact(LANES) {
+    for groups in group_indices.as_chunks::<LANES>().0 {
         for lane in 0..LANES {
             lanes[groups[lane] * LANES + lane] += 1;
         }
@@ -75,8 +62,10 @@ pub fn update_lanes<V: Copy>(
     mut update: impl FnMut(usize, V),
 ) {
     let rows = group_indices
-        .chunks_exact(LANES)
-        .zip(values.chunks_exact(LANES));
+        .as_chunks::<LANES>()
+        .0
+        .iter()
+        .zip(values.as_chunks::<LANES>().0);
     for (groups, values) in rows {
         for lane in 0..LANES {
             update(groups[lane] * LANES + lane, values[lane]);
