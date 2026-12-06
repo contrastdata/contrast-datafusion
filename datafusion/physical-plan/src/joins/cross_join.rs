@@ -762,7 +762,6 @@ mod tests {
         Ok(())
     }
 
-
     async fn join_collect(
         left: Arc<dyn ExecutionPlan>,
         right: Arc<dyn ExecutionPlan>,

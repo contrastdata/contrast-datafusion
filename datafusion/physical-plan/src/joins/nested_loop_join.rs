@@ -5764,7 +5764,7 @@ pub(crate) mod tests {
             None,
         )?;
         let mut stream = join.execute(0, Arc::new(TaskContext::default()))?;
-        let (first, stream) = datafusion_common_runtime::SpawnedTask::spawn(async move {
+        let (first, stream) = SpawnedTask::spawn(async move {
             let first = futures::poll!(stream.next()).is_pending();
             (first, stream)
         })
