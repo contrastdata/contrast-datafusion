@@ -3525,6 +3525,20 @@ pub(crate) fn create_accumulators_with_metrics(
         .collect()
 }
 
+/// Reserves the memory of a new stream's empty table, allocated already, up to `size`, if the
+/// pool grants it at once. A stream that holds nothing yet cannot spill to make room for it, so
+/// it neither waits for these bytes nor fails its query when they are refused: the table is
+/// counted in full when its first batch resizes the reservation.
+pub(crate) fn reserve_initial_table(
+    reservation: &datafusion_execution::memory_pool::MemoryReservation,
+    size: usize,
+) {
+    let missing = size.saturating_sub(reservation.size());
+    if missing > 0 {
+        let _ = reservation.try_grow_optional(missing);
+    }
+}
+
 /// returns a vector of ArrayRefs, where each entry corresponds to either the
 /// final value (mode = Final, FinalPartitioned and Single) or states (mode = Partial)
 pub fn finalize_aggregation(
@@ -5317,8 +5331,9 @@ mod tests {
     }
 
     /// Grouped streams hold their hash table for their whole lifetime, so the
-    /// accumulators' construction-time state is charged at `execute`: it is rejected
-    /// before any input is polled and, when it fits, is visible to the pool.
+    /// accumulators' construction-time state is charged at `execute` when it fits, and is
+    /// visible to the pool. A stream holds nothing it could spill to make room for it, so
+    /// one that does not fit is created without it: its first batch counts the table.
     #[rstest::rstest]
     #[case::partial(AggregateMode::Partial, false)]
     #[case::ordered_partial(AggregateMode::Partial, true)]
@@ -5336,14 +5351,8 @@ mod tests {
             constructor_allocating_grouped_aggregate(mode, ordered, STATE_BYTES)?;
 
         let too_small = new_finite_memory_migrated_hash_ctx(8, STATE_BYTES / 2)?;
-        let err = aggregate
-            .execute_typed(0, &too_small)
-            .err()
-            .expect("initial accumulator state should not fit the pool");
-        assert!(
-            matches!(err.find_root(), DataFusionError::ResourcesExhausted(_)),
-            "Wrong error type: {err}",
-        );
+        let _stream = aggregate.execute_typed(0, &too_small)?;
+        assert!(too_small.memory_pool().reserved() < STATE_BYTES);
 
         let fits = new_finite_memory_migrated_hash_ctx(8, 4 * STATE_BYTES)?;
         let stream = aggregate.execute_typed(0, &fits)?;
@@ -5782,6 +5791,60 @@ mod tests {
         let err = collect(stream.into()).await.unwrap_err().to_string();
         assert!(err.contains("Single hash aggregate cannot spill"), "{err}");
         assert!(err.contains("SingleHashAggregateStream[0]"), "{err}");
+        Ok(())
+    }
+
+    /// A stream created while the pool is full holds nothing it could spill to make room for
+    /// its empty table: it is created all the same, and counts the table once its input comes.
+    #[rstest::rstest]
+    #[case::single(false)]
+    #[case::partial_and_final(true)]
+    #[tokio::test]
+    async fn aggregate_streams_are_created_in_a_full_pool(
+        #[case] two_stage: bool,
+    ) -> Result<()> {
+        use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryConsumer};
+        const LIMIT: usize = 1 << 20;
+        let single = single_test_aggregate()?;
+        let aggregate = if two_stage {
+            let partial = Arc::new(AggregateExec::try_new(
+                AggregateMode::Partial,
+                single.group_expr().clone(),
+                single.aggr_expr().to_vec(),
+                vec![None],
+                Arc::clone(single.input()),
+                single.input_schema(),
+            )?);
+            AggregateExec::try_new(
+                AggregateMode::Final,
+                single.group_expr().as_final(),
+                single.aggr_expr().to_vec(),
+                vec![None],
+                Arc::clone(&partial) as Arc<dyn ExecutionPlan>,
+                partial.schema(),
+            )?
+        } else {
+            single
+        };
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(LIMIT));
+        let task_ctx = Arc::new(
+            TaskContext::default()
+                .with_session_config(migrated_hash_session_config(2))
+                .with_runtime(
+                    RuntimeEnvBuilder::new()
+                        .with_memory_pool(Arc::clone(&pool))
+                        .build_arc()?,
+                ),
+        );
+        let other = MemoryConsumer::new("other operator").register(&pool);
+        other.try_grow(LIMIT)?;
+
+        let stream = aggregate.execute(0, Arc::clone(&task_ctx))?;
+        assert_eq!(pool.reserved(), LIMIT);
+        drop(other);
+        let batches = collect(stream).await?;
+        let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(rows, 3);
         Ok(())
     }
 

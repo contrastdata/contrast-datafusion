@@ -692,7 +692,7 @@ impl PartialHashAggregateStream {
         // Reserve memory for the initial hash table. that we hold for the lifetime of the stream.
         // The groups an earlier run reached may be reserved and allocated already; a table that
         // allocates them as it fills keeps what was reserved for them.
-        reservation.try_resize(hash_table.memory_size().max(reservation.size()))?;
+        super::reserve_initial_table(&reservation, hash_table.memory_size());
 
         Ok(Self {
             schema,
@@ -1223,7 +1223,7 @@ impl FinalHashAggregateStream {
         if handoff.is_some() {
             reservation.resize(size.max(reservation.size()));
         } else {
-            reservation.try_resize(size.max(reservation.size()))?;
+            super::reserve_initial_table(&reservation, size);
         }
 
         Ok(Self {
