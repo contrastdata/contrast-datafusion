@@ -1998,8 +1998,9 @@ fn build_predicate_expression(
         .unwrap_or_else(|| unhandled_hook.handle(expr));
     }
     if let Some(lookup) = expr.downcast_ref::<BloomLookupExpr>() {
+        // The join keys only: a verified lookup's check of the build is a child too.
         return build_hash_lookup_pruning_expr(
-            &lookup.children(),
+            &lookup.on_columns().iter().collect::<Vec<_>>(),
             lookup.pruning_bitmap(),
             schema,
             required_columns,
@@ -2211,6 +2212,13 @@ fn build_key_set_expr(
         ) else {
             continue;
         };
+        // A NULL key is in no summary, so a container whose key is all NULL holds no match.
+        let column: Arc<dyn PhysicalExpr> = Arc::new(column);
+        if let Some(non_null) =
+            build_is_null_column_expr(&column, schema, required_columns, true)
+        {
+            tests.push(non_null);
+        }
         tests.push(Arc::new(KeySetRangeExpr::new(
             min,
             max,
@@ -2844,7 +2852,9 @@ mod tests {
     use datafusion_physical_expr::planner::logical2physical;
     use datafusion_physical_plan::joins::join_hash_map::JoinHashMapU32;
     use datafusion_physical_plan::joins::key_range_bitmap::KeyRangeBitmap;
-    use datafusion_physical_plan::joins::{Map, SeededRandomState};
+    use datafusion_physical_plan::joins::{
+        BuildLookup, HASH_JOIN_SEED, JoinBloomFilter, Map, SeededRandomState,
+    };
     use itertools::Itertools;
     use rstest::rstest;
 
@@ -6499,6 +6509,35 @@ mod tests {
     }
 
     #[test]
+    fn key_summaries_rule_out_containers_of_null_keys() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("i", DataType::Int64, true)]));
+        // [1, 10] holds a key; the second container is all NULL; the third's NULLs are
+        // not counted; the fourth holds NULLs and values outside the keys.
+        let statistics = TestStatistics::new()
+            .with(
+                "i",
+                ContainerStats::new_i64(
+                    vec![Some(1), None, None, Some(1000)],
+                    vec![Some(10), None, None, Some(2000)],
+                ),
+            )
+            .with_null_counts("i", [Some(0), Some(10), None, Some(5)])
+            .with_row_counts("i", [Some(10), Some(10), Some(10), Some(10)]);
+        let i: Arc<dyn PhysicalExpr> = Arc::new(phys_expr::Column::new("i", 0));
+        let keys: Vec<i64> = (5..605).step_by(2).collect();
+        for inner in [None, Some(phys_expr::lit(true))] {
+            let predicate = PruningPredicateBuilder::new()
+                .with_file_schema(Arc::clone(&schema))
+                .try_build(key_set(Arc::clone(&i), keys.clone(), 1024, inner))?;
+            assert_eq!(
+                predicate.prune(&statistics)?,
+                vec![true, false, true, false]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn prune_int32_col_lte_zero() {
         let (schema, statistics) = int32_setup();
 
@@ -8471,6 +8510,65 @@ mod tests {
         // Containers 0 and 2 sit in the gap between 30 and 100000; container 1
         // holds 20. The bitmap excludes the first and third.
         assert_eq!(result, vec![false, true, false]);
+        Ok(())
+    }
+
+    /// A Bloom lookup over `column` carrying a bitmap over `keys`, checked by `verification`
+    /// if given, as a join publishes it for a verified Parquet probe.
+    fn bloom_lookup(
+        column: &Arc<dyn PhysicalExpr>,
+        keys: &[i64],
+        verification: Option<Arc<dyn PhysicalExpr>>,
+    ) -> Arc<dyn PhysicalExpr> {
+        let array: ArrayRef = Arc::new(Int64Array::from(keys.to_vec()));
+        let bitmap = KeyRangeBitmap::try_new(
+            &array,
+            &ScalarValue::Int64(Some(*keys.iter().min().unwrap())),
+            &ScalarValue::Int64(Some(*keys.iter().max().unwrap())),
+            keys.len(),
+        );
+        let lookup = BloomLookupExpr::new(
+            vec![Arc::clone(column)],
+            HASH_JOIN_SEED,
+            BuildLookup::new(Arc::new(JoinBloomFilter::with_keys(keys.len()))),
+            bitmap.map(Arc::new),
+        );
+        Arc::new(match verification {
+            Some(verification) => lookup.with_verification(verification),
+            None => lookup,
+        })
+    }
+
+    #[test]
+    fn bloom_lookup_prunes_by_its_keys_also_when_verified() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("b", DataType::Int64, true)]));
+        let column: Arc<dyn PhysicalExpr> = Arc::new(phys_expr::Column::new("b", 0));
+        let statistics = TestStatistics::new()
+            .with(
+                "b",
+                ContainerStats::new_i64(
+                    vec![Some(5000), Some(15), Some(50000), None],
+                    vec![Some(8000), Some(25), Some(60000), None],
+                ),
+            )
+            .with_null_counts("b", [Some(0), Some(0), Some(0), Some(10)])
+            .with_row_counts("b", [Some(10), Some(10), Some(10), Some(10)]);
+        // The keys 10, 20, 30 and 100000: containers 0 and 2 lie in the gap, and the last
+        // holds only NULLs. A verified lookup's check of the build is one of its children,
+        // and must not hide the key it prunes by.
+        let verification = || Some(phys_expr::lit(true));
+        for lookup in [
+            bloom_lookup(&column, &[10, 20, 30, 100_000], None),
+            bloom_lookup(&column, &[10, 20, 30, 100_000], verification()),
+        ] {
+            let predicate = PruningPredicateBuilder::new()
+                .with_file_schema(Arc::clone(&schema))
+                .try_build(lookup)?;
+            assert_eq!(
+                predicate.prune(&statistics)?,
+                vec![false, true, false, false]
+            );
+        }
         Ok(())
     }
 
