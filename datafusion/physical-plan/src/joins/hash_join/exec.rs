@@ -4764,8 +4764,15 @@ fn concat_build_batches_funded_with(
     let held = inputs_reserved + copy_size;
     let retained = get_record_batch_memory_size(&batch);
     if retained > held {
-        grow_into(reservation, headroom, room, partition, retained - held)?;
-        metrics.build_mem_used.add(retained - held);
+        // The copy is made, so what it holds beyond its estimate, such as a null bitmap over
+        // rows whose batches had none, is counted rather than refused: out of the headroom while
+        // it lasts, and past it without asking the pool, which could only fail the build.
+        let more = retained - held;
+        let ahead = more.min(*headroom);
+        *headroom -= ahead;
+        reservation.backed(ahead);
+        reservation.grow(more - ahead);
+        metrics.build_mem_used.add(more);
     } else {
         match give_back {
             Some(room) => room.keep_part(reservation, held - retained),
@@ -10992,6 +10999,50 @@ mod tests {
         assert_eq!(batch, expected);
         // What the copy retains is held, beside what is left of the headroom.
         assert!(reservation.size() >= get_record_batch_memory_size(&batch) + headroom);
+        Ok(())
+    }
+
+    /// A build side that spilled holds the bytes of its rows as headroom for their copy. A copy
+    /// that takes more than estimated, as one with a null bitmap over rows whose batches had
+    /// none, is counted once it is made rather than refused: that memory is in use.
+    #[test]
+    fn concat_build_batches_counts_a_copy_beyond_its_headroom() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, true)]));
+        let mut batches = (0..4)
+            .map(|b| {
+                let values: Int32Array = if b == 0 {
+                    (0..1000).map(|i| (i % 7 != 0).then_some(i)).collect()
+                } else {
+                    Int32Array::from_iter_values(0..1000)
+                };
+                RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(values)])
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let expected = concat_batches(&schema, batches.iter())?;
+        let retained = get_record_batch_memory_size(&expected);
+        let estimate = estimate_build_copy(&batches)?;
+        assert!(retained > estimate, "{retained} <= {estimate}");
+        let metrics = BuildProbeJoinMetrics::new(0, &ExecutionPlanMetricsSet::new());
+
+        // As after a spill: the reservation holds the headroom for the copy and no inputs.
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(estimate));
+        let mut reservation = MemoryConsumer::new("HashJoinInput").register(&pool);
+        reservation.try_grow(estimate)?;
+        let mut headroom = estimate;
+        let batch = concat_build_batches_funded(
+            &schema,
+            &mut batches,
+            0,
+            &mut reservation,
+            &metrics,
+            &mut headroom,
+            None,
+            None,
+            None,
+        )?;
+        assert_eq!(batch, expected);
+        assert_eq!(headroom, 0);
+        assert_eq!(reservation.size(), retained);
         Ok(())
     }
 
