@@ -1200,13 +1200,14 @@ mod tests {
                     .return_none(),
             );
         }
-        let test = test
+        let mut test = test
             .with_file(
                 MockPlanner::builder("file7.parquet")
                     .add_plan(MockPlanBuilder::new().with_morsel(MorselId(10), 42))
                     .return_none(),
             )
             .with_max_lookahead(16);
+        test.morselizer = test.morselizer.with_files_ahead(16);
 
         // File 1 is planned alone. Each file pruned doubles the lookahead: files 2 to 4
         // are planned together, then the remaining three; file 7 has data.
@@ -1272,6 +1273,50 @@ mod tests {
         morsel_stream_finished: MorselId(10)
         ");
 
+        Ok(())
+    }
+
+    /// Verifies that the lookahead that pruned files grow stops at the morselizer's files
+    /// ahead, as that of files with data does: a stream whose reader budgets two files ahead
+    /// plans at most two files beyond the one at hand, however many files prune.
+    #[tokio::test]
+    async fn morsel_pruned_files_are_planned_ahead_within_files_ahead() -> Result<()> {
+        let mut test = FileStreamMorselTest::new();
+        for i in 1..=10 {
+            test = test.with_file(
+                MockPlanner::builder(format!("file{i}.parquet"))
+                    .add_plan(
+                        PendingPlannerBuilder::new(IoFutureId(i))
+                            .with_polls_to_resolve(PollsToResolve(1)),
+                    )
+                    .return_none(),
+            );
+        }
+        let mut test = test
+            .with_file(
+                MockPlanner::builder("file11.parquet")
+                    .add_plan(MockPlanBuilder::new().with_morsel(MorselId(10), 42))
+                    .return_none(),
+            )
+            .with_max_lookahead(16);
+        test.morselizer = test.morselizer.with_files_ahead(2);
+
+        let run = test.run().await.unwrap();
+        assert!(run.contains("Batch: 42"), "{run}");
+        let resolved = |i: usize| {
+            line_of(
+                &run,
+                &format!("io_future_resolved: file{i}.parquet, IoFutureId({i})"),
+            )
+        };
+        let planned =
+            |i: usize| line_of(&run, &format!("morselize_file: file{i}.parquet"));
+        // Pruned files are still planned together, their I/O overlapping...
+        assert!(planned(4) < resolved(2), "{run}");
+        // ...but in waves of the files ahead and the file at hand: file 8 waits for
+        // file 5, which a lookahead doubled to `max_lookahead` would not.
+        assert!(resolved(5) < planned(8), "{run}");
+        assert!(resolved(8) < planned(11), "{run}");
         Ok(())
     }
 

@@ -1140,8 +1140,9 @@ config_namespace! {
         pub enable_file_stream_work_stealing: bool, default = true
 
         /// Maximum number of files a file scan partition plans ahead of the file it
-        /// reads. It plans one file ahead until planning prunes a file. Set to 0 to
-        /// disable planning ahead.
+        /// reads, within as many as the scan's reader declares it can hold (one by
+        /// default). It plans one file ahead until planning prunes a file. Set to 0
+        /// to disable planning ahead.
         pub file_stream_max_lookahead: usize, default = 16
 
         /// Aggregation ratio (number of groups the partial aggregation creates /

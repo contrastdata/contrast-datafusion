@@ -37,9 +37,9 @@ const LIMIT_SCALE_UP: usize = 4;
 ///
 /// # I/O
 ///
-/// Files are planned in order, each with at most one planner I/O outstanding:
-/// [`Morselizer::files_ahead`] files ahead of the one being read, up to
-/// `max_lookahead` once planning prunes a file. Under a row limit nothing is planned ahead until
+/// Files are planned in order, each with at most one planner I/O outstanding: up to
+/// [`Morselizer::files_ahead`] files ahead of the one being read, within `max_lookahead`, more of
+/// them as planning prunes the files of a remote stream. Under a row limit nothing is planned ahead until
 /// files come up short of it, and then in growing waves (see [`ScanState::wanted_under_limit`]).
 /// Nothing is planned ahead while the morselizer would plan a file differently later; from a queue
 /// shared with siblings, a stream plans its k-th file ahead only while k files are left for each
@@ -261,8 +261,8 @@ impl ScanState {
         next.min(1 + self.lookahead)
     }
 
-    /// The most files with data that the stream plans ahead: the morselizer's files ahead,
-    /// within `max_lookahead`.
+    /// The most files that the stream plans ahead, with data or pruned: the morselizer's files
+    /// ahead, within `max_lookahead`.
     fn lookahead_cap(&self) -> usize {
         self.max_lookahead.min(self.morselizer.files_ahead())
     }
@@ -324,7 +324,7 @@ impl ScanState {
                 if !file.has_data && file.is_finished() && self.remote {
                     // A file pruned in planning doubles how far a stream of remote files plans
                     // ahead, as TCP's slow start doubles its window: a scan whose files prune
-                    // plans `max_lookahead` ahead within a few files, which overlaps the reads
+                    // plans as far ahead as it may within a few files, which overlaps the reads
                     // of the few that do not, while a file pruned now and then among files with
                     // data takes no more files from siblings. A stream whose planning finds
                     // what it reads at hand, as in a cache, hides no latency by planning further
@@ -332,7 +332,10 @@ impl ScanState {
                     // From a queue shared with siblings, `pop_ahead` keeps the stream to its
                     // share of the files left, so a selective scan, whose file ranges planning
                     // prunes whole (#26476), does not hoard them.
-                    self.lookahead = (self.lookahead.max(1) * 2).min(self.max_lookahead);
+                    // The doubling stops at the morselizer's files ahead, as files with data
+                    // do: whether a file planned ahead prunes is known only once planned, and
+                    // one with data holds what planning fetched of it until it is read.
+                    self.lookahead = (self.lookahead.max(1) * 2).min(cap);
                 }
             }
             Err(err) => file.error = Some(err),
