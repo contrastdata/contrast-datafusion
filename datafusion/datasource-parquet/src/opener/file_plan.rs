@@ -379,13 +379,13 @@ impl BloomSample {
         &self,
         idx: usize,
         group: &parquet::file::metadata::RowGroupMetaData,
-        columns: &[(String, usize, parquet::basic::Type, i32)],
+        columns: &[(String, usize, parquet::schema::types::ColumnDescPtr)],
     ) -> bool {
         use parquet::file::statistics::Statistics;
         if idx.is_multiple_of(8) || self.productive.load(Ordering::Relaxed) {
             return true;
         }
-        for (name, leaf, _, _) in columns {
+        for (name, leaf, _) in columns {
             let chunk = group.column(*leaf);
             if chunk.bloom_filter_offset().is_none() {
                 continue;
@@ -807,8 +807,8 @@ mod tests {
                 .row_group(0)
                 .clone()
         };
-        let columns = [("a".into(), 0, parquet::basic::Type::INT32, 0)];
         let dense = group_for((0..256).map(|i| i % 4).collect());
+        let columns = [("a".into(), 0, dense.column(0).column_descr_ptr())];
         let sparse = group_for(vec![1, 1_000_000]);
         assert!(sample.take(0, &dense, &columns));
         assert!(!sample.take(1, &dense, &columns));
