@@ -61,12 +61,14 @@ pub trait Morselizer: Send + Sync + Debug {
         true
     }
 
-    /// How many files with data a stream plans ahead of the one it reads, at
-    /// most `datafusion.execution.file_stream_max_lookahead`. Planning a file
-    /// may start fetching its first data, which it holds until it is read, so
-    /// by default one: more for morselizers whose fetches hold no memory of
-    /// their own, as a cache's prefetches do, as Velox preloads a driver's
-    /// next splits.
+    /// How many files a stream plans ahead of the one it reads, at most
+    /// `datafusion.execution.file_stream_max_lookahead`. Planning a file may
+    /// start fetching its first data, which it holds until it is read, so by
+    /// default one: more for morselizers whose fetches hold no memory of their
+    /// own, as a cache's prefetches do, as Velox preloads a driver's next
+    /// splits. A stream of remote files that prune plans ahead up to this many
+    /// as well, rather than one: whether a file prunes is known only once it
+    /// is planned.
     fn files_ahead(&self) -> usize {
         1
     }

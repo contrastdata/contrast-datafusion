@@ -1185,12 +1185,147 @@ mod tests {
         Ok(())
     }
 
-    /// Verifies that files pruned in planning are planned further ahead: their
-    /// planner I/O overlaps, up to one file ahead again once a file has data.
+    /// Verifies that files pruned in planning, after waiting for their I/O, are planned further
+    /// and further ahead, doubling the lookahead with each: their planner I/O overlaps.
     #[tokio::test]
     async fn morsel_pruned_files_are_planned_further_ahead() -> Result<()> {
         let mut test = FileStreamMorselTest::new();
         for i in 1..=6 {
+            test = test.with_file(
+                MockPlanner::builder(format!("file{i}.parquet"))
+                    .add_plan(
+                        PendingPlannerBuilder::new(IoFutureId(i))
+                            .with_polls_to_resolve(PollsToResolve(1)),
+                    )
+                    .return_none(),
+            );
+        }
+        let mut test = test
+            .with_file(
+                MockPlanner::builder("file7.parquet")
+                    .add_plan(MockPlanBuilder::new().with_morsel(MorselId(10), 42))
+                    .return_none(),
+            )
+            .with_max_lookahead(16);
+        test.morselizer = test.morselizer.with_files_ahead(16);
+
+        // File 1 is planned alone. Each file pruned doubles the lookahead: files 2 to 4
+        // are planned together, then the remaining three; file 7 has data.
+        insta::assert_snapshot!(test.run().await.unwrap(), @"
+        ----- Output Stream -----
+        Batch: 42
+        Done
+        ----- File Stream Events -----
+        morselize_file: file1.parquet
+        planner_created: file1.parquet
+        planner_called: file1.parquet
+        io_future_created: file1.parquet, IoFutureId(1)
+        io_future_polled: file1.parquet, IoFutureId(1)
+        io_future_polled: file1.parquet, IoFutureId(1)
+        io_future_resolved: file1.parquet, IoFutureId(1)
+        planner_called: file1.parquet
+        morselize_file: file2.parquet
+        planner_created: file2.parquet
+        morselize_file: file3.parquet
+        planner_created: file3.parquet
+        morselize_file: file4.parquet
+        planner_created: file4.parquet
+        planner_called: file2.parquet
+        io_future_created: file2.parquet, IoFutureId(2)
+        planner_called: file3.parquet
+        io_future_created: file3.parquet, IoFutureId(3)
+        planner_called: file4.parquet
+        io_future_created: file4.parquet, IoFutureId(4)
+        io_future_polled: file2.parquet, IoFutureId(2)
+        io_future_polled: file3.parquet, IoFutureId(3)
+        io_future_polled: file4.parquet, IoFutureId(4)
+        io_future_polled: file2.parquet, IoFutureId(2)
+        io_future_resolved: file2.parquet, IoFutureId(2)
+        planner_called: file2.parquet
+        io_future_polled: file3.parquet, IoFutureId(3)
+        io_future_resolved: file3.parquet, IoFutureId(3)
+        planner_called: file3.parquet
+        io_future_polled: file4.parquet, IoFutureId(4)
+        io_future_resolved: file4.parquet, IoFutureId(4)
+        planner_called: file4.parquet
+        morselize_file: file5.parquet
+        planner_created: file5.parquet
+        morselize_file: file6.parquet
+        planner_created: file6.parquet
+        morselize_file: file7.parquet
+        planner_created: file7.parquet
+        planner_called: file5.parquet
+        io_future_created: file5.parquet, IoFutureId(5)
+        planner_called: file6.parquet
+        io_future_created: file6.parquet, IoFutureId(6)
+        planner_called: file7.parquet
+        morsel_produced: file7.parquet, MorselId(10)
+        io_future_polled: file5.parquet, IoFutureId(5)
+        io_future_polled: file6.parquet, IoFutureId(6)
+        io_future_polled: file5.parquet, IoFutureId(5)
+        io_future_resolved: file5.parquet, IoFutureId(5)
+        planner_called: file5.parquet
+        io_future_polled: file6.parquet, IoFutureId(6)
+        io_future_resolved: file6.parquet, IoFutureId(6)
+        planner_called: file6.parquet
+        morsel_stream_started: MorselId(10)
+        morsel_stream_batch_produced: MorselId(10), BatchId(42)
+        morsel_stream_finished: MorselId(10)
+        ");
+
+        Ok(())
+    }
+
+    /// Verifies that the lookahead that pruned files grow stops at the morselizer's files
+    /// ahead, as that of files with data does: a stream whose reader budgets two files ahead
+    /// plans at most two files beyond the one at hand, however many files prune.
+    #[tokio::test]
+    async fn morsel_pruned_files_are_planned_ahead_within_files_ahead() -> Result<()> {
+        let mut test = FileStreamMorselTest::new();
+        for i in 1..=10 {
+            test = test.with_file(
+                MockPlanner::builder(format!("file{i}.parquet"))
+                    .add_plan(
+                        PendingPlannerBuilder::new(IoFutureId(i))
+                            .with_polls_to_resolve(PollsToResolve(1)),
+                    )
+                    .return_none(),
+            );
+        }
+        let mut test = test
+            .with_file(
+                MockPlanner::builder("file11.parquet")
+                    .add_plan(MockPlanBuilder::new().with_morsel(MorselId(10), 42))
+                    .return_none(),
+            )
+            .with_max_lookahead(16);
+        test.morselizer = test.morselizer.with_files_ahead(2);
+
+        let run = test.run().await.unwrap();
+        assert!(run.contains("Batch: 42"), "{run}");
+        let resolved = |i: usize| {
+            line_of(
+                &run,
+                &format!("io_future_resolved: file{i}.parquet, IoFutureId({i})"),
+            )
+        };
+        let planned =
+            |i: usize| line_of(&run, &format!("morselize_file: file{i}.parquet"));
+        // Pruned files are still planned together, their I/O overlapping...
+        assert!(planned(4) < resolved(2), "{run}");
+        // ...but in waves of the files ahead and the file at hand: file 8 waits for
+        // file 5, which a lookahead doubled to `max_lookahead` would not.
+        assert!(resolved(5) < planned(8), "{run}");
+        assert!(resolved(8) < planned(11), "{run}");
+        Ok(())
+    }
+
+    /// Verifies that files pruned without waiting, as by statistics planning has, leave the
+    /// lookahead as it is: each is planned once the one before it is done.
+    #[tokio::test]
+    async fn morsel_files_pruned_at_hand_are_not_planned_further_ahead() -> Result<()> {
+        let mut test = FileStreamMorselTest::new();
+        for i in 1..=4 {
             test = test.with_file(
                 MockPlanner::builder(format!("file{i}.parquet"))
                     .add_plan(PendingPlannerBuilder::new(IoFutureId(i)))
@@ -1199,14 +1334,12 @@ mod tests {
         }
         let test = test
             .with_file(
-                MockPlanner::builder("file7.parquet")
+                MockPlanner::builder("file5.parquet")
                     .add_plan(MockPlanBuilder::new().with_morsel(MorselId(10), 42))
                     .return_none(),
             )
             .with_max_lookahead(16);
 
-        // File 1 is planned alone. It is pruned, so the remaining six are planned
-        // together; file 7 has data, which sets the lookahead back to one file.
         insta::assert_snapshot!(test.run().await.unwrap(), @"
         ----- Output Stream -----
         Batch: 42
@@ -1221,43 +1354,29 @@ mod tests {
         planner_called: file1.parquet
         morselize_file: file2.parquet
         planner_created: file2.parquet
-        morselize_file: file3.parquet
-        planner_created: file3.parquet
-        morselize_file: file4.parquet
-        planner_created: file4.parquet
-        morselize_file: file5.parquet
-        planner_created: file5.parquet
-        morselize_file: file6.parquet
-        planner_created: file6.parquet
-        morselize_file: file7.parquet
-        planner_created: file7.parquet
         planner_called: file2.parquet
         io_future_created: file2.parquet, IoFutureId(2)
-        planner_called: file3.parquet
-        io_future_created: file3.parquet, IoFutureId(3)
-        planner_called: file4.parquet
-        io_future_created: file4.parquet, IoFutureId(4)
-        planner_called: file5.parquet
-        io_future_created: file5.parquet, IoFutureId(5)
-        planner_called: file6.parquet
-        io_future_created: file6.parquet, IoFutureId(6)
-        planner_called: file7.parquet
-        morsel_produced: file7.parquet, MorselId(10)
         io_future_polled: file2.parquet, IoFutureId(2)
         io_future_resolved: file2.parquet, IoFutureId(2)
         planner_called: file2.parquet
+        morselize_file: file3.parquet
+        planner_created: file3.parquet
+        planner_called: file3.parquet
+        io_future_created: file3.parquet, IoFutureId(3)
         io_future_polled: file3.parquet, IoFutureId(3)
         io_future_resolved: file3.parquet, IoFutureId(3)
         planner_called: file3.parquet
+        morselize_file: file4.parquet
+        planner_created: file4.parquet
+        planner_called: file4.parquet
+        io_future_created: file4.parquet, IoFutureId(4)
         io_future_polled: file4.parquet, IoFutureId(4)
         io_future_resolved: file4.parquet, IoFutureId(4)
         planner_called: file4.parquet
-        io_future_polled: file5.parquet, IoFutureId(5)
-        io_future_resolved: file5.parquet, IoFutureId(5)
+        morselize_file: file5.parquet
+        planner_created: file5.parquet
         planner_called: file5.parquet
-        io_future_polled: file6.parquet, IoFutureId(6)
-        io_future_resolved: file6.parquet, IoFutureId(6)
-        planner_called: file6.parquet
+        morsel_produced: file5.parquet, MorselId(10)
         morsel_stream_started: MorselId(10)
         morsel_stream_batch_produced: MorselId(10), BatchId(42)
         morsel_stream_finished: MorselId(10)
