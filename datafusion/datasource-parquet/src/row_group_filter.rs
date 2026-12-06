@@ -2021,7 +2021,7 @@ mod tests {
         sbbf.insert(&1_i32);
         sbbf.insert(&2_i32);
         let mut with_bloom_filter = BloomFilterStatistics::new();
-        with_bloom_filter.insert("c1", sbbf, PhysicalType::INT32, 4);
+        with_bloom_filter.insert("c1", sbbf, int32_column("c1"));
 
         let metrics = parquet_file_metrics();
         let mut row_groups = RowGroupAccessPlanFilter::new(ParquetAccessPlan::new_all(2));
@@ -2061,7 +2061,7 @@ mod tests {
         let mut sbbf = Sbbf::new_with_ndv_fpp(10, 0.01).unwrap();
         sbbf.insert(&1_i32);
         let mut bloom_statistics = BloomFilterStatistics::new();
-        bloom_statistics.insert("loaded_filter", sbbf, PhysicalType::INT32, 4);
+        bloom_statistics.insert("loaded_filter", sbbf, int32_column("loaded_filter"));
         assert!(pruning_predicate.prune(&bloom_statistics).is_err());
 
         let metrics = parquet_file_metrics();
@@ -2100,6 +2100,12 @@ mod tests {
             .set_column_metadata(columns)
             .build()
             .unwrap()
+    }
+
+    /// The descriptor of an INT32 column named `name`.
+    fn int32_column(name: &'static str) -> parquet::schema::types::ColumnDescPtr {
+        get_test_schema_descr(vec![PrimitiveTypeField::new(name, PhysicalType::INT32)])
+            .column(0)
     }
 
     fn get_test_schema_descr(fields: Vec<PrimitiveTypeField>) -> SchemaDescPtr {
