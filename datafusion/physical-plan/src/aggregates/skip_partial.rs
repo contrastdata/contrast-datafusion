@@ -22,6 +22,8 @@ pub(super) struct SkipAggregationProbe {
     /// (from `SessionConfig`). If the ratio exceeds this value, aggregation
     /// is skipped and input rows are directly converted to output
     probe_ratio_threshold: f64,
+    /// The rule for a table past the cache: see [`Self::with_uncached`].
+    uncached: Option<UncachedSkip>,
 
     // ========================================================================
     // STATES:
@@ -65,10 +67,39 @@ impl SkipAggregationProbe {
             num_groups: 0,
             probe_rows_threshold,
             probe_ratio_threshold,
+            uncached: None,
             should_skip: false,
             is_locked: false,
             skipped_aggregation_rows,
         }
+    }
+
+    /// Also skips once, after at least `rows` rows, the table holds more than
+    /// `cached_groups` groups and the rows have started at least `ratio` groups
+    /// each; a `ratio` of 1.0 or more adds nothing.
+    ///
+    /// A table past the cache misses it on most lookups, and a partial
+    /// aggregation's table holds the groups of every partition while each final
+    /// aggregation holds those of its own: passing the rows on costs a shuffle
+    /// and a lookup in a table a partition count smaller, which more often stays
+    /// in the cache. Until the rows average several each per group, that costs
+    /// less than aggregating them first. The rows are many more than the
+    /// probe's, as the first rows over a few hundred thousand keys start groups
+    /// almost as often as those over millions, while only the latter go on to.
+    pub(super) fn with_uncached(
+        mut self,
+        cached_groups: usize,
+        ratio: f64,
+        rows: usize,
+    ) -> Self {
+        if ratio < 1.0 {
+            self.uncached = Some(UncachedSkip {
+                cached_groups,
+                ratio,
+                rows,
+            });
+        }
+        self
     }
 
     /// Updates `SkipAggregationProbe` state:
@@ -77,14 +108,30 @@ impl SkipAggregationProbe {
     ///   aggregation ratio and sets `should_skip` flag
     /// - if `should_skip` is set, locks further state updates
     pub(super) fn update_state(&mut self, input_rows: usize, new_groups: usize) {
+        self.update_state_with_table(input_rows, new_groups, 0);
+    }
+
+    /// [`Self::update_state`], for a table that now holds `table_groups` groups.
+    pub(super) fn update_state_with_table(
+        &mut self,
+        input_rows: usize,
+        new_groups: usize,
+        table_groups: usize,
+    ) {
         if self.is_locked {
             return;
         }
         self.input_rows += input_rows;
         self.num_groups += new_groups;
         if self.input_rows >= self.probe_rows_threshold {
-            self.should_skip = self.num_groups as f64 / self.input_rows as f64
-                > self.probe_ratio_threshold;
+            let ratio = self.num_groups as f64 / self.input_rows as f64;
+            let input_rows = self.input_rows;
+            self.should_skip = ratio > self.probe_ratio_threshold
+                || self.uncached.as_ref().is_some_and(|uncached| {
+                    input_rows >= uncached.rows
+                        && table_groups > uncached.cached_groups
+                        && ratio >= uncached.ratio
+                });
             // Set is_locked to true only if we have decided to skip, otherwise we can try to skip
             // during processing the next record_batch.
             self.is_locked = self.should_skip;
@@ -99,6 +146,17 @@ impl SkipAggregationProbe {
     pub(super) fn record_skipped(&mut self, batch: &RecordBatch) {
         self.skipped_aggregation_rows.add(batch.num_rows());
     }
+}
+
+/// When a table that outgrew the cache stops aggregating: see
+/// [`SkipAggregationProbe::with_uncached`].
+struct UncachedSkip {
+    /// The most groups the table holds in the cache.
+    cached_groups: usize,
+    /// The fewest groups per row at which it stops once it holds more.
+    ratio: f64,
+    /// The rows before it decides.
+    rows: usize,
 }
 
 #[cfg(test)]
@@ -267,6 +325,51 @@ mod tests {
         );
 
         Ok(())
+    }
+
+    /// A table past the cache stops at the uncached ratio, after the uncached
+    /// rule's rows; one in the cache, or
+    /// rows that start fewer groups, keep aggregating to the probe's ratio.
+    #[test]
+    fn test_skip_aggregation_probe_uncached_table() {
+        let probe = || {
+            SkipAggregationProbe::new(100, 0.8, metrics::Count::new())
+                .with_uncached(1000, 0.2, 1000)
+        };
+
+        // Past the cache, one group every two rows: stops.
+        let mut past = probe();
+        past.update_state_with_table(4000, 2000, 2000);
+        assert!(past.should_skip());
+
+        // As many groups per row, all of them in the cache: aggregates on.
+        let mut cached = probe();
+        cached.update_state_with_table(1600, 800, 800);
+        assert!(!cached.should_skip());
+
+        // Past the cache, but one group every ten rows: aggregates on, and
+        // stops once the rows start groups more often.
+        let mut reducing = probe();
+        reducing.update_state_with_table(20_000, 2000, 2000);
+        assert!(!reducing.should_skip());
+        reducing.update_state_with_table(10_000, 4000, 6000);
+        assert!(reducing.should_skip());
+
+        // A ratio of 1.0 adds nothing.
+        let mut off = SkipAggregationProbe::new(100, 0.8, metrics::Count::new())
+            .with_uncached(1000, 1.0, 1000);
+        off.update_state_with_table(4000, 2000, 2000);
+        assert!(!off.should_skip());
+
+        // Before the probe's rows, nothing stops; past them, the uncached rule
+        // waits for its own.
+        let mut early = probe();
+        early.update_state_with_table(50, 40, 2000);
+        assert!(!early.should_skip());
+        early.update_state_with_table(450, 160, 2000);
+        assert!(!early.should_skip());
+        early.update_state_with_table(500, 200, 2000);
+        assert!(early.should_skip());
     }
 
     #[test]
