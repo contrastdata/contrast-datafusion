@@ -50,9 +50,9 @@ const LIMIT_SCALE_UP: usize = 4;
 ///
 /// # I/O
 ///
-/// Files are planned in order, each with at most one planner I/O outstanding:
-/// [`Morselizer::files_ahead`] files ahead of the one being read, up to
-/// `max_lookahead` once planning prunes a file. Under a row limit nothing is planned ahead until
+/// Files are planned in order, each with at most one planner I/O outstanding: up to
+/// [`Morselizer::files_ahead`] files ahead of the one being read, within `max_lookahead`, more of
+/// them as planning prunes the files of a remote stream. Under a row limit nothing is planned ahead until
 /// files come up short of it, and then in growing waves (see [`ScanState::wanted_under_limit`]).
 /// Nothing is planned ahead while the morselizer would plan a file differently later; from a queue
 /// shared with siblings, a stream plans its k-th file ahead only while k files are left for each
