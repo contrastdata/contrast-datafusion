@@ -55,7 +55,8 @@ const LIMIT_SCALE_UP: usize = 4;
 /// `max_lookahead` once planning prunes a file. Under a row limit nothing is planned ahead until
 /// files come up short of it, and then in growing waves (see [`ScanState::wanted_under_limit`]).
 /// Nothing is planned ahead while the morselizer would plan a file differently later; from a queue
-/// shared with siblings, only while a file is left for each of them.
+/// shared with siblings, a stream plans its k-th file ahead only while k files are left for each
+/// of them, so that no stream holds more than its share of the files left.
 ///
 /// # State Transitions
 ///
@@ -100,6 +101,9 @@ pub(super) struct ScanState {
     read_any: bool,
     /// Since when the stream waits for the next file to be planned, having read one.
     waiting: Option<Instant>,
+    /// Whether the planning of a file has waited as long as a remote read takes: the stream's
+    /// files are remote, not at hand.
+    remote: bool,
     /// How long a wait for the next file grows how far the stream plans ahead.
     wait_for_more_ahead: Duration,
     /// The active reader, if any.
@@ -122,6 +126,8 @@ struct FilePlanning {
     error: Option<DataFusionError>,
     /// Whether planning found anything to read.
     has_data: bool,
+    /// When planning began to wait for I/O, while it waits.
+    pending_since: Option<Instant>,
 }
 
 impl FilePlanning {
@@ -173,6 +179,7 @@ impl ScanState {
             max_lookahead,
             read_any: false,
             waiting: None,
+            remote: false,
             wait_for_more_ahead,
             reader: None,
             metrics,
@@ -211,7 +218,9 @@ impl ScanState {
                 let file = if self.files.is_empty() && self.reader.is_none() {
                     self.work_source.pop_front()
                 } else {
-                    self.work_source.pop_ahead()
+                    // The files the stream holds ahead of the one it reads first.
+                    let ahead = self.files.len() + usize::from(self.reader.is_some()) - 1;
+                    self.work_source.pop_ahead(ahead)
                 };
                 let Some(file) = file else {
                     break;
@@ -265,8 +274,8 @@ impl ScanState {
         next.min(1 + self.lookahead)
     }
 
-    /// The most files with data that the stream plans ahead: the morselizer's files ahead,
-    /// within `max_lookahead`.
+    /// The most files that the stream plans ahead, with data or pruned: the morselizer's files
+    /// ahead, within `max_lookahead`.
     fn lookahead_cap(&self) -> usize {
         self.max_lookahead.min(self.morselizer.files_ahead())
     }
@@ -281,13 +290,25 @@ impl ScanState {
         }
         let mut progressed = false;
         if let Some(pending_planner) = file.pending_planner.as_mut() {
-            match pending_planner.poll_unpin(cx) {
-                Poll::Pending => return false,
-                Poll::Ready(Ok(planner)) => {
+            let Poll::Ready(planned) = pending_planner.poll_unpin(cx) else {
+                file.pending_since.get_or_insert_with(Instant::now);
+                return false;
+            };
+            // Planning that waited as long as a remote read takes shows the stream's files are
+            // remote.
+            if file
+                .pending_since
+                .take()
+                .is_some_and(|since| since.elapsed() >= self.wait_for_more_ahead)
+            {
+                self.remote = true;
+            }
+            match planned {
+                Ok(planner) => {
                     file.ready_planners.push_back(planner);
                     progressed = true;
                 }
-                Poll::Ready(Err(err)) => file.error = Some(err),
+                Err(err) => file.error = Some(err),
             }
             file.pending_planner = None;
             if file.error.is_some() {
@@ -313,8 +334,18 @@ impl ScanState {
             }
             Ok(None) => {
                 self.metrics.files_processed.add(1);
-                if !file.has_data && file.is_finished() {
-                    self.lookahead = self.max_lookahead;
+                if !file.has_data && file.is_finished() && self.remote {
+                    // A file pruned in planning doubles how far a stream of remote files plans
+                    // ahead, as TCP's slow start doubles its window: a scan whose files prune
+                    // plans as far ahead as it may within a few files, which overlaps the reads
+                    // of the few that do not, while a file pruned now and then among files with
+                    // data takes no more files from siblings. A stream whose planning finds
+                    // what it reads at hand, as in a cache, hides no latency by planning further
+                    // ahead: it would only hold, and prefetch, files that siblings could read.
+                    // The doubling stops at the morselizer's files ahead, as files with data
+                    // do: whether a file planned ahead prunes is known only once planned, and
+                    // one with data holds what planning fetched of it until it is read.
+                    self.lookahead = (self.lookahead.max(1) * 2).min(cap);
                 }
             }
             Err(err) => file.error = Some(err),

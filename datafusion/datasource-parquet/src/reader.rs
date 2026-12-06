@@ -91,8 +91,8 @@ pub trait ParquetFileReaderFactory: Debug + Send + Sync + 'static {
         None
     }
 
-    /// How many files with data a scan plans ahead of the one it reads, each
-    /// prefetching its first data meanwhile: see
+    /// How many files a scan plans ahead of the one it reads, each prefetching
+    /// its first data meanwhile: see
     /// [`Morselizer::files_ahead`](datafusion_datasource::morsel::Morselizer::files_ahead).
     /// By default one, so that no more files' data is held in memory before it
     /// is read.
