@@ -846,6 +846,83 @@ where trunc(t1.b, -1) >= 10;
 NULL 40
 
 ###
+### Join conditions above the outer join
+###
+
+statement ok
+create table t3(v int, w varchar);
+
+statement ok
+insert into t3 values (100, 'm'), (200, 'n'), (999, 'o');
+
+# An inner join's keys on the padded side -> INNER JOIN
+query TT
+explain select t1.a, t2.y, t3.w from t1 left join t2 on t1.a = t2.x join t3 on t2.y = t3.v;
+----
+logical_plan
+01)Projection: t1.a, t2.y, t3.w
+02)--Inner Join: t2.y = t3.v
+03)----Projection: t1.a, t2.y
+04)------Inner Join: t1.a = t2.x
+05)--------TableScan: t1 projection=[a]
+06)--------TableScan: t2 projection=[x, y]
+07)----TableScan: t3 projection=[v, w]
+
+query IIT rowsort
+select t1.a, t2.y, t3.w from t1 left join t2 on t1.a = t2.x join t3 on t2.y = t3.v;
+----
+1 100 m
+2 200 n
+
+# The same condition in the WHERE clause of a comma join -> INNER JOIN
+query TT
+explain select t1.a, t2.y, t3.w from t1 left join t2 on t1.a = t2.x, t3 where t2.y = t3.v;
+----
+logical_plan
+01)Projection: t1.a, t2.y, t3.w
+02)--Inner Join: t2.y = t3.v
+03)----Projection: t1.a, t2.y
+04)------Inner Join: t1.a = t2.x
+05)--------TableScan: t1 projection=[a]
+06)--------TableScan: t2 projection=[x, y]
+07)----TableScan: t3 projection=[v, w]
+
+query IIT rowsort
+select t1.a, t2.y, t3.w from t1 left join t2 on t1.a = t2.x, t3 where t2.y = t3.v;
+----
+1 100 m
+2 200 n
+
+# A LEFT JOIN above keeps every row of its left input: no change
+query TT
+explain select t1.a, t2.y, t3.w from t1 left join t2 on t1.a = t2.x left join t3 on t2.y = t3.v;
+----
+logical_plan
+01)Projection: t1.a, t2.y, t3.w
+02)--Left Join: t2.y = t3.v
+03)----Projection: t1.a, t2.y
+04)------Left Join: t1.a = t2.x
+05)--------TableScan: t1 projection=[a]
+06)--------TableScan: t2 projection=[x, y]
+07)----TableScan: t3 projection=[v, w]
+
+query IIT rowsort
+select t1.a, t2.y, t3.w from t1 left join t2 on t1.a = t2.x left join t3 on t2.y = t3.v;
+----
+1 100 m
+2 200 n
+3 NULL NULL
+NULL NULL NULL
+
+# NOT IN answers NULL for every row once the padded rows bring a NULL: no change
+query I
+select v from t3 where v not in (select t2.y from t1 left join t2 on t1.a = t2.x);
+----
+
+statement ok
+drop table t3;
+
+###
 ### Cleanup
 ###
 
