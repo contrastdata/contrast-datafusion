@@ -137,11 +137,11 @@ impl AggregateHashTable<PartialSkipMarker> {
 
         let accumulator_metrics = Arc::clone(&self.aggregate_accumulator_metrics);
         if let Some(runs) = runs_of_equal_keys(&output, batch.num_rows()) {
-            let groups = runs
-                .iter()
-                .enumerate()
-                .flat_map(|(group, run)| std::iter::repeat_n(group, run.len()))
-                .collect::<Vec<_>>();
+            // Sized up front: collecting a `flat_map` grows the vector as it goes.
+            let mut groups = Vec::with_capacity(batch.num_rows());
+            for (group, run) in runs.iter().enumerate() {
+                groups.resize(groups.len() + run.len(), group);
+            }
             let starts = runs
                 .iter()
                 .map(|run| run.start as u64)
