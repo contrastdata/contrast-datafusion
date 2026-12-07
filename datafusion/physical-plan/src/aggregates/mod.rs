@@ -843,6 +843,11 @@ impl LimitOptions {
 /// aggregation whose states other aggregations merge again probes before it stops aggregating.
 const MERGED_AGAIN_PROBE_FACTOR: usize = 10;
 
+/// How many times the session's `skip_partial_aggregation_probe_rows_threshold` rows a partial
+/// aggregation reads before it stops aggregating because its table outgrew the cache (see
+/// `skip_partial_aggregation_uncached_ratio_threshold`).
+const UNCACHED_PROBE_FACTOR: usize = 10;
+
 /// Mutually exclusive aggregation implementations and their configuration.
 #[derive(Debug, Clone)]
 enum AggregateKind {
