@@ -643,9 +643,9 @@ struct DecoderReadPlans {
     /// With adaptive row filters, the static filters evaluated on the decoded
     /// batches rather than while decoding.
     after_decoding: Option<Arc<dyn PhysicalExpr>>,
-    /// Evaluated on the decoded batches after `after_decoding`, when the file
-    /// records its static filter apart from its dynamic one.
-    dynamic_after_decoding: Option<Arc<dyn PhysicalExpr>>,
+    /// The dynamic filters evaluated on the decoded batches after
+    /// `after_decoding`, each on all their rows.
+    dynamic_after_decoding: Vec<Arc<dyn PhysicalExpr>>,
     /// The string columns that the filters the scan evaluates compare only as
     /// bytes, which the decoder reads without checking them.
     byte_strings: Option<ByteStrings>,
@@ -802,7 +802,7 @@ impl DecoderReadPlans {
                         row_filter_context(&predicate, prepared.reorder_predicates)
                     }),
                 after_decoding: None,
-                dynamic_after_decoding: None,
+                dynamic_after_decoding: vec![],
                 records: Recording::None,
             },
         };
@@ -847,7 +847,7 @@ impl DecoderReadPlans {
                 .or(prepared.virtual_state.as_deref()),
             BatchFilters {
                 filter: after_decoding.as_ref(),
-                dynamic_filter: dynamic_after_decoding.as_ref(),
+                dynamic_filters: &dynamic_after_decoding,
                 recorder: recording
                     .filter(|_| records != Recording::WhileDecoding)
                     .map(|(recorder, rows)| (recorder, rows.name.as_str())),
@@ -2569,7 +2569,7 @@ impl RowGroupsPrunedParquetOpen {
                 force_filter_selections: prepared.force_filter_selections,
                 // Rows that filters after decoding drop do not count toward the limit.
                 decoder_limit: prepared.limit.filter(|_| {
-                    after_decoding.is_none() && dynamic_after_decoding.is_none()
+                    after_decoding.is_none() && dynamic_after_decoding.is_empty()
                 }),
                 page_cache: prepared
                     .parquet_file_reader_factory
@@ -2806,7 +2806,7 @@ impl RowGroupsPrunedParquetOpen {
         };
         stream.start_first_fetch()?;
         let mut stream = stream.into_stream();
-        if after_decoding.is_some() || dynamic_after_decoding.is_some() {
+        if after_decoding.is_some() || !dynamic_after_decoding.is_empty() {
             stream = coalesce_batches(stream, prepared.batch_size, prepared.limit);
         }
         // Wrap the stream so a dynamic filter can stop the file scan early, but

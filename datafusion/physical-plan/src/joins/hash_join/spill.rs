@@ -1376,4 +1376,87 @@ mod tests {
         assert_eq!(actual, expected);
         Ok(())
     }
+
+    /// A join that may spill reserves ahead for the copy of its build side and for its hash
+    /// table. An array map, which may take more than that table, takes the rest from the pool,
+    /// or is not built: it does not take what was reserved for the copy, which would then have
+    /// to ask the pool, with nothing to spill, for its own bytes.
+    #[tokio::test]
+    async fn an_array_map_does_not_take_the_room_of_the_copy() -> Result<()> {
+        use crate::joins::array_map::ArrayMap;
+        use crate::joins::join_hash_map::JoinHashMapU32;
+        use datafusion_common::utils::memory::RecordBatchMemoryCounter;
+        use datafusion_execution::config::SessionConfig;
+
+        // Keys 8 apart: the array map takes 36 bytes a row, more than the hash map's 30, but
+        // less than what is reserved ahead for the hash map and the copy.
+        const ROWS: usize = 4000;
+        const STRIDE: usize = 8;
+        let left_schema = schema("l");
+        let batches = (0..4)
+            .map(|b| {
+                let rows = b * ROWS / 4..(b + 1) * ROWS / 4;
+                let key: Int32Array = rows
+                    .clone()
+                    .map(|row| Some((row * STRIDE) as i32))
+                    .collect();
+                let value: Int32Array = rows.map(|row| row as i32).collect();
+                RecordBatch::try_new(
+                    Arc::clone(&left_schema),
+                    vec![Arc::new(key), Arc::new(value)],
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut counter = RecordBatchMemoryCounter::new();
+        let inputs: usize = batches.iter().map(|batch| counter.count_batch(batch)).sum();
+        // What the join reserves ahead for the copy, the table and a bitmap of the rows.
+        let ahead = inputs + JoinHashMapU32::size_for(ROWS) + ROWS.div_ceil(8);
+        let array_map =
+            ArrayMap::estimate_memory_size(0, ((ROWS - 1) * STRIDE) as u64, ROWS);
+        assert!(
+            (ahead - inputs..ahead).contains(&array_map),
+            "{array_map} not in {}..{ahead}",
+            ahead - inputs
+        );
+        let left: Arc<dyn ExecutionPlan> =
+            TestMemoryExec::try_new_exec(&[batches], left_schema, None)?;
+        let right = table("r", 1, (ROWS * STRIDE) as i32, 1);
+
+        let on: Vec<(PhysicalExprRef, PhysicalExprRef)> = vec![(
+            Arc::new(Column::new("l_key", 0)),
+            Arc::new(Column::new("r_key", 0)),
+        )];
+        // Batches of the input size, which the build side keeps apart and copies into one.
+        let mut config = SessionConfig::new().with_batch_size(ROWS / 4);
+        let execution = &mut config.options_mut().execution;
+        execution.perfect_hash_join_small_build_threshold = 819200;
+        execution.perfect_hash_join_min_key_density = 0.0;
+        let run = async |memory: usize| -> Result<String> {
+            let join = HashJoinExecBuilder::new(
+                Arc::clone(&left),
+                Arc::clone(&right),
+                on.clone(),
+                JoinType::Inner,
+            )
+            .with_partition_mode(PartitionMode::CollectLeft)
+            .with_null_equality(NullEquality::NullEqualsNothing)
+            .with_spill_level(Some(0))
+            .build()?;
+            let runtime = RuntimeEnvBuilder::new()
+                .with_memory_pool(Arc::new(GreedyMemoryPool::new(memory)))
+                .build_arc()?;
+            let context = Arc::new(
+                TaskContext::default()
+                    .with_session_config(config.clone())
+                    .with_runtime(runtime),
+            );
+            let batches = collect(join.execute(0, context)?).await?;
+            Ok(batches_to_sort_string(&batches))
+        };
+        let expected = run(usize::MAX).await?;
+        // The inputs and what is reserved ahead for them fit, with a little to spare.
+        let actual = run(inputs + ahead + (4 << 10)).await?;
+        assert_eq!(actual, expected);
+        Ok(())
+    }
 }

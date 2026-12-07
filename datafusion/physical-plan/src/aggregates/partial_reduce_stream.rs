@@ -125,7 +125,7 @@ impl PartialReduceHashAggregateStream {
                 .register(context.memory_pool());
 
         // Reserve memory for the initial hash table. that we hold for the lifetime of the stream.
-        reservation.try_grow(hash_table.memory_size())?;
+        super::reserve_initial_table(&reservation, hash_table.memory_size());
 
         Ok(Self {
             schema,
