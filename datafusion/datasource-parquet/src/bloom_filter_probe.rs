@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Probing of large Parquet Bloom filters: reading only the blocks that a
 //! predicate's values map to, so row groups and whole files can be pruned without
@@ -528,7 +515,7 @@ mod tests {
         let probed = probe_bloom_filters(
             &mut std::io::Cursor::new(data.to_vec()),
             &parse_metadata(&data),
-            &[equal_to(0..(MAX_PROBED_VALUES as i64 + 1))],
+            &[equal_to(0..=(MAX_PROBED_VALUES as i64))],
             &columns,
             &[0],
             &|_, _| true,
@@ -615,7 +602,9 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        let absent_int = (300_000..).find(|v: &i32| !int_filter.check(v)).unwrap();
+        let absent_int = (300_000..i32::MAX)
+            .find(|v: &i32| !int_filter.check(v))
+            .unwrap();
         assert!(rules_out(ints, long_table, i64::from(absent_int)).await);
 
         let longs = write(
@@ -628,7 +617,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        let absent = (300_000..).find(|v: &i64| !whole.check(v)).unwrap();
+        let absent = (300_000..i64::MAX).find(|v: &i64| !whole.check(v)).unwrap();
         assert!(rules_out(longs.clone(), Schema::new(vec![with_id("1")]), absent).await);
         assert!(!rules_out(longs, Schema::new(vec![with_id("2")]), absent).await);
     }
@@ -663,7 +652,7 @@ mod tests {
                 Sbbf::read_from_column_chunk(metadata.row_group(0).column(1), &data)
                     .unwrap()
                     .unwrap();
-            let absent = (300_000..).find(|v: &i64| !whole.check(v)).unwrap();
+            let absent = (300_000..i64::MAX).find(|v: &i64| !whole.check(v)).unwrap();
             // The table lists the columns in another order.
             let table = Schema::new(vec![field("b", id("2")), field("a", id("1"))]);
             let predicate = pruning_predicate(col("b").eq(lit(absent)), &table);

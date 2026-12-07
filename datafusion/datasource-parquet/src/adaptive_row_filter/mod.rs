@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Evaluating a scan's filters while decoding only where that pays.
 //!
@@ -57,15 +44,10 @@ use datafusion_pruning::PruningPredicate;
 use futures::stream::BoxStream;
 use futures::{StreamExt, ready};
 use parking_lot::Mutex;
-use parquet::arrow::arrow_reader::{ArrowPredicate, RowFilter};
 use parquet::file::metadata::ParquetMetaData;
 
-use self::counted::{BaselineExpr, CountedExpr, Counts, DeferredExpr};
-use crate::ParquetFileMetrics;
-use crate::row_filter::{
-    RowFilterGenerator, build_row_filter_around, is_row_filter_candidate,
-    root_column_bytes,
-};
+use self::counted::{BaselineExpr, CountedExpr, Counts, DeferredExpr, MIN_MEAN_RUN};
+use crate::row_filter::{is_row_filter_candidate, root_column_bytes};
 use crate::row_group_filter::{proven_by_statistics, proving_predicate};
 
 /// Files a scan opens after a filter proved not to pay before it is sampled
@@ -80,15 +62,14 @@ const PROMISING_RATIO: f64 = 4.0;
 const MAX_TRAILED_KEPT: f64 = 1.0 / 16.0;
 
 /// The filters one file evaluates.
-#[derive(Default)]
-pub(crate) struct FileFilters {
+pub(crate) struct FileFilters<R> {
     /// Evaluated while decoding.
-    pub(crate) row_filter: Option<RowFilter>,
+    pub(crate) row_filter: Option<R>,
     /// Evaluated on each decoded batch.
     pub(crate) after_decoding: Option<Arc<dyn PhysicalExpr>>,
-    /// Evaluated on each decoded batch after `after_decoding`, when the file
-    /// keeps its dynamic conjuncts apart from its static ones.
-    pub(crate) dynamic_after_decoding: Option<Arc<dyn PhysicalExpr>>,
+    /// The dynamic conjuncts evaluated on each decoded batch after
+    /// `after_decoding`, in turn: see [`checks_every_row`].
+    pub(crate) dynamic_after_decoding: Vec<Arc<dyn PhysicalExpr>>,
     /// Where the file notes the rows its static conjuncts keep, for the
     /// recording predicate it was given.
     pub(crate) records: Recording,
@@ -108,6 +89,17 @@ pub(crate) enum Recording {
     /// On the decoded batches, after the static conjuncts there and before
     /// the dynamic ones: the row filter has only static ones.
     AfterDecoding,
+}
+
+impl<R> Default for FileFilters<R> {
+    fn default() -> Self {
+        Self {
+            row_filter: None,
+            after_decoding: None,
+            dynamic_after_decoding: vec![],
+            records: Recording::None,
+        }
+    }
 }
 
 /// A static filter's counts if the next file evaluates it, and its counts so far.
@@ -177,19 +169,25 @@ impl AdaptiveRowFilters {
 
     /// The row filter and after-decoding filter one file evaluates of
     /// `conjuncts`, the [`unproven_conjuncts`] of the scan's predicate.
+    /// `row_filter` builds the row filter over the conjunction to evaluate while
+    /// decoding, in the order to evaluate them, with a predicate and the
+    /// conjunction after it if it goes in between.
     ///
     /// With a `recording` predicate, the file notes the rows its static
     /// conjuncts keep where its order of evaluation lets it: see
     /// [`FileFilters::records`].
-    pub(crate) fn file_filters(
+    pub(crate) fn file_filters<R, P>(
         &self,
         conjuncts: &[Arc<dyn PhysicalExpr>],
         file_schema: &SchemaRef,
         metadata: &ParquetMetaData,
         projected: &[usize],
-        metrics: &ParquetFileMetrics,
-        recording: Option<Box<dyn ArrowPredicate>>,
-    ) -> Result<FileFilters> {
+        recording: Option<P>,
+        mut row_filter: impl FnMut(
+            &Arc<dyn PhysicalExpr>,
+            Option<(P, Option<&Arc<dyn PhysicalExpr>>)>,
+        ) -> Option<R>,
+    ) -> Result<FileFilters<R>> {
         if conjuncts.is_empty() {
             return Ok(FileFilters::default());
         }
@@ -204,7 +202,10 @@ impl AdaptiveRowFilters {
             root_column_bytes(roots, metadata) as f64
                 / metadata.file_metadata().num_rows().max(1) as f64
         });
-        let mut dynamic_after_decoding = after_decoding.split_off(static_after_decoding);
+        // The dynamic conjuncts follow the static ones on the decoded batches,
+        // and a file that records after decoding notes the rows the static
+        // ones keep there before the dynamic ones see them.
+        let dynamic_after_decoding = after_decoding.split_off(static_after_decoding);
         // A static filter the decoder cannot evaluate in this file is evaluated
         // after it.
         let mut decoded = Vec::with_capacity(static_row_filters.len());
@@ -242,19 +243,15 @@ impl AdaptiveRowFilters {
         // have left out. If a dynamic filter comes first, nothing ahead of it
         // to note, the file records nothing, as ClickHouse writes no entry for
         // a filter that other filters dropped rows ahead of.
-        let (row_filter, records) = match (recording, first_dynamic) {
+        let (recording_filter, records) = match (recording, first_dynamic) {
             (Some(recording), Some(position)) if position > 0 => {
                 let after = while_decoding.split_off(position);
-                let row_filter = build_row_filter_around(
+                let recording_filter = row_filter(
                     &conjunction(while_decoding.clone()),
-                    recording,
-                    Some(&conjunction(after.clone())),
-                    file_schema,
-                    metadata,
-                    metrics,
-                )?;
+                    Some((recording, Some(&conjunction(after.clone())))),
+                );
                 while_decoding.extend(after);
-                match row_filter {
+                match recording_filter {
                     Some(row_filter) => (Some(row_filter), Recording::WhileDecoding),
                     None => (None, Recording::None),
                 }
@@ -262,20 +259,15 @@ impl AdaptiveRowFilters {
             (Some(_), None) => (None, Recording::AfterDecoding),
             _ => (None, Recording::None),
         };
-        let row_filter = match row_filter {
-            Some(row_filter) => Some(row_filter),
+        let row_filter = match recording_filter {
+            Some(recording_filter) => Some(recording_filter),
             None => {
                 let row_predicate =
                     (!while_decoding.is_empty()).then(|| conjunction(while_decoding));
                 // The filters come in the order they are to be evaluated.
-                RowFilterGenerator::new(
-                    row_predicate.as_ref(),
-                    file_schema,
-                    metadata,
-                    false,
-                    metrics,
-                )
-                .next_filter()
+                row_predicate
+                    .as_ref()
+                    .and_then(|predicate| row_filter(predicate, None))
             }
         };
         // A static filter evaluated while decoding is checked after decoding
@@ -295,18 +287,11 @@ impl AdaptiveRowFilters {
                 stopped.store(true, Ordering::Release);
             }
         }
-        // A file that records after decoding notes the rows its static
-        // conjuncts keep there, before the dynamic ones see them.
-        if records != Recording::AfterDecoding {
-            after_decoding.append(&mut dynamic_after_decoding);
-        }
-        let conjunction_of = |conjuncts: Vec<Arc<dyn PhysicalExpr>>| {
-            (!conjuncts.is_empty()).then(|| conjunction(conjuncts))
-        };
         Ok(FileFilters {
             row_filter,
-            after_decoding: conjunction_of(after_decoding),
-            dynamic_after_decoding: conjunction_of(dynamic_after_decoding),
+            after_decoding: (!after_decoding.is_empty())
+                .then(|| conjunction(after_decoding)),
+            dynamic_after_decoding,
             records,
         })
     }
@@ -498,6 +483,7 @@ impl PlacedConjuncts {
         // another dependent column read. The single-predicate cost below cannot
         // assign the same payload savings to several such passes.
         let single_probe = dynamic.len() == 1;
+        let mut skipping = vec![];
         let dynamic: Vec<_> = dynamic
             .into_iter()
             .map(|(conjunct, filter)| (conjunct, DynamicState::of(filter)))
@@ -617,21 +603,21 @@ impl PlacedConjuncts {
                     );
                 }
             }
+            if state == DynamicState::Checking && counts.keeps_runs() {
+                skipping.push((conjunct, counts, bytes));
+                continue;
+            }
+            // Static filters evaluated while decoding would leave it few rows
+            // to be measured on; alone, it is measured on every decoded row,
+            // and a file does not decode in two passes for a filter that may
+            // keep them all. The scan outputs its columns, so checking them
+            // first decodes nothing twice, and the other columns are large
+            // enough to be worth sparing.
             let while_decoding = state == DynamicState::Checking
-                && if counts.sampling() {
-                    // Static filters evaluated while decoding would leave it
-                    // few rows to be measured on; alone, it is measured on
-                    // every decoded row, and a file does not decode in two
-                    // passes for a filter that may keep them all. The scan
-                    // outputs its columns, so checking them first decodes
-                    // nothing twice, and the other columns are large enough
-                    // to be worth sparing.
-                    !self.static_row_filters.is_empty()
-                        && read.iter().all(|index| projected.contains(index))
-                        && saved_bytes() >= bytes * PROMISING_RATIO
-                } else {
-                    counts.keeps_runs()
-                };
+                && counts.sampling()
+                && !self.static_row_filters.is_empty()
+                && read.iter().all(|index| projected.contains(index))
+                && saved_bytes() >= bytes * PROMISING_RATIO;
             if while_decoding {
                 let cost = counts.nanos_per_rejected_row(bytes);
                 self.dynamic_row_filters
@@ -646,7 +632,42 @@ impl PlacedConjuncts {
                 self.after_decoding.push(counted(conjunct, counts));
             }
         }
+        // The decoder skips by the rows that all the filters it evaluates
+        // keep, whose runs the runs of each cut: measured alone, a filter's
+        // runs overstate theirs. Those keeping runs alone go there in the
+        // order the decoder evaluates them, cheapest first, while the ends of
+        // their runs together, added up, leave runs long enough; the others
+        // check the decoded batches, which hold only the rows those kept.
+        let mut skipping: Vec<_> = skipping
+            .into_iter()
+            .map(|(conjunct, counts, bytes)| {
+                (counts.nanos_per_rejected_row(bytes), conjunct, counts)
+            })
+            .collect();
+        skipping.sort_by(|(a, ..), (b, ..)| a.total_cmp(b));
+        let mut ends_per_row = 0.0;
+        for (cost, conjunct, counts) in skipping {
+            let ends = ends_per_row + 1.0 / counts.mean_run();
+            if ends * MIN_MEAN_RUN <= 1.0 {
+                ends_per_row = ends;
+                self.dynamic_row_filters
+                    .push((cost, counted(conjunct, counts)));
+            } else {
+                self.after_decoding.push(counted(conjunct, counts));
+            }
+        }
     }
+}
+
+/// Whether the dynamic conjunct `filter`, evaluated on the decoded batches,
+/// checks every row of a batch rather than only the rows the conjuncts before
+/// it keep: one still sampled, to be measured on the rows the decoder would
+/// skip by, and one that proved not to pay, which keeps every row without
+/// checking.
+pub(crate) fn checks_every_row(filter: &Arc<dyn PhysicalExpr>) -> bool {
+    filter
+        .downcast_ref::<CountedExpr>()
+        .is_some_and(CountedExpr::checks_every_row)
 }
 
 /// For a completed predicate, replace positive conjunctive Bloom tests with
@@ -755,12 +776,7 @@ pub(crate) fn unproven_conjuncts(
         .zip(proofs)
         .filter(|(_, proof)| {
             !proof.as_ref().is_some_and(|proving| {
-                proven_by_statistics(
-                    proving,
-                    file_schema,
-                    metadata.file_metadata().schema_descr(),
-                    metadata.row_groups(),
-                )
+                proven_by_statistics(proving, file_schema, metadata)
             })
         })
         .map(|(conjunct, _)| Arc::clone(conjunct))
@@ -1018,6 +1034,7 @@ mod tests {
                 vec![Arc::clone(&key)],
                 HASH_JOIN_SEED,
                 BuildLookup::new(Arc::new(JoinBloomFilter::with_keys(1))),
+                None,
             )
             .with_verification(compare(&schema, Operator::Lt, 0)),
         );
@@ -1034,6 +1051,7 @@ mod tests {
                 vec![Arc::clone(&repeated_key), Arc::clone(&repeated_key)],
                 HASH_JOIN_SEED,
                 BuildLookup::new(Arc::new(JoinBloomFilter::with_keys(1))),
+                None,
             )
             .with_verification(compare(&schema, Operator::Lt, 0)),
         );
@@ -1117,6 +1135,7 @@ mod tests {
                 vec![Arc::clone(&key)],
                 HASH_JOIN_SEED,
                 BuildLookup::new(Arc::new(JoinBloomFilter::with_keys(1))),
+                None,
             )
             .with_verification(compare(&schema, Operator::Lt, 0)),
         );
@@ -1275,13 +1294,17 @@ mod tests {
 
     #[test]
     fn recording_follows_static_prefix_without_reordering_dynamic_filters() {
+        use crate::ParquetFileMetrics;
+        use crate::row_filter::{
+            prebuild_row_filter_candidates, predicates_from_prebuilt,
+        };
         use arrow::compute::filter_record_batch;
         use bytes::Bytes;
         use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
         use parquet::arrow::ArrowWriter;
         use parquet::arrow::ProjectionMask;
         use parquet::arrow::arrow_reader::{
-            ArrowPredicateFn, ParquetRecordBatchReaderBuilder,
+            ArrowPredicate, ArrowPredicateFn, ParquetRecordBatchReaderBuilder, RowFilter,
         };
 
         let schema = schema();
@@ -1372,8 +1395,30 @@ mod tests {
                     &schema,
                     builder.metadata(),
                     &[0, 1],
-                    &metrics,
-                    Some(Box::new(recording)),
+                    Some(Box::new(recording) as Box<dyn ArrowPredicate>),
+                    |predicate, around| {
+                        let predicates = |expr: &Arc<dyn PhysicalExpr>| {
+                            prebuild_row_filter_candidates(
+                                expr,
+                                &schema,
+                                builder.metadata(),
+                            )
+                            .unwrap()
+                            .map(|prebuilt| {
+                                predicates_from_prebuilt(&prebuilt, false, &metrics)
+                            })
+                            .unwrap_or_default()
+                        };
+                        let mut filters = predicates(predicate);
+                        if filters.is_empty() {
+                            return None;
+                        }
+                        if let Some((recording, after)) = around {
+                            filters.push(recording);
+                            filters.extend(after.map(predicates).unwrap_or_default());
+                        }
+                        Some(RowFilter::new(filters))
+                    },
                 )
                 .unwrap();
             assert_eq!(records, expected_recording);
@@ -1389,6 +1434,8 @@ mod tests {
                 .unwrap()
             {
                 let mut batch = batch.unwrap();
+                let dynamic_after_decoding = (!dynamic_after_decoding.is_empty())
+                    .then(|| conjunction(dynamic_after_decoding.clone()));
                 for (index, filter) in
                     [after_decoding.as_ref(), dynamic_after_decoding.as_ref()]
                         .into_iter()
@@ -1532,20 +1579,21 @@ mod tests {
         // The other column is not large enough for it to check while decoding
         // before it is measured.
         let even = |columns: &[usize]| columns.len() as f64;
-        let after = filters
-            .place_conjuncts(&filter, &[0, 1], even)
-            .after_decoding
-            .remove(0);
+        let mut file = filters.place_conjuncts(&filter, &[0, 1], even);
+        let after = file.after_decoding.remove(0);
+        // Sampled, it checks every decoded row.
+        assert!(checks_every_row(&after));
         assert_eq!(
             true_count(kept(&after, &batch), batch.num_rows()),
             batch.num_rows() / 4
         );
         set_cost_per_row(&filters, 2);
         // It pays, in runs too short for the decoder to skip rows: it goes on
-        // checking decoded batches.
+        // checking decoded batches, the rows the conjuncts before it keep.
         let file = filters.place_conjuncts(&filter, &[0, 1], sizes);
         assert!(file.dynamic_row_filters.is_empty());
         assert_eq!(file.after_decoding.len(), 1);
+        assert!(!checks_every_row(&file.after_decoding[0]));
     }
 
     #[test]
@@ -1575,6 +1623,125 @@ mod tests {
         let filters = AdaptiveRowFilters::default();
         let file = filters.place_conjuncts(&predicate, &[0, 1], sizes);
         assert_eq!(file.static_row_filters.len(), 1);
+        assert_eq!(file.dynamic_row_filters.len(), 1);
+        assert!(file.after_decoding.is_empty());
+    }
+
+    #[test]
+    fn dynamic_filters_while_decoding_keep_runs_together() {
+        let schema = schema();
+        let dynamic = |bound: i32| -> Arc<dyn PhysicalExpr> {
+            let filter = Arc::new(DynamicFilterPhysicalExpr::new(
+                vec![col("a", &schema).unwrap()],
+                lit(true),
+            ));
+            filter
+                .update(compare(&schema, Operator::Lt, bound))
+                .unwrap();
+            filter
+        };
+        // Measured alone, each keeps a tenth of the rows in runs of 200, 40
+        // and 33 rows on average, at a cost a row checked.
+        let place = |nanos: [u64; 3]| {
+            let filters = AdaptiveRowFilters::default();
+            let measured = [(dynamic(100), 200), (dynamic(200), 40), (dynamic(300), 33)];
+            for ((filter, mean_run), nanos) in measured.iter().zip(nanos) {
+                let counts = Arc::new(Counts::new(true));
+                let checked = 4 * SAMPLE_ROWS;
+                counts.checked.store(checked, Ordering::Relaxed);
+                counts.kept.store(checked / 10, Ordering::Relaxed);
+                counts.runs.store(checked / mean_run, Ordering::Relaxed);
+                counts.nanos.store(checked * nanos, Ordering::Relaxed);
+                filters
+                    .counts
+                    .lock()
+                    .insert(Key::Dynamic(filter.expression_id().unwrap()), counts);
+            }
+            let predicate =
+                conjunction(measured.iter().map(|(filter, _)| Arc::clone(filter)));
+            let file = filters.place_conjuncts(&predicate, &[0, 1], sizes);
+            let after: Vec<String> =
+                file.after_decoding.iter().map(|f| f.to_string()).collect();
+            (file.dynamic_row_filters.len(), after)
+        };
+        // The cheapest first: together, the first two leave runs of 33 rows,
+        // all three of 18.
+        let (decoding, after) = place([1, 2, 3]);
+        assert_eq!(decoding, 2);
+        assert!(after.len() == 1 && after[0].contains("300"));
+        // The one of the shortest runs first: no other may follow it.
+        let (decoding, after) = place([3, 2, 1]);
+        assert_eq!(decoding, 1);
+        assert!(after.len() == 2 && after.iter().all(|f| !f.contains("300")));
+    }
+
+    #[test]
+    fn dynamic_filter_after_decoding_measured_on_every_decoded_row() {
+        use crate::decoder_projection::{BatchFilters, DecoderProjection};
+        use datafusion_physical_expr::projection::ProjectionExprs;
+        use parquet::arrow::ArrowSchemaConverter;
+
+        let schema = schema();
+        let rows = SAMPLE_ROWS as i32;
+        let filter: Arc<dyn PhysicalExpr> = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![col("a", &schema).unwrap()],
+            lit(true),
+        ));
+        filter
+            .downcast_ref::<DynamicFilterPhysicalExpr>()
+            .unwrap()
+            .update(compare(&schema, Operator::Lt, rows / 2))
+            .unwrap();
+        let filters = AdaptiveRowFilters::default();
+        let mut file = filters.place_conjuncts(&filter, &[0, 1], sizes);
+        assert!(file.dynamic_row_filters.is_empty());
+        let dynamic = file.after_decoding.remove(0);
+        // A static filter on the decoded batches keeps every eighth row,
+        // scattered: few enough for a conjunction to compact the rows before
+        // the dynamic filter sees them.
+        let every_eighth: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(BinaryExpr::new(
+                col("a", &schema).unwrap(),
+                Operator::Modulo,
+                lit(8),
+            )),
+            Operator::Eq,
+            lit(0),
+        ));
+        let projection = DecoderProjection::try_new(
+            &ProjectionExprs::from_indices(&[0, 1], &schema),
+            &schema,
+            &ArrowSchemaConverter::new().convert(&schema).unwrap(),
+            &schema,
+            None,
+            BatchFilters {
+                filter: Some(&every_eighth),
+                dynamic_filters: std::slice::from_ref(&dynamic),
+                recorder: None,
+                observed: None,
+            },
+            None,
+        )
+        .unwrap();
+        let output = projection.map(&batch(&schema, rows)).unwrap();
+        assert_eq!(output.num_rows(), rows as usize / 16);
+        // It checked every decoded row: a full sample, in which it keeps one
+        // long run.
+        let checked = || {
+            filters.counts.lock()[&Key::Dynamic(filter.expression_id().unwrap())]
+                .checked
+                .load(Ordering::Relaxed)
+        };
+        assert_eq!(checked(), SAMPLE_ROWS);
+        // Measured, and paying, it checks only the rows the static filter
+        // keeps, as a conjunction would.
+        set_cost_per_row(&filters, 1);
+        let output = projection.map(&batch(&schema, rows)).unwrap();
+        assert_eq!(output.num_rows(), rows as usize / 16);
+        assert_eq!(checked(), SAMPLE_ROWS + SAMPLE_ROWS / 8);
+        // The next file has the decoder skip the rows it rejects.
+        set_cost_per_row(&filters, 1);
+        let file = filters.place_conjuncts(&filter, &[0, 1], sizes);
         assert_eq!(file.dynamic_row_filters.len(), 1);
         assert!(file.after_decoding.is_empty());
     }

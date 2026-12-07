@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Lets the memory pool take back what an operator holds while the operator waits for input.
 //!
@@ -108,12 +95,6 @@ impl<S: Send + 'static> Parking<S> {
             )),
         }
     }
-
-    /// Drops what the slot holds: an operator that is dropped calls it, as a parked state keeps
-    /// its own reservation, and through it this parking, alive.
-    pub(crate) fn clear(&self) {
-        *self.lock() = Slot::Running;
-    }
 }
 
 impl<S> fmt::Debug for Parking<S> {
@@ -167,7 +148,8 @@ impl<S: Send + 'static> MemoryReclaimer for Parking<S> {
     }
 }
 
-/// Clears a [`Parking`] when dropped, for an operator whose state lives in a future.
+/// Drops what a [`Parking`] holds when dropped, for an operator whose state lives in a future:
+/// a parked state keeps its own reservation, and through it the parking, alive.
 pub(crate) struct ClearOnDrop<S>(pub(crate) Arc<Parking<S>>);
 
 impl<S> Drop for ClearOnDrop<S> {

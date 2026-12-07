@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! The filter expressions that measure a conjunct wherever it is evaluated, and
 //! whether the measurements show that it pays.
@@ -43,7 +30,7 @@ const MAX_COSTLY_DYNAMIC_KEPT: f64 = 0.01;
 /// The mean run of kept or rejected rows below which the Parquet reader decodes
 /// and masks the rejected rows instead of skipping them (its default
 /// `RowSelectionPolicy`).
-const MIN_MEAN_RUN: f64 = 32.0;
+pub(super) const MIN_MEAN_RUN: f64 = 32.0;
 /// A static filter that keeps more than this share of the rows saves less
 /// decoding than reading in two passes costs.
 const MAX_STATIC_KEPT: f64 = 0.5;
@@ -139,10 +126,19 @@ impl Counts {
     /// Whether a full sample showed the rows the filter keeps and rejects in
     /// runs long enough for the decoder to skip the rejected ones.
     pub(super) fn keeps_runs(&self) -> bool {
-        let checked = self.checked.load(Ordering::Relaxed);
-        checked >= SAMPLE_ROWS
-            && checked as f64 / self.runs.load(Ordering::Relaxed).max(1) as f64
-                >= MIN_MEAN_RUN
+        self.checked.load(Ordering::Relaxed) >= SAMPLE_ROWS
+            && self.mean_run() >= MIN_MEAN_RUN
+    }
+
+    /// Whether the filter is still sampled or proved not to pay.
+    pub(super) fn checks_every_row(&self) -> bool {
+        self.sampling() || !self.pays()
+    }
+
+    /// The mean length of the runs of rows the filter kept or rejected.
+    pub(super) fn mean_run(&self) -> f64 {
+        self.checked.load(Ordering::Relaxed) as f64
+            / self.runs.load(Ordering::Relaxed).max(1) as f64
     }
 
     /// Whether the filter has yet to prove that it does not pay.
@@ -221,6 +217,11 @@ impl CountedExpr {
             counts,
             stopped,
         }
+    }
+
+    /// Whether the filter is still sampled or proved not to pay.
+    pub(super) fn checks_every_row(&self) -> bool {
+        self.counts.checks_every_row()
     }
 }
 

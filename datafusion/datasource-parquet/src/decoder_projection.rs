@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Decoder-projection construction for the parquet scan.
 //!
@@ -39,9 +26,10 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use arrow::array::{AsArray, BooleanArray, RecordBatch, RecordBatchOptions};
-use arrow::compute::and;
-use arrow::compute::filter_record_batch;
+use arrow::array::{
+    Array, AsArray, BooleanArray, BooleanBufferBuilder, RecordBatch, RecordBatchOptions,
+};
+use arrow::compute::{and, filter_record_batch};
 use arrow::datatypes::SchemaRef;
 
 use datafusion_common::cast::as_boolean_array;
@@ -55,6 +43,7 @@ use datafusion_physical_expr_adapter::replace_columns_with_literals;
 use parquet::arrow::ProjectionMask;
 use parquet::schema::types::SchemaDescriptor;
 
+use crate::adaptive_row_filter::checks_every_row;
 use crate::byte_strings::{ByteStrings, validated_strings};
 use crate::opener::condition::ConditionRecorder;
 use crate::opener::{VirtualColumnsState, append_fields};
@@ -65,9 +54,10 @@ use crate::projection_read_plan::build_projection_read_plan;
 pub(crate) struct BatchFilters<'a> {
     /// Drops the rows it rejects.
     pub filter: Option<&'a Arc<dyn PhysicalExpr>>,
-    /// Drops the rows it rejects of those `filter` keeps.
-    pub dynamic_filter: Option<&'a Arc<dyn PhysicalExpr>>,
-    /// Notes the rows `filter` keeps, before `dynamic_filter` sees them, or
+    /// Each drops the rows it rejects of those `filter` and the ones before it
+    /// keep.
+    pub dynamic_filters: &'a [Arc<dyn PhysicalExpr>],
+    /// Notes the rows `filter` keeps, before `dynamic_filters` see them, or
     /// those both and `observed` keep if it observes the output, by the
     /// virtual column of row numbers it names.
     pub recorder: Option<(&'a Arc<ConditionRecorder>, &'a str)>,
@@ -88,14 +78,16 @@ pub(crate) struct DecoderProjection {
     projection_mask: ProjectionMask,
     /// The filter evaluated on each decoded batch before it is projected,
     /// over the decoder's stream schema.
-    filter: Option<Arc<dyn PhysicalExpr>>,
-    /// Evaluated on the rows `filter` keeps, after the recorder notes them.
-    dynamic_filter: Option<Arc<dyn PhysicalExpr>>,
+    filter: Option<BatchFilter>,
+    /// Evaluated in turn, after the recorder notes the rows `filter` keeps,
+    /// each on the rows kept so far if few are, or on every row if it checks
+    /// every row (see [`checks_every_row`]).
+    dynamic_filters: Vec<BatchFilter>,
     /// Notes the rows `filter` keeps, by the row numbers of the stream
     /// schema's column at the index.
     recorder: Option<(Arc<ConditionRecorder>, usize)>,
     /// Evaluated for the recorder alone, on the rows the filters keep.
-    observed: Option<Arc<dyn PhysicalExpr>>,
+    observed: Option<BatchFilter>,
     /// The columns of the decoder's stream schema that the projection reads.
     projection_inputs: Vec<usize>,
     /// The positions in `projection_inputs` of the columns read as bytes,
@@ -143,7 +135,7 @@ impl DecoderProjection {
     ) -> Result<Self> {
         let BatchFilters {
             filter,
-            dynamic_filter,
+            dynamic_filters,
             recorder,
             observed,
         } = filters;
@@ -161,7 +153,7 @@ impl DecoderProjection {
         };
         let filters_for_read_plan = filter
             .into_iter()
-            .chain(dynamic_filter)
+            .chain(dynamic_filters)
             .chain(observed)
             .map(|filter| match virtual_state {
                 None => Ok(Arc::clone(filter)),
@@ -215,13 +207,14 @@ impl DecoderProjection {
             .try_map_exprs(|expr| reassign_expr_columns(expr, &input_schema))?;
         let projector = rebased_projection.make_projector(&input_schema)?;
         let filter = filter
-            .map(|filter| reassign_expr_columns(Arc::clone(filter), &stream_schema))
+            .map(|filter| BatchFilter::try_new(filter, &stream_schema))
             .transpose()?;
-        let dynamic_filter = dynamic_filter
-            .map(|filter| reassign_expr_columns(Arc::clone(filter), &stream_schema))
-            .transpose()?;
+        let dynamic_filters = dynamic_filters
+            .iter()
+            .map(|filter| BatchFilter::try_new(filter, &stream_schema))
+            .collect::<Result<Vec<_>>>()?;
         let observed = observed
-            .map(|filter| reassign_expr_columns(Arc::clone(filter), &stream_schema))
+            .map(|filter| BatchFilter::try_new(filter, &stream_schema))
             .transpose()?;
         let recorder = recorder
             .map(|(recorder, row_number)| {
@@ -240,7 +233,7 @@ impl DecoderProjection {
         Ok(Self {
             projection_mask: read_plan.projection_mask,
             filter,
-            dynamic_filter,
+            dynamic_filters,
             recorder,
             observed,
             projection_inputs,
@@ -271,7 +264,7 @@ impl DecoderProjection {
         let mut kept = self
             .filter
             .as_ref()
-            .map(|filter| kept_rows(filter, batch))
+            .map(|filter| filter.kept_rows(batch))
             .transpose()?
             .flatten();
         let observe = |kept: Option<&BooleanArray>| {
@@ -286,23 +279,36 @@ impl DecoderProjection {
         if !observes_output {
             observe(kept.as_ref());
         }
-        if let Some(dynamic) = self
-            .dynamic_filter
-            .as_ref()
-            .map(|filter| kept_rows(filter, batch))
-            .transpose()?
-            .flatten()
-        {
-            kept = Some(match kept {
-                Some(kept) => and(&kept, &dynamic)?,
-                None => dynamic,
-            });
+        // As a conjunction, each dynamic filter checks only the rows kept so
+        // far when few are, except one that checks every row: the adaptive row
+        // filters measure one still sampled on the rows the decoder would skip
+        // by, and one that does not pay keeps them all without checking.
+        for filter in &self.dynamic_filters {
+            let dynamic = match kept.as_ref().map(selected_rows) {
+                Some(selected) if selected.true_count() == 0 => break,
+                Some(selected)
+                    if selected.true_count() as f64
+                        <= batch.num_rows() as f64 * PRE_SELECTION_THRESHOLD
+                        && !checks_every_row(&filter.expr) =>
+                {
+                    filter
+                        .kept_rows_of(batch, &selected)?
+                        .map(|narrowed| narrow(&selected, &narrowed))
+                }
+                _ => filter.kept_rows(batch)?,
+            };
+            if let Some(dynamic) = dynamic {
+                kept = Some(match kept {
+                    Some(kept) => and(&kept, &dynamic)?,
+                    None => dynamic,
+                });
+            }
         }
         if observes_output {
             match self
                 .observed
                 .as_ref()
-                .map(|filter| kept_rows(filter, batch))
+                .map(|filter| filter.kept_rows(batch))
                 .transpose()?
                 .flatten()
             {
@@ -341,6 +347,83 @@ impl DecoderProjection {
             &options,
         )?)
     }
+}
+
+/// A filter evaluated on the decoded batches, over the columns of the
+/// decoder's stream schema it reads alone: a conjunction compacts the rows of
+/// the batch it is evaluated on ahead of a costly conjunct when few are left,
+/// which then copies no other columns.
+struct BatchFilter {
+    /// The columns of the stream schema the filter reads.
+    columns: Vec<usize>,
+    /// The filter, over those columns.
+    expr: Arc<dyn PhysicalExpr>,
+}
+
+impl BatchFilter {
+    /// `filter` over the columns of `stream_schema`.
+    fn try_new(
+        filter: &Arc<dyn PhysicalExpr>,
+        stream_schema: &SchemaRef,
+    ) -> Result<Self> {
+        let expr = reassign_expr_columns(Arc::clone(filter), stream_schema)?;
+        let columns = collect_columns(&expr)
+            .iter()
+            .map(|column| column.index())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        let schema = stream_schema.project(&columns)?;
+        Ok(Self {
+            expr: reassign_expr_columns(expr, &schema)?,
+            columns,
+        })
+    }
+
+    /// The rows of `batch`, of the stream schema, that the filter keeps;
+    /// `None` if it keeps them all.
+    fn kept_rows(&self, batch: &RecordBatch) -> Result<Option<BooleanArray>> {
+        kept_rows(&self.expr, &batch.project(&self.columns)?)
+    }
+
+    /// Of the rows of `batch` that `selected` (without NULLs) selects, the
+    /// ones the filter keeps, one value for each; `None` if it keeps them all.
+    fn kept_rows_of(
+        &self,
+        batch: &RecordBatch,
+        selected: &BooleanArray,
+    ) -> Result<Option<BooleanArray>> {
+        kept_rows(
+            &self.expr,
+            &filter_record_batch(&batch.project(&self.columns)?, selected)?,
+        )
+    }
+}
+
+/// The share of a batch's rows at most that the filters kept so far may keep
+/// for a dynamic filter to check only those, as DataFusion's conjunctions do
+/// (`PRE_SELECTION_THRESHOLD`).
+const PRE_SELECTION_THRESHOLD: f64 = 0.2;
+
+/// The rows `kept` keeps, without NULLs.
+fn selected_rows(kept: &BooleanArray) -> BooleanArray {
+    match kept.nulls() {
+        Some(nulls) => BooleanArray::new(kept.values() & nulls.inner(), None),
+        None => kept.clone(),
+    }
+}
+
+/// `selected` (without NULLs) narrowed to the rows it selects that `kept`, one
+/// value for each, keeps.
+fn narrow(selected: &BooleanArray, kept: &BooleanArray) -> BooleanArray {
+    let mut narrowed = BooleanBufferBuilder::new(selected.len());
+    narrowed.append_n(selected.len(), false);
+    for (row, keep) in selected.values().set_indices().zip(kept.iter()) {
+        if keep == Some(true) {
+            narrowed.set_bit(row, true);
+        }
+    }
+    BooleanArray::new(narrowed.finish(), None)
 }
 
 /// The rows of `batch` that `filter` keeps; `None` if it keeps them all.

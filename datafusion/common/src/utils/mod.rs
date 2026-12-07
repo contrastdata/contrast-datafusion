@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! This module provides the bisect function, which implements binary search.
 
@@ -25,29 +12,31 @@ pub mod proxy;
 pub mod string_utils;
 
 use crate::assert_or_internal_err;
-use crate::error::{_exec_datafusion_err, _exec_err, _internal_datafusion_err};
+use crate::error::{
+    _exec_datafusion_err, _exec_err, _internal_datafusion_err, _plan_datafusion_err,
+};
 use crate::{Result, ScalarValue};
 use arrow::array::{
-    Array, ArrayRef, FixedSizeListArray, LargeListArray, ListArray, MapArray,
-    OffsetSizeTrait, StructArray, cast::AsArray,
+    Array, ArrayRef, FixedSizeListArray, LargeListArray, ListArray, OffsetSizeTrait,
+    cast::AsArray,
 };
 use arrow::array::{
     ArrowPrimitiveType, BooleanArray, Datum, GenericListArray, Int32Array, Int64Array,
-    MutableArrayData, PrimitiveArray, make_array,
+    MutableArrayData, PrimitiveArray, layout, make_array,
 };
 use arrow::array::{LargeListViewArray, ListViewArray};
-use arrow::buffer::{OffsetBuffer, ScalarBuffer};
+use arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow::compute::kernels::cmp::eq;
 use arrow::compute::kernels::length::length;
-use arrow::compute::{SortColumn, SortOptions, partition};
+use arrow::compute::{SortColumn, SortOptions, nullif, partition};
 use arrow::datatypes::{
-    ArrowNativeType, DataType, Field, Int32Type, Int64Type, SchemaRef,
+    ArrowNativeType, DataType, Field, Int32Type, Int64Type, Metadata, SchemaRef,
 };
 #[cfg(feature = "sql")]
 use sqlparser::{ast::Ident, dialect::GenericDialect, parser::Parser};
 use std::borrow::{Borrow, Cow};
 use std::cmp::{Ordering, min};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::iter::repeat_n;
 use std::num::NonZero;
 use std::ops::Range;
@@ -80,9 +69,9 @@ use std::thread::available_parallelism;
 ///
 /// assert_eq!(projected_schema, expected_schema);
 /// ```
-pub fn project_schema(
+pub fn project_schema<T: AsRef<[usize]> + ?Sized>(
     schema: &SchemaRef,
-    projection: Option<&impl AsRef<[usize]>>,
+    projection: Option<&T>,
 ) -> Result<SchemaRef> {
     let schema = match projection {
         Some(columns) => Arc::new(schema.project(columns.as_ref())?),
@@ -182,9 +171,10 @@ pub fn find_bisect_point<F>(
 where
     F: Fn(&[ScalarValue], &[ScalarValue]) -> Result<bool>,
 {
+    let mut val = Vec::with_capacity(item_columns.len());
     while low < high {
         let mid = ((high - low) / 2) + low;
-        let val = get_row_at_idx(item_columns, mid)?;
+        extract_row_at_idx_to_buf(item_columns, mid, &mut val)?;
         if compare_fn(&val, target)? {
             low = mid + 1;
         } else {
@@ -229,8 +219,9 @@ pub fn search_in_slice<F>(
 where
     F: Fn(&[ScalarValue], &[ScalarValue]) -> Result<bool>,
 {
+    let mut val = Vec::new();
     while low < high {
-        let val = get_row_at_idx(item_columns, low)?;
+        extract_row_at_idx_to_buf(item_columns, low, &mut val)?;
         if !compare_fn(&val, target)? {
             break;
         }
@@ -354,7 +345,7 @@ pub(crate) fn parse_identifiers_normalized(s: &str, ignore_case: bool) -> Vec<St
                 false
             };
             if is_double_quoted {
-                id[1..id.len() - 1].to_string().replace("\"\"", "\"")
+                id[1..id.len() - 1].replace("\"\"", "\"")
             } else if ignore_case {
                 id
             } else {
@@ -557,8 +548,7 @@ pub struct SingleRowListArrayBuilder {
     /// Specify the field name for the resulting array. Defaults to value used in
     /// [`Field::new_list_field`]
     field_name: Option<String>,
-    /// Metadata of the field of the resulting array. Defaults to none.
-    field_metadata: HashMap<String, String>,
+    field_metadata: Metadata,
 }
 
 impl SingleRowListArrayBuilder {
@@ -568,7 +558,7 @@ impl SingleRowListArrayBuilder {
             arr,
             nullable: true,
             field_name: None,
-            field_metadata: HashMap::new(),
+            field_metadata: Metadata::default(),
         }
     }
 
@@ -584,11 +574,12 @@ impl SingleRowListArrayBuilder {
         self
     }
 
-    /// Copies field name, nullable and metadata from the specified field
+    /// Copies field name, nullability, and metadata from the specified field
     pub fn with_field(mut self, field: &Field) -> Self {
-        self.field_metadata.clone_from(field.metadata());
-        self.with_field_name(Some(field.name().to_owned()))
-            .with_nullable(field.is_nullable())
+        self.field_name = Some(field.name().to_owned());
+        self.nullable = field.is_nullable();
+        self.field_metadata = field.metadata().clone();
+        self
     }
 
     /// Build a single element [`ListArray`]
@@ -955,7 +946,7 @@ pub mod datafusion_strsim {
             let mut distance_b = i;
 
             for (j, b_elem) in b.into_iter().enumerate() {
-                let cost = if a_elem == b_elem { 0usize } else { 1usize };
+                let cost = usize::from(a_elem != b_elem);
                 let distance_a = distance_b + cost;
                 distance_b = cache[j];
                 result = min(result + 1, min(distance_a, distance_b + 1));
@@ -1037,7 +1028,7 @@ pub fn merge_and_order_indices<T: Borrow<usize>, S: Borrow<usize>>(
         .collect::<HashSet<_>>()
         .into_iter()
         .collect();
-    result.sort();
+    result.sort_unstable();
     result
 }
 
@@ -1073,7 +1064,9 @@ pub fn transpose<T>(original: Vec<Vec<T>>) -> Vec<Vec<T>> {
     match original.as_slice() {
         [] => vec![],
         [first, ..] => {
-            let mut result = (0..first.len()).map(|_| vec![]).collect::<Vec<_>>();
+            let mut result = (0..first.len())
+                .map(|_| Vec::with_capacity(original.len()))
+                .collect::<Vec<_>>();
             for row in original {
                 for (item, transposed_row) in row.into_iter().zip(&mut result) {
                     transposed_row.push(item);
@@ -1147,6 +1140,32 @@ pub fn combine_limit(
     (combined_skip, combined_fetch)
 }
 
+/// Converts a wire integer to `usize`, rejecting out-of-range values.
+/// `context` and `field` identify the value in the error message.
+pub fn usize_from_wire<T>(value: T, context: &str, field: &str) -> Result<usize>
+where
+    T: TryInto<usize> + std::fmt::Display + Copy,
+{
+    value.try_into().map_err(|_| {
+        _plan_datafusion_err!(
+            "{context}: {field} wire value {value} is out of range for usize"
+        )
+    })
+}
+
+/// Converts a `usize` to a wire integer, rejecting out-of-range values.
+pub fn usize_to_wire<T: TryFrom<usize>>(
+    value: usize,
+    context: &str,
+    field: &str,
+) -> Result<T> {
+    T::try_from(value).map_err(|_| {
+        _plan_datafusion_err!(
+            "{context}: {field} value {value} is out of range for the plan wire format"
+        )
+    })
+}
+
 /// Returns the estimated number of threads available for parallel execution.
 ///
 /// This is a wrapper around `std::thread::available_parallelism`, providing a default value
@@ -1204,6 +1223,36 @@ pub fn take_function_args<const N: usize, T>(
     })
 }
 
+/// Returns the number of values covered by an offset buffer.
+///
+/// Slicing a variable-length array narrows its offsets but retains its entire
+/// values buffer. Use this span to size output buffers: it counts child elements
+/// for lists and bytes for strings/binary arrays, including values in null rows.
+/// An empty array still has one offset and therefore a span of zero.
+#[inline]
+pub fn offset_span_len<O: ArrowNativeType>(offsets: &OffsetBuffer<O>) -> usize {
+    offset_span(offsets).1
+}
+
+/// Returns the start and length of the values covered by an offset buffer.
+///
+/// The returned pair can be passed to [`Array::slice`] to select the visible
+/// child values of a sliced list or map. For strings/binary arrays, the start
+/// and length are measured in bytes. Values in null rows are included.
+/// An empty array has a length of zero but may have a nonzero start.
+///
+/// ```
+/// # use arrow::buffer::OffsetBuffer;
+/// # use datafusion_common::utils::offset_span;
+/// let offsets = OffsetBuffer::new(vec![100_i32, 103, 108].into());
+/// assert_eq!(offset_span(&offsets), (100, 8));
+/// ```
+#[inline]
+pub fn offset_span<O: ArrowNativeType>(offsets: &OffsetBuffer<O>) -> (usize, usize) {
+    let start = offsets.first().as_usize();
+    (start, offsets.last().as_usize() - start)
+}
+
 /// Returns the inner values of a list, or an error otherwise
 /// For [`ListArray`] and [`LargeListArray`], if it's sliced, it returns a
 /// sliced array too. Therefore, too reconstruct a list using it,
@@ -1221,15 +1270,10 @@ pub fn list_values(array: &dyn Array) -> Result<ArrayRef> {
 
 fn sliced_list_values<O: OffsetSizeTrait>(list: &GenericListArray<O>) -> ArrayRef {
     let values = list.values();
-    let offsets = list.offsets();
+    let (start, len) = offset_span(list.offsets());
 
-    if let (Some(first), Some(last)) = (offsets.first(), offsets.last()) {
-        let first = first.as_usize();
-        let last = last.as_usize();
-
-        if first != 0 || last != values.len() {
-            return values.slice(first, last - first);
-        }
+    if start != 0 || len != values.len() {
+        return values.slice(start, len);
     }
 
     Arc::clone(values)
@@ -1279,9 +1323,9 @@ fn truncate_list_nulls<O: OffsetSizeTrait>(
         if valid_or_empty.has_false() {
             let array_data = list.values().to_data();
             let offsets = list.offsets();
-            let capacity = offsets[offsets.len() - 1] - offsets[0];
+            let capacity = offset_span_len(offsets);
             let mut mutable_array_data =
-                MutableArrayData::new(vec![&array_data], false, capacity.as_usize());
+                MutableArrayData::new(vec![&array_data], false, capacity);
 
             let (valid_or_empty, _nulls) = valid_or_empty.into_parts();
 
@@ -1299,14 +1343,8 @@ fn truncate_list_nulls<O: OffsetSizeTrait>(
             let offsets = OffsetBuffer::from_lengths(lengths);
             let values = make_array(mutable_array_data.freeze());
 
-            let field = match list.data_type() {
-                DataType::List(field) => field,
-                DataType::LargeList(field) => field,
-                _ => unreachable!(),
-            };
-
             return Ok(GenericListArray::try_new(
-                Arc::clone(field),
+                Arc::clone(list.value_field()),
                 offsets,
                 values,
                 list.nulls().cloned(),
@@ -1385,238 +1423,168 @@ fn fsl_values_row_number(list_size: i32, array_len: usize) -> Result<Int32Array>
 }
 
 /// Replace `-0.0` with `+0.0` in any `Float16`, `Float32`, or `Float64` array.
-/// For non-float arrays returns the input unchanged. NaN payloads are
-/// preserved.
-///
-/// Arrow's comparison kernels (`arrow::compute::kernels::cmp::eq` etc.) and
-/// row-encoding (`arrow::row::RowConverter`) use IEEE 754 totalOrder
-/// semantics, which treats `-0.0` and `+0.0` as distinct. SQL semantics
-/// (PostgreSQL / IEEE 754 equality) require them to compare equal, so
-/// callers normalize before invoking those kernels.
-///
-/// The common case - no `-0.0` present - is allocation-free: a single
-/// read-only scan of the underlying buffer (auto-vectorizable to an
-/// OR-reduction) decides whether to fall through to the rewriting path.
-/// Only arrays that actually contain `-0.0` pay for a new buffer.
+#[deprecated(
+    since = "56.0.0",
+    note = "use `datafusion_common::float_semantics::normalize_floats` instead"
+)]
 pub fn normalize_float_zero(array: &ArrayRef) -> ArrayRef {
-    normalize_float_array::<false>(array)
+    crate::float_semantics::normalize_floats(array)
 }
 
-/// The representative of `value` under the equality of float keys: `-0.0` as
-/// `+0.0`, and every NaN, whatever its sign and payload, as the canonical NaN.
-///
-/// Grouping, `DISTINCT` aggregates and the hashes that route their keys all
-/// compare floats this way, as Spark's `NormalizeFloatingNumbers` does, so that
-/// a query answers the same whichever of them a plan uses: a `COUNT(DISTINCT)`
-/// with distinct accumulators and the same count rewritten as a `GROUP BY`.
-#[inline]
-pub fn canonical_float<T: num_traits::Float>(value: T) -> T {
-    if value == T::zero() {
-        T::zero()
-    } else if value.is_nan() {
-        T::nan()
-    } else {
-        value
-    }
-}
-
-/// Whether `data_type` holds floats, at the top level or in a nested field.
-pub fn contains_float(data_type: &DataType) -> bool {
-    match data_type {
-        DataType::Float16 | DataType::Float32 | DataType::Float64 => true,
-        DataType::List(field)
-        | DataType::LargeList(field)
-        | DataType::FixedSizeList(field, _)
-        | DataType::Map(field, _) => contains_float(field.data_type()),
-        DataType::Struct(fields) => fields.iter().any(|f| contains_float(f.data_type())),
-        DataType::Dictionary(_, value) => contains_float(value),
-        _ => false,
-    }
-}
-
-/// Normalize signed zeros and all NaN signs and payloads for SQL equality, the
-/// equality of [`canonical_float`], in a float array or in the floats nested in
-/// a list, struct, map or dictionary. An array without such values is returned
-/// as it is, without a copy.
-pub fn normalize_float_for_equality(array: &ArrayRef) -> ArrayRef {
-    if !contains_float(array.data_type()) {
-        return Arc::clone(array);
-    }
-    match array.data_type() {
-        DataType::Float16 | DataType::Float32 | DataType::Float64 => {
-            normalize_float_array::<true>(array)
-        }
-        DataType::List(field) => {
-            let list = array.as_list::<i32>();
-            let values = normalize_float_for_equality(list.values());
-            if Arc::ptr_eq(&values, list.values()) {
-                return Arc::clone(array);
-            }
-            Arc::new(ListArray::new(
-                Arc::clone(field),
-                list.offsets().clone(),
-                values,
-                list.nulls().cloned(),
-            ))
-        }
-        DataType::LargeList(field) => {
-            let list = array.as_list::<i64>();
-            let values = normalize_float_for_equality(list.values());
-            if Arc::ptr_eq(&values, list.values()) {
-                return Arc::clone(array);
-            }
-            Arc::new(LargeListArray::new(
-                Arc::clone(field),
-                list.offsets().clone(),
-                values,
-                list.nulls().cloned(),
-            ))
-        }
-        DataType::FixedSizeList(field, size) => {
-            let list = array.as_fixed_size_list();
-            let values = normalize_float_for_equality(list.values());
-            if Arc::ptr_eq(&values, list.values()) {
-                return Arc::clone(array);
-            }
-            Arc::new(FixedSizeListArray::new(
-                Arc::clone(field),
-                *size,
-                values,
-                list.nulls().cloned(),
-            ))
-        }
-        DataType::Struct(fields) => {
-            let structs = array.as_struct();
-            let columns: Vec<ArrayRef> = structs
-                .columns()
-                .iter()
-                .map(normalize_float_for_equality)
-                .collect();
-            if columns
-                .iter()
-                .zip(structs.columns())
-                .all(|(new, old)| Arc::ptr_eq(new, old))
-            {
-                return Arc::clone(array);
-            }
-            Arc::new(StructArray::new(
-                fields.clone(),
-                columns,
-                structs.nulls().cloned(),
-            ))
-        }
-        DataType::Map(field, sorted) => {
-            let map = array.as_map();
-            let entries: ArrayRef = Arc::new(map.entries().clone());
-            let normalized = normalize_float_for_equality(&entries);
-            if Arc::ptr_eq(&normalized, &entries) {
-                return Arc::clone(array);
-            }
-            Arc::new(MapArray::new(
-                Arc::clone(field),
-                map.offsets().clone(),
-                normalized.as_struct().clone(),
-                map.nulls().cloned(),
-                *sorted,
-            ))
-        }
-        DataType::Dictionary(_, _) => {
-            let dictionary = array.as_any_dictionary();
-            let values = normalize_float_for_equality(dictionary.values());
-            if Arc::ptr_eq(&values, dictionary.values()) {
-                return Arc::clone(array);
-            }
-            dictionary.with_values(values)
-        }
-        _ => Arc::clone(array),
-    }
-}
-
-fn normalize_float_array<const NORMALIZE_NAN: bool>(array: &ArrayRef) -> ArrayRef {
-    use arrow::datatypes::{Float16Type, Float32Type, Float64Type};
-
-    fn normalize<T: ArrowPrimitiveType, const NORMALIZE_NAN: bool>(
-        array: &ArrayRef,
-    ) -> ArrayRef
-    where
-        T::Native: num_traits::Float,
-    {
-        use arrow::array::ArrowNativeTypeOp;
-        use num_traits::Zero;
-
-        let values = array.as_primitive::<T>();
-        let zero = T::Native::zero();
-        let canonical = |v: T::Native| {
-            if NORMALIZE_NAN {
-                canonical_float(v)
-            } else if v == zero {
-                zero
-            } else {
-                v
-            }
-        };
-        // Arrow's is_eq compares float bits, including signed zeros and NaN payloads.
-        if values.values().iter().any(|&v| !v.is_eq(canonical(v))) {
-            Arc::new(values.unary::<_, T>(canonical))
-        } else {
-            Arc::clone(array)
-        }
-    }
-    match array.data_type() {
-        DataType::Float16 => normalize::<Float16Type, NORMALIZE_NAN>(array),
-        DataType::Float32 => normalize::<Float32Type, NORMALIZE_NAN>(array),
-        DataType::Float64 => normalize::<Float64Type, NORMALIZE_NAN>(array),
-        _ => Arc::clone(array),
-    }
-}
+pub use crate::float_semantics::has_float_leaf;
 
 /// Replace `-0.0` with `+0.0` in `Float16`, `Float32`, or `Float64` scalar
-/// values. Other variants are returned unchanged. See [`normalize_float_zero`]
-/// for context.
+/// values.
+#[deprecated(since = "56.0.0", note = "use `ScalarValue::normalize` instead")]
 pub fn normalize_float_zero_scalar(scalar: ScalarValue) -> ScalarValue {
-    match scalar {
-        ScalarValue::Float32(Some(v)) if v.to_bits() << 1 == 0 => {
-            ScalarValue::Float32(Some(0.0))
-        }
-        ScalarValue::Float64(Some(v)) if v.to_bits() << 1 == 0 => {
-            ScalarValue::Float64(Some(0.0))
-        }
-        ScalarValue::Float16(Some(v)) if v.to_bits() << 1 == 0 => {
-            ScalarValue::Float16(Some(half::f16::from_bits(0)))
-        }
-        other => other,
-    }
+    scalar.normalize()
 }
 
-/// Scalar counterpart of [`normalize_float_for_equality`].
-pub fn normalize_float_for_equality_scalar(scalar: ScalarValue) -> ScalarValue {
-    match scalar {
-        ScalarValue::Float16(Some(v)) if v.is_nan() => {
-            ScalarValue::Float16(Some(half::f16::NAN))
-        }
-        ScalarValue::Float32(Some(v)) if v.is_nan() => {
-            ScalarValue::Float32(Some(f32::NAN))
-        }
-        ScalarValue::Float64(Some(v)) if v.is_nan() => {
-            ScalarValue::Float64(Some(f64::NAN))
-        }
-        other => normalize_float_zero_scalar(other),
+/// Apply a struct's nulls to one of its fields.
+///
+/// Arrays with validity bitmaps share their value buffers; unions and
+/// run-end encoded arrays are rebuilt.
+pub fn apply_parent_nulls(
+    col: &ArrayRef,
+    parent_nulls: Option<&NullBuffer>,
+) -> Result<ArrayRef> {
+    let Some(parent_nulls) = parent_nulls else {
+        // If there are no parent nulls to apply, we can just return
+        return Ok(Arc::clone(col));
+    };
+
+    // NullArray is already entirely null and cannot have a validity bitmap.
+    // If we have 0 parent nulls, we can also avoid extra work.
+    if col.data_type().is_null() || parent_nulls.null_count() == 0 {
+        return Ok(Arc::clone(col));
     }
+
+    if layout(col.data_type()).can_contain_null_mask {
+        // `nullif` marks a row null where the mask is true and keeps the
+        // field's own nulls. Only the validity bitmap is rebuilt; the value
+        // buffers and child arrays are shared with `col`.
+        let null_parents = BooleanArray::new(!parent_nulls.inner(), None);
+        return Ok(nullif(col.as_ref(), &null_parents)?);
+    }
+
+    // Unions and run-end encoded arrays have no validity bitmap of their own
+    // and represent nulls in their children. Rebuild the array so null parents
+    // become null values in those children.
+    let data = col.to_data();
+    let mut mutable = MutableArrayData::new(vec![&data], true, data.len());
+    let mut end = 0;
+    for (start, valid_end) in parent_nulls.valid_slices() {
+        mutable.try_extend_nulls(start - end)?;
+        mutable.try_extend(0, start, valid_end)?;
+        end = valid_end;
+    }
+    mutable.try_extend_nulls(data.len() - end)?;
+
+    Ok(make_array(mutable.freeze()))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::sync::Arc;
 
     use super::*;
     use crate::ScalarValue::Null;
     use arrow::{
-        array::{Float64Array, Int32Array},
-        buffer::NullBuffer,
+        array::{Float64Array, Int32Array, NullArray},
         datatypes::Int32Type,
     };
     #[cfg(feature = "sql")]
     use sqlparser::ast::Ident;
+
+    #[test]
+    fn test_list_scalar_cast_preserves_target_element_metadata() -> Result<()> {
+        let input =
+            ListArray::from_iter_primitive::<Int32Type, _, _>(vec![Some(vec![Some(1)])]);
+        let item = Field::new("item", DataType::Int32, true)
+            .with_metadata(HashMap::from([("PARQUET:field_id".into(), "2".into())]));
+        let target = DataType::List(Arc::new(item));
+
+        let casted = ScalarValue::List(Arc::new(input)).cast_to(&target)?;
+        assert_eq!(casted.data_type(), target);
+        assert_eq!(casted.to_array_of_size(2)?.data_type(), &target);
+        Ok(())
+    }
+
+    #[test]
+    fn test_apply_parent_nulls_sliced() -> Result<()> {
+        let child = Arc::new(
+            Int32Array::from(vec![Some(1), None, Some(3), Some(4), Some(5)]).slice(1, 3),
+        ) as ArrayRef;
+        let parent_nulls =
+            NullBuffer::from(vec![true, true, true, false, true]).slice(1, 3);
+        let result = apply_parent_nulls(&child, Some(&parent_nulls))?;
+        assert_eq!(
+            result.as_ref(),
+            &Int32Array::from(vec![None, Some(3), None])
+        );
+        assert!(result.to_data().buffers()[0].ptr_eq(&child.to_data().buffers()[0]));
+        Ok(())
+    }
+
+    #[test]
+    fn test_apply_parent_nulls_noop() -> Result<()> {
+        let child = Arc::new(Int32Array::from(vec![Some(1), None, Some(3)])) as ArrayRef;
+        for parent_nulls in [None, Some(NullBuffer::new_valid(3))] {
+            assert!(Arc::ptr_eq(
+                &apply_parent_nulls(&child, parent_nulls.as_ref())?,
+                &child,
+            ));
+        }
+        let child = Arc::new(NullArray::new(3)) as ArrayRef;
+        assert!(Arc::ptr_eq(
+            &apply_parent_nulls(&child, Some(&NullBuffer::new_null(3)))?,
+            &child,
+        ));
+        let empty = child.slice(0, 0);
+        assert!(Arc::ptr_eq(
+            &apply_parent_nulls(&empty, Some(&NullBuffer::new_valid(0)))?,
+            &empty,
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_offset_span() {
+        let offsets = OffsetBuffer::new(vec![0_i32, 5, 8, 8, 12].into());
+        assert_eq!(offset_span(&offsets), (0, 12));
+        assert_eq!(offset_span(&offsets.slice(1, 2)), (5, 3));
+        assert_eq!(offset_span_len(&offsets.slice(1, 2)), 3);
+        assert_eq!(offset_span(&offsets.slice(2, 1)), (8, 0));
+        assert_eq!(offset_span(&offsets.slice(4, 0)), (12, 0));
+        assert_eq!(offset_span(&OffsetBuffer::<i64>::new_empty()), (0, 0));
+        let large = OffsetBuffer::new(vec![i64::MAX - 10, i64::MAX].into());
+        assert_eq!(offset_span(&large), ((i64::MAX - 10) as usize, 10));
+    }
+
+    #[test]
+    fn test_usize_wire_conversions() {
+        assert_eq!(usize_from_wire(42_u64, "SomeExec", "fetch").unwrap(), 42);
+        let err = usize_from_wire(-1_i64, "SomeExec", "skip").unwrap_err();
+        assert_eq!(
+            err.strip_backtrace(),
+            "Error during planning: SomeExec: skip wire value -1 is out of range for usize"
+        );
+
+        assert_eq!(usize_to_wire::<u32>(42, "SomeExec", "fetch").unwrap(), 42);
+        let err = usize_to_wire::<u8>(256, "SomeExec", "fetch").unwrap_err();
+        assert_eq!(
+            err.strip_backtrace(),
+            "Error during planning: SomeExec: fetch value 256 is out of range for the plan wire format"
+        );
+
+        let max = usize_from_wire(u64::MAX, "SomeExec", "fetch");
+        if usize::BITS >= u64::BITS {
+            assert_eq!(max.unwrap(), usize::MAX);
+        } else {
+            assert!(max.is_err());
+        }
+    }
 
     #[test]
     fn test_bisect_linear_left_and_right() -> Result<()> {
@@ -2040,69 +2008,6 @@ mod tests {
         // check above skips inner value of nulls
         assert_eq!(res.values(), expected.values());
         assert_eq!(res.offsets(), expected.offsets());
-    }
-
-    #[test]
-    fn canonical_float_folds_zeros_and_nans() {
-        let payload_nan = f64::from_bits(f64::NAN.to_bits() | 1);
-        for value in [-f64::NAN, payload_nan, f64::NAN] {
-            assert_eq!(canonical_float(value).to_bits(), f64::NAN.to_bits());
-        }
-        assert_eq!(canonical_float(-0.0f64).to_bits(), 0);
-        assert_eq!(canonical_float(-0.0f32).to_bits(), 0);
-        assert_eq!(canonical_float(-1.5f64), -1.5);
-        assert_eq!(canonical_float(f64::NEG_INFINITY), f64::NEG_INFINITY);
-    }
-
-    #[test]
-    fn normalize_float_for_equality_reaches_nested_floats() {
-        use arrow::array::{DictionaryArray, Float64Builder, ListBuilder};
-        use arrow::datatypes::{Float64Type, Int8Type};
-
-        let bits = |array: &ArrayRef| -> Vec<u64> {
-            array
-                .as_primitive::<Float64Type>()
-                .values()
-                .iter()
-                .map(|v| v.to_bits())
-                .collect()
-        };
-        let canonical = vec![
-            0,
-            0,
-            f64::NAN.to_bits(),
-            f64::NAN.to_bits(),
-            1.5f64.to_bits(),
-        ];
-        let floats = vec![0.0, -0.0, f64::NAN, -f64::NAN, 1.5];
-
-        let mut builder = ListBuilder::new(Float64Builder::new());
-        builder.values().append_slice(&floats);
-        builder.append(true);
-        let list: ArrayRef = Arc::new(builder.finish());
-        let normalized = normalize_float_for_equality(&list);
-        assert_eq!(bits(normalized.as_list::<i32>().values()), canonical);
-
-        let column: ArrayRef = Arc::new(Float64Array::from(floats.clone()));
-        let structs: ArrayRef = Arc::new(StructArray::from(vec![(
-            Arc::new(Field::new("x", DataType::Float64, false)),
-            Arc::clone(&column),
-        )]));
-        let normalized = normalize_float_for_equality(&structs);
-        assert_eq!(bits(normalized.as_struct().column(0)), canonical);
-
-        let keys = arrow::array::Int8Array::from(vec![0, 1, 2, 3, 4]);
-        let dictionary: ArrayRef =
-            Arc::new(DictionaryArray::<Int8Type>::try_new(keys, column).unwrap());
-        let normalized = normalize_float_for_equality(&dictionary);
-        assert_eq!(bits(normalized.as_any_dictionary().values()), canonical);
-
-        // Arrays without a value to change, and arrays without floats, are
-        // returned as they are.
-        let clean: ArrayRef = Arc::new(Float64Array::from(vec![0.0, 1.5, f64::NAN]));
-        assert!(Arc::ptr_eq(&normalize_float_for_equality(&clean), &clean));
-        let ints: ArrayRef = Arc::new(Int32Array::from(vec![1, 2]));
-        assert!(Arc::ptr_eq(&normalize_float_for_equality(&ints), &ints));
     }
 
     #[test]

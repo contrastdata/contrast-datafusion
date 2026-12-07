@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Grouped `COUNT(DISTINCT)`: [`GroupsAccumulator`]s that keep the distinct
 //! values of all groups in one hash table.
@@ -101,7 +88,9 @@ use datafusion_common::hash_utils::RandomState;
 use datafusion_common::{
     Result, exec_datafusion_err, internal_datafusion_err, internal_err,
 };
-use datafusion_expr_common::groups_accumulator::{EmitTo, GroupsAccumulator};
+use datafusion_expr_common::groups_accumulator::{
+    EmitTo, GroupSelection, GroupsAccumulator,
+};
 
 mod sparse_integers;
 use sparse_integers::AdaptiveIntegerGroups;
@@ -180,7 +169,7 @@ fn prefetch<T>(pointer: *const T) {
     #[cfg(target_arch = "x86_64")]
     unsafe {
         use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
-        _mm_prefetch(pointer as *const i8, _MM_HINT_T0);
+        _mm_prefetch(pointer.cast::<i8>(), _MM_HINT_T0);
     }
     #[cfg(target_arch = "aarch64")]
     unsafe {
@@ -229,7 +218,8 @@ fn empty_slots<K: PairKey>(slots: usize) -> Vec<(u32, K)> {
         if pointer.is_null() {
             std::alloc::handle_alloc_error(layout);
         }
-        Vec::from_raw_parts(pointer.cast(), slots, slots)
+        Box::from_raw(std::ptr::slice_from_raw_parts_mut(pointer.cast(), slots))
+            .into_vec()
     }
 }
 
@@ -722,7 +712,7 @@ macro_rules! distinct_native_float {
             /// +0.0 and every NaN as the canonical NaN.
             #[inline(always)]
             fn to_key(self) -> $bits {
-                datafusion_common::utils::canonical_float(self).to_bits()
+                datafusion_common::float_semantics::canonical_float(self).to_bits()
             }
 
             #[inline(always)]
@@ -748,7 +738,7 @@ impl DistinctNative for i128 {
 
     #[inline(always)]
     fn from_key(key: [u64; 2]) -> Self {
-        ((key[1] as u128) << 64 | key[0] as u128) as i128
+        (((key[1] as u128) << 64) | key[0] as u128) as i128
     }
 }
 
@@ -769,8 +759,8 @@ impl DistinctNative for i256 {
     #[inline(always)]
     fn from_key(key: [u64; 4]) -> Self {
         i256::from_parts(
-            (key[1] as u128) << 64 | key[0] as u128,
-            ((key[3] as u128) << 64 | key[2] as u128) as i128,
+            ((key[1] as u128) << 64) | key[0] as u128,
+            (((key[3] as u128) << 64) | key[2] as u128) as i128,
         )
     }
 }
@@ -780,7 +770,7 @@ impl DistinctNative for IntervalDayTime {
 
     #[inline(always)]
     fn to_key(self) -> u64 {
-        (self.days as u32 as u64) << 32 | self.milliseconds as u32 as u64
+        ((self.days as u32 as u64) << 32) | self.milliseconds as u32 as u64
     }
 
     #[inline(always)]
@@ -795,7 +785,7 @@ impl DistinctNative for IntervalMonthDayNano {
     #[inline(always)]
     fn to_key(self) -> [u64; 2] {
         [
-            (self.months as u32 as u64) << 32 | self.days as u32 as u64,
+            ((self.months as u32 as u64) << 32) | self.days as u32 as u64,
             self.nanoseconds as u64,
         ]
     }
@@ -1239,6 +1229,19 @@ where
         Ok(Arc::new(Int64Array::from(counts)))
     }
 
+    fn evaluate_preserving(&mut self, selection: GroupSelection<'_>) -> Result<ArrayRef> {
+        selection.validate_num_groups(self.counts.len())?;
+        let counts = selection
+            .iter()
+            .map(|index| self.counts[index])
+            .collect::<Vec<_>>();
+        Ok(Arc::new(Int64Array::from(counts)))
+    }
+
+    fn supports_evaluate_preserving(&self) -> bool {
+        true
+    }
+
     fn state(&mut self, emit_to: EmitTo) -> Result<Vec<ArrayRef>> {
         let num_emitted = match emit_to {
             EmitTo::All => self.counts.len(),
@@ -1267,7 +1270,12 @@ where
             }
             self.counts = Vec::new();
         } else {
-            let mut remaining = datafusion_common::HashSet::default();
+            let mut remaining = datafusion_common::HashSet::with_capacity_and_hasher(
+                self.seen
+                    .len()
+                    .saturating_sub(offsets[num_emitted] as usize),
+                RandomState::default(),
+            );
             for (group_idx, value) in self.seen.drain() {
                 if group_idx < num_emitted {
                     let pos = cursors[group_idx] as usize;
@@ -1463,7 +1471,7 @@ const UNKNOWN_ID: u32 = NO_ID - 1;
 /// the high half, and the id plus one, so that no slot of a value is zero.
 #[inline(always)]
 fn slot_of(hash: u64, id: usize) -> u64 {
-    hash << 32 | (id as u64 + 1)
+    (hash << 32) | (id as u64 + 1)
 }
 
 /// Whether the value of `slot`, which is not empty, may be of hash `hash`.
@@ -1847,7 +1855,7 @@ impl Interner {
         const AHEAD: usize = 16;
         for (at, &id) in ids.iter().enumerate() {
             if let Some(&ahead) = ids.get(at + AHEAD) {
-                prefetch(self.record(ahead) as *const Record);
+                prefetch(std::ptr::from_ref::<Record>(self.record(ahead)));
             }
             value(self.bytes(id));
         }
@@ -1904,7 +1912,7 @@ impl Interner {
         Arc::new(unsafe {
             GenericByteViewArray::<T>::new_unchecked(
                 ScalarBuffer::from(views),
-                blocks,
+                blocks.into(),
                 None,
             )
         })
@@ -2007,7 +2015,10 @@ impl<T: ByteViewType> ByteValues for GenericByteViewArray<T> {
             // SAFETY: a view holds a value of at most `INLINE` bytes in the
             // bytes after its length. Views are little-endian, as Arrow's.
             return unsafe {
-                std::slice::from_raw_parts((view as *const u128 as *const u8).add(4), len)
+                std::slice::from_raw_parts(
+                    std::ptr::from_ref::<u128>(view).cast::<u8>().add(4),
+                    len,
+                )
             };
         }
         let index = (*view >> 64) as u32 as usize;
@@ -2749,6 +2760,49 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn preserving_reads_keep_distinct_state() -> Result<()> {
+        use arrow::array::Int32Array;
+        use arrow::datatypes::Int32Type;
+        let mut accumulator = IntegerDistinctCountGroupsAccumulator::<Int32Type>::new();
+        let values = Arc::new(Int32Array::from(vec![
+            Some(1),
+            Some(2),
+            Some(1),
+            None,
+            Some(3),
+        ]));
+        accumulator.update_batch(&[values], &[0, 0, 1, 2, 2], None, 4)?;
+
+        let selection = GroupSelection::try_from_indices(&[2, 0, 3, 2], 4)?;
+        let expected = Int64Array::from(vec![1, 2, 0, 1]);
+        for _ in 0..2 {
+            assert_eq!(
+                accumulator
+                    .evaluate_preserving(selection)?
+                    .as_primitive::<Int64Type>(),
+                &expected
+            );
+        }
+        assert!(
+            accumulator
+                .evaluate_preserving(GroupSelection::try_from_indices(&[], 4)?)?
+                .is_empty()
+        );
+
+        let values = Arc::new(Int32Array::from(vec![2, 4, 1]));
+        accumulator.update_batch(&[values], &[0, 0, 1], None, 4)?;
+        assert_eq!(
+            accumulator
+                .evaluate_preserving(GroupSelection::all(4))?
+                .as_primitive::<Int64Type>(),
+            &Int64Array::from(vec![3, 1, 1, 0])
+        );
+        assert!(accumulator.supports_evaluate_preserving());
+        assert!(!accumulator.supports_state_preserving());
+        Ok(())
+    }
+
     /// Values whose hashes are equal are told apart by their bytes: with two
     /// bits of hash, nearly every probe meets other values.
     #[test]
@@ -2936,7 +2990,7 @@ mod tests {
         let mut acc = IntegerDistinctCountGroupsAccumulator::<Int64Type>::new();
         let empty_size = acc.size();
         let values = Int64Array::from_iter_values(0..4096);
-        acc.update_batch(&[Arc::new(values)], &[0; 4096], None, 1)?;
+        acc.update_batch(&[Arc::new(values)], &vec![0; 4096], None, 1)?;
         let states = acc.state(EmitTo::All)?;
         assert_eq!(acc.size(), empty_size);
         acc.merge_batch(&states, &[0], 1)?;

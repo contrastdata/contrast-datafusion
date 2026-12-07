@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Grouped `COUNT(DISTINCT)` on random batches of every type, against sets
 //! of [`ScalarValue`]s and against the accumulators without groups.
@@ -204,7 +191,10 @@ fn expected(batches: &[&Batch], num_groups: usize) -> Vec<i64> {
             };
             // Floats are distinct under SQL equality: -0.0 as +0.0 and every
             // NaN as one value.
-            let values = datafusion_common::utils::normalize_float_for_equality(&values);
+            let values =
+                datafusion_common::float_semantics::normalize_floats_for_equality(
+                    &values,
+                );
             for row in 0..values.len() {
                 if values.is_valid(row) {
                     set.insert(ScalarValue::try_from_array(&values, row).unwrap());
@@ -458,7 +448,7 @@ fn wide_values_differ_in_any_word() -> Result<()> {
         .map(|i| match i % 3 {
             0 => i as i128,
             1 => (i as i128) << 64,
-            _ => -(i as i128) << 70 | i as i128,
+            _ => (-(i as i128) << 70) | i as i128,
         })
         .collect();
     let decimals = arrow::array::Decimal128Array::from(wide.clone())

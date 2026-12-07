@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! The state rows of an aggregation's grouping sets, unaggregated.
 //!
@@ -33,10 +20,11 @@ use datafusion_expr::GroupsAccumulator;
 use datafusion_physical_expr::PhysicalExpr;
 use futures::{Stream, StreamExt, ready};
 
-use super::grouped_hash_stream::create_group_accumulator;
+use super::aggregate_hash_table::create_group_accumulator;
+use super::group_values::aggregate_sub_metrics;
 use super::{
-    AggregateExec, PhysicalGroupBy, aggregate_expressions, evaluate_group_by,
-    evaluate_many, evaluate_optional,
+    AggregateExec, PhysicalGroupBy, aggregate_expressions, aggregate_metric_label,
+    evaluate_group_by, evaluate_many, evaluate_optional,
 };
 use crate::{RecordBatchStream, SendableRecordBatchStream};
 
@@ -54,17 +42,26 @@ impl GroupingSetStates {
     /// The state rows of `partial`, a partial aggregation of raw input rows.
     pub(super) fn new(partial: &AggregateExec) -> Result<Self> {
         Ok(Self {
-            group_by: partial.group_by.as_ref().clone(),
+            group_by: partial.group_expr().clone(),
             arguments: aggregate_expressions(
-                &partial.aggr_expr,
-                &partial.mode,
-                partial.group_by.num_group_exprs(),
+                partial.aggr_expr(),
+                partial.mode(),
+                partial.group_expr().num_group_exprs(),
             )?,
-            filters: partial.filter_expr.to_vec(),
+            filters: partial.filter_expr().to_vec(),
+            // The conversion's metrics are the partial's own, which no plan shows.
             accumulators: partial
-                .aggr_expr
+                .aggr_expr()
                 .iter()
-                .map(create_group_accumulator)
+                .zip(aggregate_sub_metrics(
+                    &partial.metrics,
+                    0,
+                    partial
+                        .aggr_expr()
+                        .iter()
+                        .map(|expr| aggregate_metric_label(expr)),
+                ))
+                .map(|(expr, metrics)| create_group_accumulator(expr, metrics))
                 .collect::<Result<_>>()?,
             schema: Arc::clone(&partial.schema),
         })

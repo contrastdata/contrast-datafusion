@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use std::sync::Arc;
 
@@ -128,14 +115,11 @@ pub fn spark_compatible_murmur3_hash<T: AsRef<[u8]>>(data: T, seed: u32) -> u32 
 
     let data = data.as_ref();
     let mut h1 = seed;
-    let mut words = data.chunks_exact(4);
-    for word in &mut words {
-        h1 = mix_h1(
-            h1,
-            mix_k1(u32::from_le_bytes([word[0], word[1], word[2], word[3]])),
-        );
+    let (words, remainder) = data.as_chunks::<4>();
+    for word in words {
+        h1 = mix_h1(h1, mix_k1(u32::from_le_bytes(*word)));
     }
-    for &byte in words.remainder() {
+    for &byte in remainder {
         h1 = mix_h1(h1, mix_k1(byte as i8 as i32 as u32));
     }
     fmix(h1, data.len() as u32)

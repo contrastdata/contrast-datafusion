@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! A summary of a set of join keys that statistics can be tested against.
 //!
@@ -473,7 +460,9 @@ trait Runs {
 
 impl Runs for Vec<(u128, u128)> {
     fn each(&self, f: &mut dyn FnMut(u128, u128)) {
-        self.iter().for_each(|&(start, end)| f(start, end));
+        for &(start, end) in self.iter() {
+            f(start, end);
+        }
     }
 }
 
@@ -1546,7 +1535,7 @@ mod tests {
     fn unions_cover_every_part() {
         let mut rng = Rng(99);
         for case in 0..100 {
-            let parts: Vec<Vec<u64>> = (0..1 + case % 6)
+            let parts: Vec<Vec<u64>> = (0..=(case % 6))
                 .map(|_| {
                     (0..rng.below(3000))
                         .map(|_| rng.below(if case % 2 == 0 { 50_000 } else { 1 << 50 }))

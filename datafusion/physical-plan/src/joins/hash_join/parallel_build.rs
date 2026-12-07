@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! The hash table of a large build side, built on several threads at once.
 //!
@@ -63,9 +50,10 @@ pub(super) fn transient_size(rows: usize) -> usize {
     rows * (size_of::<u64>() + size_of::<u32>())
 }
 
-/// The table of the rows of `batches`, numbered last batch first as the join
-/// concatenates them, built on `threads` threads. It is the table that
-/// `update_hash` builds from the batches one by one, last batch first.
+/// The table of the rows of `batches`, numbered as the join concatenates them
+/// (first batch first), built on `threads` threads. It is the table that
+/// `update_hash` builds from the batches one by one, last batch first, each at
+/// the index of its first row.
 pub(super) fn build_map(
     on_left: &[PhysicalExprRef],
     batches: &[RecordBatch],
@@ -105,19 +93,22 @@ pub(super) fn build_map(
             .map(|thread| thread.join().expect("hashing build rows panicked"))
             .collect::<Result<Vec<_>>>()
     })?;
+    // Rows are added last batch first: the last run's first.
+    let mut parts = parts;
+    parts.reverse();
     map.extend_in_regions(&hashes, &parts, threads);
     Ok(map)
 }
 
-/// The batches, last first, each with the index of its first row, in at most
-/// `threads` runs of about as many rows each.
+/// The batches, each with the index of its first row, in at most `threads`
+/// runs of about as many rows each.
 fn runs(batches: &[RecordBatch], threads: usize) -> Vec<Vec<(usize, &RecordBatch)>> {
     let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
     let per_run = rows.div_ceil(threads.max(1)).max(1);
     let mut runs = vec![];
     let mut run = vec![];
     let (mut first, mut run_rows) = (0, 0);
-    for batch in batches.iter().rev() {
+    for batch in batches {
         run.push((first, batch));
         first += batch.num_rows();
         run_rows += batch.num_rows();
@@ -134,7 +125,8 @@ fn runs(batches: &[RecordBatch], threads: usize) -> Vec<Vec<(usize, &RecordBatch
 
 /// Hashes the rows of `run` into `hashes`, and returns the rows that can
 /// match, by the region of `map`'s `regions` that their lookups start in, in
-/// the order `update_hash` adds them: each batch's rows last first.
+/// the order `update_hash` adds them: last batch first, each batch's rows last
+/// first.
 fn hash_run(
     on_left: &[PhysicalExprRef],
     run: &[(usize, &RecordBatch)],
@@ -145,9 +137,10 @@ fn hash_run(
     regions: usize,
 ) -> Result<Vec<Vec<u32>>> {
     let mut parts = vec![vec![]; regions];
-    let mut at = 0;
-    for &(first, batch) in run {
+    let run_first = run.first().map_or(0, |&(first, _)| first);
+    for &(first, batch) in run.iter().rev() {
         let rows = batch.num_rows();
+        let at = first - run_first;
         let keys = evaluate_expressions_to_arrays(on_left, batch)?;
         let batch_hashes =
             create_hashes(&keys, random_state, &mut hashes[at..at + rows])?;
@@ -159,7 +152,6 @@ fn hash_run(
             let region = map.region_of(batch_hashes[row], regions);
             parts[region].push((first + row) as u32);
         }
-        at += rows;
     }
     Ok(parts)
 }
@@ -173,7 +165,7 @@ mod tests {
     use datafusion_physical_expr::expressions::col;
 
     use super::*;
-    use crate::joins::join_hash_map::JoinHashMapType;
+    use crate::joins::join_hash_map::{JoinHashMapType, ProbeOffset};
     use crate::joins::utils::update_hash;
 
     /// Batches of `keys`, `per_batch` rows each.
@@ -192,8 +184,8 @@ mod tests {
         (schema, batches)
     }
 
-    /// The table `update_hash` builds from `batches`, last batch first, as
-    /// the join builds it on one thread.
+    /// The table `update_hash` builds from `batches`, last batch first, each at
+    /// its position in their concatenation, as the join builds it on one thread.
     fn serial_map(
         on: &[PhysicalExprRef],
         batches: &[RecordBatch],
@@ -201,8 +193,9 @@ mod tests {
     ) -> JoinHashMapU32 {
         let rows = batches.iter().map(RecordBatch::num_rows).sum();
         let mut map = JoinHashMapU32::with_capacity(rows);
-        let mut offset = 0;
+        let mut offset = rows;
         for batch in batches.iter().rev() {
+            offset -= batch.num_rows();
             let mut hashes = vec![0; batch.num_rows()];
             update_hash(
                 on,
@@ -216,7 +209,6 @@ mod tests {
                 NullEquality::NullEqualsNothing,
             )
             .unwrap();
-            offset += batch.num_rows();
         }
         map
     }
@@ -225,7 +217,7 @@ mod tests {
     fn matches(map: &JoinHashMapU32, probe: &[u64]) -> Vec<(u32, u64)> {
         let (mut input, mut matched) = (vec![], vec![]);
         let mut all = vec![];
-        let mut offset = Some((0, None));
+        let mut offset = Some(ProbeOffset::AtRow { row: 0 });
         while let Some(from) = offset {
             offset = map.get_matched_indices_with_limit_offset(
                 probe,
