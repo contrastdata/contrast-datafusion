@@ -1,2 +1,6 @@
 [tool.uv.workspace]
 members = ["benchmarks", "dev", "docs"]
+
+[tool.uv]
+# soupsieve 3+ (fixes CVE-2026-126190/126191/126193) requires Python >= 3.11.5
+environments = ["python_full_version >= '3.11.5'"]
