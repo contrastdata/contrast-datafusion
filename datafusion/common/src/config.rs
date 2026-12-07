@@ -1155,6 +1155,15 @@ config_namespace! {
         /// aggregation ratio check and trying to switch to skipping aggregation mode
         pub skip_partial_aggregation_probe_rows_threshold: usize, default = 100_000
 
+        /// Aggregation ratio at or above which partial aggregation also skips
+        /// aggregation for further input once its table outgrows a core's cache,
+        /// decided after ten times `skip_partial_aggregation_probe_rows_threshold`
+        /// rows. Past the
+        /// cache, the partial table misses it on most lookups, while each final
+        /// aggregation holds only its partition's share of the groups. 1.0 or more
+        /// leaves the decision to `skip_partial_aggregation_probe_ratio_threshold`
+        pub skip_partial_aggregation_uncached_ratio_threshold: f64, default = 0.2
+
         /// Should DataFusion use row number estimates at the input to decide
         /// whether increasing parallelism is beneficial or not. By default,
         /// only exact row numbers (not estimates) are used for this decision.

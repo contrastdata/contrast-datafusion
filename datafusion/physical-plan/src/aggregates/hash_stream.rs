@@ -662,7 +662,7 @@ impl PartialHashAggregateStream {
                     .with_category(MetricCategory::Rows)
                     .counter("skipped_aggregation_rows", partition);
                 let probe_rows = options.skip_partial_aggregation_probe_rows_threshold;
-                Some(SkipAggregationProbe::new(
+                let probe = SkipAggregationProbe::new(
                     if agg.states_merged_again {
                         probe_rows.saturating_mul(super::MERGED_AGAIN_PROBE_FACTOR)
                     } else {
@@ -670,7 +670,18 @@ impl PartialHashAggregateStream {
                     },
                     probe_ratio_threshold,
                     skipped_aggregation_rows,
-                ))
+                );
+                // States that other aggregations merge again are worth reducing
+                // in a table of any size, as `CacheFlush::growable` has it.
+                Some(if agg.states_merged_again {
+                    probe
+                } else {
+                    probe.with_uncached(
+                        CACHED_GROUPS,
+                        options.skip_partial_aggregation_uncached_ratio_threshold,
+                        probe_rows.saturating_mul(super::UNCACHED_PROBE_FACTOR),
+                    )
+                })
             }
         } else {
             None
@@ -816,10 +827,15 @@ impl PartialHashAggregateStream {
             .is_some_and(|limit| limit <= hash_table.building_group_count())
     }
 
-    /// Updates skip aggregation probe state.
-    fn update_skip_aggregation_probe(&mut self, input_rows: usize, new_groups: usize) {
+    /// Updates skip aggregation probe state, for a table of `table_groups` groups.
+    fn update_skip_aggregation_probe(
+        &mut self,
+        input_rows: usize,
+        new_groups: usize,
+        table_groups: usize,
+    ) {
         if let Some(probe) = self.skip_aggregation_probe.as_mut() {
-            probe.update_state(input_rows, new_groups);
+            probe.update_state_with_table(input_rows, new_groups, table_groups);
         }
     }
 
@@ -860,9 +876,11 @@ impl PartialHashAggregateStream {
         // ----------------------------------------------
         // Step 3: Skip partial aggregation optimization
         // ----------------------------------------------
+        let table_groups = hash_table.building_group_count();
         self.update_skip_aggregation_probe(
             input_rows,
-            hash_table.building_group_count() - groups_before,
+            table_groups - groups_before,
+            table_groups,
         );
 
         // True branch: a decision has been made to skip partial aggregation.
@@ -2064,11 +2082,21 @@ mod tests {
         groups: i64,
         rows_per_group: i64,
     ) -> Result<(std::collections::HashMap<i64, i64>, usize, usize)> {
+        partial_counts(groups * rows_per_group, |row| row / rows_per_group).await
+    }
+
+    /// Partially aggregates `rows` rows whose keys are `key` of their row
+    /// number, and returns each group's count of rows, the rows output and the
+    /// rows passed on unaggregated.
+    async fn partial_counts(
+        rows: i64,
+        key: impl Fn(i64) -> i64,
+    ) -> Result<(std::collections::HashMap<i64, i64>, usize, usize)> {
         let schema = Arc::new(Schema::new(vec![
             Field::new("group_col", DataType::Int64, false),
             Field::new("value_col", DataType::Int64, false),
         ]));
-        let batches = (0..groups * rows_per_group)
+        let batches = (0..rows)
             .collect::<Vec<_>>()
             .chunks(8192)
             .map(|rows| {
@@ -2076,7 +2104,7 @@ mod tests {
                     Arc::clone(&schema),
                     vec![
                         Arc::new(Int64Array::from_iter_values(
-                            rows.iter().map(|r| r / rows_per_group),
+                            rows.iter().map(|&r| key(r)),
                         )),
                         Arc::new(Int64Array::from_iter_values(rows.iter().copied())),
                     ],
@@ -2130,6 +2158,49 @@ mod tests {
             .and_then(|metrics| metrics.sum_by_name("skipped_aggregation_rows"))
             .map_or(0, |rows| rows.as_usize());
         Ok((counts, output_rows, skipped_rows))
+    }
+
+    /// Keys that keep starting groups after ten times the probe's rows, past
+    /// the cache, pass on unaggregated from then on; keys over a domain a few
+    /// times the cache's, whose first rows start groups as often but whose later
+    /// rows repeat them, aggregate. Every row is counted either way.
+    #[tokio::test]
+    async fn test_partial_hash_stream_skips_groups_that_keep_starting_past_the_cache()
+    -> Result<()> {
+        // Hashed keys over four times the cache's groups.
+        let domain = 4 * CACHED_GROUPS as i64;
+        let hashed = move |row: i64| {
+            let mut x = (row as u64).wrapping_add(0x9e37_79b9_7f4a_7c15);
+            x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            ((x ^ (x >> 31)) % domain as u64) as i64
+        };
+        // The first 200 000 rows over a domain of 40 000 keys, then every other
+        // row a key of its own: the table outgrows the cache and grows on, as
+        // the first rows repeat their keys, and after a million rows 44% of them
+        // have started groups.
+        let late = move |row: i64| match row {
+            0..200_000 => hashed(row) % 40_000,
+            _ if row % 2 == 0 => row % 64,
+            _ => 1_000_000 + row,
+        };
+        for (rows, key, skips) in [
+            (2_000_000, Box::new(late) as Box<dyn Fn(i64) -> i64>, true),
+            // 70% of the probe's rows start groups, 13% of a million.
+            (1_500_000, Box::new(hashed), false),
+        ] {
+            let mut expected = std::collections::HashMap::new();
+            for row in 0..rows {
+                *expected.entry(key(row)).or_insert(0) += 1;
+            }
+            let (counts, output_rows, skipped_rows) = partial_counts(rows, key).await?;
+            assert_eq!(counts, expected, "{skips}");
+            assert_eq!(skipped_rows > 0, skips);
+            if !skips {
+                assert_eq!(output_rows, expected.len());
+            }
+        }
+        Ok(())
     }
 
     /// A partial aggregation that emits its groups out of the cache still
