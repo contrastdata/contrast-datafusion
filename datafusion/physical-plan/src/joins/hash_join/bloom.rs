@@ -183,6 +183,12 @@ impl BloomLookupExpr {
         }
     }
 
+    /// The probe side's join key expressions the filter tests. Unlike
+    /// [`PhysicalExpr::children`], these leave out the verification.
+    pub fn on_columns(&self) -> &[PhysicalExprRef] {
+        &self.on_columns
+    }
+
     /// Which parts of this build side's key range hold keys, for container pruning.
     pub fn pruning_bitmap(&self) -> Option<&Arc<KeyRangeBitmap>> {
         self.pruning_bitmap.as_ref()
