@@ -11,15 +11,19 @@
 //! this module specifically targets predicate optimization by handling containment relationships.
 //! For example, it can simplify `x > 5 AND x > 6` to just `x > 6`, as the latter condition
 //! encompasses the former, resulting in fewer checks during query execution.
+//! Lists of values are intersected with the other conditions on their column:
+//! `x IN (1, 2) AND x = 2` is `x = 2`, as Spark's `ConstantPropagation` and Trino's
+//! tuple domains reduce them, so that estimates see one condition rather than two.
 //! Conjunctions that no value can satisfy, such as `x > 6 AND x < 5`, are replaced with
 //! `false` so that later rules can prune the plan they filter.
 
 use super::utils::{is_false, is_null};
 use datafusion_common::{Column, DataFusionError, Result, ScalarValue, internal_err};
+use datafusion_expr::expr::InList;
 use datafusion_expr::utils::{
     conjunction, disjunction, split_binary_owned, split_conjunction_owned,
 };
-use datafusion_expr::{BinaryExpr, Expr, Operator, lit};
+use datafusion_expr::{BinaryExpr, Expr, Operator, in_list, lit};
 use indexmap::IndexSet;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -160,11 +164,29 @@ fn simplify_conjunction(predicates: Vec<Expr>) -> Result<Vec<Expr>> {
         return Ok(predicates);
     }
 
+    // A list joins the comparisons of its column only if there is another predicate to
+    // intersect it with, so that a lone list keeps its place among the other predicates
+    let mut listed_columns: BTreeMap<Column, usize> = BTreeMap::new();
+    for pred in &predicates {
+        if let Some(col) = comparison_column(pred).or_else(|| list_column(pred)) {
+            *listed_columns.entry(col).or_default() += 1;
+        }
+    }
+
     // Group predicates by their column reference
     let mut column_predicates: BTreeMap<Column, Vec<Expr>> = BTreeMap::new();
     let mut other_predicates = Vec::with_capacity(predicates.len());
 
-    for pred in predicates {
+    for mut pred in predicates {
+        if let Some(col) =
+            list_column(&pred).filter(|col| listed_columns.get(col) > Some(&1))
+        {
+            if let Expr::InList(InList { list, .. }) = &mut pred {
+                list.iter_mut().for_each(normalize_literal);
+            }
+            column_predicates.entry(col).or_default().push(pred);
+            continue;
+        }
         match pred {
             Expr::BinaryExpr(BinaryExpr { left, op, right })
                 if matches!(
@@ -238,18 +260,67 @@ fn simplify_conjunction(predicates: Vec<Expr>) -> Result<Vec<Expr>> {
     Ok(result)
 }
 
+/// The column of a `column <op> literal` comparison that [`simplify_conjunction`] groups.
+fn comparison_column(expr: &Expr) -> Option<Column> {
+    let Expr::BinaryExpr(BinaryExpr { left, op, right }) = expr else {
+        return None;
+    };
+    if !matches!(
+        op,
+        Operator::Gt
+            | Operator::GtEq
+            | Operator::Lt
+            | Operator::LtEq
+            | Operator::Eq
+            | Operator::NotEq
+    ) || is_null(left)
+        || is_null(right)
+    {
+        return None;
+    }
+    match (left.as_literal(), right.as_literal()) {
+        (None, Some(literal)) if !literal.data_type().is_nested() => {
+            extract_column_from_expr(left)
+        }
+        (Some(literal), None) if !literal.data_type().is_nested() => {
+            extract_column_from_expr(right)
+        }
+        _ => None,
+    }
+}
+
+/// The column of a `column IN (literal, ...)` list of non-null values.
+fn list_column(expr: &Expr) -> Option<Column> {
+    let Expr::InList(InList {
+        expr,
+        list,
+        negated: false,
+    }) = expr
+    else {
+        return None;
+    };
+    let values = !list.is_empty()
+        && list.iter().all(|item| {
+            item.as_literal().is_some_and(|literal| {
+                !literal.is_null() && !literal.data_type().is_nested()
+            })
+        });
+    values.then(|| extract_column_from_expr(expr)).flatten()
+}
+
 /// Simplifies predicates related to a single column.
 ///
 /// This function processes a list of predicates that all reference the same column and
 /// simplifies them based on their operators. It groups predicates into greater-than (>, >=),
-/// less-than (<, <=), equality (=) and inequality (!=) categories, then selects the most
-/// restrictive condition in each category to reduce redundancy. For example, among `x > 5`
-/// and `x > 6`, only `x > 6` is retained as it is more restrictive.
+/// less-than (<, <=), equality (=), inequality (!=) and list (IN) categories, then selects
+/// the most restrictive condition in each category to reduce redundancy. For example, among
+/// `x > 5` and `x > 6`, only `x > 6` is retained as it is more restrictive.
 ///
 /// The reduced conditions are then compared with each other. An equality subsumes every
-/// other condition it satisfies, an inequality is dropped once a bound already excludes its
-/// value, and conditions that cannot hold at the same time, such as `x > 6 AND x < 5`,
-/// reduce the whole list to a single `false` literal.
+/// other condition it satisfies, lists keep only the values every other condition admits, an
+/// inequality is dropped once a bound already excludes its value, and conditions that cannot
+/// hold at the same time, such as `x > 6 AND x < 5`, reduce the whole list to a single
+/// `false` literal.
 ///
 /// # Arguments
 /// * `predicates` - A vector of `Expr` representing predicates for a single column.
@@ -266,9 +337,11 @@ fn simplify_column_predicates(predicates: Vec<Expr>) -> Result<Vec<Expr>> {
     let mut less_predicates = Vec::new(); // Combines < and <=
     let mut eq_predicates = Vec::new();
     let mut not_eq_predicates = Vec::new();
+    let mut in_lists = Vec::new();
 
     for pred in predicates {
         match &pred {
+            Expr::InList(_) => in_lists.push(pred),
             Expr::BinaryExpr(BinaryExpr { op, .. }) => match op {
                 Operator::Gt | Operator::GtEq => greater_predicates.push(pred),
                 Operator::Lt | Operator::LtEq => less_predicates.push(pred),
@@ -297,11 +370,50 @@ fn simplify_column_predicates(predicates: Vec<Expr>) -> Result<Vec<Expr>> {
                 .iter()
                 .chain(not_eq_predicates.iter())
                 .chain(lower_bound.iter())
-                .chain(upper_bound.iter()),
+                .chain(upper_bound.iter())
+                .chain(in_lists.iter()),
         )? {
             return Ok(always_false());
         }
         return Ok(vec![eq_predicate]);
+    }
+
+    // A list pins the column to its values, so it subsumes every other predicate on that
+    // column once it keeps only the values they all admit.
+    if let Some((Expr::InList(InList { expr, list, .. }), others)) =
+        in_lists.split_first()
+    {
+        let mut values: Vec<Expr> = Vec::with_capacity(list.len());
+        for item in list {
+            let Some(value) = item.as_literal() else {
+                return internal_err!("Unexpected list item {item}");
+            };
+            let seen = values.iter().any(|kept| {
+                kept.as_literal()
+                    .is_some_and(|kept| kept.try_cmp(value).is_ok_and(Ordering::is_eq))
+            });
+            if !seen
+                && satisfies_all(
+                    value,
+                    others
+                        .iter()
+                        .chain(not_eq_predicates.iter())
+                        .chain(lower_bound.iter())
+                        .chain(upper_bound.iter()),
+                )?
+            {
+                values.push(item.clone());
+            }
+        }
+        return Ok(match values.len() {
+            0 => always_false(),
+            1 => vec![Expr::BinaryExpr(BinaryExpr {
+                left: expr.clone(),
+                op: Operator::Eq,
+                right: Box::new(values.remove(0)),
+            })],
+            _ => vec![in_list(expr.as_ref().clone(), values, false)],
+        });
     }
 
     // Bounds that leave no room for any value cannot be satisfied together
@@ -353,7 +465,8 @@ fn is_empty_range(lower: &Expr, upper: &Expr) -> Result<bool> {
 ///
 /// # Arguments
 /// * `value` - The literal the column is known to be equal to.
-/// * `predicates` - Predicates on that same column, each of the form `column <op> literal`.
+/// * `predicates` - Predicates on that same column, each of the form `column <op> literal`
+///   or `column IN (literal, ...)`.
 ///
 /// # Returns
 /// A `Result` containing `false` as soon as one of the predicates rejects `value`.
@@ -362,6 +475,19 @@ fn satisfies_all<'a>(
     predicates: impl IntoIterator<Item = &'a Expr>,
 ) -> Result<bool> {
     for predicate in predicates {
+        if let Expr::InList(InList { list, .. }) = predicate {
+            let mut listed = false;
+            for item in list {
+                let Some(item) = item.as_literal() else {
+                    return internal_err!("Unexpected list item {item}");
+                };
+                listed |= value.try_cmp(item)? == Ordering::Equal;
+            }
+            if !listed {
+                return Ok(false);
+            }
+            continue;
+        }
         let (op, bound) = op_and_literal(predicate)?;
         let ordering = value.try_cmp(bound)?;
         let satisfied = match op {
@@ -497,7 +623,7 @@ fn extract_column_from_expr(expr: &Expr) -> Option<Column> {
 mod tests {
     use super::*;
     use arrow::datatypes::DataType;
-    use datafusion_expr::{cast, col, lit};
+    use datafusion_expr::{binary_expr, cast, col, in_list, lit};
 
     #[test]
     fn test_context_budget_exhaustion_is_conservative() -> Result<()> {
@@ -739,6 +865,269 @@ mod tests {
         let result = simplify_predicates(predicates).unwrap();
 
         assert_eq!(result, vec![col("f").eq(lit(0.0_f64))]);
+    }
+
+    fn ints(values: &[i32]) -> Vec<Expr> {
+        values.iter().map(|value| lit(*value)).collect()
+    }
+
+    #[test]
+    fn test_equality_in_a_list_subsumes_it() {
+        // a = 2000 is one of the values the list admits, so it alone remains
+        let predicates = vec![
+            in_list(col("a"), ints(&[1999, 2000]), false),
+            col("a").eq(lit(2000i32)),
+        ];
+
+        let result = simplify_predicates(predicates).unwrap();
+
+        assert_eq!(result, vec![col("a").eq(lit(2000i32))]);
+    }
+
+    #[test]
+    fn test_equality_outside_a_list_is_unsatisfiable() {
+        let predicates = vec![
+            col("a").eq(lit(5i32)),
+            in_list(col("a"), ints(&[1, 2]), false),
+        ];
+
+        let result = simplify_predicates(predicates).unwrap();
+
+        assert_eq!(result, vec![lit(false)]);
+    }
+
+    #[test]
+    fn test_lists_keep_the_values_every_predicate_admits() {
+        for (predicates, expected) in [
+            (
+                vec![
+                    in_list(col("a"), ints(&[1, 2, 3, 4]), false),
+                    in_list(col("a"), ints(&[2, 3, 4, 5]), false),
+                    col("a").not_eq(lit(3i32)),
+                ],
+                in_list(col("a"), ints(&[2, 4]), false),
+            ),
+            (
+                vec![
+                    in_list(col("a"), ints(&[1, 2, 3, 3]), false),
+                    col("a").gt(lit(1i32)),
+                ],
+                in_list(col("a"), ints(&[2, 3]), false),
+            ),
+            (
+                vec![
+                    in_list(col("a"), ints(&[1, 2, 3]), false),
+                    col("a").lt_eq(lit(1i32)),
+                ],
+                col("a").eq(lit(1i32)),
+            ),
+        ] {
+            let result = simplify_predicates(predicates.clone()).unwrap();
+
+            assert_eq!(result, vec![expected], "for {predicates:?}");
+        }
+    }
+
+    #[test]
+    fn test_lists_without_a_common_value_are_unsatisfiable() {
+        let predicates = vec![
+            in_list(col("a"), ints(&[1, 2]), false),
+            in_list(col("a"), ints(&[3, 4]), false),
+        ];
+
+        let result = simplify_predicates(predicates).unwrap();
+
+        assert_eq!(result, vec![lit(false)]);
+    }
+
+    #[test]
+    fn test_lists_that_cannot_be_reduced_are_left_alone() {
+        // A negated list, a list with NULL, a list of a computed value and a lone list
+        // carry no set of values to intersect with the other predicates
+        for predicates in [
+            vec![
+                in_list(col("a"), ints(&[1, 2]), true),
+                col("a").eq(lit(1i32)),
+            ],
+            vec![
+                in_list(
+                    col("a"),
+                    vec![lit(1i32), lit(ScalarValue::Int32(None))],
+                    false,
+                ),
+                col("a").gt(lit(0i32)),
+            ],
+            vec![
+                in_list(col("a") + lit(1i32), ints(&[1, 2]), false),
+                col("a").eq(lit(1i32)),
+            ],
+            vec![in_list(col("a"), ints(&[1, 2]), false)],
+        ] {
+            let result = simplify_predicates(predicates.clone()).unwrap();
+
+            assert_eq!(
+                result.iter().collect::<IndexSet<_>>(),
+                predicates.iter().collect::<IndexSet<_>>(),
+                "for {predicates:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_a_lone_list_keeps_its_place() {
+        let predicates = vec![
+            in_list(col("b"), ints(&[1, 2]), false),
+            col("a").gt(lit(0i32)),
+            col("a").gt(lit(1i32)),
+        ];
+
+        let result = simplify_predicates(predicates).unwrap();
+
+        assert_eq!(
+            result,
+            vec![
+                in_list(col("b"), ints(&[1, 2]), false),
+                col("a").gt(lit(1i32))
+            ]
+        );
+    }
+
+    #[test]
+    fn test_lists_of_values_that_cannot_be_compared_are_left_alone() {
+        let predicates = vec![
+            in_list(col("a"), ints(&[1, 2]), false),
+            col("a").eq(lit("x")),
+        ];
+
+        let result = simplify_predicates(predicates.clone()).unwrap();
+
+        assert_eq!(result, predicates);
+    }
+
+    /// The value of an operand for a row whose columns `a` and `b` hold `row`'s values, `None`
+    /// standing for NULL.
+    fn operand(expr: &Expr, row: [Option<i32>; 2]) -> Option<i32> {
+        match expr {
+            Expr::Column(column) => row[usize::from(column.name == "b")],
+            Expr::Literal(ScalarValue::Int32(value), _) => *value,
+            other => panic!("unexpected operand {other}"),
+        }
+    }
+
+    /// Whether `expr` is true for that row: a filter keeps the row only then.
+    fn holds(expr: &Expr, row: [Option<i32>; 2]) -> bool {
+        match expr {
+            Expr::Literal(ScalarValue::Boolean(value), _) => *value == Some(true),
+            Expr::BinaryExpr(BinaryExpr { left, op, right }) => match op {
+                Operator::And => holds(left, row) && holds(right, row),
+                Operator::Or => holds(left, row) || holds(right, row),
+                _ => match (operand(left, row), operand(right, row)) {
+                    (Some(l), Some(r)) => match op {
+                        Operator::Eq => l == r,
+                        Operator::NotEq => l != r,
+                        Operator::Lt => l < r,
+                        Operator::LtEq => l <= r,
+                        Operator::Gt => l > r,
+                        Operator::GtEq => l >= r,
+                        other => panic!("unexpected operator {other}"),
+                    },
+                    _ => false,
+                },
+            },
+            Expr::InList(InList {
+                expr,
+                list,
+                negated,
+            }) => {
+                let Some(value) = operand(expr, row) else {
+                    return false;
+                };
+                let items = list.iter().map(|item| operand(item, row));
+                let listed = items.clone().any(|item| item == Some(value));
+                if *negated {
+                    !listed && items.clone().all(|item| item.is_some())
+                } else {
+                    listed
+                }
+            }
+            other => panic!("unexpected predicate {other}"),
+        }
+    }
+
+    fn random_literal(next: &mut impl FnMut(u64) -> u64) -> Expr {
+        match next(12) {
+            11 => lit(ScalarValue::Int32(None)),
+            value => lit(value as i32),
+        }
+    }
+
+    /// A predicate on `a` or `b` drawn by `next`: a comparison with a literal either way round,
+    /// a list, possibly negated or holding NULL, or a disjunction of two conjunctions.
+    fn random_predicate(next: &mut impl FnMut(u64) -> u64, depth: usize) -> Expr {
+        let column = col(["a", "b"][next(2) as usize]);
+        match next(10) {
+            0..=4 => {
+                let ops = [
+                    Operator::Eq,
+                    Operator::NotEq,
+                    Operator::Lt,
+                    Operator::LtEq,
+                    Operator::Gt,
+                    Operator::GtEq,
+                ];
+                let op = ops[next(6) as usize];
+                let literal = random_literal(next);
+                if next(4) == 0 {
+                    binary_expr(literal, op, column)
+                } else {
+                    binary_expr(column, op, literal)
+                }
+            }
+            5..=7 => {
+                let list = (0..=next(4)).map(|_| random_literal(next)).collect();
+                in_list(column, list, next(5) == 0)
+            }
+            _ if depth > 0 => {
+                let mut branch = || {
+                    let terms = (0..=next(2))
+                        .map(|_| random_predicate(next, depth - 1))
+                        .collect::<Vec<_>>();
+                    conjunction(terms).unwrap()
+                };
+                let left = branch();
+                left.or(branch())
+            }
+            _ => column.eq(random_literal(next)),
+        }
+    }
+
+    #[test]
+    fn test_simplified_predicates_keep_the_same_rows() {
+        // xorshift64*, so that a failure reproduces
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = |n: u64| {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            state.wrapping_mul(0x2545_f491_4f6c_dd1d) % n
+        };
+        let values = (0..12).map(Some).chain([None]).collect::<Vec<_>>();
+        for _ in 0..5000 {
+            let predicates = (0..=next(5))
+                .map(|_| random_predicate(&mut next, 2))
+                .collect::<Vec<_>>();
+            let simplified = simplify_predicates(predicates.clone()).unwrap();
+            for &a in &values {
+                for &b in &values {
+                    let row = [a, b];
+                    assert_eq!(
+                        predicates.iter().all(|p| holds(p, row)),
+                        simplified.iter().all(|p| holds(p, row)),
+                        "a = {a:?}, b = {b:?}: {predicates:?} simplified to {simplified:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
