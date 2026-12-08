@@ -91,6 +91,32 @@ fn roundtrip_aggregate() -> Result<()> {
 }
 
 #[test]
+fn roundtrip_partial_aggregate_that_keeps_aggregating() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("a", DataType::Int64, false),
+        Field::new("b", DataType::Int64, false),
+    ]));
+    let groups: Vec<(Arc<dyn PhysicalExpr>, String)> =
+        vec![(col("a", &schema)?, "a".to_string())];
+    let sum = AggregateExprBuilder::new(sum_udaf(), vec![col("b", &schema)?])
+        .schema(Arc::clone(&schema))
+        .alias("sum(b)")
+        .build()?;
+    // The plan's text shows `keeps_aggregating=true`, which the decoded plan must keep.
+    roundtrip_test(Arc::new(
+        AggregateExec::try_new(
+            AggregateMode::Partial,
+            PhysicalGroupBy::new_single(groups),
+            vec![Arc::new(sum)],
+            vec![None],
+            Arc::new(EmptyExec::new(Arc::clone(&schema))),
+            schema,
+        )?
+        .with_keeps_aggregating(true),
+    ))
+}
+
+#[test]
 fn roundtrip_aggregate_preserves_optimizer_schema_and_reversed_state() -> Result<()> {
     let input_schema =
         Arc::new(Schema::new(vec![Field::new("b", DataType::Int64, true)]));

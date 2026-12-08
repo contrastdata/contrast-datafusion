@@ -929,6 +929,9 @@ pub struct AggregateExec {
     /// it needs rather than emitting its groups each time it outgrows the cache, and it probes
     /// [`MERGED_AGAIN_PROBE_FACTOR`] times as many rows before it stops aggregating.
     states_merged_again: bool,
+    /// Whether this partial aggregation aggregates all its input, however few rows it
+    /// reduces: see [`Self::with_keeps_aggregating`].
+    keeps_aggregating: bool,
 }
 
 /// What a single aggregation whose groups do not fit becomes: the final aggregation of the
@@ -1294,6 +1297,7 @@ impl AggregateExec {
             final_counterpart: Default::default(),
             cascade_root: Default::default(),
             states_merged_again: false,
+            keeps_aggregating: false,
         };
 
         exec.init_dynamic_filter();
@@ -1304,6 +1308,27 @@ impl AggregateExec {
     /// Aggregation mode (full, partial)
     pub fn mode(&self) -> &AggregateMode {
         &self.mode
+    }
+
+    /// This partial aggregation, aggregating all its input if `keeps_aggregating`, however few
+    /// rows it reduces, rather than passing rows on unaggregated where a probe of its first
+    /// rows finds them starting groups about as often as not
+    /// (`skip_partial_aggregation_probe_ratio_threshold`) or its table outgrowing the cache
+    /// (`skip_partial_aggregation_uncached_ratio_threshold`). Its table still emits its groups
+    /// whenever it outgrows the cache while rows keep starting groups, which bounds its work per
+    /// row. For a partial aggregation whose groups are worth more than the rows it reads, as
+    /// one under a join that copies each of its groups for each row of the other side that
+    /// shares its key: the rows of a key that it merges in each part of its input are rows that
+    /// the join does not copy, and keys that hold many rows merge most.
+    pub fn with_keeps_aggregating(mut self, keeps_aggregating: bool) -> Self {
+        self.keeps_aggregating = keeps_aggregating;
+        self
+    }
+
+    /// Whether this partial aggregation aggregates all its input, however few rows it
+    /// reduces: see [`Self::with_keeps_aggregating`].
+    pub fn keeps_aggregating(&self) -> bool {
+        self.keeps_aggregating
     }
 
     /// Set a legacy limit hint. Unsupported requests leave ordinary aggregation.
@@ -2249,6 +2274,9 @@ impl DisplayAs for AggregateExec {
                         self.group_clustering_mode
                     )?;
                 }
+                if self.keeps_aggregating {
+                    write!(f, ", keeps_aggregating=true")?;
+                }
             }
             DisplayFormatType::TreeRender => {
                 let format_expr_with_alias =
@@ -2304,6 +2332,9 @@ impl DisplayAs for AggregateExec {
                 }
                 if let Some(config) = self.limit_options() {
                     writeln!(f, "limit={}", config.limit)?;
+                }
+                if self.keeps_aggregating {
+                    writeln!(f, "keeps_aggregating=true")?;
                 }
             }
         }
@@ -2363,7 +2394,9 @@ impl ExecutionPlan for AggregateExec {
             group_counts: _,
             final_counterpart: _,
             cascade_root: _,
+            // How many rows a partial aggregation reduces, not what they stand for.
             states_merged_again: _,
+            keeps_aggregating: _,
         } = self;
         let write_group_by = |state: &mut Fingerprinter,
                               group_by: &PhysicalGroupBy|
@@ -2602,6 +2635,7 @@ impl ExecutionPlan for AggregateExec {
                     me = optimized.data;
                 }
                 me.dynamic_filter.clone_from(&self.dynamic_filter);
+                me.keeps_aggregating = self.keeps_aggregating;
                 Ok(Arc::new(me))
             }
         }
@@ -2849,6 +2883,7 @@ impl ExecutionPlan for AggregateExec {
             final_counterpart: _,
             cascade_root: _,
             states_merged_again: _,
+            keeps_aggregating,
         } = self;
 
         let group_by = self.group_by();
@@ -2930,6 +2965,7 @@ impl ExecutionPlan for AggregateExec {
                         has_grouping_set: group_by.has_grouping_set(),
                         dynamic_filter,
                         schema: Some(self.schema.as_ref().try_into()?),
+                        keeps_aggregating: *keeps_aggregating,
                     },
                 )),
             ),
@@ -3051,6 +3087,7 @@ impl AggregateExec {
             has_grouping_set,
             dynamic_filter,
             schema,
+            keeps_aggregating,
         } = hash_agg.as_ref();
 
         let input =
@@ -3231,7 +3268,9 @@ impl AggregateExec {
             aggregate
         };
 
-        Ok(Arc::new(aggregate))
+        Ok(Arc::new(
+            aggregate.with_keeps_aggregating(*keeps_aggregating),
+        ))
     }
 }
 

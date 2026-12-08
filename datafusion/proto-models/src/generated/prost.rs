@@ -2458,6 +2458,9 @@ pub struct AggregateExecNode {
     /// Output schema preserved by physical optimizer rewrites.
     #[prost(message, optional, tag = "14")]
     pub schema: ::core::option::Option<super::datafusion_common::Schema>,
+    /// Whether a partial aggregation aggregates all its input, however few rows it reduces.
+    #[prost(bool, tag = "15")]
+    pub keeps_aggregating: bool,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GlobalLimitExecNode {
