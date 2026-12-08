@@ -98,16 +98,17 @@ Plan with Metrics
 04)------DataSourceExec: partitions=1, partition_sizes=[1], metrics=[]
 05)------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/join_key_summary/probe.parquet]]}, projection=[v], output_ordering=[v@0 ASC NULLS LAST], file_type=parquet, predicate=DynamicFilter [ bloom_lookup ], dynamic_rg_pruning=eligible, pruning_predicate=v_null_count@3 != row_count@2 AND [v_min@0, v_max@1] meets 200 exact runs, required_guarantees=[], metrics=[output_rows=2.00 K, elapsed_compute=<slt:ignore>, output_bytes=<slt:ignore>, files_ranges_pruned_statistics=1 total → 1 matched, row_groups_pruned_statistics=100 total → 100 matched, page_index_pages_pruned=1.00 K total → 200 matched, limit_pruned_row_groups=0 total → 0 matched, bytes_processed=<slt:ignore>, bytes_scanned=<slt:ignore>, row_groups_pruned_dynamic_filter=0, metadata_load_time=<slt:ignore>, scan_efficiency_ratio=<slt:ignore>]
 
-# Two keys: the page index prunes by each key's summary.
+# Two keys: the page index prunes by the summary of `k`. That of `w`, one run from its least
+# value to its greatest, rules out nothing that its bounds do not, and the filter leaves it out.
 query TT
 EXPLAIN ANALYZE SELECT count(*) FROM spread JOIN probe ON spread.k = probe.v AND spread.w = probe.w;
 ----
 Plan with Metrics
 01)ProjectionExec: expr=[count(Int64(1))@0 as count(*)], metrics=[output_rows=1, elapsed_compute=<slt:ignore>, output_bytes=<slt:ignore>]
 02)--AggregateExec: mode=Single, gby=[], aggr=[count(Int64(1))], metrics=[output_rows=1, elapsed_compute=<slt:ignore>, output_bytes=<slt:ignore>]
-03)----HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(k@0, v@0), (w@1, w@1)], projection=[], metrics=[output_rows=200, elapsed_compute=<slt:ignore>, output_bytes=<slt:ignore>, avg_fanout=<slt:ignore>, probe_hit_rate=<slt:ignore>]
+03)----HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(k@0, v@0), (w@1, w@1)], projection=[], metrics=[output_rows=200, elapsed_compute=<slt:ignore>, output_bytes=<slt:ignore>, dynamic_filter_publish_time=<slt:ignore>, avg_fanout=<slt:ignore>, probe_hit_rate=<slt:ignore>]
 04)------DataSourceExec: partitions=1, partition_sizes=[1], metrics=[]
-05)------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/join_key_summary/probe.parquet]]}, projection=[v, w], output_ordering=[v@0 ASC NULLS LAST], file_type=parquet, predicate=DynamicFilter [ bloom_lookup ], dynamic_rg_pruning=eligible, pruning_predicate=v_null_count@3 != row_count@2 AND [v_min@0, v_max@1] meets 200 exact runs AND w_null_count@6 != row_count@2 AND [w_min@4, w_max@5] meets 1 exact runs, required_guarantees=[], metrics=[output_rows=2.00 K, elapsed_compute=<slt:ignore>, output_bytes=<slt:ignore>, files_ranges_pruned_statistics=1 total → 1 matched, row_groups_pruned_statistics=100 total → 100 matched, page_index_pages_pruned=1.00 K total → 200 matched, limit_pruned_row_groups=0 total → 0 matched, bytes_processed=<slt:ignore>, bytes_scanned=<slt:ignore>, row_groups_pruned_dynamic_filter=0, metadata_load_time=<slt:ignore>, scan_efficiency_ratio=<slt:ignore>]
+05)------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/join_key_summary/probe.parquet]]}, projection=[v, w], output_ordering=[v@0 ASC NULLS LAST], file_type=parquet, predicate=DynamicFilter [ bloom_lookup ], dynamic_rg_pruning=eligible, pruning_predicate=v_null_count@3 != row_count@2 AND [v_min@0, v_max@1] meets 200 exact runs, required_guarantees=[], metrics=[output_rows=2.00 K, elapsed_compute=<slt:ignore>, output_bytes=<slt:ignore>, files_ranges_pruned_statistics=1 total → 1 matched, row_groups_pruned_statistics=100 total → 100 matched, page_index_pages_pruned=1.00 K total → 200 matched, limit_pruned_row_groups=0 total → 0 matched, bytes_processed=<slt:ignore>, bytes_scanned=<slt:ignore>, output_rows_with_pending_dynamic_filter=0, row_groups_pruned_dynamic_filter=0, metadata_load_time=<slt:ignore>, scan_efficiency_ratio=<slt:ignore>]
 
 # Strings with a shared prefix.
 query TT

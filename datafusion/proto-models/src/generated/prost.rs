@@ -2244,6 +2244,13 @@ pub struct HashJoinExecNode {
     /// they can only hold scalar `NOT IN` joins.
     #[prost(uint32, tag = "13")]
     pub null_aware_value_keys: u32,
+    /// Whether the join's dynamic filter leaves out the summaries of its build keys
+    /// (`HashJoinExec::key_summaries` off): absent, as from older senders, it carries them.
+    #[prost(bool, tag = "14")]
+    pub without_key_summaries: bool,
+    /// The narrowest gap between the build keys of each key that its summary leaves out.
+    #[prost(uint64, repeated, tag = "15")]
+    pub key_summary_min_gaps: ::prost::alloc::vec::Vec<u64>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SymmetricHashJoinExecNode {
