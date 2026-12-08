@@ -649,7 +649,9 @@ impl PartialHashAggregateStream {
             Arc::clone(&schema),
             batch_size,
         )?;
-        let skip_aggregation_probe = if agg.group_by().is_single() {
+        let skip_aggregation_probe = if agg.group_by().is_single()
+            && !agg.keeps_aggregating
+        {
             let options = &context.session_config().options().execution;
             let probe_ratio_threshold =
                 options.skip_partial_aggregation_probe_ratio_threshold;
@@ -2432,6 +2434,92 @@ mod tests {
             1
         );
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_partial_hash_stream_keeps_aggregating() -> Result<()> {
+        // Rows that each start a group, which a probe of 100 rows at a ratio of 0.8 stops
+        // aggregating, unless the aggregation keeps aggregating, as it does once rebuilt over
+        // its input again.
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("group_col", DataType::Int32, false),
+            Field::new("value_col", DataType::Int32, false),
+        ]));
+        let batches = (0..4)
+            .map(|batch| {
+                let groups = (batch * 250..(batch + 1) * 250).collect::<Vec<i32>>();
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(Int32Array::from(groups)),
+                        Arc::new(Int32Array::from(vec![1; 250])),
+                    ],
+                )
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let session_config = SessionConfig::new()
+            .set(
+                "datafusion.execution.skip_partial_aggregation_probe_rows_threshold",
+                &datafusion_common::ScalarValue::UInt64(Some(100)),
+            )
+            .set(
+                "datafusion.execution.skip_partial_aggregation_probe_ratio_threshold",
+                &datafusion_common::ScalarValue::Float64(Some(0.8)),
+            );
+        let task_ctx =
+            Arc::new(TaskContext::default().with_session_config(session_config));
+        let exec = TestMemoryExec::try_new(&[batches], Arc::clone(&schema), None)?;
+        let exec: Arc<dyn ExecutionPlan> =
+            Arc::new(TestMemoryExec::update_cache(&Arc::new(exec)));
+
+        for keeps_aggregating in [false, true] {
+            let group_expr = vec![(col("group_col", &schema)?, "group_col".to_string())];
+            let aggr_expr = vec![Arc::new(
+                AggregateExprBuilder::new(count_udaf(), vec![col("value_col", &schema)?])
+                    .schema(Arc::clone(&schema))
+                    .alias("count_value")
+                    .build()?,
+            )];
+            let aggregate: Arc<dyn ExecutionPlan> = Arc::new(
+                AggregateExec::try_new(
+                    AggregateMode::Partial,
+                    PhysicalGroupBy::new_single(group_expr),
+                    aggr_expr,
+                    vec![None],
+                    Arc::clone(&exec),
+                    Arc::clone(&schema),
+                )?
+                .with_keeps_aggregating(keeps_aggregating),
+            );
+            let aggregate = aggregate.replace_children(
+                vec![Arc::clone(&exec)],
+                crate::ReplaceChildrenOptions::new(
+                    crate::ChildrenPropertiesMode::Recompute,
+                ),
+            )?;
+            let aggregate = aggregate
+                .downcast_ref::<AggregateExec>()
+                .expect("an aggregation");
+            assert_eq!(aggregate.keeps_aggregating(), keeps_aggregating);
+            let mut stream =
+                PartialHashAggregateStream::new(aggregate, &task_ctx, 0)?.into_stream();
+            let mut rows = 0;
+            while let Some(batch) = stream.next().await {
+                rows += batch?.num_rows();
+            }
+            assert_eq!(rows, 1000);
+            let skipped = aggregate
+                .metrics()
+                .unwrap()
+                .sum_by_name("skipped_aggregation_rows")
+                .map_or(0, |rows| rows.as_usize());
+            if keeps_aggregating {
+                assert_eq!(skipped, 0);
+            } else {
+                assert!(skipped > 0, "{skipped}");
+            }
+        }
         Ok(())
     }
 

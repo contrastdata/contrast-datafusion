@@ -1638,6 +1638,8 @@ message AggregateExecNode {
   PhysicalExprNode dynamic_filter = 13;
   // Output schema preserved by physical optimizer rewrites.
   datafusion_common.Schema schema = 14;
+  // Whether a partial aggregation aggregates all its input, however few rows it reduces.
+  bool keeps_aggregating = 15;
 }
 
 message GlobalLimitExecNode {
