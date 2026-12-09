@@ -1640,6 +1640,18 @@ impl FileScanConfig {
     /// this scan advertises, so a scan with an output ordering never shares
     /// files between partitions (work stealing) and never skips rows based on
     /// its limit (limit pruning).
+    /// The scan's files in the order its streams would take them from one
+    /// shared queue, costliest first as the file source reorders them; `None`
+    /// if its streams do not share files under `config` (see
+    /// [`DataSource::create_sibling_state`]). For a caller that runs the scan
+    /// over a queue of its own ([`SharedWorkSource::seeded`]).
+    ///
+    /// [`SharedWorkSource::seeded`]: crate::file_stream::SharedWorkSource::seeded
+    pub fn shared_file_order(&self, config: &ConfigOptions) -> Option<Vec<PartitionedFile>> {
+        self.shares_files(config)
+            .then(|| SharedWorkSource::order_of(self))
+    }
+
     pub fn preserves_file_order(&self) -> bool {
         self.preserve_order || !self.output_ordering.is_empty()
     }

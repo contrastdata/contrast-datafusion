@@ -671,6 +671,17 @@ impl DataSourceExec {
         &self.data_source
     }
 
+    /// This plan with `state` as the state its partitions share when they
+    /// execute, in place of what [`DataSource::create_sibling_state`] would
+    /// create: a [`SharedWorkSource`] of the caller's for a file scan, say.
+    /// Rebuilding the plan (new data source, fetch or children) drops it.
+    ///
+    /// [`SharedWorkSource`]: crate::file_stream::SharedWorkSource
+    pub fn with_execution_state(mut self, state: Arc<dyn Any + Send + Sync>) -> Self {
+        self.execution_state = Arc::new(OnceLock::from(Some(state)));
+        self
+    }
+
     pub fn with_data_source(mut self, data_source: Arc<dyn DataSource>) -> Self {
         self.cache = Arc::new(Self::compute_properties(&data_source));
         self.data_source = data_source;

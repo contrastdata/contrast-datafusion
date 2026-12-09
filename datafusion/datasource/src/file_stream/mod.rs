@@ -34,7 +34,7 @@ use self::scan_state::{ScanAndReturn, ScanState};
 
 pub use builder::FileStreamBuilder;
 pub use metrics::{FileStreamMetrics, StartableTime};
-pub use work_source::{FileFeed, SharedWorkSource};
+pub use work_source::{FileFeed, SharedWorkSource, WorkObserver};
 
 /// A stream that iterates record batch by record batch, file over file.
 pub struct FileStream {
@@ -1790,6 +1790,141 @@ mod tests {
         lines.sort_unstable();
         assert_eq!(lines, ["Batch: 102", "Batch: 103", "Batch: 201"]);
         Ok(())
+    }
+
+    /// Streams of a seeded queue read its files, minus those taken back before
+    /// a stream took them, plus those pushed later, each once; they wait for
+    /// more until the feed finishes. The observer sees every file taken.
+    #[tokio::test]
+    async fn morsel_seeded_streams_read_what_stays_and_what_arrives() -> Result<()> {
+        #[derive(Debug, Default)]
+        struct Taken(
+            std::sync::Mutex<Vec<(String, usize)>>,
+            AtomicUsize,
+            std::sync::atomic::AtomicU64,
+        );
+        impl crate::file_stream::WorkObserver for Taken {
+            fn finished(&self, cost: u64) {
+                self.2.fetch_add(cost, Ordering::Relaxed);
+            }
+            fn taken(&self, file: &PartitionedFile, queued: usize) {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((file.object_meta.location.to_string(), queued));
+            }
+            fn waiting(&self, waiting: usize) {
+                self.1.fetch_max(waiting, Ordering::Relaxed);
+            }
+        }
+        let test = two_partition_morsel_test();
+        let config = test.test_config();
+        let files = config
+            .shared_file_order(&ConfigOptions::default())
+            .expect("the test scan shares its files");
+        assert_eq!(files.len(), 4);
+        let observer = Arc::new(Taken::default());
+        let (source, feed) = SharedWorkSource::seeded(
+            files.clone(),
+            2,
+            Some(Arc::clone(&observer) as Arc<dyn crate::file_stream::WorkObserver>),
+        );
+        // The last queued file moves away before any stream runs; positions
+        // out of range or repeated are ignored.
+        let away = source.take_back(|queued| vec![queued.len() - 1, 99, queued.len() - 1]);
+        assert_eq!(away.len(), 1);
+        assert_eq!(away[0].object_meta.location, files[3].object_meta.location);
+        // The others move away too, for now.
+        let later = source.take_back(|queued| (0..queued.len()).collect());
+        assert_eq!(later.len(), 3);
+        let metrics = ExecutionPlanMetricsSet::new();
+        let mut streams = (0..2)
+            .map(|partition| {
+                FileStreamBuilder::new(&config)
+                    .with_partition(partition)
+                    .with_shared_work_source(Some(source.clone()))
+                    .with_morselizer(Box::new(test.morselizer.clone()))
+                    .with_metrics(&metrics)
+                    .build()
+            })
+            .collect::<Result<Vec<_>>>()?;
+        // An empty open queue: the streams wait, and the observer is told. Both
+        // are polled by this one task, whose waker counts once.
+        for stream in &mut streams {
+            assert!(futures::poll!(stream.next()).is_pending());
+        }
+        assert_eq!(source.waiting(), 1);
+        assert_eq!(observer.1.load(Ordering::Relaxed), 1);
+        // Files arrive, including one another scan gave away, and the feed ends.
+        feed.push(later);
+        feed.push(away);
+        feed.finish();
+        let mut lines = vec![];
+        for stream in streams {
+            lines.extend(
+                drain_stream_output(stream)
+                    .await?
+                    .lines()
+                    .filter(|line| !line.is_empty())
+                    .map(str::to_string),
+            );
+        }
+        lines.sort_unstable();
+        assert_eq!(lines, ["Batch: 101", "Batch: 102", "Batch: 103", "Batch: 201"]);
+        let taken = observer.0.lock().unwrap();
+        assert_eq!(taken.len(), 4, "{taken:?}");
+        // Every file taken is finished, by its cost.
+        let costs: u64 = files.iter().map(PartitionedFile::scan_cost).sum();
+        assert!(costs > 0);
+        assert_eq!(observer.2.load(Ordering::Relaxed), costs);
+        assert_eq!(taken.last().map(|(_, queued)| *queued), Some(0));
+        Ok(())
+    }
+
+    /// A seeded queue plans ahead only while a file is left for every
+    /// sibling, though it is open: files that may move elsewhere stay queued.
+    #[test]
+    fn seeded_queue_plans_ahead_as_a_complete_one() {
+        let file = |name: &str| PartitionedFile::new(name.to_string(), 10);
+        let (source, _feed) =
+            SharedWorkSource::seeded([file("a"), file("b"), file("c")], 2, None);
+        let mut work = super::work_source::WorkSource::Shared(source.clone());
+        assert!(work.pop_ahead().is_some());
+        assert!(work.pop_ahead().is_some());
+        // One file left, two siblings: no file is taken ahead.
+        assert!(work.pop_ahead().is_none());
+        assert!(work.pop_front().is_some());
+        assert_eq!(source.queued(), 0);
+        let (fed, feed) = SharedWorkSource::fed(2);
+        feed.push([file("a")]);
+        // A fed queue gives a file ahead while none waits.
+        assert!(super::work_source::WorkSource::Shared(fed).pop_ahead().is_some());
+    }
+
+    /// Taking back keeps the order of what is left and returns what it took in
+    /// queue order.
+    #[test]
+    fn take_back_returns_the_selected_files_in_order() {
+        let file = |name: &str| PartitionedFile::new(name.to_string(), 10);
+        let (source, _feed) = SharedWorkSource::seeded(
+            ["a", "b", "c", "d", "e"].map(file),
+            1,
+            None,
+        );
+        let taken = source.take_back(|queued| {
+            assert_eq!(queued.len(), 5);
+            vec![3, 1]
+        });
+        let names = |files: &[PartitionedFile]| {
+            files
+                .iter()
+                .map(|f| f.object_meta.location.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&taken), ["b", "d"]);
+        let rest = source.take_back(|queued| (0..queued.len()).collect());
+        assert_eq!(names(&rest), ["a", "c", "e"]);
+        assert!(source.take_back(|_| vec![0]).is_empty());
     }
 
     /// A feed dropped before it finishes fails the streams that wait on it, so
