@@ -205,6 +205,7 @@ mod clustered_partial_stream;
 mod clustered_single_stream;
 #[cfg(test)]
 mod clustered_test_util;
+mod fused;
 mod group_counts;
 pub mod group_values;
 mod grouped_hash_stream;
@@ -700,6 +701,9 @@ enum StreamType {
     /// Used for grouped aggregation with LIMIT / ordering, where the stream keeps
     /// only the top groups required by the query.
     GroupedPriorityQueue(GroupedTopKAggregateStream),
+    /// Fused aggregation of the partial aggregation below, its exchange and this final
+    /// aggregation, see `fused`.
+    Fused(SendableRecordBatchStream),
 }
 
 impl From<StreamType> for SendableRecordBatchStream {
@@ -716,6 +720,7 @@ impl From<StreamType> for SendableRecordBatchStream {
             StreamType::GroupingSetCascade(stream) => Box::pin(stream),
             StreamType::GroupedHash(stream) => Box::pin(stream),
             StreamType::GroupedPriorityQueue(stream) => Box::pin(stream),
+            StreamType::Fused(stream) => stream,
         }
     }
 }
@@ -920,6 +925,8 @@ pub struct AggregateExec {
     /// A single aggregation's final counterpart, built once for its partitions: see
     /// [`Self::final_counterpart`].
     final_counterpart: PlanFinalCounterpart,
+    /// The fused aggregation this final aggregation runs as, if it does: see [`fused`].
+    fused: PlanFused,
     /// A partial aggregation over grouping sets that the grouping set cascade runs: the
     /// partial aggregation of its root set, built once for its partitions: see
     /// [`Self::grouping_set_cascade_root`].
@@ -951,6 +958,17 @@ pub(super) struct FinalCounterpart {
 struct PlanFinalCounterpart(Arc<OnceLock<FinalCounterpart>>);
 
 impl Clone for PlanFinalCounterpart {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+/// The fused aggregation of one [`AggregateExec`], shared by its partitions; none if it does
+/// not run fused. A copy of the plan builds its own.
+#[derive(Debug, Default)]
+struct PlanFused(Arc<OnceLock<Option<fused::Fused>>>);
+
+impl Clone for PlanFused {
     fn clone(&self) -> Self {
         Self::default()
     }
@@ -1295,6 +1313,7 @@ impl AggregateExec {
             dynamic_filter: None,
             group_counts: Default::default(),
             final_counterpart: Default::default(),
+            fused: Default::default(),
             cascade_root: Default::default(),
             states_merged_again: false,
             keeps_aggregating: false,
@@ -1632,6 +1651,16 @@ impl AggregateExec {
         // Choose the execution path based on aggregation mode and when groups
         // are known to be complete.
         use AggregateMode::*;
+        // Fused aggregation, when the session asks for it and the plan is of its shape.
+        if self.mode == FinalPartitioned
+            && let Some(fused) = self
+                .fused
+                .0
+                .get_or_init(|| fused::try_plan(self, context).map(fused::Fused::new))
+        {
+            return Ok(StreamType::Fused(fused.execute(self, partition, context)?));
+        }
+
         let stream = match (self.mode, &self.group_clustering_mode) {
             (Partial, GroupClusteringMode::None) => StreamType::PartialHash(
                 PartialHashAggregateStream::new(self, context, partition)?,
@@ -2393,6 +2422,7 @@ impl ExecutionPlan for AggregateExec {
             dynamic_filter,
             group_counts: _,
             final_counterpart: _,
+            fused: _,
             cascade_root: _,
             // How many rows a partial aggregation reduces, not what they stand for.
             states_merged_again: _,
@@ -2881,6 +2911,7 @@ impl ExecutionPlan for AggregateExec {
             // Runtime execution state, rebuilt empty on decode.
             group_counts: _,
             final_counterpart: _,
+            fused: _,
             cascade_root: _,
             states_merged_again: _,
             keeps_aggregating,

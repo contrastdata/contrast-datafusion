@@ -78,7 +78,7 @@ use futures::{FutureExt, StreamExt, TryStreamExt};
 use log::trace;
 use parking_lot::Mutex;
 
-mod distributor_channels;
+pub(crate) mod distributor_channels;
 mod range;
 
 use range::RangeRouter;

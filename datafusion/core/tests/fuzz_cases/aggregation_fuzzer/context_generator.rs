@@ -29,6 +29,7 @@ use crate::fuzz_cases::aggregation_fuzzer::data_generator::Dataset;
 ///   - `target_partitions`
 ///   - `skip_partial parameters`
 ///   - `enable_migration_aggregate`
+///   - `fused_aggregation`
 ///   - hint `sorted` or not
 ///   - `spilling` or not (TODO, I think a special `MemoryPool` may be needed
 ///     to support this)
@@ -85,12 +86,14 @@ impl SessionContextGenerator {
         let target_partitions = 1;
         let skip_partial_params = SkipPartialParams::ensure_not_trigger();
         let enable_migration_aggregate = false;
+        let fused_aggregation = false;
 
         let builder = GeneratedSessionContextBuilder {
             batch_size,
             target_partitions,
             skip_partial_params,
             enable_migration_aggregate,
+            fused_aggregation,
             sort_hint: false,
             table_name: self.table_name.clone(),
             table_provider: Arc::new(provider),
@@ -111,6 +114,7 @@ impl SessionContextGenerator {
         //   - `target_partitions`, from range: [1, cpu_num]
         //   - `skip_partial`, trigger or not trigger currently for simplicity
         //   - `enable_migration_aggregate`, true or false
+        //   - `fused_aggregation`, true or false
         //   - `sorted`, if found a sorted dataset, will or will not push down this information
         //   - `spilling`(TODO)
         let batch_size = rng.random_range(1..=self.max_batch_size);
@@ -123,6 +127,7 @@ impl SessionContextGenerator {
             self.candidate_skip_partial_params[skip_partial_params_idx];
 
         let enable_migration_aggregate = rng.random_bool(0.5);
+        let fused_aggregation = rng.random_bool(0.5);
 
         let (provider, sort_hint) =
             if rng.random_bool(0.5) && !self.dataset.sort_keys.is_empty() {
@@ -144,6 +149,7 @@ impl SessionContextGenerator {
             sort_hint,
             skip_partial_params,
             enable_migration_aggregate,
+            fused_aggregation,
             table_name: self.table_name.clone(),
             table_provider: Arc::new(provider),
         };
@@ -168,6 +174,7 @@ struct GeneratedSessionContextBuilder {
     sort_hint: bool,
     skip_partial_params: SkipPartialParams,
     enable_migration_aggregate: bool,
+    fused_aggregation: bool,
     table_name: String,
     table_provider: Arc<dyn TableProvider>,
 }
@@ -196,6 +203,10 @@ impl GeneratedSessionContextBuilder {
             "datafusion.execution.enable_migration_aggregate",
             self.enable_migration_aggregate,
         );
+        session_config = session_config.set_bool(
+            "datafusion.execution.fused_aggregation",
+            self.fused_aggregation,
+        );
 
         let ctx = SessionContext::new_with_config(session_config);
         ctx.register_table(self.table_name, self.table_provider)?;
@@ -206,6 +217,7 @@ impl GeneratedSessionContextBuilder {
             sort_hint: self.sort_hint,
             skip_partial_params: self.skip_partial_params,
             enable_migration_aggregate: self.enable_migration_aggregate,
+            fused_aggregation: self.fused_aggregation,
         };
 
         Ok(SessionContextWithParams { ctx, params })
@@ -221,6 +233,7 @@ pub struct SessionContextParams {
     sort_hint: bool,
     skip_partial_params: SkipPartialParams,
     enable_migration_aggregate: bool,
+    fused_aggregation: bool,
 }
 
 /// Partial skipping parameters
