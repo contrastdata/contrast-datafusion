@@ -91,6 +91,9 @@ pub(super) struct ScanState {
     wait_for_more_ahead: Duration,
     /// The active reader, if any.
     reader: Option<BoxStream<'static, Result<RecordBatch>>>,
+    /// The cost of the file whose last morsel the active reader reads, which is finished once
+    /// the reader ends.
+    reader_finishes: Option<u64>,
     /// Metrics for the active scan queues.
     metrics: FileStreamMetrics,
 }
@@ -109,19 +112,23 @@ struct FilePlanning {
     error: Option<DataFusionError>,
     /// Whether planning found anything to read.
     has_data: bool,
+    /// The file's scan cost, until the work source is told that it is finished.
+    cost: u64,
 }
 
 impl FilePlanning {
-    fn new(planner: Box<dyn MorselPlanner>) -> Self {
+    fn new(planner: Box<dyn MorselPlanner>, cost: u64) -> Self {
         Self {
             ready_planners: VecDeque::from([planner]),
+            cost,
             ..Default::default()
         }
     }
 
-    fn failed(error: DataFusionError) -> Self {
+    fn failed(error: DataFusionError, cost: u64) -> Self {
         Self {
             error: Some(error),
+            cost,
             ..Default::default()
         }
     }
@@ -162,6 +169,7 @@ impl ScanState {
             waiting: None,
             wait_for_more_ahead,
             reader: None,
+            reader_finishes: None,
             metrics,
         }
     }
@@ -176,6 +184,14 @@ impl ScanState {
     /// has finished. Finished files leave, so that pruned ones make room.
     fn plan(&mut self, cx: &mut Context<'_>) {
         loop {
+            // Files planned and read, or pruned, are finished, except one whose last morsel the
+            // reader reads, which is once the reader ends.
+            for file in self.files.iter_mut().filter(|file| file.is_finished()) {
+                let cost = std::mem::take(&mut file.cost);
+                if cost > 0 {
+                    self.work_source.finished(cost);
+                }
+            }
             let before = self.files.len();
             self.files
                 .retain(|file| !file.is_finished() || file.has_data);
@@ -203,12 +219,13 @@ impl ScanState {
                 let Some(file) = file else {
                     break;
                 };
+                let cost = file.scan_cost();
                 self.files.push_back(match self.morselizer.plan_file(file) {
                     Ok(planner) => {
                         self.metrics.files_opened.add(1);
-                        FilePlanning::new(planner)
+                        FilePlanning::new(planner, cost)
                     }
-                    Err(err) => FilePlanning::failed(err),
+                    Err(err) => FilePlanning::failed(err, cost),
                 });
                 progressed = true;
             }
@@ -373,6 +390,7 @@ impl ScanState {
                 }
                 Poll::Ready(Some(Err(err))) => {
                     self.reader = None;
+                    self.finish_reader();
                     self.metrics.file_scan_errors.add(1);
                     self.metrics.time_scanning_until_data.stop();
                     self.metrics.time_scanning_total.stop();
@@ -386,6 +404,7 @@ impl ScanState {
                 }
                 Poll::Ready(None) => {
                     self.reader = None;
+                    self.finish_reader();
                     if self.remain.is_some() {
                         self.short += 1;
                     }
@@ -409,7 +428,9 @@ impl ScanState {
             };
         };
         if let Some(err) = file.error.take() {
+            let cost = std::mem::take(&mut file.cost);
             self.files.pop_front();
+            self.work_source.finished(cost);
             self.metrics.file_open_errors.add(1);
             self.metrics.time_opening.stop();
             return match self.on_error {
@@ -421,6 +442,10 @@ impl ScanState {
             };
         }
         if let Some(morsel) = file.morsels.pop_front() {
+            // The file's last morsel: the file is finished once its reader ends.
+            if file.morsels.is_empty() && file.is_planned() {
+                self.reader_finishes = Some(std::mem::take(&mut file.cost));
+            }
             self.metrics.time_opening.stop();
             self.metrics.time_scanning_until_data.start();
             self.metrics.time_scanning_total.start();
@@ -452,6 +477,15 @@ impl ScanState {
             self.waiting = Some(Instant::now());
         }
         ScanAndReturn::Return(Poll::Pending)
+    }
+}
+
+impl ScanState {
+    /// Tells the work source that the file whose last morsel the ended reader read is finished.
+    fn finish_reader(&mut self) {
+        if let Some(cost) = self.reader_finishes.take() {
+            self.work_source.finished(cost);
+        }
     }
 }
 

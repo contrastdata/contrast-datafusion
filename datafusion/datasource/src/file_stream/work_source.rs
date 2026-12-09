@@ -59,6 +59,15 @@ impl WorkSource {
         }
     }
 
+    /// A file this stream took, of scan cost `cost`, is finished: read, pruned or failed.
+    pub(super) fn finished(&self, cost: u64) {
+        if let Self::Shared(shared) = self {
+            if let Some(observer) = &shared.inner.observer {
+                observer.finished(cost);
+            }
+        }
+    }
+
     /// Whether sibling streams take files from this source too.
     pub(super) fn has_siblings(&self) -> bool {
         match self {
@@ -109,6 +118,34 @@ pub(super) struct SharedWorkSourceInner {
     state: Mutex<SharedState>,
     /// The sibling streams taking files from the queue.
     streams: usize,
+    /// Whether streams plan ahead as from a queue whose files have all arrived,
+    /// though more may: a [`SharedWorkSource::seeded`] queue.
+    ahead_as_complete: bool,
+    /// Told of the files the streams take and of the streams that wait.
+    observer: Option<Arc<dyn WorkObserver>>,
+}
+
+/// Observes a [`SharedWorkSource::seeded`] queue as its streams run: which
+/// files they take, and when one waits for a file to arrive. Its methods are
+/// called with the queue locked, so they must be quick and must not use the
+/// queue.
+pub trait WorkObserver: Send + Sync + std::fmt::Debug {
+    /// A stream took `file` to plan, leaving `queued` files in the queue.
+    /// Its cost, as [`WorkObserver::finished`] is told, is
+    /// [`PartitionedFile::scan_cost`].
+    fn taken(&self, file: &PartitionedFile, queued: usize);
+
+    /// A stream finished a file it took, of scan cost `cost`: it read it,
+    /// pruned it whole, or failed on it. Called without the queue locked.
+    fn finished(&self, cost: u64) {
+        let _ = cost;
+    }
+
+    /// A stream found the queue empty and waits for a file to arrive, as
+    /// `waiting` streams now do.
+    fn waiting(&self, waiting: usize) {
+        let _ = waiting;
+    }
 }
 
 #[derive(Debug, Default)]
@@ -134,6 +171,8 @@ impl SharedWorkSource {
                     ..Default::default()
                 }),
                 streams,
+                ahead_as_complete: false,
+                observer: None,
             }),
         }
     }
@@ -151,6 +190,8 @@ impl SharedWorkSource {
                     ..Default::default()
                 }),
                 streams,
+                ahead_as_complete: false,
+                observer: None,
             }),
         };
         let feed = FileFeed {
@@ -158,6 +199,76 @@ impl SharedWorkSource {
             finished: false,
         };
         (source, feed)
+    }
+
+    /// Create a queue of `files`, taken in order by `streams` sibling streams,
+    /// that stays open for more files from its [`FileFeed`] and from which
+    /// files not yet taken can be [taken back](Self::take_back): a queue whose
+    /// files a caller may move to or from the scans of other processes while
+    /// they run.
+    ///
+    /// Its streams plan ahead as they would from a queue of all its files
+    /// ([`SharedWorkSource::new`]): only while a file is left for every
+    /// sibling, so that files that may move to another process stay queued.
+    /// `observer`, if any, is told of the files the streams take and of the
+    /// streams that wait for one.
+    pub fn seeded(
+        files: impl IntoIterator<Item = PartitionedFile>,
+        streams: usize,
+        observer: Option<Arc<dyn WorkObserver>>,
+    ) -> (Self, FileFeed) {
+        let source = Self {
+            inner: Arc::new(SharedWorkSourceInner {
+                state: Mutex::new(SharedState {
+                    files: files.into_iter().collect(),
+                    open: true,
+                    ..Default::default()
+                }),
+                streams,
+                ahead_as_complete: true,
+                observer,
+            }),
+        };
+        let feed = FileFeed {
+            inner: Arc::clone(&source.inner),
+            finished: false,
+        };
+        (source, feed)
+    }
+
+    /// The files queued that no stream has taken.
+    pub fn queued(&self) -> usize {
+        self.inner.state.lock().files.len()
+    }
+
+    /// The streams that wait for a file to arrive.
+    pub fn waiting(&self) -> usize {
+        self.inner.state.lock().waiting.len()
+    }
+
+    /// Takes back files that no stream has taken: `select` sees the queued
+    /// files in the order the streams would take them and returns the
+    /// positions of those to take back, which are returned in that order.
+    /// Positions out of range or repeated are ignored. The queue's lock is
+    /// held while `select` runs.
+    pub fn take_back(
+        &self,
+        select: impl FnOnce(&[PartitionedFile]) -> Vec<usize>,
+    ) -> Vec<PartitionedFile> {
+        let mut state = self.inner.state.lock();
+        let mut positions = select(state.files.make_contiguous());
+        positions.sort_unstable();
+        positions.dedup();
+        positions.retain(|&position| position < state.files.len());
+        let mut taken = Vec::with_capacity(positions.len());
+        // From the back, so that the positions before each stay valid.
+        for &position in positions.iter().rev() {
+            if let Some(file) = state.files.remove(position) {
+                taken.push(file);
+            }
+        }
+        taken.reverse();
+        taken
     }
 
     /// Create a shared work source for the unopened files in `config`.
@@ -168,6 +279,12 @@ impl SharedWorkSource {
     /// TopK), so the most promising files are processed first across all
     /// partitions.
     pub(crate) fn from_config(config: &FileScanConfig) -> Self {
+        Self::new(Self::order_of(config), config.file_groups.len())
+    }
+
+    /// The files of `config` in the order its streams take them from a
+    /// shared queue: see [`SharedWorkSource::from_config`].
+    pub(crate) fn order_of(config: &FileScanConfig) -> Vec<PartitionedFile> {
         let mut files: Vec<_> = config
             .file_groups
             .iter()
@@ -175,8 +292,7 @@ impl SharedWorkSource {
             .cloned()
             .collect();
         files.sort_by_key(|file| Reverse(file.scan_cost()));
-        let files = config.file_source.reorder_files(files);
-        Self::new(files, config.file_groups.len())
+        config.file_source.reorder_files(files)
     }
 
     /// Pop the next file from the shared work queue.
@@ -187,7 +303,11 @@ impl SharedWorkSource {
         if state.error.is_some() {
             return None;
         }
-        state.files.pop_front()
+        let file = state.files.pop_front()?;
+        if let Some(observer) = &self.inner.observer {
+            observer.taken(&file, state.files.len());
+        }
+        Some(file)
     }
 
     /// Pop the next file if the files left after it are one for every sibling. While a fed
@@ -195,13 +315,17 @@ impl SharedWorkSource {
     /// that waits for one.
     fn pop_ahead(&self) -> Option<PartitionedFile> {
         let mut state = self.inner.state.lock();
-        let ahead = if state.open {
+        let ahead = if state.open && !self.inner.ahead_as_complete {
             state.files.len() > state.waiting.len()
         } else {
             state.files.len() >= self.inner.streams
         };
         if state.error.is_none() && ahead {
-            state.files.pop_front()
+            let file = state.files.pop_front()?;
+            if let Some(observer) = &self.inner.observer {
+                observer.taken(&file, state.files.len());
+            }
+            Some(file)
         } else {
             None
         }
@@ -225,6 +349,9 @@ impl SharedWorkSource {
             .any(|waker| waker.will_wake(cx.waker()))
         {
             state.waiting.push(cx.waker().clone());
+            if let Some(observer) = &self.inner.observer {
+                observer.waiting(state.waiting.len());
+            }
         }
         Wait::Pending
     }

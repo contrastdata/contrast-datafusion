@@ -177,7 +177,7 @@ pub struct PartitionedFile {
 impl PartitionedFile {
     /// Cost used to schedule shared scan work. A producer can supply its own
     /// estimate; otherwise use the bytes assigned to this scan entry.
-    pub(crate) fn scan_cost(&self) -> u64 {
+    pub fn scan_cost(&self) -> u64 {
         self.extensions.get::<ScanCost>().map_or_else(
             || {
                 self.range.as_ref().map_or(self.object_meta.size, |range| {
