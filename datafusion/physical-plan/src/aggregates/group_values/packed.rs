@@ -190,17 +190,22 @@ struct PackedGroupValues {
 }
 
 impl PackedGroupValues {
-    /// Moves the groups to `values`, in the order of their groups.
+    /// Moves the groups to the packed keys of `values`, each keeping its
+    /// index: keys that differ are groups that differ there, so the groups'
+    /// values interned in the order of their groups take the same groups.
     #[cold]
     fn move_to(&mut self, mut values: Box<dyn GroupValues>) -> Result<()> {
         if self.reserved > 0 {
             values.reserve_groups(self.reserved.max(self.values.len()));
         }
         if !self.values.is_empty() {
-            // Distinct values interned in the order of their groups take the
-            // same groups.
             let groups = self.values.emit(EmitTo::All)?;
-            values.intern(&groups, &mut vec![])?;
+            let mut moved = vec![];
+            values.intern(&groups, &mut moved)?;
+            // The aggregates' states stay where they are, by group index.
+            if moved.iter().enumerate().any(|(group, &to)| group != to) {
+                return internal_err!("packed groups changed index as they moved");
+            }
         }
         self.values = values;
         Ok(())
@@ -306,9 +311,19 @@ impl PackedGroupValues {
             && groups > MAX_WIDE_GROUPS
     }
 
+    /// Moves the groups by columns, each keeping its index.
+    #[cold]
     fn group_by_columns(&mut self) -> Result<()> {
-        let schema = Arc::clone(&self.schema);
-        self.move_to(Box::new(GroupValuesColumn::<false>::try_new(schema)?))?;
+        let mut values = GroupValuesColumn::<false>::try_new(Arc::clone(&self.schema))?;
+        if self.reserved > 0 {
+            values.reserve_groups(self.reserved.max(self.values.len()));
+        }
+        if !self.values.is_empty() {
+            // Interning them would not keep their indices: see `append_distinct`.
+            let groups = self.values.emit(EmitTo::All)?;
+            values.append_distinct(&groups)?;
+        }
+        self.values = Box::new(values);
         self.with_nulls = None;
         self.string_widths = None;
         self.frames = None;
@@ -960,6 +975,62 @@ mod tests {
             .zip(columns.1.iter().chain(&columns.2))
         {
             assert_eq!(packed.to_data(), columns.to_data());
+        }
+    }
+
+    /// Rows that differ share a hash where one has a null and the other its
+    /// value: (a, 1, NULL) and (a, NULL, 1). Their groups keep their indices
+    /// as the wide keys of many groups move to columns, which number the
+    /// groups they intern otherwise.
+    #[test]
+    fn groups_that_share_hashes_keep_their_indices_as_they_move_to_columns() {
+        use arrow::array::{Int8Array, UInt32Array};
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Int8, true),
+            Field::new("c", DataType::Int8, true),
+        ]));
+        // The values of `a` take its 64 bits, so the keys take more.
+        let rows = 4 * MAX_WIDE_GROUPS;
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = |values: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 16) % values
+        };
+        let mut small = |values: u64| {
+            let value = next(values + 1);
+            (value < values).then_some(value as i8)
+        };
+        let a = (0..rows).map(|row| [i64::MIN, -1, 0, i64::MAX][row % 4]);
+        let b = (0..rows).map(|_| small(40)).collect::<Vec<_>>();
+        let c = (0..rows).map(|_| small(40)).collect::<Vec<_>>();
+        let cols: Vec<ArrayRef> = vec![
+            Arc::new(Int64Array::from_iter_values(a)),
+            Arc::new(Int8Array::from(b)),
+            Arc::new(Int8Array::from(c)),
+        ];
+        for batch in [rows, 1000] {
+            let mut values = PackedGroupValues::try_new(&schema).unwrap();
+            let mut groups = vec![];
+            for from in (0..rows).step_by(batch) {
+                let part = cols
+                    .iter()
+                    .map(|col| col.slice(from, batch.min(rows - from)))
+                    .collect::<Vec<_>>();
+                let mut part_groups = vec![];
+                values.intern(&part, &mut part_groups).unwrap();
+                groups.extend(part_groups.into_iter().map(|group| group as u32));
+            }
+            assert!(values.len() > MAX_WIDE_GROUPS);
+            assert!(values.with_nulls.is_none(), "the groups moved to columns");
+            // Each row's group is the one of its values.
+            let groups = UInt32Array::from(groups);
+            for (emitted, col) in values.emit(EmitTo::All).unwrap().iter().zip(&cols) {
+                let of_rows = arrow::compute::take(emitted, &groups, None).unwrap();
+                assert_eq!(&of_rows, col, "rows by {batch}");
+            }
         }
     }
 
