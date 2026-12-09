@@ -360,3 +360,79 @@ query T
 SELECT label FROM signed_zero WHERE f > -0.0 AND f >= 0.0;
 ----
 NaN
+
+# A list intersects with the other predicates on its column
+
+statement ok
+set datafusion.explain.logical_plan_only=true;
+
+# An equality with one of a list's values subsumes the list
+query TT
+EXPLAIN SELECT * FROM test_data WHERE int_col IN (1999, 2000) AND int_col = 2000;
+----
+logical_plan
+01)Filter: test_data.int_col = Int32(2000)
+02)--TableScan: test_data projection=[int_col, float_col, str_col, date_col, bool_col]
+
+# The same when an outer filter meets a subquery's list
+query TT
+EXPLAIN SELECT * FROM (SELECT * FROM test_data WHERE int_col IN (1999, 2000)) WHERE int_col = 1999;
+----
+logical_plan
+01)Filter: test_data.int_col = Int32(1999)
+02)--TableScan: test_data projection=[int_col, float_col, str_col, date_col, bool_col]
+
+# Lists keep the values that the other lists and the bounds admit
+query TT
+EXPLAIN SELECT * FROM test_data WHERE int_col IN (1, 2, 3, 4) AND int_col IN (2, 3, 4, 5) AND int_col < 4;
+----
+logical_plan
+01)Filter: test_data.int_col IN ([Int32(2), Int32(3)])
+02)--TableScan: test_data projection=[int_col, float_col, str_col, date_col, bool_col]
+
+# No value of the list passes the bound
+query TT
+EXPLAIN SELECT * FROM test_data WHERE int_col IN (1, 2) AND int_col > 5;
+----
+logical_plan EmptyRelation: rows=0
+
+# A lone list stays as it is
+query TT
+EXPLAIN SELECT * FROM test_data WHERE int_col IN (1, 2) AND float_col > 5;
+----
+logical_plan
+01)Filter: test_data.int_col IN ([Int32(1), Int32(2)]) AND test_data.float_col > Float32(5)
+02)--TableScan: test_data projection=[int_col, float_col, str_col, date_col, bool_col]
+
+statement ok
+set datafusion.explain.logical_plan_only=false;
+
+statement ok
+CREATE TABLE listed(i INT, f DOUBLE) AS VALUES (1, 0.0), (2, -0.0), (3, 1.5), (4, arrow_cast('NaN', 'Float64'));
+
+query I rowsort
+SELECT i FROM listed WHERE i IN (1, 2, 3) AND i IN (2, 3, 4) AND i != 3;
+----
+2
+
+query I rowsort
+SELECT i FROM listed WHERE f IN (-0.0, 1.5) AND f >= 0.0;
+----
+1
+2
+3
+
+query I rowsort
+SELECT i FROM listed WHERE f IN (-0.0, 1.5) AND f = 0.0;
+----
+1
+2
+
+query I rowsort
+SELECT i FROM listed WHERE f IN (arrow_cast('NaN', 'Float64'), 1.5) AND f > 1.0;
+----
+3
+4
+
+statement ok
+DROP TABLE listed;
