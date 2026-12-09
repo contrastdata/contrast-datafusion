@@ -9,10 +9,13 @@
 //!
 //! - Group keys pack into one or two words, and a group's aggregate states sit beside its key in
 //!   one row, so that a row of input touches one place in memory.
-//! - Phase 1, one task per input partition: rows aggregate in a table that fits the cache; a
-//!   group that finds no room there puts another out, to the buffer of its partition. Where
-//!   that reduces little, rows go to their partitions directly, as raw rows: the key and the
-//!   arguments, packed, which is less to write than their states.
+//! - Phase 1, one task per input partition: rows aggregate in a table that begins small
+//!   enough for the cache and grows, up to a limit, while groups recur that it has no room
+//!   for: a few thousand groups stay in it to the end, as they would in a partial
+//!   aggregation. Past the limit a group that finds no room puts another out, to the buffer
+//!   of its partition. Where the table reduces little, rows go to their partitions
+//!   directly, as raw rows: the key and the arguments, packed, which is less to write than
+//!   their states.
 //! - A group's partition is the output partition the exchange would send it to (so the output
 //!   is hash partitioned as the plan says), split again by bits of the hash of its key. The
 //!   partitions are few, because a row costs phase 1 more the more there are.
@@ -22,11 +25,16 @@
 //! - The rows of the partitions are reserved in the memory pool. When the pool refuses them,
 //!   the final aggregation of the plan, which spills, takes over: it reads what phase 1 holds
 //!   and what it makes from then on as the states of a partial aggregation.
+//! - A row with a null key column has a key with a bit for each column that is null, which
+//!   may take a word more. Such rows are aggregated as the others are, but apart, in a
+//!   table and in partitions of their own, so that the keys of the others stay as they are:
+//!   most nullable columns hold no null. Where such keys would take more words than a key
+//!   may (a string and two full words of other columns), these rows go to one map.
 //!
-//! Not done: null group keys at speed (they take a slow path); a say for the memory pool
-//! in what phase 2 holds for a partition, which it reserves only once it holds it (no
-//! more than a partition's rows and their table); string keys (the code is here and
-//! tested, but [`Tuning::strings`] is off: their bytes are not reserved).
+//! Not done: a say for the memory pool in what phase 2 holds for a partition, which it
+//! reserves only once it holds it (no more than a partition's rows and their table);
+//! string keys (the code is here and tested, but [`Tuning::strings`] is off: their bytes
+//! are not reserved).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -38,8 +46,8 @@ use arrow::array::{
     UInt64Array,
 };
 use arrow::buffer::NullBuffer;
-use arrow::compute::{can_cast_types, cast, filter, not};
-use arrow::datatypes::{DataType, Float64Type, Int64Type, SchemaRef, UInt64Type};
+use arrow::compute::{FilterBuilder, can_cast_types, cast, not};
+use arrow::datatypes::{DataType, Float64Type, Int64Type, Schema, SchemaRef, UInt64Type};
 use datafusion_common::hash_utils::create_hashes;
 use datafusion_common::instant::Instant;
 use datafusion_common::{DataFusionError, Result, exec_datafusion_err};
@@ -79,8 +87,10 @@ pub(crate) enum Preagg {
 pub(crate) struct Tuning {
     /// log2 of all partitions (output partitions x sub-partitions).
     pub(crate) partition_bits: u32,
-    /// Bytes of a phase 1 table.
+    /// Bytes of a phase 1 table, to begin with.
     pub(crate) local_bytes: usize,
+    /// The most bytes it grows to, while the groups that recur are more than it holds.
+    pub(crate) max_local_bytes: usize,
     pub(crate) preagg: Preagg,
     /// The rows after which phase 1 decides whether its table reduces them. Sixteen times
     /// as many then go straight to their partitions before it tries its table again.
@@ -91,6 +101,10 @@ pub(crate) struct Tuning {
     pub(crate) final_slots: usize,
     /// Whether keys with a string are handled.
     pub(crate) strings: bool,
+    /// Whether rows with a null key column are partitioned and aggregated as the others
+    /// are, by keys with a bit for each column that is null. Otherwise, and where such
+    /// keys take too many words, they are aggregated in one map.
+    pub(crate) null_keys: bool,
     /// Whether rows that go straight to their partitions go as their key and arguments,
     /// to become states in phase 2.
     pub(crate) raw: bool,
@@ -107,11 +121,13 @@ impl Default for Tuning {
         Self {
             partition_bits: 8,
             local_bytes: 64 << 10,
+            max_local_bytes: 32 << 20,
             preagg: Preagg::Auto,
             probe_rows: 1 << 16,
             min_hit_inverse: 8,
             final_slots: 1 << 16,
             strings: false,
+            null_keys: true,
             raw: true,
             split_rows: 16 << 10,
             fallback_after_rows: usize::MAX,
@@ -128,6 +144,9 @@ struct KeyCol {
     word: usize,
     shift: u32,
     string: bool,
+    /// The word and the bit that say the column is null, in the keys of rows with a null
+    /// key column. Its value is then zero.
+    null: Option<(usize, u32)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -145,7 +164,7 @@ enum Kind {
     MaxU64,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Agg {
     kind: Kind,
     /// The argument; none for `count(*)`.
@@ -162,7 +181,7 @@ struct Agg {
 
 /// How a raw row keeps the argument of an aggregate: a row that went straight to its
 /// partition, of the key words and then the arguments, packed.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct RawArg {
     /// What gives the values kept: the argument, or where the argument only widens an
     /// integer, that integer.
@@ -209,7 +228,7 @@ impl RawArg {
 }
 
 /// The layout of raw rows.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct RawPlan {
     /// The words after the key.
     words: usize,
@@ -236,7 +255,7 @@ impl RawPlan {
 }
 
 /// What the fused aggregation computes.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) struct FusedPlan {
     input: Arc<dyn ExecutionPlan>,
     schema: SchemaRef,
@@ -261,9 +280,16 @@ pub(super) struct FusedPlan {
     outputs: usize,
     sub_bits: u32,
     local_slots: usize,
+    max_local_slots: usize,
     tuning: Tuning,
     /// How rows go straight to their partitions, where that takes less than their states.
     raw: Option<RawPlan>,
+    /// The same aggregation of the rows with a null key column, whose keys have a bit for
+    /// each column that is null: such rows have partitions of their own, after those of
+    /// the other rows. None where those keys take too many words.
+    nulls: Option<Arc<FusedPlan>>,
+    /// Whether this is the plan of the rows with a null key column.
+    of_nulls: bool,
 }
 
 impl FusedPlan {
@@ -277,6 +303,92 @@ impl FusedPlan {
     fn subs(&self) -> usize {
         1 << self.sub_bits
     }
+    /// The partitions of its rows.
+    fn partitions(&self) -> usize {
+        self.outputs * self.subs()
+    }
+    /// The first of them, among those of the run.
+    fn first_partition(&self) -> usize {
+        self.of_nulls as usize * self.partitions()
+    }
+    /// The slots of a table of phase 1 to begin with, and the most it grows to.
+    fn local_slots(&self) -> (usize, usize) {
+        let slots = |bytes: usize| {
+            let slots = (bytes / (self.stride() * 8)).max(1);
+            // The largest power of two no more than `slots`.
+            (1usize << (usize::BITS - 1 - slots.leading_zeros())).clamp(1 << 8, 1 << 22)
+        };
+        let first = slots(self.tuning.local_bytes);
+        (first, slots(self.tuning.max_local_bytes).max(first))
+    }
+}
+
+fn is_string(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+    )
+}
+
+/// The key columns of `types` and the words their fixed-width columns take: each whole in
+/// one word, in order, after the hash if one of the columns is a `string`. With `nulls`,
+/// each column also has a bit that says it is null, in the first word with room.
+fn key_cols(
+    types: &[DataType],
+    string: bool,
+    nulls: bool,
+) -> Option<(Vec<KeyCol>, usize)> {
+    let first = string as usize;
+    // The bits taken of each word.
+    let mut used: Vec<u32> = vec![];
+    let mut keys = vec![];
+    for data_type in types {
+        if is_string(data_type) {
+            keys.push(KeyCol {
+                data_type: data_type.clone(),
+                natural: DataType::Utf8,
+                width: 0,
+                word: 0,
+                shift: 0,
+                string: true,
+                null: None,
+            });
+            continue;
+        }
+        let (width, natural) = key_layout(data_type)?;
+        if natural != *data_type && !can_cast_types(&natural, data_type) {
+            return None;
+        }
+        let bits = width as u32 * 8;
+        if used.last().is_none_or(|used| used + bits > 64) {
+            used.push(0);
+        }
+        let word = used.len() - 1;
+        keys.push(KeyCol {
+            data_type: data_type.clone(),
+            natural,
+            width,
+            word: first + word,
+            shift: used[word],
+            string: false,
+            null: None,
+        });
+        used[word] += bits;
+    }
+    if nulls {
+        for col in &mut keys {
+            let word = match used.iter().position(|used| *used < 64) {
+                Some(word) => word,
+                None => {
+                    used.push(0);
+                    used.len() - 1
+                }
+            };
+            col.null = Some((first + word, used[word]));
+            used[word] += 1;
+        }
+    }
+    Some((keys, used.len()))
 }
 
 fn key_layout(data_type: &DataType) -> Option<(usize, DataType)> {
@@ -348,58 +460,27 @@ pub(super) fn try_plan(agg: &AggregateExec, context: &TaskContext) -> Option<Fus
         .iter()
         .map(|expr| expr.data_type(&input_schema).ok())
         .collect::<Option<Vec<_>>>()?;
-    let is_string = |t: &DataType| {
-        matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View)
-    };
+    if (types.iter().zip(schema.fields()))
+        .any(|(data_type, field)| field.data_type() != data_type)
+    {
+        return None;
+    }
     let strings = types.iter().filter(|t| is_string(t)).count();
     if strings > 1 || (strings == 1 && !cfg.strings) {
         return None;
     }
     let string = strings == 1;
-    let mut keys = vec![];
-    // With a string, the first key word is the hash.
-    let first = string as usize;
-    let (mut word, mut used, mut fixed) = (first, 0u32, 0usize);
-    for (i, data_type) in types.into_iter().enumerate() {
-        if schema.field(i).data_type() != &data_type {
-            return None;
-        }
-        if is_string(&data_type) {
-            keys.push(KeyCol {
-                data_type,
-                natural: DataType::Utf8,
-                width: 0,
-                word: 0,
-                shift: 0,
-                string: true,
-            });
-            continue;
-        }
-        let (width, natural) = key_layout(&data_type)?;
-        if natural != data_type && !can_cast_types(&natural, &data_type) {
-            return None;
-        }
-        let bits = width as u32 * 8;
-        if used + bits > 64 {
-            word += 1;
-            used = 0;
-        }
-        keys.push(KeyCol {
-            data_type,
-            natural,
-            width,
-            word,
-            shift: used,
-            string: false,
-        });
-        used += bits;
-        fixed = word + 1 - first;
-    }
+    let (keys, fixed) = key_cols(&types, string, false)?;
     if fixed > 2 {
         return None;
     }
     // The hash and the length, with a string.
     let k = fixed + 2 * string as usize;
+    let null_keys = (cfg.null_keys)
+        .then(|| key_cols(&types, string, true))
+        .flatten()
+        .map(|(keys, fixed)| (keys, fixed + 2 * string as usize))
+        .filter(|(_, k)| *k <= 4);
 
     let mut hash_cols = vec![];
     for expr in hash_exprs {
@@ -544,12 +625,7 @@ pub(super) fn try_plan(agg: &AggregateExec, context: &TaskContext) -> Option<Fus
     let outputs = *outputs;
     let output_bits = outputs.next_power_of_two().trailing_zeros();
     let sub_bits = cfg.partition_bits.saturating_sub(output_bits).min(12);
-    let stride = k + string as usize + w;
-    let slots = (cfg.local_bytes / (stride * 8)).max(1);
-    // The largest power of two no more than `slots`.
-    let local_slots =
-        (1usize << (usize::BITS - 1 - slots.leading_zeros())).clamp(1 << 8, 1 << 22);
-    Some(FusedPlan {
+    let mut plan = FusedPlan {
         input,
         schema,
         state_schema,
@@ -563,14 +639,29 @@ pub(super) fn try_plan(agg: &AggregateExec, context: &TaskContext) -> Option<Fus
         flags_off,
         outputs,
         sub_bits,
-        local_slots,
+        local_slots: 0,
+        max_local_slots: 0,
         tuning: cfg,
         raw,
-    })
+        nulls: None,
+        of_nulls: false,
+    };
+    (plan.local_slots, plan.max_local_slots) = plan.local_slots();
+    if let Some((keys, k)) = null_keys {
+        let mut nulls = FusedPlan {
+            keys,
+            k,
+            of_nulls: true,
+            ..plan.clone()
+        };
+        (nulls.local_slots, nulls.max_local_slots) = nulls.local_slots();
+        plan.nulls = Some(Arc::new(nulls));
+    }
+    Some(plan)
 }
 
 /// The layout of the raw rows of `aggs`.
-fn raw_plan(aggs: &[Agg], input_schema: &arrow::datatypes::Schema) -> Option<RawPlan> {
+fn raw_plan(aggs: &[Agg], input_schema: &Schema) -> Option<RawPlan> {
     let bytes = |data_type: &DataType| match data_type {
         DataType::Int8 | DataType::UInt8 => Some(1),
         DataType::Int16 | DataType::UInt16 => Some(2),
@@ -977,6 +1068,23 @@ unsafe fn update(
     }
 }
 
+/// Adds rows `lo..lo + states.len()` of the arguments `args` of the aggregates of `plan`
+/// to the states at `states`, an aggregate after another.
+///
+/// # Safety
+/// Each of `states` is the address of `plan.w` writable words.
+unsafe fn update_all(
+    plan: &FusedPlan,
+    args: &[Option<ArrayRef>],
+    states: &[usize],
+    lo: usize,
+) {
+    for (agg, array) in plan.aggs.iter().zip(args) {
+        // SAFETY: by the contract of this function.
+        unsafe { update(agg, plan.flags_off, array.as_ref(), states, lo) };
+    }
+}
+
 /// Merges the states at `from` into the states at `into`, pairwise.
 ///
 /// # Safety
@@ -1051,7 +1159,8 @@ type SideMap = HashMap<SideKey, Box<[u64]>>;
 
 /// What the tasks of phase 1 leave for phase 2.
 struct Shared {
-    /// Per partition (output partition x sub-partition), the rows of every task.
+    /// Per partition (output partition x sub-partition), the rows of every task. The
+    /// partitions of the rows with a null key column come after the others.
     parts: Vec<Mutex<Vec<PartBuf>>>,
     /// Per partition, the raw rows of every task.
     raw_parts: Vec<Mutex<Vec<PartBuf>>>,
@@ -1207,7 +1316,7 @@ impl Fused {
             return Ok(Arc::clone(run));
         }
         let plan = &self.plan;
-        let partitions = plan.outputs * plan.subs();
+        let partitions = plan.partitions() * (1 + plan.nulls.is_some() as usize);
         let inputs = plan.input.output_partitioning().partition_count();
         let (stage_sender, stage) = watch::channel(if inputs == 0 {
             Stage::Done
@@ -1390,38 +1499,53 @@ impl Fused {
             }
             phase1_wall.set_max(run.started.elapsed().as_micros() as usize);
             let elapsed = baseline.elapsed_compute().clone();
-            let mut phase2 = Phase2::new(Arc::clone(&plan));
             // What phase 2 holds, a partition at a time: it is reserved after the fact,
             // as nothing can be done about it then but to say so.
             let held = run.shared.reservation.new_empty();
             let subs = plan.subs();
-            for sub in 0..subs {
-                let timer = elapsed.timer();
-                let part = partition * subs + sub;
-                let bufs = std::mem::take(&mut *run.shared.parts[part].lock());
-                let raws = std::mem::take(&mut *run.shared.raw_parts[part].lock());
-                let bytes: usize = bufs.iter().chain(&raws).map(|buf| buf.bytes).sum();
-                let mut batches = vec![];
-                match plan.k {
-                    1 => phase2.partition::<1>(bufs, raws, batch_size, &mut batches)?,
-                    2 => phase2.partition::<2>(bufs, raws, batch_size, &mut batches)?,
-                    3 => phase2.partition::<3>(bufs, raws, batch_size, &mut batches)?,
-                    _ => phase2.partition::<4>(bufs, raws, batch_size, &mut batches)?,
-                }
-                run.shared.reservation.shrink(bytes);
-                held.resize(phase2.bytes());
-                timer.done();
-                let any = !batches.is_empty();
-                for batch in batches {
-                    baseline.record_output(batch.num_rows());
-                    emitter.emit(batch).await;
-                }
-                if any {
-                    tokio::task::yield_now().await;
-                }
-            }
             let mut batches = vec![];
-            phase2.flush(batch_size, &mut batches)?;
+            // The rows without a null key column, then those with.
+            for plan in std::iter::once(&plan).chain(&plan.nulls) {
+                let mut phase2 = Phase2::new(Arc::clone(plan));
+                let first = plan.first_partition() + partition * subs;
+                for part in first..first + subs {
+                    let bufs = std::mem::take(&mut *run.shared.parts[part].lock());
+                    let raws = std::mem::take(&mut *run.shared.raw_parts[part].lock());
+                    if bufs.is_empty() && raws.is_empty() {
+                        continue;
+                    }
+                    let timer = elapsed.timer();
+                    let bytes: usize =
+                        bufs.iter().chain(&raws).map(|buf| buf.bytes).sum();
+                    match plan.k {
+                        1 => {
+                            phase2.partition::<1>(bufs, raws, batch_size, &mut batches)?
+                        }
+                        2 => {
+                            phase2.partition::<2>(bufs, raws, batch_size, &mut batches)?
+                        }
+                        3 => {
+                            phase2.partition::<3>(bufs, raws, batch_size, &mut batches)?
+                        }
+                        _ => {
+                            phase2.partition::<4>(bufs, raws, batch_size, &mut batches)?
+                        }
+                    }
+                    run.shared.reservation.shrink(bytes);
+                    held.resize(phase2.bytes());
+                    timer.done();
+                    let any = !batches.is_empty();
+                    for batch in batches.drain(..) {
+                        baseline.record_output(batch.num_rows());
+                        emitter.emit(batch).await;
+                    }
+                    if any {
+                        tokio::task::yield_now().await;
+                    }
+                }
+                phase2.flush(batch_size, &mut batches)?;
+            }
+            drop(held);
             side_groups(
                 &run.shared.side.lock(),
                 &plan,
@@ -1483,7 +1607,7 @@ fn states_stream(
     let schema = Arc::clone(&plan.state_schema);
     let stream = async_try_stream(move |mut emitter| async move {
         let shared = &run.shared;
-        let (subs, stride) = (plan.subs(), plan.stride());
+        let subs = plan.subs();
         // The rows the tasks left when they ended or when they saw the fallback, as the
         // final aggregation asks for them, and between them what the tasks send since.
         // While this reads the rows left, the tasks wait to send, with little in hand.
@@ -1493,8 +1617,12 @@ fn states_stream(
             let handed = shared.handed.load(Ordering::Acquire);
             if handed != seen {
                 seen = handed;
-                for sub in 0..subs {
-                    let part = partition * subs + sub;
+                let parts = std::iter::once(&plan).chain(&plan.nulls).flat_map(|plan| {
+                    let first = plan.first_partition() + partition * subs;
+                    (first..first + subs).map(move |part| (plan, part))
+                });
+                for (plan, part) in parts {
+                    let stride = plan.stride();
                     let bufs = std::mem::take(&mut *shared.parts[part].lock());
                     let raws = std::mem::take(&mut *shared.raw_parts[part].lock());
                     if bufs.is_empty() && raws.is_empty() {
@@ -1514,7 +1642,7 @@ fn states_stream(
                     }
                     bytes += raws.iter().map(|buf| buf.bytes).sum::<usize>();
                     let mut states = vec![];
-                    raw_states(&plan, &raws.iter().collect::<Vec<_>>(), &mut states);
+                    raw_states(plan, &raws.iter().collect::<Vec<_>>(), &mut states);
                     drop(raws);
                     addresses.extend(
                         states.chunks_exact(stride).map(|row| row.as_ptr() as usize),
@@ -1522,7 +1650,7 @@ fn states_stream(
                     let mut batches = vec![];
                     for chunk in addresses.chunks(batch_size) {
                         // SAFETY: the addresses are those of rows of `bufs` and `states`.
-                        batches.push(unsafe { build(&plan, chunk, None, Form::States)? });
+                        batches.push(unsafe { build(plan, chunk, None, Form::States)? });
                     }
                     drop((bufs, states));
                     shared.reservation.shrink(bytes);
@@ -1587,135 +1715,6 @@ unsafe fn zero_row(row: *mut u64, stride: usize) {
             7 => fixed!(7),
             8 => fixed!(8),
             _ => std::ptr::write_bytes(row, 0, stride),
-        }
-    }
-}
-
-/// An aggregate over the rows of one batch: where its argument's values are.
-struct Op {
-    kind: Kind,
-    off: usize,
-    flag: u64,
-    /// The values, 8 bytes each, of the kinds that read them.
-    values: *const u64,
-    /// The validity of the argument, where some of it is null.
-    nulls: Option<NullBuffer>,
-}
-
-impl Op {
-    fn new(agg: &Agg, array: Option<&ArrayRef>) -> Self {
-        let some = |nulls: Option<&NullBuffer>| {
-            nulls.filter(|nulls| nulls.null_count() > 0).cloned()
-        };
-        let (values, nulls) = match (agg.kind, array) {
-            (Kind::CountStar, _) | (_, None) => (std::ptr::null(), None),
-            (Kind::Count, Some(array)) => {
-                (std::ptr::null(), some(array.logical_nulls().as_ref()))
-            }
-            (Kind::SumI64 | Kind::MinI64 | Kind::MaxI64, Some(array)) => {
-                let array = array.as_primitive::<Int64Type>();
-                (array.values().as_ptr().cast::<u64>(), some(array.nulls()))
-            }
-            (Kind::SumU64 | Kind::MinU64 | Kind::MaxU64, Some(array)) => {
-                let array = array.as_primitive::<UInt64Type>();
-                (array.values().as_ptr(), some(array.nulls()))
-            }
-            (Kind::SumF64 | Kind::Avg, Some(array)) => {
-                let array = array.as_primitive::<Float64Type>();
-                (array.values().as_ptr().cast::<u64>(), some(array.nulls()))
-            }
-        };
-        Self {
-            kind: agg.kind,
-            off: agg.off,
-            flag: agg.flag,
-            values,
-            nulls,
-        }
-    }
-}
-
-/// Adds row `row` of the argument of `op` to the state at `state`.
-///
-/// # Safety
-/// `state` is the address of `plan.w` writable words, and `row` is a row of the batch of `op`.
-#[inline(always)]
-unsafe fn apply_one(op: &Op, foff: usize, state: *mut u64, row: usize) {
-    // SAFETY: by the contract of this function.
-    unsafe {
-        let s = state.add(op.off);
-        if op.kind == Kind::CountStar {
-            *s += 1;
-            return;
-        }
-        if let Some(nulls) = &op.nulls
-            && !nulls.is_valid(row)
-        {
-            return;
-        }
-        match op.kind {
-            Kind::CountStar | Kind::Count => *s += 1,
-            Kind::SumI64 | Kind::SumU64 => {
-                *s = (*s).wrapping_add(*op.values.add(row));
-                *state.add(foff) |= op.flag;
-            }
-            Kind::SumF64 => {
-                let value = f64::from_bits(*op.values.add(row));
-                *s = (f64::from_bits(*s) + value).to_bits();
-                *state.add(foff) |= op.flag;
-            }
-            Kind::Avg => {
-                *s += 1;
-                let sum = s.add(1);
-                let value = f64::from_bits(*op.values.add(row));
-                *sum = (f64::from_bits(*sum) + value).to_bits();
-            }
-            Kind::MinI64 | Kind::MaxI64 | Kind::MinU64 | Kind::MaxU64 => {
-                let min = matches!(op.kind, Kind::MinI64 | Kind::MinU64);
-                let signed = matches!(op.kind, Kind::MinI64 | Kind::MaxI64);
-                let flags = state.add(foff);
-                let (held, value) = (*s, *op.values.add(row));
-                let less = if signed {
-                    (value as i64) < (held as i64)
-                } else {
-                    value < held
-                };
-                let better = if min { less } else { value != held && !less };
-                if *flags & op.flag == 0 || better {
-                    *s = value;
-                }
-                *flags |= op.flag;
-            }
-        }
-    }
-}
-
-/// Adds rows `row..row + n` of the arguments of `ops`, all of one group, to the state at
-/// `state`.
-///
-/// # Safety
-/// `state` is the address of `plan.w` writable words, and the rows are of the batch of `ops`.
-#[inline(always)]
-unsafe fn apply_run(ops: &[Op], foff: usize, state: *mut u64, row: usize, n: usize) {
-    // SAFETY: by the contract of this function.
-    unsafe {
-        if n == 1 {
-            for op in ops {
-                apply_one(op, foff, state, row);
-            }
-            return;
-        }
-        for op in ops {
-            match (op.kind, &op.nulls) {
-                (Kind::CountStar, _) | (Kind::Count, None) => {
-                    *state.add(op.off) += n as u64
-                }
-                _ => {
-                    for row in row..row + n {
-                        apply_one(op, foff, state, row);
-                    }
-                }
-            }
         }
     }
 }
@@ -1832,15 +1831,37 @@ const CHUNK: usize = 1024;
 const FALLBACK_BYTES: usize = 8 << 20;
 /// The rows of the largest block of a partition.
 const BLOCK_ROWS: usize = 4096;
+/// The rows that go straight to their partitions, for each row of those after which phase
+/// 1 decided that its table does not reduce them.
+const BYPASS: usize = 16;
+/// Of the decisions in a row that the table does not reduce the rows, the one after which
+/// it may grow again: the keys may have changed.
+const REGROW: usize = 16;
+/// The most rows that are added to their states at once.
+const SPAN: usize = 256;
+/// The bytes of a table of phase 1 above which a row asks for the memory of the slots of
+/// a row that comes after it.
+const PREFETCH_BYTES: usize = 1 << 18;
+
+/// The bytes of a table of phase 1 of `cap` slots, of rows of `stride` words.
+fn slots_bytes(cap: usize, stride: usize) -> usize {
+    (cap + WINDOW + 1) * (stride * 8 + 8)
+}
 
 /// Phase 1 of one input partition.
 ///
-/// Its table is a cache of groups that fits the processor's cache: a group lives in one of a
-/// few slots named by its hash. A row whose group is there is added to it. A row whose group
-/// is not takes a free slot, or where there is none the place of one of the groups there,
-/// which goes to its partition. So the groups that recur stay and those that do not pass
-/// through, and what leaves is never more than what came in. A row with the key of the row
-/// before it is added to where that one went, without a lookup.
+/// Its table is a cache of groups: a group lives in one of a few slots named by its hash.
+/// A row whose group is there is added to it. A row whose group is not takes a free slot,
+/// or where there is none the place of one of the groups there, which goes to its
+/// partition. So the groups that recur stay and those that do not pass through, and what
+/// leaves is never more than what came in. A row with the key of the row before it is
+/// added to where that one went, without a lookup.
+///
+/// The table begins small enough for the processor's cache. While rows find their groups
+/// in it and it is crowded, it grows, up to a limit: a few thousand groups that all recur
+/// then stay in it, and none of their rows goes to a partition before the end. Where rows
+/// do not find their groups, it is flushed, becomes small again, and rows go straight to
+/// their partitions for a while.
 struct Phase1<const K: usize> {
     plan: Arc<FusedPlan>,
     /// Rows `[key][state]`: `cap + WINDOW` slots, then that of the zero key. An empty slot's
@@ -1848,7 +1869,24 @@ struct Phase1<const K: usize> {
     data: Vec<u64>,
     /// The partition of the group of each slot.
     slot_part: Vec<u32>,
+    /// The span of rows in which a row last went to each slot: see `span`.
+    slot_span: Vec<u32>,
+    /// Rows are added to their states a span at a time, an aggregate after another. A
+    /// group whose slot was used in the span that is open has rows yet to be added.
+    span: u32,
+    /// Where the rows of the chunk go: the addresses of their states.
+    states: Vec<usize>,
+    /// The hashes of the keys of the chunk.
+    hashes: Vec<u64>,
+    /// A state that is no group's.
+    nowhere: Vec<u64>,
     cap: usize,
+    /// The slots of the table that hold a group.
+    occupied: usize,
+    /// Whether the table grows when it is crowded.
+    grows: bool,
+    /// The decisions in a row that rows do not find their groups in the table.
+    misses: usize,
     has_zero: bool,
     bufs: Vec<PartBuf>,
     /// Per partition, the addresses of the next row of its current block and of its end.
@@ -1872,6 +1910,8 @@ struct Phase1<const K: usize> {
     window_rows: usize,
     window_hits: usize,
     side: SideMap,
+    /// Phase 1 of the rows with a null key column, from the first of them.
+    nulls: Option<Box<dyn NullRows>>,
     metrics: Phase1Metrics,
     shared: Arc<Shared>,
     /// The partitions per output partition: those of the plan, and one after the fallback,
@@ -1893,10 +1933,10 @@ struct Phase1<const K: usize> {
 
 impl<const K: usize> Phase1<K> {
     fn new(plan: Arc<FusedPlan>, shared: Arc<Shared>, metrics: Phase1Metrics) -> Self {
-        let partitions = plan.outputs * plan.subs();
+        let partitions = plan.partitions();
         let cap = plan.local_slots;
         let stride = plan.stride();
-        let table_bytes = (cap + WINDOW + 1) * (stride * 8 + 4) + partitions * 144;
+        let table_bytes = slots_bytes(cap, stride) + partitions * 144;
         shared.reservation.grow(table_bytes);
         Self {
             shared,
@@ -1909,7 +1949,15 @@ impl<const K: usize> Phase1<K> {
             seen: 0,
             data: vec![0; (cap + WINDOW + 1) * stride],
             slot_part: vec![0; cap + WINDOW + 1],
+            slot_span: vec![0; cap + WINDOW + 1],
+            span: 1,
+            states: Vec::with_capacity(CHUNK),
+            hashes: Vec::with_capacity(CHUNK),
+            nowhere: vec![0; plan.w.max(1)],
             cap,
+            occupied: 0,
+            grows: true,
+            misses: 0,
             has_zero: false,
             bufs: (0..partitions).map(|_| PartBuf::default()).collect(),
             cursors: vec![[0, 0]; partitions],
@@ -1933,6 +1981,7 @@ impl<const K: usize> Phase1<K> {
             window_rows: 0,
             window_hits: 0,
             side: HashMap::new(),
+            nulls: None,
             metrics,
             plan,
         }
@@ -2030,13 +2079,13 @@ impl<const K: usize> Phase1<K> {
 
     fn batch(&mut self, batch: &RecordBatch) -> Result<()> {
         let plan = Arc::clone(&self.plan);
-        let mut rows = batch.num_rows();
+        let rows = batch.num_rows();
         if rows == 0 {
             return Ok(());
         }
         self.metrics.rows.add(rows);
         self.seen += rows;
-        let mut groups = plan
+        let groups = plan
             .group_exprs
             .iter()
             .map(|expr| expr.evaluate(batch)?.into_array(rows))
@@ -2046,7 +2095,7 @@ impl<const K: usize> Phase1<K> {
             .raw
             .as_ref()
             .filter(|_| !self.fallback && self.bypass_left >= rows);
-        let mut args = plan
+        let args = plan
             .aggs
             .iter()
             .enumerate()
@@ -2067,117 +2116,135 @@ impl<const K: usize> Phase1<K> {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        self.exchange_hashes.clear();
-        self.exchange_hashes.resize(rows, 0);
-        create_hashes(
-            plan.hash_cols.iter().map(|col| &groups[*col]),
-            REPARTITION_RANDOM_STATE.random_state(),
-            &mut self.exchange_hashes,
-        )?;
-
-        // Rows with a null key column take the slow path.
+        // Rows with a null key column are aggregated apart: their keys take more bits.
         let mut nulls: Option<NullBuffer> = None;
         for array in &groups {
             if let Some(more) = array.logical_nulls().filter(|n| n.null_count() > 0) {
                 nulls = NullBuffer::union(nulls.as_ref(), Some(&more));
             }
         }
-        if let Some(nulls) = nulls {
-            let valid = BooleanArray::new(nulls.inner().clone(), None);
-            let invalid = not(&valid)?;
-            let pick = |arrays: &[ArrayRef], by: &BooleanArray| {
-                arrays
-                    .iter()
-                    .map(|array| Ok(filter(array, by)?))
-                    .collect::<Result<Vec<_>>>()
-            };
-            let pick_args = |by: &BooleanArray| {
-                args.iter()
-                    .map(|array| array.as_ref().map(|a| Ok(filter(a, by)?)).transpose())
-                    .collect::<Result<Vec<_>>>()
-            };
-            let side_groups = pick(&groups, &invalid)?;
-            let mut side_args = pick_args(&invalid)?;
-            if let Some(raw) = raw {
-                // The slow path takes the arguments as the aggregates do.
-                for ((agg, arg), array) in
-                    plan.aggs.iter().zip(&raw.args).zip(&mut side_args)
-                {
-                    let (Some(arg), Some(array)) = (arg, array) else {
-                        continue;
-                    };
-                    let taken = match &agg.expr {
-                        Some(expr) if !Arc::ptr_eq(expr, &arg.expr) => {
-                            Some(expr.data_type(&batch.schema())?)
-                        }
-                        _ => agg.cast_to.clone().filter(|_| arg.cast_to.is_none()),
-                    };
-                    if let Some(taken) = taken {
-                        *array = cast(array, &taken)?;
-                    }
-                }
-            }
-            let side_hashes = self
-                .exchange_hashes
+        let Some(nulls) = nulls else {
+            return self.rows(&groups, &args, raw, None);
+        };
+        let valid = BooleanArray::new(nulls.inner().clone(), None);
+        let pick = |by: &BooleanArray| {
+            // Many columns by one filter: what it selects is worked out once.
+            let by = FilterBuilder::new(by).optimize().build();
+            let groups = groups
                 .iter()
-                .zip(nulls.iter())
-                .filter_map(|(hash, valid)| (!valid).then_some(*hash))
-                .collect::<Vec<_>>();
-            self.side_rows(&side_groups, &side_args, &side_hashes);
-            groups = pick(&groups, &valid)?;
-            args = pick_args(&valid)?;
-            let mut kept = 0;
-            for (row, valid) in nulls.iter().enumerate() {
-                if valid {
-                    self.exchange_hashes[kept] = self.exchange_hashes[row];
-                    kept += 1;
-                }
+                .map(|array| Ok(by.filter(array)?))
+                .collect::<Result<Vec<_>>>()?;
+            let args = args
+                .iter()
+                .map(|array| array.as_ref().map(|a| Ok(by.filter(a)?)).transpose())
+                .collect::<Result<Vec<_>>>()?;
+            Ok::<_, DataFusionError>((groups, args))
+        };
+        // The fewer of the two kinds of rows are copied out of the batch. The others stay
+        // where they are, and what aggregates them skips the rows of the other kind.
+        let few_nulls = nulls.null_count() * 2 <= rows;
+        let schema = batch.schema();
+        if let Some(null_plan) = &plan.nulls {
+            let phase = self.nulls.get_or_insert_with(|| {
+                null_rows(
+                    Arc::clone(null_plan),
+                    Arc::clone(&self.shared),
+                    self.metrics.clone(),
+                )
+            });
+            if few_nulls {
+                let (groups, mut args) = pick(&not(&valid)?)?;
+                phase.null_rows(&groups, &mut args, raw.is_some(), &schema, None)?;
+            } else {
+                let skip = Some(Skip {
+                    valid: &nulls,
+                    skips: true,
+                });
+                let mut args = args.clone();
+                phase.null_rows(&groups, &mut args, raw.is_some(), &schema, skip)?;
             }
-            rows = kept;
-            if rows == 0 {
-                return Ok(());
+        } else {
+            let (groups, mut args) = pick(&not(&valid)?)?;
+            if let Some(raw) = raw {
+                // The map takes the arguments as the aggregates do.
+                aggregate_args(&plan, raw, &mut args, &schema)?;
             }
+            let mut hashes = vec![0; groups[0].len()];
+            create_hashes(
+                plan.hash_cols.iter().map(|col| &groups[*col]),
+                REPARTITION_RANDOM_STATE.random_state(),
+                &mut hashes,
+            )?;
+            self.side_rows(&groups, &args, &hashes);
         }
+        if nulls.null_count() == rows {
+            return Ok(());
+        }
+        if few_nulls {
+            let skip = Some(Skip {
+                valid: &nulls,
+                skips: false,
+            });
+            return self.rows(&groups, &args, raw, skip);
+        }
+        let (groups, args) = pick(&valid)?;
+        self.rows(&groups, &args, raw, None)
+    }
 
+    /// Aggregates or partitions rows, but those to `skip`: their key columns, of which a
+    /// null has a bit in the key, and the arguments of the aggregates, as raw rows keep
+    /// them with `raw`.
+    fn rows(
+        &mut self,
+        groups: &[ArrayRef],
+        args: &[Option<ArrayRef>],
+        raw: Option<&RawPlan>,
+        skip: Option<Skip>,
+    ) -> Result<()> {
+        let plan = Arc::clone(&self.plan);
+        let rows = groups[0].len();
+        let mut hashed = false;
         let key_data = groups
             .iter()
             .map(|array| array.to_data())
             .collect::<Vec<_>>();
+        // The nulls of the key columns that have a bit for them.
+        let key_nulls = (plan.keys.iter().zip(groups))
+            .map(|(col, array)| {
+                let nulls = array.logical_nulls().filter(|n| n.null_count() > 0);
+                col.null.zip(nulls)
+            })
+            .collect::<Vec<Option<((usize, u32), NullBuffer)>>>();
         if let Some(raw) = raw {
-            self.batch_raw(raw, &key_data, &args, rows);
+            self.hash(groups)?;
+            self.batch_raw(raw, &key_data, &key_nulls, args, skip);
             return Ok(());
         }
         let string = plan.string;
-        let strings = plan
-            .keys
-            .iter()
-            .zip(&groups)
-            .find(|(col, _)| col.string)
-            .map(|(_, array)| Strings::new(array));
-        let ops = plan
-            .aggs
-            .iter()
-            .zip(&args)
-            .map(|(agg, array)| Op::new(agg, array.as_ref()))
-            .collect::<Vec<_>>();
-        let foff = plan.flags_off.unwrap_or(0);
+        let strings = (plan.keys.iter().zip(groups).zip(&key_nulls))
+            .find(|((col, _), _)| col.string)
+            .map(|((_, array), nulls)| (Strings::new(array), nulls));
         let stride = plan.stride();
         let kw = plan.kw();
         let outputs = plan.outputs as u64;
         let outputs_mask = outputs.is_power_of_two().then(|| outputs - 1);
         let (subs, sub_shift) = (self.subs as u32, 64 - plan.sub_bits);
-        let mask = self.cap - 1;
-        let zero_slot = self.cap + WINDOW;
-        // The key of the row before, where it went, and its string.
-        let mut last: Option<([u64; K], *mut u64)> = None;
-        let mut last_string = 0usize;
+        // The hash of a key with a string is made of the exchange's.
+        if string && !hashed {
+            self.hash(groups)?;
+            hashed = true;
+        }
         let mut lo = 0;
         while lo < rows {
             let n = CHUNK.min(rows - lo);
+            // The key of the row before, where it went, and its string. Not that of the
+            // last row of the chunk before: the span of its slot is closed.
+            let mut last: Option<([u64; K], usize)> = None;
+            let mut last_string = 0usize;
 
             self.keys.clear();
             self.keys.resize(n, [0u64; K]);
-            for (col, data) in plan.keys.iter().zip(&key_data) {
+            for ((col, data), nulls) in plan.keys.iter().zip(&key_data).zip(&key_nulls) {
                 if col.string {
                     continue;
                 }
@@ -2197,8 +2264,17 @@ impl<const K: usize> Phase1<K> {
                     4 => go!(u32),
                     _ => go!(u64),
                 }
+                if let Some(((word, shift), nulls)) = nulls {
+                    let value = !(u64::MAX >> (64 - 8 * col.width) << col.shift);
+                    for (i, key) in self.keys.iter_mut().enumerate() {
+                        if nulls.is_null(lo + i) {
+                            key[col.word] &= value;
+                            key[*word] |= 1 << shift;
+                        }
+                    }
+                }
             }
-            if let Some(strings) = &strings {
+            if let Some((strings, nulls)) = &strings {
                 self.strings.clear();
                 for ((i, key), exchange) in self
                     .keys
@@ -2206,7 +2282,13 @@ impl<const K: usize> Phase1<K> {
                     .enumerate()
                     .zip(&self.exchange_hashes[lo..lo + n])
                 {
-                    let (len, address) = strings.get(lo + i);
+                    let (mut len, mut address) = strings.get(lo + i);
+                    if let Some(((word, shift), nulls)) = nulls
+                        && nulls.is_null(lo + i)
+                    {
+                        (len, address) = (0, 0);
+                        key[*word] |= 1 << shift;
+                    }
                     // The exchange's hash chooses the output partition, so the bits that
                     // choose the rest must not be its own.
                     key[0] = mix(*exchange).max(1);
@@ -2215,36 +2297,71 @@ impl<const K: usize> Phase1<K> {
                 }
             }
 
-            // The partition of row `i` of the chunk, whose key has the hash `hash`.
-            let exchange = self.exchange_hashes[lo..lo + n].as_ptr();
-            let part_of = |i: usize, hash: u64| -> u32 {
-                let sub = if subs == 1 {
-                    0
-                } else {
-                    (hash >> sub_shift) as u32
-                };
-                // SAFETY: `i` < n, and the hashes are not written while a chunk is handled.
-                let exchange = unsafe { *exchange.add(i) };
-                let output = match outputs_mask {
-                    Some(mask) => exchange & mask,
-                    None => exchange % outputs,
-                };
-                output as u32 * subs + sub
-            };
-
             let bypass = self.bypass_left > 0;
+            if bypass && !hashed {
+                self.hash(groups)?;
+                hashed = true;
+            }
+            // The partition of row `i` of the chunk, whose key has the hash `hash`. The
+            // hashes of the exchange are made when the first row of the batch asks for
+            // its partition: rows that find their groups in the table do not.
+            macro_rules! part_of {
+                ($i:expr, $hash:expr) => {{
+                    if !hashed {
+                        self.hash(groups)?;
+                        hashed = true;
+                    }
+                    let sub = if subs == 1 {
+                        0
+                    } else {
+                        ($hash >> sub_shift) as u32
+                    };
+                    let exchange = *self.exchange_hashes.get_unchecked(lo + $i);
+                    let output = match outputs_mask {
+                        Some(mask) => exchange & mask,
+                        None => exchange % outputs,
+                    };
+                    output as u32 * subs + sub
+                }};
+            }
+            // Adds the rows of the chunk before `$to` that are not added yet to their
+            // states, an aggregate after another, which closes their span.
+            let mut added = 0;
+            macro_rules! add {
+                ($to:expr) => {{
+                    let to: usize = $to;
+                    if added < to {
+                        update_all(&plan, args, &self.states[added..to], lo + added);
+                        added = to;
+                        self.span = self.span.wrapping_add(1);
+                    }
+                }};
+            }
+
             let mut hits = 0;
             let mut passed = 0;
             let mut evicted = 0;
-            let base = self.data.as_mut_ptr();
+            let mut skipped = 0;
+            // Where the rows to skip are added: nowhere.
+            let nowhere = self.nowhere.as_mut_ptr() as usize;
+            let mut base = self.data.as_mut_ptr();
+            let mut mask = self.cap - 1;
+            let mut ahead = !bypass && slots_bytes(self.cap, stride) > PREFETCH_BYTES;
             let scratch = self.scratch.as_mut_ptr();
-            let mut i = 0;
-            while i < n {
-                // SAFETY: the keys and the strings have `n` elements, and the scratch
-                // and its partitions CHUNK >= n rows; the slots of the
-                // window and the zero slot are within the table, in rows of `stride` >= K
-                // words; where the row before went is a row of the table or of a block,
-                // which holds its group until a row of another key comes.
+            self.states.clear();
+            if !bypass {
+                // The hashes of the keys, which name their slots.
+                self.hashes.clear();
+                self.hashes
+                    .extend(self.keys.iter().map(|key| hash_of(key, string)));
+            }
+            for i in 0..n {
+                // SAFETY: the keys and the strings have `n` elements, the exchange's hashes
+                // one for each row of the batch, and the scratch and its partitions CHUNK
+                // >= n rows; the slots of the window and the zero slot are within the
+                // table, in rows of `stride` >= K words; the states of the rows that are
+                // not added yet are those of rows of the table, which hold their groups
+                // until they are added, or of the scratch.
                 unsafe {
                     let key = *self.keys.get_unchecked(i);
                     let (text, len) = if string {
@@ -2255,26 +2372,31 @@ impl<const K: usize> Phase1<K> {
                     } else {
                         (std::ptr::null(), 0)
                     };
-                    // The rows after this one with its key are of its group too.
-                    let mut end = i + 1;
-                    while end < n
-                        && *self.keys.get_unchecked(end) == key
-                        && (!string
-                            || bytes_eq(
-                                *self.strings.get_unchecked(end) as *const u8,
-                                text,
-                                len,
-                            ))
-                    {
-                        end += 1;
+                    if i - added == SPAN {
+                        // The states of a span stay in the cache from an aggregate to
+                        // the next.
+                        add!(i);
+                        last = None;
                     }
-                    hits += end - i - 1;
+                    if let Some(skip) = &skip
+                        && skip.skips(lo + i)
+                    {
+                        self.states.push(nowhere);
+                        skipped += 1;
+                        continue;
+                    }
+                    if ahead && i + AHEAD < n {
+                        let hash = *self.hashes.get_unchecked(i + AHEAD);
+                        let slot = base.wrapping_add((hash as usize & mask) * stride);
+                        prefetch(slot);
+                        prefetch(slot.wrapping_byte_add(64));
+                    }
                     let state = if let Some((last_key, state)) = last
                         && last_key == key
                         && (!string || bytes_eq(last_string as *const u8, text, len))
                     {
                         hits += 1;
-                        state
+                        state as *mut u64
                     } else if bypass {
                         // The row is made here, in the cache, and moves to its partition
                         // after the chunk: a row made there waits for memory to arrive.
@@ -2287,51 +2409,75 @@ impl<const K: usize> Phase1<K> {
                             *row.add(K) = self.arena.put(text, len) as u64;
                         }
                         *self.scratch_parts.get_unchecked_mut(passed) =
-                            part_of(i, hash_of(&key, string));
+                            part_of!(i, hash_of(&key, string));
                         passed += 1;
                         row.add(kw)
                     } else if key.iter().all(|word| *word == 0) {
+                        let zero_slot = self.cap + WINDOW;
                         if self.has_zero {
                             hits += 1;
                         } else {
                             self.has_zero = true;
-                            self.slot_part[zero_slot] = part_of(i, hash_key(&key));
+                            self.slot_part[zero_slot] = part_of!(i, hash_key(&key));
                         }
                         base.add(zero_slot * stride + kw)
                     } else {
-                        let hash = hash_of(&key, string);
-                        let pos = hash as usize & mask;
-                        let mut found = usize::MAX;
-                        let mut free = usize::MAX;
-                        for slot in pos..pos + WINDOW {
-                            let p = base.add(slot * stride);
-                            let mut same = true;
-                            let mut empty = true;
-                            for (word, value) in key.iter().enumerate() {
-                                let held = *p.add(word);
-                                same &= held == *value;
-                                empty &= held == 0;
+                        let hash = *self.hashes.get_unchecked(i);
+                        loop {
+                            let pos = hash as usize & mask;
+                            let mut found = usize::MAX;
+                            let mut free = usize::MAX;
+                            for slot in pos..pos + WINDOW {
+                                let p = base.add(slot * stride);
+                                let mut same = true;
+                                let mut empty = true;
+                                for (word, value) in key.iter().enumerate() {
+                                    let held = *p.add(word);
+                                    same &= held == *value;
+                                    empty &= held == 0;
+                                }
+                                if same
+                                    && (!string
+                                        || bytes_eq(*p.add(K) as *const u8, text, len))
+                                {
+                                    found = slot;
+                                    break;
+                                }
+                                if empty && free == usize::MAX {
+                                    free = slot;
+                                }
                             }
-                            if same
-                                && (!string
-                                    || bytes_eq(*p.add(K) as *const u8, text, len))
-                            {
-                                found = slot;
-                                break;
+                            if found != usize::MAX {
+                                hits += 1;
+                                *self.slot_span.get_unchecked_mut(found) = self.span;
+                                break base.add(found * stride + kw);
                             }
-                            if empty && free == usize::MAX {
-                                free = slot;
-                            }
-                        }
-                        if found != usize::MAX {
-                            hits += 1;
-                            base.add(found * stride + kw)
-                        } else {
                             let slot = if free != usize::MAX {
+                                self.occupied += 1;
                                 free
                             } else {
-                                // The group there leaves for its partition.
+                                if self.grows
+                                    && self.cap < plan.max_local_slots
+                                    && self.occupied * 4 >= self.cap
+                                    && !self.fallback
+                                {
+                                    // The states move.
+                                    add!(i);
+                                    if self.grow() {
+                                        base = self.data.as_mut_ptr();
+                                        mask = self.cap - 1;
+                                        ahead = slots_bytes(self.cap, stride)
+                                            > PREFETCH_BYTES;
+                                        continue;
+                                    }
+                                    self.grows = false;
+                                }
+                                // The group there leaves for its partition, with all its
+                                // rows so far.
                                 let slot = pos + ((hash >> 32) as usize & (WINDOW - 1));
+                                if *self.slot_span.get_unchecked(slot) == self.span {
+                                    add!(i);
+                                }
                                 let p = base.add(slot * stride);
                                 let to = *self.slot_part.get_unchecked(slot) as usize;
                                 self.push(to, p, stride);
@@ -2346,15 +2492,20 @@ impl<const K: usize> Phase1<K> {
                             if string {
                                 *p.add(K) = self.arena.put(text, len) as u64;
                             }
-                            *self.slot_part.get_unchecked_mut(slot) = part_of(i, hash);
-                            p.add(kw)
+                            *self.slot_part.get_unchecked_mut(slot) = part_of!(i, hash);
+                            *self.slot_span.get_unchecked_mut(slot) = self.span;
+                            break p.add(kw);
                         }
                     };
-                    apply_run(&ops, foff, state, lo + i, end - i);
-                    last = Some((key, state));
+                    self.states.push(state as usize);
+                    last = Some((key, state as usize));
                     last_string = text as usize;
-                    i = end;
                 }
+            }
+            if added < n {
+                // SAFETY: as above.
+                unsafe { update_all(&plan, args, &self.states[added..n], lo + added) };
+                self.span = self.span.wrapping_add(1);
             }
             if bypass {
                 for row in 0..passed {
@@ -2364,7 +2515,6 @@ impl<const K: usize> Phase1<K> {
                         self.push(part, scratch.add(row * stride), stride);
                     }
                 }
-                last = None;
             }
             self.metrics.partitioned.add(passed + evicted);
             self.metrics.passed.add(passed);
@@ -2376,14 +2526,24 @@ impl<const K: usize> Phase1<K> {
                     self.window_hits = 0;
                 }
             } else {
-                self.window_rows += n;
+                self.window_rows += n - skipped;
                 self.window_hits += hits;
                 if self.window_rows >= plan.tuning.probe_rows {
                     if plan.tuning.preagg == Preagg::Auto
                         && self.window_hits * plan.tuning.min_hit_inverse
                             <= self.window_rows
                     {
-                        self.bypass_left = plan.tuning.probe_rows.saturating_mul(16);
+                        self.bypass_left = plan.tuning.probe_rows.saturating_mul(BYPASS);
+                        self.misses += 1;
+                        self.grows = self.misses.is_multiple_of(REGROW);
+                        if self.cap > plan.local_slots {
+                            // A table that grew and holds groups that do not recur.
+                            self.flush();
+                            self.reset();
+                        }
+                    } else {
+                        self.misses = 0;
+                        self.grows = true;
                     }
                     self.window_rows = 0;
                     self.window_hits = 0;
@@ -2394,14 +2554,101 @@ impl<const K: usize> Phase1<K> {
         Ok(())
     }
 
+    /// Makes the hashes for the exchange of the rows of a batch, of its key columns.
+    fn hash(&mut self, groups: &[ArrayRef]) -> Result<()> {
+        self.exchange_hashes.clear();
+        self.exchange_hashes.resize(groups[0].len(), 0);
+        create_hashes(
+            self.plan.hash_cols.iter().map(|col| &groups[*col]),
+            REPARTITION_RANDOM_STATE.random_state(),
+            &mut self.exchange_hashes,
+        )?;
+        Ok(())
+    }
+
+    /// Doubles the table, unless the memory pool has no room for it. A group that finds
+    /// no slot in the larger table leaves for its partition.
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self) -> bool {
+        let stride = self.plan.stride();
+        let cap = self.cap * 2;
+        let more = slots_bytes(cap, stride) - slots_bytes(self.cap, stride);
+        if self.shared.reservation.try_grow(more).is_err() {
+            return false;
+        }
+        self.table_bytes += more;
+        let slots = cap + WINDOW + 1;
+        let old = std::mem::replace(&mut self.data, vec![0; slots * stride]);
+        let old_parts = std::mem::replace(&mut self.slot_part, vec![0; slots]);
+        self.slot_span = vec![0; slots];
+        let old_cap = std::mem::replace(&mut self.cap, cap);
+        let mut left = 0;
+        for (slot, row) in old.chunks_exact(stride).enumerate() {
+            if slot == old_cap + WINDOW {
+                if self.has_zero {
+                    let to = cap + WINDOW;
+                    self.data[to * stride..][..stride].copy_from_slice(row);
+                    self.slot_part[to] = old_parts[slot];
+                }
+                break;
+            }
+            if row[..K].iter().all(|word| *word == 0) {
+                continue;
+            }
+            let mut key = [0u64; K];
+            key.copy_from_slice(&row[..K]);
+            let pos = hash_of(&key, self.plan.string) as usize & (cap - 1);
+            let free = (pos..pos + WINDOW).find(|slot| {
+                self.data[slot * stride..][..K]
+                    .iter()
+                    .all(|word| *word == 0)
+            });
+            match free {
+                Some(to) => {
+                    self.data[to * stride..][..stride].copy_from_slice(row);
+                    self.slot_part[to] = old_parts[slot];
+                }
+                None => {
+                    // SAFETY: the row is one of `stride` words, of a partition.
+                    unsafe { self.push(old_parts[slot] as usize, row.as_ptr(), stride) };
+                    left += 1;
+                }
+            }
+        }
+        self.occupied -= left;
+        self.metrics.partitioned.add(left);
+        true
+    }
+
+    /// Empties the table, whose groups are flushed, and makes it as small as it began.
+    fn reset(&mut self) {
+        let (cap, stride) = (self.plan.local_slots, self.plan.stride());
+        if self.cap > cap {
+            let less = slots_bytes(self.cap, stride) - slots_bytes(cap, stride);
+            self.shared.reservation.shrink(less);
+            self.table_bytes -= less;
+            self.cap = cap;
+            self.data = vec![0; (cap + WINDOW + 1) * stride];
+            self.slot_part = vec![0; cap + WINDOW + 1];
+            self.slot_span = vec![0; cap + WINDOW + 1];
+        } else {
+            self.data.fill(0);
+        }
+        self.occupied = 0;
+        self.has_zero = false;
+    }
+
     /// Sends the rows of a batch straight to their partitions, as raw rows.
     fn batch_raw(
         &mut self,
         raw: &RawPlan,
         key_data: &[arrow::array::ArrayData],
+        key_nulls: &[Option<((usize, u32), NullBuffer)>],
         args: &[Option<ArrayRef>],
-        rows: usize,
+        skip: Option<Skip>,
     ) {
+        let rows = self.exchange_hashes.len();
         let plan = Arc::clone(&self.plan);
         let width = K + raw.words;
         let outputs = plan.outputs as u64;
@@ -2433,7 +2680,7 @@ impl<const K: usize> Phase1<K> {
                 row[..K].fill(0);
                 row[K..].copy_from_slice(&all_valid);
             }
-            for (col, data) in plan.keys.iter().zip(key_data) {
+            for ((col, data), nulls) in plan.keys.iter().zip(key_data).zip(key_nulls) {
                 let offset = data.offset() + lo;
                 let buffer = &data.buffers()[0];
                 macro_rules! go {
@@ -2449,6 +2696,15 @@ impl<const K: usize> Phase1<K> {
                     2 => go!(u16),
                     4 => go!(u32),
                     _ => go!(u64),
+                }
+                if let Some(((word, shift), nulls)) = nulls {
+                    let value = !(u64::MAX >> (64 - 8 * col.width) << col.shift);
+                    for (i, row) in scratch.chunks_exact_mut(width).enumerate() {
+                        if nulls.is_null(lo + i) {
+                            row[col.word] &= value;
+                            row[*word] |= 1 << shift;
+                        }
+                    }
                 }
             }
             for (arg, data, nulls) in &arg_data {
@@ -2495,15 +2751,22 @@ impl<const K: usize> Phase1<K> {
                 self.scratch_parts[i] = output as u32 * subs + sub;
             }
             let scratch = self.raw_scratch.as_ptr();
+            let mut skipped = 0;
             for i in 0..n {
+                if let Some(skip) = &skip
+                    && skip.skips(lo + i)
+                {
+                    skipped += 1;
+                    continue;
+                }
                 // SAFETY: the scratch holds `n` rows of `width` words, and their partitions.
                 unsafe {
                     let part = *self.scratch_parts.get_unchecked(i) as usize;
                     self.push_raw(part, scratch.add(i * width), width);
                 }
             }
-            self.metrics.partitioned.add(n);
-            self.metrics.passed.add(n);
+            self.metrics.partitioned.add(n - skipped);
+            self.metrics.passed.add(n - skipped);
             self.bypass_left = self.bypass_left.saturating_sub(n);
             if self.bypass_left == 0 {
                 self.window_rows = 0;
@@ -2638,6 +2901,24 @@ impl<const K: usize> Phase1<K> {
     /// Whether, after a batch, the task is to send its rows on. It is from when the memory
     /// pool refuses it or another task, whenever it holds enough of them.
     fn sends(&mut self) -> bool {
+        if let Some(nulls) = &mut self.nulls {
+            nulls.turn();
+        }
+        self.turn();
+        let mut held = self.held + self.side_bytes;
+        if let Some(nulls) = &mut self.nulls {
+            if self.fallback {
+                // Whichever of the two was refused, both send their rows on.
+                nulls.turn();
+            }
+            held += nulls.held();
+        }
+        self.fallback && held >= self.shared.fallback_bytes
+    }
+
+    /// Sees, after a batch, whether the memory pool refused this task or another, and from
+    /// then on has its rows sent on.
+    fn turn(&mut self) {
         let was = self.fallback;
         if !was && self.seen >= self.plan.tuning.fallback_after_rows {
             self.over = true;
@@ -2652,17 +2933,27 @@ impl<const K: usize> Phase1<K> {
             // them, and the groups of the table with them. What comes after goes by
             // output partition alone.
             self.flush();
-            self.data.fill(0);
-            self.has_zero = false;
+            self.reset();
             self.hand_over();
             self.subs = 1;
         }
-        self.fallback && self.held + self.side_bytes >= self.shared.fallback_bytes
     }
 
     /// The rows of the partitions of output partition `output` as batches of states. It
     /// frees the rows.
     fn drain(&mut self, output: usize, batch_size: usize) -> Result<Vec<RecordBatch>> {
+        let mut batches = self.drain_own(output, batch_size)?;
+        if let Some(nulls) = &mut self.nulls {
+            batches.append(&mut nulls.drain(output, batch_size)?);
+        }
+        Ok(batches)
+    }
+
+    fn drain_own(
+        &mut self,
+        output: usize,
+        batch_size: usize,
+    ) -> Result<Vec<RecordBatch>> {
         let plan = Arc::clone(&self.plan);
         let (subs, stride) = (self.subs, plan.stride());
         let parts = output * subs..(output + 1) * subs;
@@ -2706,6 +2997,7 @@ impl<const K: usize> Phase1<K> {
         let shared = Arc::clone(&self.shared);
         let stride = self.plan.stride();
         let width = self.plan.k + self.plan.raw.as_ref().map_or(0, |raw| raw.words);
+        let first = self.plan.first_partition();
         let mut unused = 0;
         for part in 0..self.bufs.len() {
             self.sync(part, false);
@@ -2715,7 +3007,7 @@ impl<const K: usize> Phase1<K> {
                 .checked_div(width)
                 .unwrap_or(0);
             if buf.rows > 0 {
-                shared.raw_parts[part].lock().push(buf);
+                shared.raw_parts[first + part].lock().push(buf);
             } else {
                 unused += buf.bytes;
             }
@@ -2723,7 +3015,7 @@ impl<const K: usize> Phase1<K> {
             buf.rows =
                 (buf.full.iter().map(Vec::len).sum::<usize>() + buf.cur.len()) / stride;
             if buf.rows > 0 {
-                shared.parts[part].lock().push(buf);
+                shared.parts[first + part].lock().push(buf);
             } else {
                 unused += buf.bytes;
             }
@@ -2737,7 +3029,19 @@ impl<const K: usize> Phase1<K> {
         shared.handed.fetch_add(1, Ordering::AcqRel);
     }
 
+    /// Moves the groups of its table and of that of the rows with a null key column to
+    /// their partitions.
+    fn flush_all(&mut self) {
+        self.flush();
+        if let Some(nulls) = &mut self.nulls {
+            nulls.flush();
+        }
+    }
+
     fn finish(mut self, shared: &Shared) {
+        if let Some(nulls) = self.nulls.take() {
+            nulls.finish(shared);
+        }
         self.hand_over();
         shared.reservation.shrink(self.table_bytes);
         if !self.side.is_empty() {
@@ -2764,6 +3068,125 @@ impl<const K: usize> Phase1<K> {
     }
 }
 
+/// The rows of a batch that one of the two phases 1 of a task leaves to the other: those
+/// with a null key column, or those without.
+#[derive(Clone, Copy)]
+struct Skip<'a> {
+    /// Whether no key column of each row is null.
+    valid: &'a NullBuffer,
+    /// Which of the two kinds of rows to skip.
+    skips: bool,
+}
+
+impl Skip<'_> {
+    #[inline(always)]
+    fn skips(&self, row: usize) -> bool {
+        self.valid.is_valid(row) == self.skips
+    }
+}
+
+/// Phase 1 of the rows of a task that have a null key column, whatever the words of
+/// their keys: what the phase of the other rows asks of it.
+trait NullRows: Send {
+    /// Aggregates or partitions rows, but those to `skip`: their key columns and the
+    /// arguments of the aggregates, as raw rows keep them with `raw`.
+    fn null_rows(
+        &mut self,
+        groups: &[ArrayRef],
+        args: &mut [Option<ArrayRef>],
+        raw: bool,
+        schema: &Schema,
+        skip: Option<Skip>,
+    ) -> Result<()>;
+    fn turn(&mut self);
+    /// The bytes of the rows it holds.
+    fn held(&self) -> usize;
+    fn flush(&mut self);
+    fn drain(&mut self, output: usize, batch_size: usize) -> Result<Vec<RecordBatch>>;
+    fn finish(self: Box<Self>, shared: &Shared);
+}
+
+impl<const K: usize> NullRows for Phase1<K> {
+    fn null_rows(
+        &mut self,
+        groups: &[ArrayRef],
+        args: &mut [Option<ArrayRef>],
+        raw: bool,
+        schema: &Schema,
+        skip: Option<Skip>,
+    ) -> Result<()> {
+        let plan = Arc::clone(&self.plan);
+        let rows = groups[0].len();
+        self.seen += rows;
+        // The arguments are as the phase of the other rows wants them. This one makes raw
+        // rows of them if they are as raw rows keep them and it would send them straight
+        // to their partitions.
+        let kept = plan.raw.as_ref().filter(|_| raw);
+        let raw = kept.filter(|_| !self.fallback && self.bypass_left >= rows);
+        if let (Some(kept), None) = (kept, raw) {
+            aggregate_args(&plan, kept, args, schema)?;
+        }
+        self.rows(groups, args, raw, skip)
+    }
+
+    fn turn(&mut self) {
+        Phase1::turn(self)
+    }
+
+    fn held(&self) -> usize {
+        self.held
+    }
+
+    fn flush(&mut self) {
+        Phase1::flush(self)
+    }
+
+    fn drain(&mut self, output: usize, batch_size: usize) -> Result<Vec<RecordBatch>> {
+        self.drain_own(output, batch_size)
+    }
+
+    fn finish(self: Box<Self>, shared: &Shared) {
+        Phase1::finish(*self, shared)
+    }
+}
+
+/// Phase 1 of the rows with a null key column, for one task.
+fn null_rows(
+    plan: Arc<FusedPlan>,
+    shared: Arc<Shared>,
+    metrics: Phase1Metrics,
+) -> Box<dyn NullRows> {
+    match plan.k {
+        1 => Box::new(Phase1::<1>::new(plan, shared, metrics)),
+        2 => Box::new(Phase1::<2>::new(plan, shared, metrics)),
+        3 => Box::new(Phase1::<3>::new(plan, shared, metrics)),
+        _ => Box::new(Phase1::<4>::new(plan, shared, metrics)),
+    }
+}
+
+/// Makes of `args`, the arguments as the raw rows of `raw` keep them, the arguments as the
+/// aggregates take them.
+fn aggregate_args(
+    plan: &FusedPlan,
+    raw: &RawPlan,
+    args: &mut [Option<ArrayRef>],
+    schema: &Schema,
+) -> Result<()> {
+    for ((agg, arg), array) in plan.aggs.iter().zip(&raw.args).zip(args) {
+        let (Some(arg), Some(array)) = (arg, array) else {
+            continue;
+        };
+        let taken = match &agg.expr {
+            Some(expr) if !Arc::ptr_eq(expr, &arg.expr) => Some(expr.data_type(schema)?),
+            _ => agg.cast_to.clone().filter(|_| arg.cast_to.is_none()),
+        };
+        if let Some(taken) = taken {
+            *array = cast(array, &taken)?;
+        }
+    }
+    Ok(())
+}
+
 async fn phase1<const K: usize>(
     plan: Arc<FusedPlan>,
     mut input: SendableRecordBatchStream,
@@ -2788,7 +3211,7 @@ async fn phase1<const K: usize>(
     let sends = {
         let _timer = time.timer();
         phase.sends();
-        phase.flush();
+        phase.flush_all();
         phase.fallback
     };
     if sends {
@@ -3060,16 +3483,21 @@ unsafe fn build(
     };
     let mut columns: Vec<ArrayRef> = Vec::with_capacity(plan.schema.fields().len());
     for (i, (col, values)) in plan.keys.iter().zip(key_values).enumerate() {
-        let nulls = masks
-            .filter(|masks| masks.iter().any(|mask| (mask >> i) & 1 == 1))
-            .map(|masks| {
-                NullBuffer::from(
-                    masks
-                        .iter()
-                        .map(|mask| (mask >> i) & 1 == 0)
-                        .collect::<Vec<_>>(),
-                )
-            });
+        let valid = match (masks, col.null) {
+            (Some(masks), _) => {
+                Some(masks.iter().map(|mask| (mask >> i) & 1 == 0).collect())
+            }
+            // SAFETY: by the contract of this function, and a raw row starts with the key.
+            (None, Some((word, shift))) => Some(
+                rows.iter()
+                    .map(|row| unsafe { *(*row as *const u64).add(word) >> shift } & 1 == 0)
+                    .collect(),
+            ),
+            (None, None) => None,
+        };
+        let nulls = valid
+            .filter(|valid: &Vec<bool>| valid.iter().any(|valid| !valid))
+            .map(NullBuffer::from);
         let array = array(values, nulls);
         columns.push(if col.natural == col.data_type {
             array
