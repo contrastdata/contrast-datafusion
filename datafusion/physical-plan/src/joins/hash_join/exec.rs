@@ -23,7 +23,9 @@ use crate::filter_pushdown::{
     FilterPushdownPropagation, PushedDownPredicate,
 };
 use crate::joins::Map;
-use crate::joins::array_map::ArrayMap;
+use crate::joins::array_map::{
+    ArrayMap, PARALLEL_FILL_MIN_ROWS, PARALLEL_FILL_ROWS_PER_THREAD,
+};
 use crate::joins::hash_join::build_concat::{
     concat_build_batches_in_parallel, concat_compacted,
 };
@@ -5379,6 +5381,13 @@ fn build_in_memory(
             .collect::<Result<Vec<_>>>()?;
         Ok(summaries.iter().any(Option::is_some).then_some(summaries))
     };
+    // A prepared build is built before the joins that probe it, whose streams are not known
+    // yet: on as many threads as a query has partitions.
+    let probe_threads = if prepared {
+        config.execution.target_partitions
+    } else {
+        probe_threads_count
+    };
     let (built, summaries) = std::thread::scope(|scope| {
         let beside = summary_shape
             .as_ref()
@@ -5412,23 +5421,87 @@ fn build_in_memory(
             );
             headroom = map_headroom + copy_share;
             Ok(if let Some((min_val, max_val)) = key_range? {
-                let batch = if copy_bytes.is_some() {
-                    concat_batches(schema, batches.iter())?
-                } else {
-                    concat_build_batches_funded(
-                        schema,
-                        batches,
-                        input_bytes,
-                        &mut reservation,
-                        metrics,
-                        &mut headroom,
-                        room.as_deref(),
-                        partition,
-                        give_back.as_deref(),
-                    )?
+                // A large build side fills its array map on several threads, as a hash map is
+                // built (see `parallel_build`), while others concatenate its rows. Filling a
+                // map takes less per row than building a hash table, so it takes more rows
+                // to be worth threads.
+                let threads = (num_rows >= PARALLEL_FILL_MIN_ROWS)
+                    .then(|| {
+                        parallel_build_threads(
+                            num_rows,
+                            probe_threads.min(num_rows / PARALLEL_FILL_ROWS_PER_THREAD),
+                            &reservation,
+                        )
+                    })
+                    .flatten();
+                let (batch, array_map) = match threads {
+                    Some(threads) => {
+                        let keys = batches
+                            .iter()
+                            .map(|batch| {
+                                evaluate_expressions_to_arrays(&on_left[..1], batch)
+                                    .map(|mut keys| keys.remove(0))
+                            })
+                            .collect::<Result<Vec<_>>>()?;
+                        let mut map = None;
+                        let mut build = |batches: &[RecordBatch]| {
+                            let ordered: Vec<&RecordBatch> = batches.iter().collect();
+                            std::thread::scope(|scope| {
+                                let concat = scope.spawn(|| {
+                                    concat_build_batches_in_parallel(
+                                        schema, &ordered, threads,
+                                    )
+                                });
+                                map = Some(ArrayMap::try_new_parallel(
+                                    &keys, min_val, max_val, threads,
+                                ));
+                                concat
+                                    .join()
+                                    .expect("concatenating the build side panicked")
+                            })
+                        };
+                        let batch = if copy_bytes.is_some() {
+                            build(batches.as_slice())
+                        } else {
+                            concat_build_batches_funded_with(
+                                batches,
+                                input_bytes,
+                                &mut reservation,
+                                metrics,
+                                &mut headroom,
+                                room.as_deref(),
+                                partition,
+                                give_back.as_deref(),
+                                build,
+                            )
+                        };
+                        reservation.shrink(parallel_build::transient_size(num_rows));
+                        let batch = batch?;
+                        let map = map.expect("the array map is built with its batch")?;
+                        (batch, map)
+                    }
+                    None => {
+                        let batch = if copy_bytes.is_some() {
+                            concat_batches(schema, batches.iter())?
+                        } else {
+                            concat_build_batches_funded(
+                                schema,
+                                batches,
+                                input_bytes,
+                                &mut reservation,
+                                metrics,
+                                &mut headroom,
+                                room.as_deref(),
+                                partition,
+                                give_back.as_deref(),
+                            )?
+                        };
+                        let keys = evaluate_expressions_to_arrays(on_left, &batch)?;
+                        let array_map = ArrayMap::try_new(&keys[0], min_val, max_val)?;
+                        (batch, array_map)
+                    }
                 };
                 let left_values = evaluate_expressions_to_arrays(on_left, &batch)?;
-                let array_map = ArrayMap::try_new(&left_values[0], min_val, max_val)?;
 
                 array_map_created_count.add(1);
                 metrics.build_mem_used.add(array_map.size());
@@ -5448,14 +5521,6 @@ fn build_in_memory(
                     room.as_deref(),
                     partition,
                 )?;
-                // A prepared build is built before the joins that probe it, whose
-                // streams are not known yet: on as many threads as a query has
-                // partitions.
-                let probe_threads = if prepared {
-                    config.execution.target_partitions
-                } else {
-                    probe_threads_count
-                };
                 let threads =
                     parallel_build_threads(num_rows, probe_threads, &reservation);
                 let (hashmap, batch): (Box<dyn JoinHashMapType>, RecordBatch) =

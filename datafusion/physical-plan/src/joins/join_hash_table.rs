@@ -172,7 +172,7 @@ fn place<T: ArrowNativeType>(
 
 /// The `next` links of a table that the threads of a parallel build write
 /// apart: each row's link is written by the one thread that places the row.
-struct Links<T> {
+pub(crate) struct Links<T> {
     next: *mut T,
     len: usize,
 }
@@ -181,12 +181,20 @@ struct Links<T> {
 unsafe impl<T: Send> Sync for Links<T> {}
 
 impl<T> Links<T> {
+    /// The links of `next`, which the caller does not touch while it shares them.
+    pub(crate) fn new(next: &mut [T]) -> Self {
+        Self {
+            next: next.as_mut_ptr(),
+            len: next.len(),
+        }
+    }
+
     /// Sets the link of `row`.
     ///
     /// # Safety
     /// No other thread reads or writes the link of `row` meanwhile.
     #[inline(always)]
-    unsafe fn set(&self, row: usize, first: T) {
+    pub(crate) unsafe fn set(&self, row: usize, first: T) {
         assert!(row < self.len);
         // SAFETY: in bounds, and the caller has the row to itself.
         unsafe { self.next.add(row).write(first) }
@@ -294,10 +302,7 @@ impl JoinHashTable<u32> {
     ) {
         let table_groups = self.tags.len();
         let regions = self.regions(regions);
-        let links = Links {
-            next: self.next.as_mut_ptr(),
-            len: self.next.len(),
-        };
+        let links = Links::new(&mut self.next);
         let mut tags = self.tags.as_mut_slice();
         let mut groups = self.groups.as_mut_slice();
         let mut split = Vec::with_capacity(regions);
