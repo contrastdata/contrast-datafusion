@@ -921,6 +921,51 @@ impl<const STREAMING: bool> GroupValuesColumn<STREAMING> {
     }
 }
 
+impl GroupValuesColumn<false> {
+    /// Adds each row of `cols` as a new group, in the order of the rows: row
+    /// `i` takes group `len() + i`. The rows must differ from one another and
+    /// from every group held, as the groups another [`GroupValues`] emits do.
+    ///
+    /// [`GroupValues::intern`] does not number new groups that way: of the
+    /// new groups of a batch, those whose hash another group shares come
+    /// after the others. Rows that differ share a hash more often than 64
+    /// bits suggest, since a null leaves a row's hash as it was: `(7, 1, NULL)`
+    /// and `(7, NULL, 1)` hash alike when the last two columns are of a type.
+    pub(crate) fn append_distinct(&mut self, cols: &[ArrayRef]) -> Result<()> {
+        let rows = cols[0].len();
+        let first = self.group_values[0].len();
+
+        let mut hashes = mem::take(&mut self.hashes_buffer);
+        hashes.clear();
+        hashes.resize(rows, 0);
+        create_hashes(cols, &self.random_state, &mut hashes)?;
+        for (row, &hash) in hashes.iter().enumerate() {
+            let group = first + row;
+            match self.map.find_mut(hash, |(found, _)| hash == *found) {
+                None => {
+                    let view = GroupIndexView::new_inlined(group as u64);
+                    self.map.insert(hash, (hash, view), |(hash, _)| *hash);
+                }
+                Some((_, view)) if view.is_non_inlined() => {
+                    self.group_index_lists[view.value() as usize].push(group);
+                }
+                Some((_, view)) => {
+                    let list = self.group_index_lists.len();
+                    self.group_index_lists
+                        .push(vec![view.value() as usize, group]);
+                    *view = GroupIndexView::new_non_inlined(list as u64);
+                }
+            }
+        }
+        self.hashes_buffer = hashes;
+
+        let buffers = &mut self.vectorized_operation_buffers;
+        buffers.append_row_indices.clear();
+        buffers.append_row_indices.extend(0..rows);
+        self.vectorized_append(cols)
+    }
+}
+
 /// instantiates a [`PrimitiveGroupValueBuilder`] and pushes it into $v
 ///
 /// Arguments:
@@ -1169,7 +1214,12 @@ impl<const STREAMING: bool> GroupValues for GroupValuesColumn<STREAMING> {
                     .iter_mut()
                     .map(|v| v.take_n(n))
                     .collect::<Vec<_>>();
-                let mut next_new_list_offset = 0;
+                // The lists that keep more than one group, in the order the
+                // map's entries come, which is not the lists': one written
+                // over the lists in place would take the place of another
+                // whose entry is yet to come.
+                let mut lists = mem::take(&mut self.group_index_lists);
+                let mut kept_lists = Vec::new();
 
                 self.map.retain(
                     |(hash, _)| *hash,
@@ -1180,11 +1230,9 @@ impl<const STREAMING: bool> GroupValues for GroupValuesColumn<STREAMING> {
                             // Non-inlined case
                             // We take `group_index_list` from `old_group_index_lists`
 
-                            // list_offset is incrementally
                             self.emit_group_index_list_buffer.clear();
                             let list_offset = group_idx_view.value() as usize;
-                            for group_index in self.group_index_lists[list_offset].iter()
-                            {
+                            for group_index in lists[list_offset].iter() {
                                 if let Some(remaining) = group_index.checked_sub(n) {
                                     self.emit_group_index_list_buffer.push(remaining);
                                 }
@@ -1203,15 +1251,15 @@ impl<const STREAMING: bool> GroupValues for GroupValuesColumn<STREAMING> {
                                     GroupIndexView::new_inlined(*group_index as u64);
                                 true
                             } else {
-                                let group_index_list =
-                                    &mut self.group_index_lists[next_new_list_offset];
+                                let mut group_index_list =
+                                    mem::take(&mut lists[list_offset]);
                                 group_index_list.clear();
                                 group_index_list
                                     .extend(self.emit_group_index_list_buffer.iter());
                                 *group_idx_view = GroupIndexView::new_non_inlined(
-                                    next_new_list_offset as u64,
+                                    kept_lists.len() as u64,
                                 );
-                                next_new_list_offset += 1;
+                                kept_lists.push(group_index_list);
                                 true
                             }
                         } else {
@@ -1234,9 +1282,7 @@ impl<const STREAMING: bool> GroupValues for GroupValuesColumn<STREAMING> {
                     },
                 );
 
-                if !STREAMING {
-                    self.group_index_lists.truncate(next_new_list_offset);
-                }
+                self.group_index_lists = kept_lists;
 
                 output
             }
@@ -1348,6 +1394,110 @@ mod tests {
     use super::{
         GroupIndexView, group_column_supported_type, make_group_column, supported_schema,
     };
+
+    #[test]
+    fn append_distinct_numbers_rows_in_order_though_they_share_hashes() -> Result<()> {
+        use datafusion_common::hash_utils::create_hashes;
+
+        let (schema, cols) = pairs_that_share_hashes(100);
+        let rows = cols[0].len();
+        let part = |from: usize, len: usize| -> Vec<ArrayRef> {
+            cols.iter().map(|col| col.slice(from, len)).collect()
+        };
+
+        let mut values = GroupValuesColumn::<false>::try_new(schema)?;
+        let mut hashes = vec![0; rows];
+        create_hashes(&cols, &values.random_state, &mut hashes)?;
+        assert_eq!(hashes[0], hashes[1]);
+
+        // Some groups are there already, and some come in a second call: one
+        // of them is the other of a pair whose first is there.
+        let mut groups = vec![];
+        values.intern(&part(0, 10), &mut groups)?;
+        values.append_distinct(&part(10, 51))?;
+        values.append_distinct(&part(61, rows - 61))?;
+        assert_eq!(values.len(), rows);
+        let (pair, _) = values.get_indices_by_hash(hashes[60]).unwrap();
+        assert_eq!(pair, vec![60, 61]);
+
+        // The first ten were interned, of which each second came last.
+        let interned = (0..5).flat_map(|pair| [pair, pair + 5]);
+        let expected = interned.chain(10..rows).collect::<Vec<_>>();
+        values.intern(&cols, &mut groups)?;
+        assert_eq!(groups, expected);
+        assert_eq!(values.len(), rows);
+
+        // The groups are found again once the first of them are emitted.
+        let first = values.emit(EmitTo::First(10))?;
+        for (first, col) in first.iter().zip(&cols) {
+            let order = UInt32Array::from(vec![0, 2, 4, 6, 8, 1, 3, 5, 7, 9]);
+            assert_eq!(first, &take(col, &order, None)?);
+        }
+        values.intern(&part(10, rows - 10), &mut groups)?;
+        assert_eq!(groups, (0..rows - 10).collect::<Vec<_>>());
+        for (rest, col) in values.emit(EmitTo::All)?.iter().zip(part(10, rows - 10)) {
+            assert_eq!(rest, &col);
+        }
+        Ok(())
+    }
+
+    /// A schema and its columns of `pairs` pairs of rows that differ and share
+    /// a hash, each row another group.
+    fn pairs_that_share_hashes(pairs: i8) -> (SchemaRef, Vec<ArrayRef>) {
+        use arrow::array::Int8Array;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("b", DataType::Int8, true),
+            Field::new("c", DataType::Int8, true),
+        ]));
+        // A null leaves a row's hash as it was, so (7, i, NULL) and
+        // (7, NULL, i) hash alike.
+        let cols: Vec<ArrayRef> = vec![
+            Arc::new(Int32Array::from(vec![7; 2 * pairs as usize])),
+            Arc::new(Int8Array::from_iter(
+                (0..pairs).flat_map(|i| [Some(i), None]),
+            )),
+            Arc::new(Int8Array::from_iter(
+                (0..pairs).flat_map(|i| [None, Some(i)]),
+            )),
+        ];
+        (schema, cols)
+    }
+
+    #[test]
+    fn groups_that_share_hashes_are_found_once_the_first_are_emitted() -> Result<()> {
+        let (schema, cols) = pairs_that_share_hashes(100);
+        let rows = cols[0].len();
+        let mut values = GroupValuesColumn::<false>::try_new(schema)?;
+        let mut groups = vec![];
+        values.intern(&cols, &mut groups)?;
+        assert_eq!(values.len(), rows);
+        assert_eq!(values.group_index_lists.len(), rows / 2);
+
+        // Each emission drops some groups of the pairs and keeps others.
+        let mut emitted = 0;
+        for n in [10, 1, 95, 30, 60] {
+            values.emit(EmitTo::First(n))?;
+            emitted += n;
+            let left = (0..rows as u32)
+                .filter(|&row| groups[row as usize] >= emitted)
+                .collect::<Vec<_>>();
+            let expected = left
+                .iter()
+                .map(|&row| groups[row as usize] - emitted)
+                .collect::<Vec<_>>();
+            let left = UInt32Array::from(left);
+            let left = cols
+                .iter()
+                .map(|col| take(col, &left, None))
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut found = vec![];
+            values.intern(&left, &mut found)?;
+            assert_eq!(found, expected, "after the first {emitted}");
+            assert_eq!(values.len(), rows - emitted);
+        }
+        Ok(())
+    }
 
     #[test]
     fn collision_emit_and_vectorized_buffers_retain_capacity() -> Result<()> {
