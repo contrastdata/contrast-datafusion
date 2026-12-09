@@ -9,13 +9,15 @@
 //!
 //! - Group keys pack into one or two words, and a group's aggregate states sit beside its key in
 //!   one row, so that a row of input touches one place in memory.
-//! - Phase 1, one task per input partition: rows aggregate in a table that begins small
-//!   enough for the cache and grows, up to a limit, while groups recur that it has no room
-//!   for: a few thousand groups stay in it to the end, as they would in a partial
-//!   aggregation. Past the limit a group that finds no room puts another out, to the buffer
-//!   of its partition. Where the table reduces little, rows go to their partitions
-//!   directly, as raw rows: the key and the arguments, packed, which is less to write than
-//!   their states.
+//! - Phase 1, one task per input partition: rows aggregate in a table small enough for the
+//!   cache, where a group that finds no room puts another out, to the buffer of its
+//!   partition. That suits keys that recur soon after they came. Where it puts many out,
+//!   the table grows once, up to a limit, to the size that would hold the groups were each
+//!   as likely as another, and stays as large only while it then puts few out: a few
+//!   thousand groups stay in it to the end, as they would in a partial aggregation, and a
+//!   table that does not hold its groups is as small as it began again. Where the table
+//!   reduces little, rows go to their partitions directly, as raw rows: the key and the
+//!   arguments, packed, which is less to write than their states.
 //! - A group's partition is the output partition the exchange would send it to (so the output
 //!   is hash partitioned as the plan says), split again by bits of the hash of its key. The
 //!   partitions are few, because a row costs phase 1 more the more there are.
@@ -89,7 +91,8 @@ pub(crate) struct Tuning {
     pub(crate) partition_bits: u32,
     /// Bytes of a phase 1 table, to begin with.
     pub(crate) local_bytes: usize,
-    /// The most bytes it grows to, while the groups that recur are more than it holds.
+    /// The most bytes it grows to, where the groups that recur are more than it holds:
+    /// about what stays in a core's own cache.
     pub(crate) max_local_bytes: usize,
     pub(crate) preagg: Preagg,
     /// The rows after which phase 1 decides whether its table reduces them. Sixteen times
@@ -121,7 +124,7 @@ impl Default for Tuning {
         Self {
             partition_bits: 8,
             local_bytes: 64 << 10,
-            max_local_bytes: 32 << 20,
+            max_local_bytes: 1 << 20,
             preagg: Preagg::Auto,
             probe_rows: 1 << 16,
             min_hit_inverse: 8,
@@ -1068,23 +1071,6 @@ unsafe fn update(
     }
 }
 
-/// Adds rows `lo..lo + states.len()` of the arguments `args` of the aggregates of `plan`
-/// to the states at `states`, an aggregate after another.
-///
-/// # Safety
-/// Each of `states` is the address of `plan.w` writable words.
-unsafe fn update_all(
-    plan: &FusedPlan,
-    args: &[Option<ArrayRef>],
-    states: &[usize],
-    lo: usize,
-) {
-    for (agg, array) in plan.aggs.iter().zip(args) {
-        // SAFETY: by the contract of this function.
-        unsafe { update(agg, plan.flags_off, array.as_ref(), states, lo) };
-    }
-}
-
 /// Merges the states at `from` into the states at `into`, pairwise.
 ///
 /// # Safety
@@ -1223,8 +1209,9 @@ struct Run {
 /// One fused aggregation: its plan and, once a partition executes, its run.
 pub(super) struct Fused {
     plan: Arc<FusedPlan>,
-    /// The run, and the output partitions that have taken their part of it: a partition
-    /// executed again starts another run.
+    /// The run, and the output partitions that have taken their part of it, until each
+    /// has: a partition executed again starts another run. The streams of a run hold it
+    /// then, so that what it reserved is free when the last of them ends.
     run: Mutex<Option<(Arc<Run>, Vec<bool>)>>,
 }
 
@@ -1240,6 +1227,10 @@ struct Phase1Metrics {
     rows: Count,
     passed: Count,
     partitioned: Count,
+    /// The times a table of phase 1 grew, and the times one that had grown was made as
+    /// small as it began again.
+    grown: Count,
+    shrunk: Count,
 }
 
 /// Counts an output stream that is dropped, done or not, and stops the tasks of phase 1 with
@@ -1308,12 +1299,18 @@ impl Fused {
         context: &Arc<TaskContext>,
     ) -> Result<Arc<Run>> {
         let mut run = self.run.lock();
-        if let Some((run, taken)) = &mut *run
-            && let Some(taken) = taken.get_mut(partition)
-            && !*taken
+        if let Some((held, taken)) = &mut *run
+            && let Some(mine) = taken.get_mut(partition)
+            && !*mine
         {
-            *taken = true;
-            return Ok(Arc::clone(run));
+            *mine = true;
+            let held = Arc::clone(held);
+            if taken.iter().all(|taken| *taken) {
+                // Each partition has its part: the run, and the memory it holds, go
+                // with the last of their streams rather than with the plan.
+                *run = None;
+            }
+            return Ok(held);
         }
         let plan = &self.plan;
         let partitions = plan.partitions() * (1 + plan.nulls.is_some() as usize);
@@ -1357,6 +1354,10 @@ impl Fused {
                     .global_counter("fused_passed_rows"),
                 partitioned: MetricBuilder::new(&agg.metrics)
                     .global_counter("fused_partitioned_rows"),
+                grown: MetricBuilder::new(&agg.metrics)
+                    .global_counter("fused_tables_grown"),
+                shrunk: MetricBuilder::new(&agg.metrics)
+                    .global_counter("fused_tables_shrunk"),
             };
             let mut guard = Done {
                 remaining: Arc::clone(&remaining),
@@ -1436,7 +1437,10 @@ impl Fused {
         if let Some(taken) = taken.get_mut(partition) {
             *taken = true;
         }
-        *run = Some((Arc::clone(&created), taken));
+        *run = taken
+            .iter()
+            .any(|taken| !*taken)
+            .then(|| (Arc::clone(&created), taken));
         Ok(created)
     }
 
@@ -1719,6 +1723,135 @@ unsafe fn zero_row(row: *mut u64, stride: usize) {
     }
 }
 
+/// An aggregate over the rows of one batch: where its argument's values are.
+struct Op {
+    kind: Kind,
+    off: usize,
+    flag: u64,
+    /// The values, 8 bytes each, of the kinds that read them.
+    values: *const u64,
+    /// The validity of the argument, where some of it is null.
+    nulls: Option<NullBuffer>,
+}
+
+impl Op {
+    fn new(agg: &Agg, array: Option<&ArrayRef>) -> Self {
+        let some = |nulls: Option<&NullBuffer>| {
+            nulls.filter(|nulls| nulls.null_count() > 0).cloned()
+        };
+        let (values, nulls) = match (agg.kind, array) {
+            (Kind::CountStar, _) | (_, None) => (std::ptr::null(), None),
+            (Kind::Count, Some(array)) => {
+                (std::ptr::null(), some(array.logical_nulls().as_ref()))
+            }
+            (Kind::SumI64 | Kind::MinI64 | Kind::MaxI64, Some(array)) => {
+                let array = array.as_primitive::<Int64Type>();
+                (array.values().as_ptr().cast::<u64>(), some(array.nulls()))
+            }
+            (Kind::SumU64 | Kind::MinU64 | Kind::MaxU64, Some(array)) => {
+                let array = array.as_primitive::<UInt64Type>();
+                (array.values().as_ptr(), some(array.nulls()))
+            }
+            (Kind::SumF64 | Kind::Avg, Some(array)) => {
+                let array = array.as_primitive::<Float64Type>();
+                (array.values().as_ptr().cast::<u64>(), some(array.nulls()))
+            }
+        };
+        Self {
+            kind: agg.kind,
+            off: agg.off,
+            flag: agg.flag,
+            values,
+            nulls,
+        }
+    }
+}
+
+/// Adds row `row` of the argument of `op` to the state at `state`.
+///
+/// # Safety
+/// `state` is the address of `plan.w` writable words, and `row` is a row of the batch of `op`.
+#[inline(always)]
+unsafe fn apply_one(op: &Op, foff: usize, state: *mut u64, row: usize) {
+    // SAFETY: by the contract of this function.
+    unsafe {
+        let s = state.add(op.off);
+        if op.kind == Kind::CountStar {
+            *s += 1;
+            return;
+        }
+        if let Some(nulls) = &op.nulls
+            && !nulls.is_valid(row)
+        {
+            return;
+        }
+        match op.kind {
+            Kind::CountStar | Kind::Count => *s += 1,
+            Kind::SumI64 | Kind::SumU64 => {
+                *s = (*s).wrapping_add(*op.values.add(row));
+                *state.add(foff) |= op.flag;
+            }
+            Kind::SumF64 => {
+                let value = f64::from_bits(*op.values.add(row));
+                *s = (f64::from_bits(*s) + value).to_bits();
+                *state.add(foff) |= op.flag;
+            }
+            Kind::Avg => {
+                *s += 1;
+                let sum = s.add(1);
+                let value = f64::from_bits(*op.values.add(row));
+                *sum = (f64::from_bits(*sum) + value).to_bits();
+            }
+            Kind::MinI64 | Kind::MaxI64 | Kind::MinU64 | Kind::MaxU64 => {
+                let min = matches!(op.kind, Kind::MinI64 | Kind::MinU64);
+                let signed = matches!(op.kind, Kind::MinI64 | Kind::MaxI64);
+                let flags = state.add(foff);
+                let (held, value) = (*s, *op.values.add(row));
+                let less = if signed {
+                    (value as i64) < (held as i64)
+                } else {
+                    value < held
+                };
+                let better = if min { less } else { value != held && !less };
+                if *flags & op.flag == 0 || better {
+                    *s = value;
+                }
+                *flags |= op.flag;
+            }
+        }
+    }
+}
+
+/// Adds rows `row..row + n` of the arguments of `ops`, all of one group, to the state at
+/// `state`.
+///
+/// # Safety
+/// `state` is the address of `plan.w` writable words, and the rows are of the batch of `ops`.
+#[inline(always)]
+unsafe fn apply_run(ops: &[Op], foff: usize, state: *mut u64, row: usize, n: usize) {
+    // SAFETY: by the contract of this function.
+    unsafe {
+        if n == 1 {
+            for op in ops {
+                apply_one(op, foff, state, row);
+            }
+            return;
+        }
+        for op in ops {
+            match (op.kind, &op.nulls) {
+                (Kind::CountStar, _) | (Kind::Count, None) => {
+                    *state.add(op.off) += n as u64
+                }
+                _ => {
+                    for row in row..row + n {
+                        apply_one(op, foff, state, row);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Adds `value`, the 8 bytes of an argument that is not null, to the state at `state`.
 ///
 /// # Safety
@@ -1837,11 +1970,18 @@ const BYPASS: usize = 16;
 /// Of the decisions in a row that the table does not reduce the rows, the one after which
 /// it may grow again: the keys may have changed.
 const REGROW: usize = 16;
-/// The most rows that are added to their states at once.
-const SPAN: usize = 256;
-/// The bytes of a table of phase 1 above which a row asks for the memory of the slots of
-/// a row that comes after it.
-const PREFETCH_BYTES: usize = 1 << 18;
+/// A table of phase 1 that pushes groups out for at least one row in this many is too
+/// small for the groups that recur, if any do: it grows, once, to the slots that would
+/// hold them all were each as likely as another. It stays as large for as long as it
+/// pushes groups out for at most a row in [`GROW_FEWER`] of those before, window of rows
+/// after window: a table that holds its groups pushes few out, once it is full as before
+/// it is. Else it is as small as it began again: keys that recur soon after they came,
+/// and not later, find their groups in a small table, and a large one adds few and costs
+/// every row a slower look.
+const GROW_EVICTED: usize = 16;
+const GROW_FEWER: usize = 4;
+/// The slots a table grows to, for each group it is thought to need room for.
+const GROW_ROOM: usize = 4;
 
 /// The bytes of a table of phase 1 of `cap` slots, of rows of `stride` words.
 fn slots_bytes(cap: usize, stride: usize) -> usize {
@@ -1869,22 +2009,12 @@ struct Phase1<const K: usize> {
     data: Vec<u64>,
     /// The partition of the group of each slot.
     slot_part: Vec<u32>,
-    /// The span of rows in which a row last went to each slot: see `span`.
-    slot_span: Vec<u32>,
-    /// Rows are added to their states a span at a time, an aggregate after another. A
-    /// group whose slot was used in the span that is open has rows yet to be added.
-    span: u32,
-    /// Where the rows of the chunk go: the addresses of their states.
-    states: Vec<usize>,
-    /// The hashes of the keys of the chunk.
-    hashes: Vec<u64>,
-    /// A state that is no group's.
-    nowhere: Vec<u64>,
     cap: usize,
-    /// The slots of the table that hold a group.
-    occupied: usize,
-    /// Whether the table grows when it is crowded.
+    /// Whether the table may grow: see [`GROW_EVICTED`].
     grows: bool,
+    /// The rows in a thousand for which a group was pushed out in the window before the
+    /// table grew, while it is as large.
+    evicted_before: Option<usize>,
     /// The decisions in a row that rows do not find their groups in the table.
     misses: usize,
     has_zero: bool,
@@ -1906,9 +2036,11 @@ struct Phase1<const K: usize> {
     scratch_parts: Vec<u32>,
     /// The rows that still go straight to their partitions.
     bypass_left: usize,
-    /// The rows seen and those that found their group since the last decision.
+    /// The rows seen, those that found their group and the groups pushed out of the table
+    /// since the last decision.
     window_rows: usize,
     window_hits: usize,
+    window_evicted: usize,
     side: SideMap,
     /// Phase 1 of the rows with a null key column, from the first of them.
     nulls: Option<Box<dyn NullRows>>,
@@ -1949,14 +2081,9 @@ impl<const K: usize> Phase1<K> {
             seen: 0,
             data: vec![0; (cap + WINDOW + 1) * stride],
             slot_part: vec![0; cap + WINDOW + 1],
-            slot_span: vec![0; cap + WINDOW + 1],
-            span: 1,
-            states: Vec::with_capacity(CHUNK),
-            hashes: Vec::with_capacity(CHUNK),
-            nowhere: vec![0; plan.w.max(1)],
             cap,
-            occupied: 0,
             grows: true,
+            evicted_before: None,
             misses: 0,
             has_zero: false,
             bufs: (0..partitions).map(|_| PartBuf::default()).collect(),
@@ -1980,6 +2107,7 @@ impl<const K: usize> Phase1<K> {
             },
             window_rows: 0,
             window_hits: 0,
+            window_evicted: 0,
             side: HashMap::new(),
             nulls: None,
             metrics,
@@ -2224,6 +2352,13 @@ impl<const K: usize> Phase1<K> {
         let strings = (plan.keys.iter().zip(groups).zip(&key_nulls))
             .find(|((col, _), _)| col.string)
             .map(|((_, array), nulls)| (Strings::new(array), nulls));
+        let ops = plan
+            .aggs
+            .iter()
+            .zip(args)
+            .map(|(agg, array)| Op::new(agg, array.as_ref()))
+            .collect::<Vec<_>>();
+        let foff = plan.flags_off.unwrap_or(0);
         let stride = plan.stride();
         let kw = plan.kw();
         let outputs = plan.outputs as u64;
@@ -2234,13 +2369,12 @@ impl<const K: usize> Phase1<K> {
             self.hash(groups)?;
             hashed = true;
         }
+        // The key of the row before, where it went, and its string.
+        let mut last: Option<([u64; K], *mut u64)> = None;
+        let mut last_string = 0usize;
         let mut lo = 0;
         while lo < rows {
             let n = CHUNK.min(rows - lo);
-            // The key of the row before, where it went, and its string. Not that of the
-            // last row of the chunk before: the span of its slot is closed.
-            let mut last: Option<([u64; K], usize)> = None;
-            let mut last_string = 0usize;
 
             self.keys.clear();
             self.keys.resize(n, [0u64; K]);
@@ -2302,128 +2436,113 @@ impl<const K: usize> Phase1<K> {
                 self.hash(groups)?;
                 hashed = true;
             }
-            // The partition of row `i` of the chunk, whose key has the hash `hash`. The
-            // hashes of the exchange are made when the first row of the batch asks for
-            // its partition: rows that find their groups in the table do not.
-            macro_rules! part_of {
-                ($i:expr, $hash:expr) => {{
-                    if !hashed {
-                        self.hash(groups)?;
-                        hashed = true;
-                    }
+            let mut hits = 0;
+            let mut passed = 0;
+            let mut evicted = 0;
+            let mut skipped = 0;
+            let base = self.data.as_mut_ptr();
+            let mask = self.cap - 1;
+            let zero_slot = self.cap + WINDOW;
+            let scratch = self.scratch.as_mut_ptr();
+            let mut i = 0;
+            loop {
+                // The hashes of the exchange are made when the first row of the batch asks
+                // for its partition, and the rows go on from that row: rows that find their
+                // groups in the table do not ask.
+                let exchange = if hashed {
+                    self.exchange_hashes[lo..lo + n].as_ptr()
+                } else {
+                    std::ptr::null()
+                };
+                // The partition of row `i` of the chunk, whose key has the hash `hash`.
+                let part_of = move |i: usize, hash: u64| -> u32 {
                     let sub = if subs == 1 {
                         0
                     } else {
-                        ($hash >> sub_shift) as u32
+                        (hash >> sub_shift) as u32
                     };
-                    let exchange = *self.exchange_hashes.get_unchecked(lo + $i);
+                    // SAFETY: `i` < n, and the hashes are made, as those who ask have seen
+                    // to, and not written while a chunk is handled.
+                    let exchange = unsafe { *exchange.add(i) };
                     let output = match outputs_mask {
                         Some(mask) => exchange & mask,
                         None => exchange % outputs,
                     };
                     output as u32 * subs + sub
-                }};
-            }
-            // Adds the rows of the chunk before `$to` that are not added yet to their
-            // states, an aggregate after another, which closes their span.
-            let mut added = 0;
-            macro_rules! add {
-                ($to:expr) => {{
-                    let to: usize = $to;
-                    if added < to {
-                        update_all(&plan, args, &self.states[added..to], lo + added);
-                        added = to;
-                        self.span = self.span.wrapping_add(1);
-                    }
-                }};
-            }
-
-            let mut hits = 0;
-            let mut passed = 0;
-            let mut evicted = 0;
-            let mut skipped = 0;
-            // Where the rows to skip are added: nowhere.
-            let nowhere = self.nowhere.as_mut_ptr() as usize;
-            let mut base = self.data.as_mut_ptr();
-            let mut mask = self.cap - 1;
-            let mut ahead = !bypass && slots_bytes(self.cap, stride) > PREFETCH_BYTES;
-            let scratch = self.scratch.as_mut_ptr();
-            self.states.clear();
-            if !bypass {
-                // The hashes of the keys, which name their slots.
-                self.hashes.clear();
-                self.hashes
-                    .extend(self.keys.iter().map(|key| hash_of(key, string)));
-            }
-            for i in 0..n {
-                // SAFETY: the keys and the strings have `n` elements, the exchange's hashes
-                // one for each row of the batch, and the scratch and its partitions CHUNK
-                // >= n rows; the slots of the window and the zero slot are within the
-                // table, in rows of `stride` >= K words; the states of the rows that are
-                // not added yet are those of rows of the table, which hold their groups
-                // until they are added, or of the scratch.
-                unsafe {
-                    let key = *self.keys.get_unchecked(i);
-                    let (text, len) = if string {
-                        (
-                            *self.strings.get_unchecked(i) as *const u8,
-                            key[K - 1] as usize,
-                        )
-                    } else {
-                        (std::ptr::null(), 0)
-                    };
-                    if i - added == SPAN {
-                        // The states of a span stay in the cache from an aggregate to
-                        // the next.
-                        add!(i);
-                        last = None;
-                    }
-                    if let Some(skip) = &skip
-                        && skip.skips(lo + i)
-                    {
-                        self.states.push(nowhere);
-                        skipped += 1;
-                        continue;
-                    }
-                    if ahead && i + AHEAD < n {
-                        let hash = *self.hashes.get_unchecked(i + AHEAD);
-                        let slot = base.wrapping_add((hash as usize & mask) * stride);
-                        prefetch(slot);
-                        prefetch(slot.wrapping_byte_add(64));
-                    }
-                    let state = if let Some((last_key, state)) = last
-                        && last_key == key
-                        && (!string || bytes_eq(last_string as *const u8, text, len))
-                    {
-                        hits += 1;
-                        state as *mut u64
-                    } else if bypass {
-                        // The row is made here, in the cache, and moves to its partition
-                        // after the chunk: a row made there waits for memory to arrive.
-                        let row = scratch.add(passed * stride);
-                        zero_row(row, stride);
-                        for (word, value) in key.iter().enumerate() {
-                            *row.add(word) = *value;
+                };
+                while i < n {
+                    // SAFETY: the keys and the strings have `n` elements, the exchange's hashes
+                    // one for each row of the batch, and the scratch and its partitions CHUNK
+                    // >= n rows; the slots of the window and the zero slot are within the
+                    // table, in rows of `stride` >= K words; where the row before went is a
+                    // row of the table or of the scratch, which holds its group until a row of
+                    // another key comes, or the table or the scratch changes, and `last` is
+                    // forgotten.
+                    unsafe {
+                        if let Some(skip) = &skip
+                            && skip.skips(lo + i)
+                        {
+                            skipped += 1;
+                            i += 1;
+                            continue;
                         }
-                        if string {
-                            *row.add(K) = self.arena.put(text, len) as u64;
-                        }
-                        *self.scratch_parts.get_unchecked_mut(passed) =
-                            part_of!(i, hash_of(&key, string));
-                        passed += 1;
-                        row.add(kw)
-                    } else if key.iter().all(|word| *word == 0) {
-                        let zero_slot = self.cap + WINDOW;
-                        if self.has_zero {
-                            hits += 1;
+                        let key = *self.keys.get_unchecked(i);
+                        let (text, len) = if string {
+                            (
+                                *self.strings.get_unchecked(i) as *const u8,
+                                key[K - 1] as usize,
+                            )
                         } else {
-                            self.has_zero = true;
-                            self.slot_part[zero_slot] = part_of!(i, hash_key(&key));
+                            (std::ptr::null(), 0)
+                        };
+                        // The rows after this one with its key are of its group too.
+                        let mut end = i + 1;
+                        while end < n
+                            && *self.keys.get_unchecked(end) == key
+                            && (!string
+                                || bytes_eq(
+                                    *self.strings.get_unchecked(end) as *const u8,
+                                    text,
+                                    len,
+                                ))
+                            && !skip.is_some_and(|skip| skip.skips(lo + end))
+                        {
+                            end += 1;
                         }
-                        base.add(zero_slot * stride + kw)
-                    } else {
-                        let hash = *self.hashes.get_unchecked(i);
-                        loop {
+                        let state = if let Some((last_key, state)) = last
+                            && last_key == key
+                            && (!string || bytes_eq(last_string as *const u8, text, len))
+                        {
+                            hits += 1;
+                            state
+                        } else if bypass {
+                            // The row is made here, in the cache, and moves to its partition
+                            // after the chunk: a row made there waits for memory to arrive.
+                            let row = scratch.add(passed * stride);
+                            zero_row(row, stride);
+                            for (word, value) in key.iter().enumerate() {
+                                *row.add(word) = *value;
+                            }
+                            if string {
+                                *row.add(K) = self.arena.put(text, len) as u64;
+                            }
+                            *self.scratch_parts.get_unchecked_mut(passed) =
+                                part_of(i, hash_of(&key, string));
+                            passed += 1;
+                            row.add(kw)
+                        } else if key.iter().all(|word| *word == 0) {
+                            if self.has_zero {
+                                hits += 1;
+                            } else {
+                                if !hashed {
+                                    break;
+                                }
+                                self.has_zero = true;
+                                self.slot_part[zero_slot] = part_of(i, hash_key(&key));
+                            }
+                            base.add(zero_slot * stride + kw)
+                        } else {
+                            let hash = hash_of(&key, string);
                             let pos = hash as usize & mask;
                             let mut found = usize::MAX;
                             let mut free = usize::MAX;
@@ -2449,63 +2568,48 @@ impl<const K: usize> Phase1<K> {
                             }
                             if found != usize::MAX {
                                 hits += 1;
-                                *self.slot_span.get_unchecked_mut(found) = self.span;
-                                break base.add(found * stride + kw);
-                            }
-                            let slot = if free != usize::MAX {
-                                self.occupied += 1;
-                                free
+                                base.add(found * stride + kw)
                             } else {
-                                if self.grows
-                                    && self.cap < plan.max_local_slots
-                                    && self.occupied * 4 >= self.cap
-                                    && !self.fallback
-                                {
-                                    // The states move.
-                                    add!(i);
-                                    if self.grow() {
-                                        base = self.data.as_mut_ptr();
-                                        mask = self.cap - 1;
-                                        ahead = slots_bytes(self.cap, stride)
-                                            > PREFETCH_BYTES;
-                                        continue;
-                                    }
-                                    self.grows = false;
+                                if !hashed {
+                                    break;
                                 }
-                                // The group there leaves for its partition, with all its
-                                // rows so far.
-                                let slot = pos + ((hash >> 32) as usize & (WINDOW - 1));
-                                if *self.slot_span.get_unchecked(slot) == self.span {
-                                    add!(i);
-                                }
+                                let slot = if free != usize::MAX {
+                                    free
+                                } else {
+                                    // The group there leaves for its partition.
+                                    let slot =
+                                        pos + ((hash >> 32) as usize & (WINDOW - 1));
+                                    let p = base.add(slot * stride);
+                                    let to = *self.slot_part.get_unchecked(slot) as usize;
+                                    self.push(to, p, stride);
+                                    zero_row(p, stride);
+                                    evicted += 1;
+                                    slot
+                                };
                                 let p = base.add(slot * stride);
-                                let to = *self.slot_part.get_unchecked(slot) as usize;
-                                self.push(to, p, stride);
-                                zero_row(p, stride);
-                                evicted += 1;
-                                slot
-                            };
-                            let p = base.add(slot * stride);
-                            for (word, value) in key.iter().enumerate() {
-                                *p.add(word) = *value;
+                                for (word, value) in key.iter().enumerate() {
+                                    *p.add(word) = *value;
+                                }
+                                if string {
+                                    *p.add(K) = self.arena.put(text, len) as u64;
+                                }
+                                *self.slot_part.get_unchecked_mut(slot) =
+                                    part_of(i, hash);
+                                p.add(kw)
                             }
-                            if string {
-                                *p.add(K) = self.arena.put(text, len) as u64;
-                            }
-                            *self.slot_part.get_unchecked_mut(slot) = part_of!(i, hash);
-                            *self.slot_span.get_unchecked_mut(slot) = self.span;
-                            break p.add(kw);
-                        }
-                    };
-                    self.states.push(state as usize);
-                    last = Some((key, state as usize));
-                    last_string = text as usize;
+                        };
+                        hits += end - i - 1;
+                        apply_run(&ops, foff, state, lo + i, end - i);
+                        last = Some((key, state));
+                        last_string = text as usize;
+                        i = end;
+                    }
                 }
-            }
-            if added < n {
-                // SAFETY: as above.
-                unsafe { update_all(&plan, args, &self.states[added..n], lo + added) };
-                self.span = self.span.wrapping_add(1);
+                if i == n {
+                    break;
+                }
+                self.hash(groups)?;
+                hashed = true;
             }
             if bypass {
                 for row in 0..passed {
@@ -2515,6 +2619,7 @@ impl<const K: usize> Phase1<K> {
                         self.push(part, scratch.add(row * stride), stride);
                     }
                 }
+                last = None;
             }
             self.metrics.partitioned.add(passed + evicted);
             self.metrics.passed.add(passed);
@@ -2524,15 +2629,48 @@ impl<const K: usize> Phase1<K> {
                 if self.bypass_left == 0 {
                     self.window_rows = 0;
                     self.window_hits = 0;
+                    self.window_evicted = 0;
                 }
             } else {
                 self.window_rows += n - skipped;
                 self.window_hits += hits;
+                self.window_evicted += evicted;
                 if self.window_rows >= plan.tuning.probe_rows {
-                    if plan.tuning.preagg == Preagg::Auto
-                        && self.window_hits * plan.tuning.min_hit_inverse
-                            <= self.window_rows
+                    let (seen, hits) = (self.window_rows, self.window_hits);
+                    let evicted = self.window_evicted * 1000 / seen;
+                    let reduces = plan.tuning.preagg != Preagg::Auto
+                        || hits * plan.tuning.min_hit_inverse > seen;
+                    let held = self
+                        .evicted_before
+                        .map(|before| evicted * GROW_FEWER <= before);
+                    if held == Some(false) {
+                        // The table that grew does not hold the groups either.
+                        self.flush();
+                        self.reset();
+                        last = None;
+                        self.grows = false;
+                    }
+                    if held.is_none()
+                        && self.grows
+                        && self.cap < plan.max_local_slots
+                        && !self.fallback
+                        && self.window_evicted * GROW_EVICTED >= seen
                     {
+                        // As many groups as the table holds for each row in `seen / hits`
+                        // that finds its group, were each as likely as another.
+                        let groups = self.cap.saturating_mul(seen) / hits.max(1);
+                        let cap = groups
+                            .saturating_mul(GROW_ROOM)
+                            .checked_next_power_of_two()
+                            .unwrap_or(usize::MAX)
+                            .clamp(self.cap * 2, plan.max_local_slots);
+                        if self.grow(cap) {
+                            self.evicted_before = Some(evicted);
+                            last = None;
+                        } else {
+                            self.grows = false;
+                        }
+                    } else if !reduces {
                         self.bypass_left = plan.tuning.probe_rows.saturating_mul(BYPASS);
                         self.misses += 1;
                         self.grows = self.misses.is_multiple_of(REGROW);
@@ -2540,13 +2678,14 @@ impl<const K: usize> Phase1<K> {
                             // A table that grew and holds groups that do not recur.
                             self.flush();
                             self.reset();
+                            last = None;
                         }
-                    } else {
+                    } else if held != Some(false) {
                         self.misses = 0;
-                        self.grows = true;
                     }
                     self.window_rows = 0;
                     self.window_hits = 0;
+                    self.window_evicted = 0;
                 }
             }
             lo += n;
@@ -2566,13 +2705,12 @@ impl<const K: usize> Phase1<K> {
         Ok(())
     }
 
-    /// Doubles the table, unless the memory pool has no room for it. A group that finds
-    /// no slot in the larger table leaves for its partition.
+    /// Grows the table to `cap` slots, unless the memory pool has no room for it. A group
+    /// that finds no slot in the larger table leaves for its partition.
     #[cold]
     #[inline(never)]
-    fn grow(&mut self) -> bool {
+    fn grow(&mut self, cap: usize) -> bool {
         let stride = self.plan.stride();
-        let cap = self.cap * 2;
         let more = slots_bytes(cap, stride) - slots_bytes(self.cap, stride);
         if self.shared.reservation.try_grow(more).is_err() {
             return false;
@@ -2581,7 +2719,6 @@ impl<const K: usize> Phase1<K> {
         let slots = cap + WINDOW + 1;
         let old = std::mem::replace(&mut self.data, vec![0; slots * stride]);
         let old_parts = std::mem::replace(&mut self.slot_part, vec![0; slots]);
-        self.slot_span = vec![0; slots];
         let old_cap = std::mem::replace(&mut self.cap, cap);
         let mut left = 0;
         for (slot, row) in old.chunks_exact(stride).enumerate() {
@@ -2616,8 +2753,8 @@ impl<const K: usize> Phase1<K> {
                 }
             }
         }
-        self.occupied -= left;
         self.metrics.partitioned.add(left);
+        self.metrics.grown.add(1);
         true
     }
 
@@ -2629,13 +2766,13 @@ impl<const K: usize> Phase1<K> {
             self.shared.reservation.shrink(less);
             self.table_bytes -= less;
             self.cap = cap;
+            self.evicted_before = None;
+            self.metrics.shrunk.add(1);
             self.data = vec![0; (cap + WINDOW + 1) * stride];
             self.slot_part = vec![0; cap + WINDOW + 1];
-            self.slot_span = vec![0; cap + WINDOW + 1];
         } else {
             self.data.fill(0);
         }
-        self.occupied = 0;
         self.has_zero = false;
     }
 
