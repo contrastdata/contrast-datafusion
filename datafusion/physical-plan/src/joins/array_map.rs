@@ -9,6 +9,7 @@ use std::mem::size_of;
 use crate::joins::chain::traverse_chain;
 use crate::joins::join_hash_map::ProbeOffset;
 use crate::joins::join_hash_map::ProbeOffset::{AtRow, MidChain};
+use crate::joins::join_hash_table::Links;
 use arrow::array::{Array, ArrayRef, AsArray, BooleanArray};
 use arrow::buffer::BooleanBuffer;
 use arrow::datatypes::ArrowNumericType;
@@ -87,7 +88,7 @@ macro_rules! downcast_supported_integer {
 /// = 5
 /// ```
 /// This correctly maps `-5` to index `0`, `0` to index `5`, etc.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub struct ArrayMap {
     // data[probSideVal-offset] -> valIdxInBuildSide + 1; 0 for absent
     data: Vec<u32>,
@@ -187,6 +188,134 @@ impl ArrayMap {
             offset: min_val,
             next,
             num_of_distinct_key,
+        })
+    }
+
+    /// The map of the keys of `arrays`, numbered as their concatenation numbers them (first
+    /// array first), filled on up to `threads` threads: the map that [`Self::try_new`] builds
+    /// from that concatenation, with each key's rows chained in the same order.
+    ///
+    /// Threads first list the rows of runs of the arrays by the slice of `data` that their key
+    /// falls in, then fill the slices at once, one thread each. A row's key is in one slice
+    /// only, so the threads write disjoint parts of `data` and of `next`.
+    pub(crate) fn try_new_parallel(
+        arrays: &[ArrayRef],
+        min_val: u64,
+        max_val: u64,
+        threads: usize,
+    ) -> Result<Self> {
+        let range = Self::calculate_range(min_val, max_val);
+        if range >= usize::MAX as u64 {
+            return internal_err!("ArrayMap key range is too large to be allocated.");
+        }
+        let Some(first) = arrays.first() else {
+            return Ok(Self {
+                data: vec![0; (range + 1) as usize],
+                offset: min_val,
+                next: vec![],
+                num_of_distinct_key: 0,
+            });
+        };
+        downcast_supported_integer!(
+            first.data_type() => (
+                fill_data_parallel,
+                arrays,
+                min_val,
+                (range + 1) as usize,
+                threads.max(1)
+            )
+        )
+    }
+
+    fn fill_data_parallel<T: ArrowNumericType>(
+        arrays: &[ArrayRef],
+        offset_val: u64,
+        size: usize,
+        threads: usize,
+    ) -> Result<Self>
+    where
+        T::Native: AsPrimitive<u64>,
+    {
+        let rows: usize = arrays.iter().map(|array| array.len()).sum();
+        let slice_len = size.div_ceil(threads.min(size).max(1));
+        let slices = size.div_ceil(slice_len);
+        // Each run's rows with their key's index in `data`, by slice, in row order.
+        let listed: Vec<Vec<Vec<(u32, u32)>>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = array_runs(arrays, threads)
+                .into_iter()
+                .map(|run| {
+                    scope.spawn(move || -> Result<Vec<Vec<(u32, u32)>>> {
+                        let mut by_slice = vec![Vec::new(); slices];
+                        for (first, array) in run {
+                            for (i, val) in array.as_primitive::<T>().iter().enumerate() {
+                                let Some(val) = val else { continue };
+                                let key: u64 = val.as_();
+                                let Some(idx) = Self::key_to_index(key, offset_val, size)
+                                else {
+                                    return internal_err!(
+                                        "failed build Array idx >= data.len()"
+                                    );
+                                };
+                                by_slice[idx / slice_len]
+                                    .push(((first + i) as u32, idx as u32));
+                            }
+                        }
+                        Ok(by_slice)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("listing array map keys panicked"))
+                .collect::<Result<Vec<_>>>()
+        })?;
+        let listed_rows: usize =
+            listed.iter().flat_map(|run| run.iter().map(Vec::len)).sum();
+
+        let mut data: Vec<u32> = vec![0; size];
+        let mut next: Vec<u32> = vec![0; rows];
+        let links = Links::new(&mut next);
+        let distinct: usize = std::thread::scope(|scope| {
+            let (listed, links) = (&listed, &links);
+            let handles: Vec<_> = data
+                .chunks_mut(slice_len)
+                .enumerate()
+                .map(|(slice, part)| {
+                    scope.spawn(move || {
+                        let base = slice * slice_len;
+                        let mut distinct = 0;
+                        // Last row first, as `fill_data` does, so that chains keep row order.
+                        for run in listed.iter().rev() {
+                            for &(row, idx) in run[slice].iter().rev() {
+                                let local = idx as usize - base;
+                                if part[local] != 0 {
+                                    // SAFETY: a row's key is in one slice only, so
+                                    // only the thread that fills this slice sets its link.
+                                    unsafe { links.set(row as usize, part[local]) };
+                                } else {
+                                    distinct += 1;
+                                }
+                                part[local] = row + 1;
+                            }
+                        }
+                        distinct
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("filling an array map panicked"))
+                .sum()
+        });
+        // As `fill_data` leaves it, `next` is empty when no key repeats.
+        if distinct == listed_rows {
+            next = vec![];
+        }
+        Ok(Self {
+            data,
+            offset: offset_val,
+            next,
+            num_of_distinct_key: distinct,
         })
     }
 
@@ -425,6 +554,29 @@ impl ArrayMap {
     }
 }
 
+/// The arrays, each with the index of its first row in their concatenation, in at most
+/// `threads` runs of about as many rows each.
+fn array_runs(arrays: &[ArrayRef], threads: usize) -> Vec<Vec<(usize, &ArrayRef)>> {
+    let rows: usize = arrays.iter().map(|array| array.len()).sum();
+    let per_run = rows.div_ceil(threads.max(1)).max(1);
+    let mut runs = vec![];
+    let mut run = vec![];
+    let (mut first, mut run_rows) = (0, 0);
+    for array in arrays {
+        run.push((first, array));
+        first += array.len();
+        run_rows += array.len();
+        if run_rows >= per_run {
+            runs.push(std::mem::take(&mut run));
+            run_rows = 0;
+        }
+    }
+    if !run.is_empty() {
+        runs.push(run);
+    }
+    runs
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -659,6 +811,45 @@ mod tests {
         assert_eq!(build_indices, expected_build_indices);
         assert!(result_offset.is_none());
 
+        Ok(())
+    }
+
+    #[test]
+    fn parallel_fill_builds_the_map_of_the_concatenation() -> Result<()> {
+        use arrow::array::Int64Array;
+        use arrow::compute::concat;
+        // Keys from a fixed seed: duplicates, NULLs, and arrays of uneven sizes.
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut draw = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for (range, sizes) in [
+            (50, vec![0, 1, 7, 300, 0, 45]),
+            (5_000, vec![2_000, 3, 1_000]),
+            (3, vec![10, 10]),
+            (100_000, vec![40_000, 40_000, 1]),
+        ] {
+            let arrays: Vec<ArrayRef> = sizes
+                .iter()
+                .map(|&n| {
+                    Arc::new(Int64Array::from_iter(
+                        (0..n)
+                            .map(|_| (draw(10) != 0).then(|| 1_000 + draw(range) as i64)),
+                    )) as ArrayRef
+                })
+                .collect();
+            let refs: Vec<&dyn Array> = arrays.iter().map(|a| a.as_ref()).collect();
+            let whole = concat(&refs)?;
+            let (min, max) = (1_000, 1_000 + range - 1);
+            let serial = ArrayMap::try_new(&whole, min, max)?;
+            for threads in [1, 2, 3, 7, 16] {
+                let parallel = ArrayMap::try_new_parallel(&arrays, min, max, threads)?;
+                assert_eq!(parallel, serial, "range {range}, {threads} threads");
+            }
+        }
         Ok(())
     }
 }

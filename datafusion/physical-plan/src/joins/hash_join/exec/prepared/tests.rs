@@ -880,13 +880,38 @@ async fn prepared_inlist_lists_each_key_once() -> Result<()> {
 /// batch that a build on one thread makes, and holds the same memory.
 #[tokio::test]
 async fn prepared_build_on_several_threads_matches_one_thread() -> Result<()> {
-    let rows: i64 = 300_000;
     // Sparse keys, which a hash table indexes, many of them repeated.
-    let key = |i: i64| match i % 97 {
-        0 => None,
-        r if r < 30 => Some(i % 1_000 * 1_000_003),
-        _ => Some(i * 1_000_003),
-    };
+    build_on_several_threads_matches_one_thread(
+        |i| match i % 97 {
+            0 => None,
+            r if r < 30 => Some(i % 1_000 * 1_000_003),
+            _ => Some(i * 1_000_003),
+        },
+        false,
+    )
+    .await
+}
+
+/// A large prepared build whose keys are dense integers fills its array map on
+/// several threads, into the map and the batch that a build on one thread makes.
+#[tokio::test]
+async fn prepared_array_map_on_several_threads_matches_one_thread() -> Result<()> {
+    // Dense keys, which an array map indexes, most of them repeated.
+    build_on_several_threads_matches_one_thread(
+        |i| (i % 97 != 0).then_some(i * 7_919 % 100_000),
+        true,
+    )
+    .await
+}
+
+/// Prepares a build of 300,000 rows keyed by `key` on one thread and on
+/// several, checks that both make the same map, of an array map if `array_map`,
+/// and batch, and that joins probing either return the same rows.
+async fn build_on_several_threads_matches_one_thread(
+    key: impl Fn(i64) -> Option<i64> + Copy,
+    array_map: bool,
+) -> Result<()> {
+    let rows: i64 = 300_000;
     let build = batch((0..rows).map(key).collect());
     let batches: Vec<RecordBatch> = (0..build.num_rows())
         .step_by(8_192)
@@ -916,7 +941,17 @@ async fn prepared_build_on_several_threads_matches_one_thread() -> Result<()> {
     let threads = parallel_build::build_threads(build.num_rows(), 8);
     assert!(threads > 1 || std::thread::available_parallelism()?.get() == 1);
     let (serial, parallel) = (&prepared[0], &prepared[1]);
-    assert!(matches!(parallel.build.map.as_ref(), Map::HashMap(_)));
+    for prepared in [serial, parallel] {
+        assert_eq!(
+            matches!(prepared.build.map.as_ref(), Map::ArrayMap(_)),
+            array_map
+        );
+    }
+    if let (Map::ArrayMap(serial), Map::ArrayMap(parallel)) =
+        (serial.build.map.as_ref(), parallel.build.map.as_ref())
+    {
+        assert_eq!(parallel, serial);
+    }
     assert_eq!(parallel.build.batch, serial.build.batch);
     assert_eq!(parallel.build.batch.num_rows(), build.num_rows());
     // What preparing on threads held besides the build is released.
