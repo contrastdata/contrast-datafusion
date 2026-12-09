@@ -790,6 +790,7 @@ fn null_keys(
 }
 
 /// The groups of a case of [`one_of_each`] and their aggregates, one row at a time.
+#[allow(clippy::allow_attributes, clippy::mutable_key_type)] // ScalarValue has interior mutability but is intentionally used as hash key
 fn one_row_at_a_time(case: &Case) -> Result<String> {
     use arrow::array::{Array, AsArray};
     use arrow::datatypes::{
