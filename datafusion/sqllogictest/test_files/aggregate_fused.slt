@@ -1,0 +1,151 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+# Fused aggregation, `datafusion.execution.fused_aggregation`: one operator in place of a
+# partial aggregation, its hash repartition and the final aggregation. Each query below
+# runs with it and without it, and must give the same.
+
+statement ok
+set datafusion.execution.batch_size = 100;
+
+statement ok
+create table fused_t as
+select
+  cast(value % 100 as int) as k,
+  case when value % 7 = 0 then null else cast(value % 3 as smallint) end as n,
+  value as v,
+  cast(value % 9 as double) / 4 as f,
+  cast(value % 50 as smallint) as s,
+  case when value % 11 = 0 then null else concat('t', cast(value % 4 as varchar)) end as t
+from generate_series(1, 10000) as g(value);
+
+# The plan is the same with the option set: the final aggregation runs the fused operator
+# over the input of the partial aggregation.
+statement ok
+set datafusion.execution.fused_aggregation = true;
+
+query TT
+explain select k, count(*), sum(v) from fused_t group by k
+----
+logical_plan
+01)Projection: fused_t.k, count(Int64(1)) AS count(*), sum(fused_t.v)
+02)--Aggregate: groupBy=[[fused_t.k]], aggr=[[count(Int64(1)), sum(fused_t.v)]]
+03)----TableScan: fused_t projection=[k, v]
+physical_plan
+01)ProjectionExec: expr=[k@0 as k, count(Int64(1))@1 as count(*), sum(fused_t.v)@2 as sum(fused_t.v)]
+02)--AggregateExec: mode=FinalPartitioned, gby=[k@0 as k], aggr=[count(Int64(1)), sum(fused_t.v)]
+03)----RepartitionExec: partitioning=Hash([k@0], 4), input_partitions=4
+04)------AggregateExec: mode=Partial, gby=[k@0 as k], aggr=[count(Int64(1)), sum(fused_t.v)]
+05)--------DataSourceExec: partitions=4, partition_sizes=[25, 25, 25, 25]
+
+statement ok
+set datafusion.execution.fused_aggregation = true;
+
+query IIIIRII rowsort
+select k, count(*), count(n), sum(v), avg(f), min(s), max(v)
+from fused_t where k < 5 group by k
+----
+0 100 86 505000 0.9925 0 10000
+1 100 86 495100 0.9925 1 9901
+2 100 86 495200 0.995 2 9902
+3 100 86 495300 0.9975 3 9903
+4 100 86 495400 1 4 9904
+
+query IIIR rowsort
+select n, count(*), sum(v), avg(f)
+from fused_t group by n
+----
+0 2857 14284287 0.749737486874
+1 2858 14294285 0.999737578726
+2 2857 14284286 1.249737486874
+NULL 1428 7142142 1.001050420168
+
+query IIIII rowsort
+select k % 2 as parity, n, count(*), min(v), max(s)
+from fused_t group by k % 2, n
+----
+0 0 1428 6 48
+0 1 1429 4 48
+0 2 1429 2 48
+0 NULL 714 14 48
+1 0 1429 3 49
+1 1 1429 1 49
+1 2 1428 5 49
+1 NULL 714 7 49
+
+query IIII rowsort
+select count(*), sum(c), max(m), min(key)
+from (select v as key, count(*) as c, max(s) as m from fused_t group by v)
+----
+10000 10000 49 1
+
+query TII rowsort
+select t, count(*), sum(v)
+from fused_t group by t
+----
+NULL 909 4549545
+t0 2273 11366368
+t1 2273 11361365
+t2 2273 11366362
+t3 2272 11361360
+
+statement ok
+set datafusion.execution.fused_aggregation = false;
+
+query IIIIRII rowsort
+select k, count(*), count(n), sum(v), avg(f), min(s), max(v)
+from fused_t where k < 5 group by k
+----
+0 100 86 505000 0.9925 0 10000
+1 100 86 495100 0.9925 1 9901
+2 100 86 495200 0.995 2 9902
+3 100 86 495300 0.9975 3 9903
+4 100 86 495400 1 4 9904
+
+query IIIR rowsort
+select n, count(*), sum(v), avg(f)
+from fused_t group by n
+----
+0 2857 14284287 0.749737486874
+1 2858 14294285 0.999737578726
+2 2857 14284286 1.249737486874
+NULL 1428 7142142 1.001050420168
+
+query IIIII rowsort
+select k % 2 as parity, n, count(*), min(v), max(s)
+from fused_t group by k % 2, n
+----
+0 0 1428 6 48
+0 1 1429 4 48
+0 2 1429 2 48
+0 NULL 714 14 48
+1 0 1429 3 49
+1 1 1429 1 49
+1 2 1428 5 49
+1 NULL 714 7 49
+
+query IIII rowsort
+select count(*), sum(c), max(m), min(key)
+from (select v as key, count(*) as c, max(s) as m from fused_t group by v)
+----
+10000 10000 49 1
+
+query TII rowsort
+select t, count(*), sum(v)
+from fused_t group by t
+----
+NULL 909 4549545
+t0 2273 11366368
+t1 2273 11361365
+t2 2273 11366362
+t3 2272 11361360
+
+statement ok
+drop table fused_t;
+
+statement ok
+reset datafusion.execution.fused_aggregation;
+
+statement ok
+reset datafusion.execution.batch_size;
