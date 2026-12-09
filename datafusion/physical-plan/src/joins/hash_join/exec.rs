@@ -23,7 +23,9 @@ use crate::filter_pushdown::{
     FilterPushdownPropagation, PushedDownPredicate,
 };
 use crate::joins::Map;
-use crate::joins::array_map::ArrayMap;
+use crate::joins::array_map::{
+    ArrayMap, PARALLEL_FILL_MIN_ROWS, PARALLEL_FILL_ROWS_PER_THREAD,
+};
 use crate::joins::hash_join::build_concat::{
     concat_build_batches_in_parallel, concat_compacted,
 };
@@ -5420,9 +5422,18 @@ fn build_in_memory(
             headroom = map_headroom + copy_share;
             Ok(if let Some((min_val, max_val)) = key_range? {
                 // A large build side fills its array map on several threads, as a hash map is
-                // built (see `parallel_build`), while others concatenate its rows.
-                let threads =
-                    parallel_build_threads(num_rows, probe_threads, &reservation);
+                // built (see `parallel_build`), while others concatenate its rows. Filling a
+                // map takes less per row than building a hash table, so it takes more rows
+                // to be worth threads.
+                let threads = (num_rows >= PARALLEL_FILL_MIN_ROWS)
+                    .then(|| {
+                        parallel_build_threads(
+                            num_rows,
+                            probe_threads.min(num_rows / PARALLEL_FILL_ROWS_PER_THREAD),
+                            &reservation,
+                        )
+                    })
+                    .flatten();
                 let (batch, array_map) = match threads {
                     Some(threads) => {
                         let keys = batches

@@ -882,6 +882,7 @@ async fn prepared_inlist_lists_each_key_once() -> Result<()> {
 async fn prepared_build_on_several_threads_matches_one_thread() -> Result<()> {
     // Sparse keys, which a hash table indexes, many of them repeated.
     build_on_several_threads_matches_one_thread(
+        300_000,
         |i| match i % 97 {
             0 => None,
             r if r < 30 => Some(i % 1_000 * 1_000_003),
@@ -896,22 +897,24 @@ async fn prepared_build_on_several_threads_matches_one_thread() -> Result<()> {
 /// several threads, into the map and the batch that a build on one thread makes.
 #[tokio::test]
 async fn prepared_array_map_on_several_threads_matches_one_thread() -> Result<()> {
-    // Dense keys, which an array map indexes, most of them repeated.
+    // Dense keys, which an array map indexes, most of them repeated, in a build
+    // large enough for threads to fill its map.
     build_on_several_threads_matches_one_thread(
+        PARALLEL_FILL_MIN_ROWS as i64 + 50_000,
         |i| (i % 97 != 0).then_some(i * 7_919 % 100_000),
         true,
     )
     .await
 }
 
-/// Prepares a build of 300,000 rows keyed by `key` on one thread and on
+/// Prepares a build of `rows` rows keyed by `key` on one thread and on
 /// several, checks that both make the same map, of an array map if `array_map`,
 /// and batch, and that joins probing either return the same rows.
 async fn build_on_several_threads_matches_one_thread(
+    rows: i64,
     key: impl Fn(i64) -> Option<i64> + Copy,
     array_map: bool,
 ) -> Result<()> {
-    let rows: i64 = 300_000;
     let build = batch((0..rows).map(key).collect());
     let batches: Vec<RecordBatch> = (0..build.num_rows())
         .step_by(8_192)

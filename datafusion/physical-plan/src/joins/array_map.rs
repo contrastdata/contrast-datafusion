@@ -101,6 +101,14 @@ pub struct ArrayMap {
     num_of_distinct_key: usize,
 }
 
+/// The fewest rows whose array map is filled on several threads. One thread fills a
+/// smaller map in about a millisecond, and listing its rows by slice costs as much as the
+/// threads save, more when its keys are sorted or crowd one part of their range.
+pub(crate) const PARALLEL_FILL_MIN_ROWS: usize = 1 << 20;
+
+/// The fewest rows each thread of a parallel fill takes.
+pub(crate) const PARALLEL_FILL_ROWS_PER_THREAD: usize = 1 << 17;
+
 impl ArrayMap {
     pub fn is_supported_type(data_type: &DataType) -> bool {
         matches!(
