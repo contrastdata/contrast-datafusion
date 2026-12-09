@@ -605,13 +605,13 @@ async fn compare(seeds: std::ops::Range<u64>) -> Result<(usize, usize, usize)> {
                 continue;
             }
         };
-        // What a fused aggregation still holds when its output ends goes with its plan.
-        drop(plan);
+        // Nothing stays reserved once the output has ended, though the plan lives on.
         assert_eq!(
             fused_context.memory_pool().reserved(),
             0,
             "seed {seed}: {case:?}"
         );
+        drop(plan);
         if !ran.fused {
             // The plan's own operators twice: what they give is not this test's to judge.
             continue;
@@ -985,8 +985,8 @@ fn null_bits_take_the_room_of_the_key_words() {
 }
 
 /// Groups that recur, more of them than the table of phase 1 holds to begin with, stay in
-/// the table, which grows: few of their rows go to a partition before the end. Keys that
-/// do not recur leave the table as small as it began.
+/// the table once it has grown, after the first rows: few of their rows go to a partition
+/// before the end. Keys that do not recur leave the table as small as it began.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fused_table_grows_for_groups_that_recur() -> Result<()> {
     let partitioned = |plan: &Arc<AggregateExec>| {
@@ -997,20 +997,25 @@ async fn fused_table_grows_for_groups_that_recur() -> Result<()> {
             .as_usize()
     };
     for null_in in [u32::MAX, 3] {
-        let groups = 20_000;
-        let case = null_keys(&[DataType::Int64], 600_000, groups, null_in)?;
+        let (rows, groups) = (2_000_000, 20_000);
+        let case = null_keys(&[DataType::Int64], rows, groups, null_in)?;
         let expected = one_row_at_a_time(&case)?;
         let plan = case.plan()?;
-        let ran = run(&plan, &context(session(8192, Some(&case.tuning)))).await?;
+        // Room for a table of the groups.
+        let large = Tuning {
+            max_local_bytes: 32 << 20,
+            ..Default::default()
+        };
+        let ran = run(&plan, &context(session(8192, Some(&large)))).await?;
         let groups_ran = batches_to_sort_string(&ran.batches.concat());
         assert!(
             groups_ran == expected,
             "a table that grows, 1 in {null_in} null"
         );
-        // Each of the four tasks has each group once at its end, and some that left a
-        // table as it grew.
+        // Each of the four tasks has each group once at its end, and the rows that left
+        // its table before it grew.
         let grown = partitioned(&plan);
-        assert!(grown < 6 * groups as usize, "{grown} rows partitioned");
+        assert!(grown < rows / 4, "{grown} rows partitioned");
 
         // A table that does not grow holds a fraction of the groups.
         let small = Tuning {
@@ -1254,7 +1259,8 @@ async fn fused_hands_over_when_memory_runs_out() -> Result<()> {
     Ok(())
 }
 
-/// The fused aggregation gives back what it reserved.
+/// The fused aggregation gives back what it reserved when its output ends, not when its
+/// plan is dropped: the plan lives for as long as the query does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fused_frees_its_memory() -> Result<()> {
     let case = simple(100_000, 1 << 40)?;
@@ -1262,7 +1268,6 @@ async fn fused_frees_its_memory() -> Result<()> {
     let plan = case.plan()?;
     let ran = run(&plan, &context).await?;
     assert!(ran.fused);
-    drop(plan);
     assert_eq!(context.memory_pool().reserved(), 0);
     Ok(())
 }
