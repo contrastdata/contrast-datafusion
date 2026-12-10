@@ -61,10 +61,10 @@ impl WorkSource {
 
     /// A file this stream took, of scan cost `cost`, is finished: read, pruned or failed.
     pub(super) fn finished(&self, cost: u64) {
-        if let Self::Shared(shared) = self {
-            if let Some(observer) = &shared.inner.observer {
-                observer.finished(cost);
-            }
+        if let Self::Shared(shared) = self
+            && let Some(observer) = &shared.inner.observer
+        {
+            observer.finished(cost);
         }
     }
 
