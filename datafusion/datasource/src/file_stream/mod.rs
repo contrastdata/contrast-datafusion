@@ -1831,7 +1831,8 @@ mod tests {
         );
         // The last queued file moves away before any stream runs; positions
         // out of range or repeated are ignored.
-        let away = source.take_back(|queued| vec![queued.len() - 1, 99, queued.len() - 1]);
+        let away =
+            source.take_back(|queued| vec![queued.len() - 1, 99, queued.len() - 1]);
         assert_eq!(away.len(), 1);
         assert_eq!(away[0].object_meta.location, files[3].object_meta.location);
         // The others move away too, for now.
@@ -1870,7 +1871,10 @@ mod tests {
             );
         }
         lines.sort_unstable();
-        assert_eq!(lines, ["Batch: 101", "Batch: 102", "Batch: 103", "Batch: 201"]);
+        assert_eq!(
+            lines,
+            ["Batch: 101", "Batch: 102", "Batch: 103", "Batch: 201"]
+        );
         let taken = observer.0.lock().unwrap();
         assert_eq!(taken.len(), 4, "{taken:?}");
         // Every file taken is finished, by its cost.
@@ -1898,7 +1902,11 @@ mod tests {
         let (fed, feed) = SharedWorkSource::fed(2);
         feed.push([file("a")]);
         // A fed queue gives a file ahead while none waits.
-        assert!(super::work_source::WorkSource::Shared(fed).pop_ahead().is_some());
+        assert!(
+            super::work_source::WorkSource::Shared(fed)
+                .pop_ahead()
+                .is_some()
+        );
     }
 
     /// Taking back keeps the order of what is left and returns what it took in
@@ -1906,11 +1914,8 @@ mod tests {
     #[test]
     fn take_back_returns_the_selected_files_in_order() {
         let file = |name: &str| PartitionedFile::new(name.to_string(), 10);
-        let (source, _feed) = SharedWorkSource::seeded(
-            ["a", "b", "c", "d", "e"].map(file),
-            1,
-            None,
-        );
+        let (source, _feed) =
+            SharedWorkSource::seeded(["a", "b", "c", "d", "e"].map(file), 1, None);
         let taken = source.take_back(|queued| {
             assert_eq!(queued.len(), 5);
             vec![3, 1]
