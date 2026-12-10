@@ -1647,7 +1647,10 @@ impl FileScanConfig {
     /// over a queue of its own ([`SharedWorkSource::seeded`]).
     ///
     /// [`SharedWorkSource::seeded`]: crate::file_stream::SharedWorkSource::seeded
-    pub fn shared_file_order(&self, config: &ConfigOptions) -> Option<Vec<PartitionedFile>> {
+    pub fn shared_file_order(
+        &self,
+        config: &ConfigOptions,
+    ) -> Option<Vec<PartitionedFile>> {
         self.shares_files(config)
             .then(|| SharedWorkSource::order_of(self))
     }
