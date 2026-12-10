@@ -1164,7 +1164,7 @@ config_namespace! {
         /// leaves the decision to `skip_partial_aggregation_probe_ratio_threshold`
         pub skip_partial_aggregation_uncached_ratio_threshold: f64, default = 0.2
 
-        /// (experimental) Whether a hash aggregation of fixed-width group keys
+        /// Whether a hash aggregation of fixed-width group keys
         /// and `count`, `sum`, `avg`, `min` or `max` of numbers runs as one fused
         /// operator in place of its partial aggregation, hash repartition and
         /// final aggregation. Each input partition begins in the partial
@@ -1175,7 +1175,7 @@ config_namespace! {
         /// once. It hands over to the partial and final
         /// aggregations' own code, which spills, when memory runs out. Other
         /// aggregations run as before
-        pub fused_aggregation: bool, default = false
+        pub fused_aggregation: bool, default = true
 
         /// Should DataFusion use row number estimates at the input to decide
         /// whether increasing parallelism is beneficial or not. By default,
