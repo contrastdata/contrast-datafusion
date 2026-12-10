@@ -2738,6 +2738,23 @@ impl<const K: usize> Phase1<K> {
         skip: Option<Skip>,
         states: bool,
     ) -> Result<()> {
+        // A loop of the rows that asks whether to skip each costs one without.
+        if skip.is_some() {
+            self.rows_skipping::<true>(groups, args, raw, skip, states)
+        } else {
+            self.rows_skipping::<false>(groups, args, raw, None, states)
+        }
+    }
+
+    /// [`Self::rows`], where `SKIPS` is whether `skip` is some.
+    fn rows_skipping<const SKIPS: bool>(
+        &mut self,
+        groups: &[ArrayRef],
+        args: &[Option<ArrayRef>],
+        raw: Option<&RawPlan>,
+        skip: Option<Skip>,
+        states: bool,
+    ) -> Result<()> {
         let plan = Arc::clone(&self.plan);
         let rows = groups[0].len();
         let key_data = groups
@@ -2753,7 +2770,7 @@ impl<const K: usize> Phase1<K> {
             .collect::<Vec<Option<((usize, u32), NullBuffer)>>>();
         if let Some(raw) = raw {
             self.hash(groups)?;
-            self.batch_raw(raw, &key_data, &key_nulls, args, skip);
+            self.batch_raw::<SKIPS>(raw, &key_data, &key_nulls, args, skip);
             return Ok(());
         }
         let string = plan.string;
@@ -2877,7 +2894,8 @@ impl<const K: usize> Phase1<K> {
                 // another key comes, or the table or the scratch changes, and `last` is
                 // forgotten.
                 unsafe {
-                    if let Some(skip) = &skip
+                    if SKIPS
+                        && let Some(skip) = &skip
                         && skip.skips(lo + i)
                     {
                         skipped += 1;
@@ -2903,7 +2921,7 @@ impl<const K: usize> Phase1<K> {
                                 text,
                                 len,
                             ))
-                        && !skip.is_some_and(|skip| skip.skips(lo + end))
+                        && !(SKIPS && skip.is_some_and(|skip| skip.skips(lo + end)))
                     {
                         end += 1;
                     }
@@ -3169,8 +3187,10 @@ impl<const K: usize> Phase1<K> {
         self.has_zero = false;
     }
 
-    /// Sends the rows of a batch straight to their partitions, as raw rows.
-    fn batch_raw(
+    /// Sends the rows of a batch straight to their partitions, as raw rows; `SKIPS` is
+    /// whether `skip` is some.
+    #[inline(never)]
+    fn batch_raw<const SKIPS: bool>(
         &mut self,
         raw: &RawPlan,
         key_data: &[arrow::array::ArrayData],
@@ -3285,7 +3305,8 @@ impl<const K: usize> Phase1<K> {
             let scratch = self.raw_scratch.as_ptr();
             let mut skipped = 0;
             for i in 0..n {
-                if let Some(skip) = &skip
+                if SKIPS
+                    && let Some(skip) = &skip
                     && skip.skips(lo + i)
                 {
                     skipped += 1;
