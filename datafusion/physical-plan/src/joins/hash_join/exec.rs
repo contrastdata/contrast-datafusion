@@ -1463,6 +1463,7 @@ impl HashJoinExecBuilder {
                 dynamic_filter: None,
                 spill_level: None,
                 build_room: None,
+                build_partitions: 1,
                 // Will be computed at when plan will be built.
                 cache: stub_properties(),
                 join_schema: Arc::new(Schema::empty()),
@@ -1509,6 +1510,13 @@ impl HashJoinExecBuilder {
     pub fn with_partition_mode(mut self, mode: PartitionMode) -> Self {
         self.exec.mode = mode;
         self.preserve_properties = false;
+        self
+    }
+
+    /// Set the metrics the join records into: those of another plan, to share them with it, as
+    /// with a join that runs in the place of another.
+    pub fn with_metrics(mut self, metrics: ExecutionPlanMetricsSet) -> Self {
+        self.exec.metrics = metrics;
         self
     }
 
@@ -1652,6 +1660,7 @@ impl HashJoinExecBuilder {
             fetch,
             spill_level,
             build_room,
+            build_partitions,
             // Recomputed.
             join_schema: _,
             column_indices: _,
@@ -1707,6 +1716,7 @@ impl HashJoinExecBuilder {
             fetch,
             spill_level,
             build_room,
+            build_partitions,
         })
     }
 
@@ -1719,6 +1729,16 @@ impl HashJoinExecBuilder {
     /// [`HashJoinExec::partition_build`].
     pub fn with_partition_build(mut self, build: Option<PartitionBuild>) -> Self {
         self.exec.as_partition = build;
+        self
+    }
+
+    /// Has a join that collects its build side build it as one of `partitions` partitions of a
+    /// hash-partitioned build side, as when it runs one partition of a partitioned join whose
+    /// probe rows several threads share: its keys are then that many times sparser than those
+    /// of a whole build side, which a table of its keys' range can still hold (see
+    /// [`array_map_key_range`]).
+    pub fn with_build_partitions(mut self, partitions: usize) -> Self {
+        self.exec.build_partitions = partitions.max(1);
         self
     }
 
@@ -1772,6 +1792,7 @@ impl From<&HashJoinExec> for HashJoinExecBuilder {
                 fetch: exec.fetch,
                 spill_level: exec.spill_level,
                 build_room: exec.build_room.clone(),
+                build_partitions: exec.build_partitions,
             },
             preserve_properties: true,
         }
@@ -2076,6 +2097,9 @@ pub struct HashJoinExec {
     /// The room a spilled join's table left, which this join of one of its groups takes its
     /// build side's bytes from before the pool.
     build_room: Option<Arc<Room>>,
+    /// The partitions of a hash-partitioned build side that the build side of this join, which
+    /// collects it, is one of: see [`HashJoinExecBuilder::with_build_partitions`].
+    build_partitions: usize,
 }
 
 #[derive(Clone)]
@@ -2334,6 +2358,12 @@ impl HashJoinExec {
     /// if there is a projection, the schema isn't the same as the output schema.
     pub fn join_schema(&self) -> &SchemaRef {
         &self.join_schema
+    }
+
+    /// The set of metrics the join records into, to share with a join that runs in its place,
+    /// see [`HashJoinExecBuilder::with_metrics`].
+    pub fn metrics_set(&self) -> &ExecutionPlanMetricsSet {
+        &self.metrics
     }
 
     /// The partitioning mode of this hash join
@@ -2987,6 +3017,7 @@ impl ExecutionPlan for HashJoinExec {
             as_partition: _,
             spill_level: _,
             build_room: _,
+            build_partitions: _,
             // How the rows of the build side are hashed, and whether it is
             // collected or partitioned: neither changes a row.
             random_state: _,
@@ -3381,7 +3412,7 @@ impl ExecutionPlan for HashJoinExec {
                         not_in,
                         array_map_created_count,
                         BuildMode::Ordinary,
-                        1,
+                        self.build_partitions,
                         summary_shape.clone(),
                         reuse,
                         spill.clone(),
@@ -3819,6 +3850,7 @@ impl ExecutionPlan for HashJoinExec {
             // spilled parent's table its groups' joins take bytes from
             spill_level: _,
             build_room: _,
+            build_partitions: _,
         } = self;
 
         if prepared_build.is_some() {
@@ -6657,6 +6689,50 @@ mod tests {
         #[values(8192, 10, 5, 2, 1)] batch_size: usize,
         #[values(true, false)] use_perfect_hash_join_as_possible: bool,
     ) {
+    }
+
+    /// A collected join that builds one of 16 partitions of a hash-partitioned build side takes
+    /// keys 16 times sparser for an array map, as a partitioned join does, and records into the
+    /// metrics it is given.
+    #[tokio::test]
+    async fn a_collected_join_of_one_of_many_build_partitions_maps_sparser_keys()
+    -> Result<()> {
+        // A quarter of the keys of their range, below the density of 0.5 set here.
+        let keys: Vec<i32> = (0..100).map(|k| k * 4).collect();
+        let left = build_table(("a1", &keys), ("b1", &keys), ("c1", &keys));
+        let right = build_table(("a2", &keys), ("b1", &keys), ("c2", &keys));
+        let on: JoinOn = vec![(
+            Arc::new(Column::new_with_schema("b1", &left.schema())?) as _,
+            Arc::new(Column::new_with_schema("b1", &right.schema())?) as _,
+        )];
+        let mut session_config = SessionConfig::default();
+        let execution = &mut session_config.options_mut().execution;
+        execution.perfect_hash_join_small_build_threshold = 0;
+        execution.perfect_hash_join_min_key_density = 0.5;
+        let context =
+            Arc::new(TaskContext::default().with_session_config(session_config));
+        for (partitions, array_map) in [(1, false), (16, true)] {
+            let metrics = ExecutionPlanMetricsSet::new();
+            let join = HashJoinExecBuilder::new(
+                Arc::clone(&left),
+                Arc::clone(&right),
+                on.clone(),
+                JoinType::Inner,
+            )
+            .with_partition_mode(PartitionMode::CollectLeft)
+            .with_build_partitions(partitions)
+            .with_metrics(metrics.clone())
+            .build_exec()?;
+            let batches = common::collect(join.execute(0, Arc::clone(&context))?).await?;
+            assert_eq!(
+                batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+                100
+            );
+            let recorded = metrics.clone_inner();
+            assert_eq!(recorded.output_rows(), Some(100), "{partitions} partitions");
+            assert_phj_used(&recorded, array_map);
+        }
+        Ok(())
     }
 
     fn prepare_task_ctx(
