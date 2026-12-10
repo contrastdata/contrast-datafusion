@@ -923,6 +923,21 @@ struct PartBuf {
     bytes: usize,
 }
 
+impl PartBuf {
+    /// Gives back what the current block holds beyond its rows, once no more come: the
+    /// rows then wait for phase 2 at their size. Returns the bytes given back.
+    fn trim(&mut self) -> usize {
+        let before = self.cur.capacity();
+        if before == self.cur.len() {
+            return 0;
+        }
+        self.cur.shrink_to_fit();
+        let freed = (before - self.cur.capacity()) * 8;
+        self.bytes -= freed;
+        freed
+    }
+}
+
 /// Copies a row of `stride` words.
 ///
 /// # Safety
@@ -2231,8 +2246,10 @@ const WINDOW: usize = 4;
 const CHUNK: usize = 1024;
 /// The bytes of rows a task of phase 1 holds, after the fallback, before it sends them on.
 const FALLBACK_BYTES: usize = 8 << 20;
-/// The rows of the largest block of a partition.
-const BLOCK_ROWS: usize = 4096;
+/// The bytes of the largest block of a partition. A task holds a block of each partition
+/// open, and blocks double up to this, so it bounds what the open blocks take beyond their
+/// rows (a task has hundreds of partitions), whatever the width of the rows.
+const BLOCK_BYTES: usize = 16 << 10;
 /// The rows that go straight to their partitions, for each row of those after which phase
 /// 1 decided that its table does not reduce them.
 const BYPASS: usize = 16;
@@ -2385,10 +2402,11 @@ impl<const K: usize> Phase1<K> {
         } else {
             &mut self.bufs[part]
         };
+        let most = (BLOCK_BYTES / (stride * 8)).max(16);
         let rows = if buf.cur.capacity() == 0 {
-            16
+            16.min(most)
         } else {
-            (buf.cur.capacity() / stride * 2).min(BLOCK_ROWS)
+            (buf.cur.capacity() / stride * 2).min(most)
         };
         let bytes = rows * stride * 8;
         // After the fallback a task holds no more than `FALLBACK_BYTES`, and takes them
@@ -3417,6 +3435,19 @@ impl<const K: usize> Phase1<K> {
         for part in 0..self.bufs.len() {
             self.sync(part, false);
             self.sync(part, true);
+            unused += self.raw_bufs[part].trim() + self.bufs[part].trim();
+            debug_assert!(
+                [&self.raw_bufs[part], &self.bufs[part]]
+                    .iter()
+                    .all(|buf| buf.bytes
+                        == 8 * buf
+                            .full
+                            .iter()
+                            .chain([&buf.cur])
+                            .map(Vec::len)
+                            .sum::<usize>()),
+                "the rows of a partition are held at their size"
+            );
             let mut buf = std::mem::take(&mut self.raw_bufs[part]);
             buf.rows = (buf.full.iter().map(Vec::len).sum::<usize>() + buf.cur.len())
                 .checked_div(width)
@@ -4129,6 +4160,27 @@ impl Phase2 {
         let width = K + plan.raw.as_ref().map_or(0, |raw| raw.words);
         if self.parts.len() < ways {
             self.parts.resize_with(ways, Default::default);
+        }
+        // The hash spreads the rows evenly over the parts: each takes its share and an
+        // eighth more, rather than doubling past it.
+        let shares = [
+            bufs.iter().map(|buf| buf.rows).sum::<usize>(),
+            raws.iter().map(|buf| buf.rows).sum::<usize>(),
+        ]
+        .map(|rows| {
+            if rows == 0 {
+                0
+            } else {
+                rows / ways + rows / ways / 8 + 16
+            }
+        });
+        for part in &mut self.parts[..ways] {
+            for (form, words) in [stride, width].into_iter().enumerate() {
+                let want = shares[form] * words;
+                if part[form].capacity() < want {
+                    part[form].reserve_exact(want - part[form].len());
+                }
+            }
         }
         for (form, (source, words)) in
             [(&bufs, stride), (&raws, width)].into_iter().enumerate()
