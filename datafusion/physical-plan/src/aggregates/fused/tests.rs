@@ -35,7 +35,7 @@ use futures::future::try_join_all;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
-use super::{Preagg, Tuning};
+use super::{OWN_FIRST_ROWS, Preagg, Tuning};
 use crate::ExecutionPlan;
 use crate::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
 use crate::common::collect;
@@ -328,6 +328,8 @@ fn tuning(rng: &mut StdRng, rows: usize) -> Tuning {
         partition_bits: of(rng, &[0, 2, 5, 8, 8, 11]) as u32,
         local_bytes: of(rng, &[1, 4 << 10, 64 << 10, 64 << 10]),
         max_local_bytes: 32 << 20,
+        own: rng.random_range(0..4) != 0,
+        remembers: rng.random(),
         preagg: match rng.random_range(0..4) {
             0 => Preagg::Always,
             1 => Preagg::Never,
@@ -501,13 +503,22 @@ impl Case {
 }
 
 fn session(batch_size: usize, tuning: Option<&Tuning>) -> SessionConfig {
-    let config = SessionConfig::new().with_batch_size(batch_size);
-    match tuning {
-        Some(tuning) => config
-            .set_bool(FUSED, true)
-            .with_extension(Arc::new(tuning.clone())),
-        None => config,
+    let mut config = SessionConfig::new().with_batch_size(batch_size);
+    let Some(tuning) = tuning else {
+        return config;
+    };
+    if tuning.probe_rows != Tuning::default().probe_rows {
+        // The partial aggregation in which the tasks begin stops by the thresholds of
+        // the session: here as soon as the table of phase 1 decides, so that few rows
+        // see the tasks leave it.
+        let execution = &mut config.options_mut().execution;
+        execution.skip_partial_aggregation_probe_rows_threshold = tuning.probe_rows;
+        execution.skip_partial_aggregation_probe_ratio_threshold =
+            1.0 / tuning.min_hit_inverse as f64;
     }
+    config
+        .set_bool(FUSED, true)
+        .with_extension(Arc::new(tuning.clone()))
 }
 
 fn context(config: SessionConfig) -> Arc<TaskContext> {
@@ -566,8 +577,8 @@ async fn run(plan: &Arc<AggregateExec>, context: &Arc<TaskContext>) -> Result<Ra
 /// How many of the cases `seeds` ran fused, how many of those handed over, and how many
 /// had too little memory for the plan's own operators too. Each other must give what the
 /// plan's own operators give.
-async fn compare(seeds: std::ops::Range<u64>) -> Result<(usize, usize, usize)> {
-    let (mut fused, mut fallbacks, mut out_of_memory) = (0, 0, 0);
+async fn compare(seeds: std::ops::Range<u64>) -> Result<Compared> {
+    let mut compared = Compared::default();
     for seed in seeds {
         let case = case(seed)?;
         let expected = run(&case.plan()?, &context(session(case.batch_size, None)))
@@ -601,7 +612,7 @@ async fn compare(seeds: std::ops::Range<u64>) -> Result<(usize, usize, usize)> {
                     case.memory.is_some() && (!fused || own.is_some()),
                     "seed {seed}, only the fused run failed: {error}: {case:?}"
                 );
-                out_of_memory += 1;
+                compared.out_of_memory += 1;
                 continue;
             }
         };
@@ -611,6 +622,9 @@ async fn compare(seeds: std::ops::Range<u64>) -> Result<(usize, usize, usize)> {
             0,
             "seed {seed}: {case:?}"
         );
+        let metrics = plan.metrics().unwrap();
+        let rows = |name: &str| metrics.sum_by_name(name).map_or(0, |m| m.as_usize());
+        let (own, input) = (rows("fused_own_rows"), rows("fused_input_rows"));
         drop(plan);
         if !ran.fused {
             // The plan's own operators twice: what they give is not this test's to judge.
@@ -625,10 +639,25 @@ async fn compare(seeds: std::ops::Range<u64>) -> Result<(usize, usize, usize)> {
                  fused:\n{ran}\nnot fused:\n{expected}"
             );
         }
-        fused += ran.fused as usize;
-        fallbacks += (ran.fallbacks > 0) as usize;
+        compared.fused += ran.fused as usize;
+        compared.fallbacks += (ran.fallbacks > 0) as usize;
+        compared.began_own += (own > 0) as usize;
+        compared.left_own += (own > 0 && own < input) as usize;
     }
-    Ok((fused, fallbacks, out_of_memory))
+    Ok(compared)
+}
+
+/// How many of the cases compared went which way.
+#[derive(Default)]
+struct Compared {
+    fused: usize,
+    /// Those that handed over to the plan's own final aggregations.
+    fallbacks: usize,
+    out_of_memory: usize,
+    /// Those whose tasks aggregated rows in the partial aggregation of the plan, and
+    /// those of them that left it before the end of the input.
+    began_own: usize,
+    left_own: usize,
 }
 
 /// The seeds are split so that the tests run side by side.
@@ -638,10 +667,15 @@ macro_rules! fuzz {
         async fn $name() -> Result<()> {
             let seeds: std::ops::Range<u64> = $seeds;
             let cases = seeds.clone().count();
-            let (fused, fallbacks, _) = compare(seeds).await?;
+            let compared = compare(seeds).await?;
             // The generator is of little use if few of its plans are ones that fuse.
+            let fused = compared.fused;
             assert!(fused * 2 > cases, "{fused} of {cases} cases ran fused");
-            assert!(fallbacks > 0);
+            assert!(compared.fallbacks > 0);
+            // Nor if its tasks do not begin in the partial aggregation of the plan and
+            // leave it, and do not stay in it either.
+            assert!(compared.left_own > 0);
+            assert!(compared.began_own > compared.left_own);
             Ok(())
         }
     )*};
@@ -666,9 +700,15 @@ async fn fuzz_seeds() -> Result<()> {
         seed.parse::<u64>()
             .map_err(|e| DataFusionError::External(Box::new(e)))
     };
-    let (fused, fallbacks, out_of_memory) = compare(parse(from)?..parse(to)?).await?;
+    let compared = compare(parse(from)?..parse(to)?).await?;
     println!(
-        "{fused} cases ran fused, {fallbacks} handed over, {out_of_memory} ran out of memory"
+        "{} cases ran fused, {} handed over, {} ran out of memory; {} began in the \
+         partial aggregation, {} of them left it",
+        compared.fused,
+        compared.fallbacks,
+        compared.out_of_memory,
+        compared.began_own,
+        compared.left_own
     );
     Ok(())
 }
@@ -1001,9 +1041,10 @@ async fn fused_table_grows_for_groups_that_recur() -> Result<()> {
         let case = null_keys(&[DataType::Int64], rows, groups, null_in)?;
         let expected = one_row_at_a_time(&case)?;
         let plan = case.plan()?;
-        // Room for a table of the groups.
+        // Room for a table of the groups, in tasks that begin in the table of phase 1.
         let large = Tuning {
             max_local_bytes: 32 << 20,
+            own: false,
             ..Default::default()
         };
         let ran = run(&plan, &context(session(8192, Some(&large)))).await?;
@@ -1020,6 +1061,7 @@ async fn fused_table_grows_for_groups_that_recur() -> Result<()> {
         // A table that does not grow holds a fraction of the groups.
         let small = Tuning {
             max_local_bytes: 0,
+            own: false,
             ..Default::default()
         };
         let plan = case.plan()?;
@@ -1046,6 +1088,73 @@ async fn fused_table_grows_for_groups_that_recur() -> Result<()> {
     assert_eq!(rows, 600_000);
     assert_eq!(context.memory_pool().reserved(), 0);
     Ok(())
+}
+
+#[tokio::test]
+async fn fused_tasks_begin_in_the_partial_aggregation() -> Result<()> {
+    // Not where the last run of a plan of the same shape ended up.
+    let tuning = Tuning {
+        remembers: false,
+        ..Default::default()
+    };
+    // A few groups, a third of them with a null key: the tasks stay to the end, and only
+    // the states of their groups go to the partitions.
+    let case = null_keys(&[DataType::Int64], 200_000, 300, 3)?;
+    let expected = one_row_at_a_time(&case)?;
+    let plan = case.plan()?;
+    let ran = run(&plan, &context(session(8192, Some(&tuning)))).await?;
+    assert!(ran.fused);
+    assert_eq!(batches_to_sort_string(&ran.batches.concat()), expected);
+    assert_eq!(rows_of(&plan, "fused_own_rows"), 200_000);
+    let states = rows_of(&plan, "fused_partitioned_rows");
+    assert!(states > 0 && states <= 4 * 301, "{states} states");
+
+    // Nearly unique keys: each task leaves after its first rows.
+    let case = null_keys(&[DataType::Int64], 400_000, 1 << 50, u32::MAX)?;
+    let expected = one_row_at_a_time(&case)?;
+    let plan = case.plan()?;
+    let ran = run(&plan, &context(session(8192, Some(&tuning)))).await?;
+    assert_eq!(batches_to_sort_string(&ran.batches.concat()), expected);
+    let own = rows_of(&plan, "fused_own_rows");
+    assert!((4 * OWN_FIRST_ROWS..=4 * (OWN_FIRST_ROWS + 1000)).contains(&own));
+    assert_eq!(rows_of(&plan, "fused_partitioned_rows"), 400_000);
+
+    // Asked not to, the tasks begin in the table of phase 1.
+    let tuning = Tuning {
+        own: false,
+        ..tuning
+    };
+    let plan = case.plan()?;
+    let ran = run(&plan, &context(session(8192, Some(&tuning)))).await?;
+    assert_eq!(batches_to_sort_string(&ran.batches.concat()), expected);
+    assert_eq!(rows_of(&plan, "fused_own_rows"), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn fused_runs_begin_where_the_last_ended_up() -> Result<()> {
+    // Keys of types no other test groups by, so that no other plan is of the same shape.
+    let types = [DataType::UInt32, DataType::Int16];
+    let tuning = Tuning::default();
+    // Nearly unique keys: the tasks of the first run leave the partial aggregation, and
+    // those of the runs after begin past it.
+    let case = null_keys(&types, 300_000, 1 << 30, u32::MAX)?;
+    let expected = one_row_at_a_time(&case)?;
+    let mut own = vec![];
+    for _ in 0..2 {
+        let plan = case.plan()?;
+        let ran = run(&plan, &context(session(8192, Some(&tuning)))).await?;
+        assert_eq!(batches_to_sort_string(&ran.batches.concat()), expected);
+        own.push(rows_of(&plan, "fused_own_rows"));
+    }
+    assert!(own[0] > 0 && own[1] == 0, "{own:?}");
+    Ok(())
+}
+
+/// The rows a metric of `plan` counted.
+fn rows_of(plan: &Arc<AggregateExec>, name: &str) -> usize {
+    let metrics = plan.metrics().unwrap();
+    metrics.sum_by_name(name).map_or(0, |m| m.as_usize())
 }
 
 /// `rows` rows of the value columns of `case` with keys of `types` made by `key`, in
@@ -1090,6 +1199,18 @@ async fn seconds(
         let ran = try_join_all(streams.into_iter().map(collect)).await?;
         let groups = ran.iter().flatten().map(RecordBatch::num_rows).sum();
         best = (best.0.min(started.elapsed().as_secs_f64()), groups);
+        if tuning.is_some() && setting("FUSED_METRICS", 0) != 0 {
+            let metrics = plan.metrics().unwrap();
+            let of = |name: &str| metrics.sum_by_name(name).map_or(0, |m| m.as_usize());
+            println!(
+                "  own {} partitioned {} passed {} grown {} shrunk {}",
+                of("fused_own_rows"),
+                of("fused_partitioned_rows"),
+                of("fused_passed_rows"),
+                of("fused_tables_grown"),
+                of("fused_tables_shrunk")
+            );
+        }
     }
     Ok(best)
 }
@@ -1114,7 +1235,11 @@ async fn time_groups() -> Result<()> {
         _ => 0x9e37_79b9_7f4a_7c15u64,
     };
     let runs = setting("FUSED_RUNS", 5);
+    let only = setting("FUSED_VALUES", 0u64);
     for values in [300u64, 1000, 10_000, 100_000, 1_000_000, 1 << 40] {
+        if only != 0 && only != values {
+            continue;
+        }
         let types = [DataType::Int64];
         let mut case = null_keys(&types, 8192, values, u32::MAX)?;
         if setting("FUSED_NARROW", 0) != 0 {
@@ -1124,10 +1249,19 @@ async fn time_groups() -> Result<()> {
         with_keys(&mut case, &types, 4_000_000, || {
             (rng.random_range(0..values).wrapping_mul(step), false)
         })?;
-        let (own, groups) = seconds(&case, None, runs).await?;
+        let own_runs = if setting("FUSED_ONLY", 0) != 0 {
+            1
+        } else {
+            runs
+        };
+        let (own, groups) = seconds(&case, None, own_runs).await?;
         let tuning = Tuning {
             local_bytes: setting("FUSED_LOCAL_BYTES", 64 << 10),
-            max_local_bytes: setting("FUSED_MAX_LOCAL_BYTES", 32 << 20),
+            max_local_bytes: setting(
+                "FUSED_MAX_LOCAL_BYTES",
+                Tuning::default().max_local_bytes,
+            ),
+            own: setting("FUSED_OWN", 1) != 0,
             ..Default::default()
         };
         let (fused, fused_groups) = seconds(&case, Some(&tuning), runs).await?;

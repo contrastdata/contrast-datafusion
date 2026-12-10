@@ -1167,10 +1167,12 @@ config_namespace! {
         /// (experimental) Whether a hash aggregation of fixed-width group keys
         /// and `count`, `sum`, `avg`, `min` or `max` of numbers runs as one fused
         /// operator in place of its partial aggregation, hash repartition and
-        /// final aggregation. The fused operator aggregates each input partition
-        /// in a small table that stays in a core's cache, passes on rows as
-        /// they are when the table does not reduce them, and builds each output
-        /// partition's hash table once. It hands over to the partial and final
+        /// final aggregation. Each input partition begins in the partial
+        /// aggregation, and leaves it when that would stop aggregating or its
+        /// table outgrows a core's cache: then it aggregates in a small table
+        /// that stays in the cache, passes on rows as they are when the table
+        /// does not reduce them, and builds each output partition's hash table
+        /// once. It hands over to the partial and final
         /// aggregations' own code, which spills, when memory runs out. Other
         /// aggregations run as before
         pub fused_aggregation: bool, default = false

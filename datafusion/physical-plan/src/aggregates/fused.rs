@@ -9,15 +9,19 @@
 //!
 //! - Group keys pack into one or two words, and a group's aggregate states sit beside its key in
 //!   one row, so that a row of input touches one place in memory.
-//! - Phase 1, one task per input partition: rows aggregate in a table small enough for the
-//!   cache, where a group that finds no room puts another out, to the buffer of its
-//!   partition. That suits keys that recur soon after they came. Where it puts many out,
-//!   the table grows once, up to a limit, to the size that would hold the groups were each
-//!   as likely as another, and stays as large only while it then puts few out: a few
-//!   thousand groups stay in it to the end, as they would in a partial aggregation, and a
-//!   table that does not hold its groups is as small as it began again. Where the table
-//!   reduces little, rows go to their partitions directly, as raw rows: the key and the
-//!   arguments, packed, which is less to write than their states.
+//! - Phase 1, one task per input partition, begins in the partial aggregation of the plan,
+//!   which aggregates few groups fastest, a column at a time ([`Own`]). It leaves it where
+//!   the groups are many: where that would stop aggregating, where nearly every row starts
+//!   a group, and where its table outgrows the cache while the table below holds the groups
+//!   that recur; and a run begins past it where most tasks of the last run of the plan left
+//!   it. The groups it holds go to their partitions as states. From then on rows
+//!   aggregate in a table small enough for the cache, where a group that finds no room puts
+//!   another out, to the buffer of its partition. That suits keys that recur soon after
+//!   they came. Where the table reduces little, rows go to their partitions directly, as
+//!   raw rows: the key and the arguments, packed, which is less to write than their states.
+//!   (Where a task does not begin in the partial aggregation, as tests ask, a table that
+//!   puts many groups out grows once, up to a limit, to the size that would hold them were
+//!   each as likely as another, and stays as large only while it then puts few out.)
 //! - A group's partition is the output partition the exchange would send it to (so the output
 //!   is hash partitioned as the plan says), split again by bits of the hash of its key. The
 //!   partitions are few, because a row costs phase 1 more the more there are.
@@ -62,7 +66,11 @@ use futures::StreamExt;
 use parking_lot::Mutex;
 use tokio::sync::watch;
 
-use super::hash_stream::FinalHashAggregateStream;
+use super::aggregate_hash_table::{AggregateHashTable, PartialMarker};
+use super::group_counts::GroupCounts;
+use super::hash_stream::{CacheFlush, FinalHashAggregateStream, skip_aggregation_probe};
+use super::pool_share::PoolShare;
+use super::skip_partial::SkipAggregationProbe;
 use super::{AggregateExec, AggregateMode};
 use crate::aggregates::order::GroupClusteringMode;
 use crate::metrics::{BaselineMetrics, Count, MetricBuilder, Time};
@@ -94,6 +102,12 @@ pub(crate) struct Tuning {
     /// The most bytes it grows to, where the groups that recur are more than it holds:
     /// about what stays in a core's own cache.
     pub(crate) max_local_bytes: usize,
+    /// Whether a task of phase 1 begins in the partial aggregation of the plan, which it
+    /// leaves when that would stop aggregating: see [`Own`].
+    pub(crate) own: bool,
+    /// Whether a run begins where most tasks of the last run of the same plan ended up:
+    /// past the partial aggregation if they left it.
+    pub(crate) remembers: bool,
     pub(crate) preagg: Preagg,
     /// The rows after which phase 1 decides whether its table reduces them. Sixteen times
     /// as many then go straight to their partitions before it tries its table again.
@@ -125,6 +139,8 @@ impl Default for Tuning {
             partition_bits: 8,
             local_bytes: 64 << 10,
             max_local_bytes: 1 << 20,
+            own: true,
+            remembers: true,
             preagg: Preagg::Auto,
             probe_rows: 1 << 16,
             min_hit_inverse: 8,
@@ -261,6 +277,8 @@ impl RawPlan {
 #[derive(Debug, Clone)]
 pub(super) struct FusedPlan {
     input: Arc<dyn ExecutionPlan>,
+    /// The partial aggregation of the plan, in which the tasks of phase 1 begin.
+    partial: Arc<dyn ExecutionPlan>,
     schema: SchemaRef,
     /// The schema of the partial aggregation's output: the keys, then the states as the
     /// final aggregation of the plan reads them.
@@ -293,6 +311,9 @@ pub(super) struct FusedPlan {
     nulls: Option<Arc<FusedPlan>>,
     /// Whether this is the plan of the rows with a null key column.
     of_nulls: bool,
+    /// Whether the tasks of phase 1 begin in the partial aggregation of the plan: see
+    /// [`Own`].
+    begins_own: bool,
 }
 
 impl FusedPlan {
@@ -322,6 +343,12 @@ impl FusedPlan {
             (1usize << (usize::BITS - 1 - slots.leading_zeros())).clamp(1 << 8, 1 << 22)
         };
         let first = slots(self.tuning.local_bytes);
+        if self.begins_own {
+            // Groups that recur and are more than the table holds are few enough for the
+            // partial aggregation of the plan, which a task leaves only for more than a
+            // core's cache holds: a table that grows holds them no better.
+            return (first, first);
+        }
         (first, slots(self.tuning.max_local_bytes).max(first))
     }
 }
@@ -625,11 +652,14 @@ pub(super) fn try_plan(agg: &AggregateExec, context: &TaskContext) -> Option<Fus
         .flatten()
         .filter(|raw| raw.words < w);
 
+    // The states of groups with a null key column go to partitions of their own.
+    let begins_own = cfg.own && cfg.preagg == Preagg::Auto && null_keys.is_some();
     let outputs = *outputs;
     let output_bits = outputs.next_power_of_two().trailing_zeros();
     let sub_bits = cfg.partition_bits.saturating_sub(output_bits).min(12);
     let mut plan = FusedPlan {
         input,
+        partial: Arc::clone(exchange.input()),
         schema,
         state_schema,
         group_exprs,
@@ -648,6 +678,7 @@ pub(super) fn try_plan(agg: &AggregateExec, context: &TaskContext) -> Option<Fus
         raw,
         nulls: None,
         of_nulls: false,
+        begins_own,
     };
     (plan.local_slots, plan.max_local_slots) = plan.local_slots();
     if let Some((keys, k)) = null_keys {
@@ -1172,9 +1203,35 @@ struct Shared {
     stage: Arc<watch::Sender<Stage>>,
     /// Per output partition, where the states arrive after the fallback.
     receivers: Mutex<Vec<Option<DistributionReceiver<RecordBatch>>>>,
+    /// Where the tasks that began in the partial aggregation of the plan record whether
+    /// they left it, if the run remembers that: the tasks that ended so far that did,
+    /// and that did not.
+    remember: Option<Arc<dyn ExecutionPlan>>,
+    own_left: AtomicUsize,
+    own_stayed: AtomicUsize,
 }
 
 impl Shared {
+    /// Records that a task that began in the partial aggregation of the plan ended, and
+    /// whether it left it: whether most did is what the next run of the plan goes by.
+    fn ended_own(&self, left: bool) {
+        let Some(partial) = &self.remember else {
+            return;
+        };
+        let Some(agg) = partial.downcast_ref::<AggregateExec>() else {
+            return;
+        };
+        let (count, other) = if left {
+            (&self.own_left, &self.own_stayed)
+        } else {
+            (&self.own_stayed, &self.own_left)
+        };
+        let mine = count.fetch_add(1, Ordering::AcqRel) + 1;
+        let others = other.load(Ordering::Acquire);
+        let most_left = if left { mine > others } else { others > mine };
+        agg.group_counts.record_fused_left(agg, most_left);
+    }
+
     fn start_fallback(&self) {
         self.fallback.store(true, Ordering::Release);
         self.stage.send_if_modified(|stage| {
@@ -1227,6 +1284,8 @@ struct Phase1Metrics {
     rows: Count,
     passed: Count,
     partitioned: Count,
+    /// The rows aggregated in the partial aggregation of the plan.
+    own: Count,
     /// The times a table of phase 1 grew, and the times one that had grown was made as
     /// small as it began again.
     grown: Count,
@@ -1341,6 +1400,17 @@ impl Fused {
             fallback: AtomicBool::new(false),
             stage: Arc::new(stage_sender),
             receivers: Mutex::new(receivers.into_iter().map(Some).collect()),
+            remember: (plan.begins_own && plan.tuning.remembers)
+                .then(|| Arc::clone(&plan.partial)),
+            own_left: AtomicUsize::new(0),
+            own_stayed: AtomicUsize::new(0),
+        });
+        // Where most tasks of the last run of the plan left the partial aggregation, the
+        // tasks of this one begin past it.
+        let past_own = shared.remember.as_ref().is_some_and(|partial| {
+            partial
+                .downcast_ref::<AggregateExec>()
+                .is_some_and(|agg| agg.group_counts.fused_left(agg) == Some(true))
         });
         let remaining = Arc::new(AtomicUsize::new(inputs));
         let mut tasks = vec![];
@@ -1354,6 +1424,7 @@ impl Fused {
                     .global_counter("fused_passed_rows"),
                 partitioned: MetricBuilder::new(&agg.metrics)
                     .global_counter("fused_partitioned_rows"),
+                own: MetricBuilder::new(&agg.metrics).global_counter("fused_own_rows"),
                 grown: MetricBuilder::new(&agg.metrics)
                     .global_counter("fused_tables_grown"),
                 shrunk: MetricBuilder::new(&agg.metrics)
@@ -1369,6 +1440,11 @@ impl Fused {
             let plan = Arc::clone(plan);
             let batch_size = context.session_config().batch_size().max(1);
             let shared = Arc::clone(&shared);
+            let own = if past_own {
+                None
+            } else {
+                Own::new(&plan, context, partition)?
+            };
             tasks.push(SpawnedTask::spawn(async move {
                 let failed = Arc::clone(&shared);
                 let result = match plan.k {
@@ -1376,6 +1452,7 @@ impl Fused {
                         phase1::<1>(
                             plan,
                             input,
+                            own,
                             shared,
                             &guard.senders,
                             batch_size,
@@ -1387,6 +1464,7 @@ impl Fused {
                         phase1::<2>(
                             plan,
                             input,
+                            own,
                             shared,
                             &guard.senders,
                             batch_size,
@@ -1398,6 +1476,7 @@ impl Fused {
                         phase1::<3>(
                             plan,
                             input,
+                            own,
                             shared,
                             &guard.senders,
                             batch_size,
@@ -1409,6 +1488,7 @@ impl Fused {
                         phase1::<4>(
                             plan,
                             input,
+                            own,
                             shared,
                             &guard.senders,
                             batch_size,
@@ -1956,6 +2036,192 @@ fn raw_states(plan: &FusedPlan, bufs: &[&PartBuf], states: &mut Vec<u64>) {
     unsafe { apply_raw(plan, raw, &into, &from) };
 }
 
+/// What the states of a batch of the partial aggregation of the plan add to the states of
+/// their groups: `states` holds a column for each state of each aggregate, in order.
+fn state_ops(plan: &FusedPlan, states: &[Option<ArrayRef>]) -> Vec<Op> {
+    let mut columns = states.iter().map(|state| state.as_ref());
+    let mut next = || columns.next().flatten().expect("a column for each state");
+    let mut ops = vec![];
+    for agg in &plan.aggs {
+        // A count is added to the count held, as a sum that sets no flag is.
+        let count = |values: *const u64, off: usize| Op {
+            kind: Kind::SumU64,
+            off,
+            flag: 0,
+            values,
+            nulls: None,
+        };
+        match agg.kind {
+            Kind::CountStar | Kind::Count => {
+                let counts = next().as_primitive::<Int64Type>();
+                ops.push(count(counts.values().as_ptr().cast::<u64>(), agg.off));
+            }
+            Kind::Avg => {
+                let counts = next().as_primitive::<UInt64Type>();
+                ops.push(count(counts.values().as_ptr(), agg.off));
+                let sums = next().as_primitive::<Float64Type>();
+                ops.push(Op {
+                    kind: Kind::SumF64,
+                    off: agg.off + 1,
+                    flag: 0,
+                    values: sums.values().as_ptr().cast::<u64>(),
+                    nulls: sums.nulls().filter(|n| n.null_count() > 0).cloned(),
+                });
+            }
+            _ => ops.push(Op::new(agg, Some(next()))),
+        }
+    }
+    ops
+}
+
+/// The partial aggregation of the plan, in which a task of phase 1 begins.
+///
+/// A few groups are aggregated fastest a column at a time in a table that holds them
+/// all, as the partial aggregation of the plan does: the task has its table, and leaves
+/// it where the groups are many, and the rows that follow go to the table of phase 1 and
+/// the partitions, which do better with many groups than what the partial aggregation
+/// does instead. So few groups cost what they cost the plan, and many what they cost
+/// phase 1. The groups the task holds when it leaves go to their partitions as states.
+///
+/// The task leaves where the partial aggregation would stop aggregating its input or would
+/// empty its table to keep it in the cache, by the rules of the partial aggregation itself,
+/// and where the memory pool refuses the table. It leaves sooner where nearly each of the
+/// first [`OWN_FIRST_ROWS`] rows starts a group, as rows of nearly unique keys do (keys of
+/// fewer groups are seen to recur in more rows than these). Where the partial aggregation
+/// lets its table grow on past the cache, as it does for a table whose rows start fewer and
+/// fewer groups, such keys may still recur soon after they came, and a table that stays in
+/// the cache then holds them as well: the task sends [`OWN_TRY_ROWS`] rows to the table of
+/// phase 1 to see, leaves if one in [`OWN_HIT_INVERSE`] found its group there, and
+/// otherwise stays.
+///
+/// Where most tasks of the last run of the same plan left, those of the next begin past it
+/// ([`Tuning::remembers`]): what a task aggregates before it leaves costs more than it
+/// would in the table of phase 1.
+struct Own {
+    table: AggregateHashTable<PartialMarker>,
+    skip: Option<SkipAggregationProbe>,
+    cache: CacheFlush,
+    /// Whether the rows go to the table of phase 1, to see whether they find their
+    /// groups there, and whether they went.
+    tries: bool,
+    tried: bool,
+    /// The memory of the table.
+    reservation: MemoryReservation,
+    share: PoolShare,
+    /// Where the groups of a partition that stayed to the end are recorded, as the
+    /// partial aggregation records them for the runs that follow.
+    counts: Arc<GroupCounts>,
+    partition: usize,
+    /// The rows aggregated.
+    rows: usize,
+}
+
+/// What a task in the partial aggregation of the plan does after a batch.
+enum After {
+    Stays,
+    /// Sends a window of rows to the table of phase 1, to see.
+    Tries,
+    Leaves,
+}
+
+/// A task leaves a partial aggregation whose table grows past the cache if one row in
+/// this many of a window finds its group in the table of phase 1.
+const OWN_HIT_INVERSE: usize = 2;
+
+/// The rows a task in the partial aggregation of the plan sends to the table of phase 1 to
+/// see whether they find their groups there.
+const OWN_TRY_ROWS: usize = 1 << 14;
+
+/// The rows after which a task in the partial aggregation of the plan first sees whether
+/// they start so many groups that it leaves: [`OWN_FIRST_PERMILLE`] in a thousand.
+const OWN_FIRST_ROWS: usize = 1 << 15;
+const OWN_FIRST_PERMILLE: usize = 950;
+
+impl Own {
+    /// The partial aggregation of partition `partition` of the input, where the tasks
+    /// begin in it.
+    fn new(
+        plan: &FusedPlan,
+        context: &Arc<TaskContext>,
+        partition: usize,
+    ) -> Result<Option<Self>> {
+        if !plan.begins_own {
+            return Ok(None);
+        }
+        let Some(agg) = plan.partial.downcast_ref::<AggregateExec>() else {
+            return Ok(None);
+        };
+        let mut table = AggregateHashTable::<PartialMarker>::new(
+            agg,
+            partition,
+            Arc::clone(&agg.schema),
+            context.session_config().batch_size(),
+        )?;
+        let reservation = MemoryConsumer::new(format!("FusedAggregate[{partition}]"))
+            .with_can_spill(true)
+            .register(context.memory_pool());
+        table.reserve_expected_groups(agg, context.memory_pool().as_ref(), &reservation);
+        super::reserve_initial_table(&reservation, table.memory_size());
+        Ok(Some(Self {
+            table,
+            skip: skip_aggregation_probe(agg, context, partition),
+            cache: CacheFlush::of(agg),
+            tries: false,
+            tried: false,
+            reservation,
+            share: PoolShare::new(
+                context.memory_pool(),
+                agg.cache.output_partitioning().partition_count(),
+            ),
+            counts: agg.group_counts.shared(),
+            partition,
+            rows: 0,
+        }))
+    }
+
+    /// Aggregates a batch, and says what the task does next.
+    fn batch(&mut self, batch: &RecordBatch) -> Result<After> {
+        let rows = batch.num_rows();
+        let before = self.table.building_group_count();
+        self.table.aggregate_batch(batch)?;
+        let groups = self.table.building_group_count();
+        let first = self.rows < OWN_FIRST_ROWS;
+        self.rows += rows;
+        if first
+            && self.rows >= OWN_FIRST_ROWS
+            && groups * 1000 >= self.rows * OWN_FIRST_PERMILLE
+        {
+            return Ok(After::Leaves);
+        }
+        if let Some(skip) = &mut self.skip {
+            skip.update_state_with_table(rows, groups - before, groups);
+            if skip.should_skip() {
+                return Ok(After::Leaves);
+            }
+        }
+        let grew = self.cache.grows();
+        if self.cache.emits_after(rows, groups) {
+            return Ok(After::Leaves);
+        }
+        let size = self.table.memory_size_for_next_batch(rows);
+        let growth = size.saturating_sub(self.table.memory_size());
+        match self
+            .share
+            .try_reserve_ahead(&self.reservation, size, growth)
+        {
+            Ok(()) => {}
+            Err(DataFusionError::ResourcesExhausted(_)) => return Ok(After::Leaves),
+            Err(error) => return Err(error),
+        }
+        Ok(if !grew && self.cache.grows() && !self.tried {
+            self.tried = true;
+            After::Tries
+        } else {
+            After::Stays
+        })
+    }
+}
+
 /// The slots a group may take in the table of phase 1, from the one its hash names.
 const WINDOW: usize = 4;
 /// The rows phase 1 handles at a time.
@@ -2041,6 +2307,12 @@ struct Phase1<const K: usize> {
     window_rows: usize,
     window_hits: usize,
     window_evicted: usize,
+    /// The rows of the last window decided on, and those of them that found their group.
+    judged: Option<(usize, usize)>,
+    /// The partial aggregation of the plan, while the task is in it, and whether the
+    /// task began in it.
+    own: Option<Own>,
+    began_own: bool,
     side: SideMap,
     /// Phase 1 of the rows with a null key column, from the first of them.
     nulls: Option<Box<dyn NullRows>>,
@@ -2108,6 +2380,9 @@ impl<const K: usize> Phase1<K> {
             window_rows: 0,
             window_hits: 0,
             window_evicted: 0,
+            judged: None,
+            own: None,
+            began_own: false,
             side: HashMap::new(),
             nulls: None,
             metrics,
@@ -2213,6 +2488,9 @@ impl<const K: usize> Phase1<K> {
         }
         self.metrics.rows.add(rows);
         self.seen += rows;
+        if self.own_batch(batch)? {
+            return Ok(());
+        }
         let groups = plan
             .group_exprs
             .iter()
@@ -2243,16 +2521,33 @@ impl<const K: usize> Phase1<K> {
                 }))
             })
             .collect::<Result<Vec<_>>>()?;
+        self.split(&groups, &args, raw, &batch.schema(), false)?;
+        self.tried()
+    }
 
+    /// Aggregates or partitions the rows of a batch, those with a null key column apart
+    /// from the others: their key columns and the arguments of the aggregates, as raw
+    /// rows keep them with `raw`, or with `states` the states of the partial aggregation
+    /// of the plan, a column for each, which go to the partitions of their groups.
+    fn split(
+        &mut self,
+        groups: &[ArrayRef],
+        args: &[Option<ArrayRef>],
+        raw: Option<&RawPlan>,
+        schema: &Schema,
+        states: bool,
+    ) -> Result<()> {
+        let plan = Arc::clone(&self.plan);
+        let rows = groups[0].len();
         // Rows with a null key column are aggregated apart: their keys take more bits.
         let mut nulls: Option<NullBuffer> = None;
-        for array in &groups {
+        for array in groups {
             if let Some(more) = array.logical_nulls().filter(|n| n.null_count() > 0) {
                 nulls = NullBuffer::union(nulls.as_ref(), Some(&more));
             }
         }
         let Some(nulls) = nulls else {
-            return self.rows(&groups, &args, raw, None);
+            return self.rows(groups, args, raw, None, states);
         };
         let valid = BooleanArray::new(nulls.inner().clone(), None);
         let pick = |by: &BooleanArray| {
@@ -2271,7 +2566,6 @@ impl<const K: usize> Phase1<K> {
         // The fewer of the two kinds of rows are copied out of the batch. The others stay
         // where they are, and what aggregates them skips the rows of the other kind.
         let few_nulls = nulls.null_count() * 2 <= rows;
-        let schema = batch.schema();
         if let Some(null_plan) = &plan.nulls {
             let phase = self.nulls.get_or_insert_with(|| {
                 null_rows(
@@ -2282,20 +2576,36 @@ impl<const K: usize> Phase1<K> {
             });
             if few_nulls {
                 let (groups, mut args) = pick(&not(&valid)?)?;
-                phase.null_rows(&groups, &mut args, raw.is_some(), &schema, None)?;
+                phase.null_rows(
+                    &groups,
+                    &mut args,
+                    raw.is_some(),
+                    schema,
+                    None,
+                    states,
+                )?;
             } else {
                 let skip = Some(Skip {
                     valid: &nulls,
                     skips: true,
                 });
-                let mut args = args.clone();
-                phase.null_rows(&groups, &mut args, raw.is_some(), &schema, skip)?;
+                let mut args = args.to_vec();
+                phase.null_rows(
+                    groups,
+                    &mut args,
+                    raw.is_some(),
+                    schema,
+                    skip,
+                    states,
+                )?;
             }
         } else {
+            // A task whose rows with a null key column go to the map begins here.
+            debug_assert!(!states);
             let (groups, mut args) = pick(&not(&valid)?)?;
             if let Some(raw) = raw {
                 // The map takes the arguments as the aggregates do.
-                aggregate_args(&plan, raw, &mut args, &schema)?;
+                aggregate_args(&plan, raw, &mut args, schema)?;
             }
             let mut hashes = vec![0; groups[0].len()];
             create_hashes(
@@ -2313,10 +2623,108 @@ impl<const K: usize> Phase1<K> {
                 valid: &nulls,
                 skips: false,
             });
-            return self.rows(&groups, &args, raw, skip);
+            return self.rows(groups, args, raw, skip, states);
         }
         let (groups, args) = pick(&valid)?;
-        self.rows(&groups, &args, raw, None)
+        self.rows(&groups, &args, raw, None, states)
+    }
+
+    /// Aggregates a batch in the partial aggregation of the plan, while the task is in
+    /// it. Returns whether it did: otherwise the batch is still to aggregate.
+    fn own_batch(&mut self, batch: &RecordBatch) -> Result<bool> {
+        let Some(own) = &mut self.own else {
+            return Ok(false);
+        };
+        if self.fallback {
+            // The final aggregations wait for what the task holds.
+            self.leave_own()?;
+            return Ok(false);
+        }
+        if own.tries {
+            return Ok(false);
+        }
+        self.metrics.own.add(batch.num_rows());
+        match own.batch(batch)? {
+            After::Stays => {}
+            After::Tries => {
+                own.tries = true;
+                self.judged = None;
+            }
+            After::Leaves => self.leave_own()?,
+        }
+        Ok(true)
+    }
+
+    /// Decides, once a window of rows went to the table to see whether they find their
+    /// groups there, between it and the partial aggregation of the plan.
+    fn tried(&mut self) -> Result<()> {
+        let Some(own) = &mut self.own else {
+            return Ok(());
+        };
+        let Some((seen, hits)) = self.judged.filter(|_| own.tries) else {
+            return Ok(());
+        };
+        own.tries = false;
+        if hits * OWN_HIT_INVERSE >= seen {
+            return self.leave_own();
+        }
+        // The partial aggregation goes on. What the table holds waits in the partitions.
+        self.flush();
+        self.reset();
+        self.bypass_left = 0;
+        self.window_rows = 0;
+        self.window_hits = 0;
+        self.window_evicted = 0;
+        Ok(())
+    }
+
+    /// Leaves the partial aggregation of the plan, if the task is in it: its groups go to
+    /// their partitions as states.
+    fn leave_own(&mut self) -> Result<()> {
+        let Some(mut own) = self.own.take() else {
+            return Ok(());
+        };
+        let Some(states) = own.table.take_state_batch()? else {
+            return Ok(());
+        };
+        own.reservation.resize(states.get_array_memory_size());
+        let plan = Arc::clone(&self.plan);
+        let keys = plan.group_exprs.len();
+        let mut columns = states.columns()[keys..].iter();
+        let mut args = vec![];
+        for agg in &plan.aggs {
+            for _ in 0..=(agg.kind == Kind::Avg) as usize {
+                let state = columns.next().expect("a column for each state");
+                // The least and the greatest are states as wide as the arguments.
+                args.push(Some(match &agg.cast_to {
+                    Some(wide) => cast(state, wide)?,
+                    None => Arc::clone(state),
+                }));
+            }
+        }
+        self.split(
+            &states.columns()[..keys],
+            &args,
+            None,
+            &states.schema(),
+            true,
+        )
+    }
+
+    /// Ends the input: a task still in the partial aggregation of the plan leaves it.
+    fn end(&mut self) -> Result<()> {
+        if self.began_own {
+            self.shared.ended_own(self.own.is_none());
+        }
+        if let Some(own) = &self.own
+            && !self.fallback
+            && !own.tries
+        {
+            // The table held all the groups of the partition, as the plan's would have.
+            own.counts
+                .record(own.partition, own.table.building_group_count());
+        }
+        self.leave_own()
     }
 
     /// Aggregates or partitions rows, but those to `skip`: their key columns, of which a
@@ -2328,10 +2736,10 @@ impl<const K: usize> Phase1<K> {
         args: &[Option<ArrayRef>],
         raw: Option<&RawPlan>,
         skip: Option<Skip>,
+        states: bool,
     ) -> Result<()> {
         let plan = Arc::clone(&self.plan);
         let rows = groups[0].len();
-        let mut hashed = false;
         let key_data = groups
             .iter()
             .map(|array| array.to_data())
@@ -2352,23 +2760,25 @@ impl<const K: usize> Phase1<K> {
         let strings = (plan.keys.iter().zip(groups).zip(&key_nulls))
             .find(|((col, _), _)| col.string)
             .map(|((_, array), nulls)| (Strings::new(array), nulls));
-        let ops = plan
-            .aggs
-            .iter()
-            .zip(args)
-            .map(|(agg, array)| Op::new(agg, array.as_ref()))
-            .collect::<Vec<_>>();
+        let ops = if states {
+            state_ops(&plan, args)
+        } else {
+            plan.aggs
+                .iter()
+                .zip(args)
+                .map(|(agg, array)| Op::new(agg, array.as_ref()))
+                .collect::<Vec<_>>()
+        };
         let foff = plan.flags_off.unwrap_or(0);
         let stride = plan.stride();
         let kw = plan.kw();
         let outputs = plan.outputs as u64;
         let outputs_mask = outputs.is_power_of_two().then(|| outputs - 1);
         let (subs, sub_shift) = (self.subs as u32, 64 - plan.sub_bits);
-        // The hash of a key with a string is made of the exchange's.
-        if string && !hashed {
-            self.hash(groups)?;
-            hashed = true;
-        }
+        // The hashes of the exchange choose the partitions of the groups, and that of a
+        // key with a string is made of them.
+        self.hash(groups)?;
+
         // The key of the row before, where it went, and its string.
         let mut last: Option<([u64; K], *mut u64)> = None;
         let mut last_string = 0usize;
@@ -2431,11 +2841,8 @@ impl<const K: usize> Phase1<K> {
                 }
             }
 
-            let bypass = self.bypass_left > 0;
-            if bypass && !hashed {
-                self.hash(groups)?;
-                hashed = true;
-            }
+            // States go straight to their partitions: each is a group already.
+            let bypass = self.bypass_left > 0 || states;
             let mut hits = 0;
             let mut passed = 0;
             let mut evicted = 0;
@@ -2445,171 +2852,148 @@ impl<const K: usize> Phase1<K> {
             let zero_slot = self.cap + WINDOW;
             let scratch = self.scratch.as_mut_ptr();
             let mut i = 0;
-            loop {
-                // The hashes of the exchange are made when the first row of the batch asks
-                // for its partition, and the rows go on from that row: rows that find their
-                // groups in the table do not ask.
-                let exchange = if hashed {
-                    self.exchange_hashes[lo..lo + n].as_ptr()
+            let exchange = self.exchange_hashes[lo..lo + n].as_ptr();
+            // The partition of row `i` of the chunk, whose key has the hash `hash`.
+            let part_of = move |i: usize, hash: u64| -> u32 {
+                let sub = if subs == 1 {
+                    0
                 } else {
-                    std::ptr::null()
+                    (hash >> sub_shift) as u32
                 };
-                // The partition of row `i` of the chunk, whose key has the hash `hash`.
-                let part_of = move |i: usize, hash: u64| -> u32 {
-                    let sub = if subs == 1 {
-                        0
+                // SAFETY: `i` < n, and the hashes are not written while a chunk is handled.
+                let exchange = unsafe { *exchange.add(i) };
+                let output = match outputs_mask {
+                    Some(mask) => exchange & mask,
+                    None => exchange % outputs,
+                };
+                output as u32 * subs + sub
+            };
+            while i < n {
+                // SAFETY: the keys and the strings have `n` elements, the exchange's hashes
+                // one for each row of the batch, and the scratch and its partitions CHUNK
+                // >= n rows; the slots of the window and the zero slot are within the
+                // table, in rows of `stride` >= K words; where the row before went is a
+                // row of the table or of the scratch, which holds its group until a row of
+                // another key comes, or the table or the scratch changes, and `last` is
+                // forgotten.
+                unsafe {
+                    if let Some(skip) = &skip
+                        && skip.skips(lo + i)
+                    {
+                        skipped += 1;
+                        i += 1;
+                        continue;
+                    }
+                    let key = *self.keys.get_unchecked(i);
+                    let (text, len) = if string {
+                        (
+                            *self.strings.get_unchecked(i) as *const u8,
+                            key[K - 1] as usize,
+                        )
                     } else {
-                        (hash >> sub_shift) as u32
+                        (std::ptr::null(), 0)
                     };
-                    // SAFETY: `i` < n, and the hashes are made, as those who ask have seen
-                    // to, and not written while a chunk is handled.
-                    let exchange = unsafe { *exchange.add(i) };
-                    let output = match outputs_mask {
-                        Some(mask) => exchange & mask,
-                        None => exchange % outputs,
-                    };
-                    output as u32 * subs + sub
-                };
-                while i < n {
-                    // SAFETY: the keys and the strings have `n` elements, the exchange's hashes
-                    // one for each row of the batch, and the scratch and its partitions CHUNK
-                    // >= n rows; the slots of the window and the zero slot are within the
-                    // table, in rows of `stride` >= K words; where the row before went is a
-                    // row of the table or of the scratch, which holds its group until a row of
-                    // another key comes, or the table or the scratch changes, and `last` is
-                    // forgotten.
-                    unsafe {
-                        if let Some(skip) = &skip
-                            && skip.skips(lo + i)
-                        {
-                            skipped += 1;
-                            i += 1;
-                            continue;
+                    // The rows after this one with its key are of its group too.
+                    let mut end = i + 1;
+                    while end < n
+                        && *self.keys.get_unchecked(end) == key
+                        && (!string
+                            || bytes_eq(
+                                *self.strings.get_unchecked(end) as *const u8,
+                                text,
+                                len,
+                            ))
+                        && !skip.is_some_and(|skip| skip.skips(lo + end))
+                    {
+                        end += 1;
+                    }
+                    let state = if let Some((last_key, state)) = last
+                        && last_key == key
+                        && (!string || bytes_eq(last_string as *const u8, text, len))
+                    {
+                        hits += 1;
+                        state
+                    } else if bypass {
+                        // The row is made here, in the cache, and moves to its partition
+                        // after the chunk: a row made there waits for memory to arrive.
+                        let row = scratch.add(passed * stride);
+                        zero_row(row, stride);
+                        for (word, value) in key.iter().enumerate() {
+                            *row.add(word) = *value;
                         }
-                        let key = *self.keys.get_unchecked(i);
-                        let (text, len) = if string {
-                            (
-                                *self.strings.get_unchecked(i) as *const u8,
-                                key[K - 1] as usize,
-                            )
-                        } else {
-                            (std::ptr::null(), 0)
-                        };
-                        // The rows after this one with its key are of its group too.
-                        let mut end = i + 1;
-                        while end < n
-                            && *self.keys.get_unchecked(end) == key
-                            && (!string
-                                || bytes_eq(
-                                    *self.strings.get_unchecked(end) as *const u8,
-                                    text,
-                                    len,
-                                ))
-                            && !skip.is_some_and(|skip| skip.skips(lo + end))
-                        {
-                            end += 1;
+                        if string {
+                            *row.add(K) = self.arena.put(text, len) as u64;
                         }
-                        let state = if let Some((last_key, state)) = last
-                            && last_key == key
-                            && (!string || bytes_eq(last_string as *const u8, text, len))
-                        {
+                        *self.scratch_parts.get_unchecked_mut(passed) =
+                            part_of(i, hash_of(&key, string));
+                        passed += 1;
+                        row.add(kw)
+                    } else if key.iter().all(|word| *word == 0) {
+                        if self.has_zero {
                             hits += 1;
-                            state
-                        } else if bypass {
-                            // The row is made here, in the cache, and moves to its partition
-                            // after the chunk: a row made there waits for memory to arrive.
-                            let row = scratch.add(passed * stride);
-                            zero_row(row, stride);
+                        } else {
+                            self.has_zero = true;
+                            self.slot_part[zero_slot] = part_of(i, hash_key(&key));
+                        }
+                        base.add(zero_slot * stride + kw)
+                    } else {
+                        let hash = hash_of(&key, string);
+                        let pos = hash as usize & mask;
+                        let mut found = usize::MAX;
+                        let mut free = usize::MAX;
+                        for slot in pos..pos + WINDOW {
+                            let p = base.add(slot * stride);
+                            let mut same = true;
+                            let mut empty = true;
                             for (word, value) in key.iter().enumerate() {
-                                *row.add(word) = *value;
+                                let held = *p.add(word);
+                                same &= held == *value;
+                                empty &= held == 0;
+                            }
+                            if same
+                                && (!string
+                                    || bytes_eq(*p.add(K) as *const u8, text, len))
+                            {
+                                found = slot;
+                                break;
+                            }
+                            if empty && free == usize::MAX {
+                                free = slot;
+                            }
+                        }
+                        if found != usize::MAX {
+                            hits += 1;
+                            base.add(found * stride + kw)
+                        } else {
+                            let slot = if free != usize::MAX {
+                                free
+                            } else {
+                                // The group there leaves for its partition.
+                                let slot = pos + ((hash >> 32) as usize & (WINDOW - 1));
+                                let p = base.add(slot * stride);
+                                let to = *self.slot_part.get_unchecked(slot) as usize;
+                                self.push(to, p, stride);
+                                zero_row(p, stride);
+                                evicted += 1;
+                                slot
+                            };
+                            let p = base.add(slot * stride);
+                            for (word, value) in key.iter().enumerate() {
+                                *p.add(word) = *value;
                             }
                             if string {
-                                *row.add(K) = self.arena.put(text, len) as u64;
+                                *p.add(K) = self.arena.put(text, len) as u64;
                             }
-                            *self.scratch_parts.get_unchecked_mut(passed) =
-                                part_of(i, hash_of(&key, string));
-                            passed += 1;
-                            row.add(kw)
-                        } else if key.iter().all(|word| *word == 0) {
-                            if self.has_zero {
-                                hits += 1;
-                            } else {
-                                if !hashed {
-                                    break;
-                                }
-                                self.has_zero = true;
-                                self.slot_part[zero_slot] = part_of(i, hash_key(&key));
-                            }
-                            base.add(zero_slot * stride + kw)
-                        } else {
-                            let hash = hash_of(&key, string);
-                            let pos = hash as usize & mask;
-                            let mut found = usize::MAX;
-                            let mut free = usize::MAX;
-                            for slot in pos..pos + WINDOW {
-                                let p = base.add(slot * stride);
-                                let mut same = true;
-                                let mut empty = true;
-                                for (word, value) in key.iter().enumerate() {
-                                    let held = *p.add(word);
-                                    same &= held == *value;
-                                    empty &= held == 0;
-                                }
-                                if same
-                                    && (!string
-                                        || bytes_eq(*p.add(K) as *const u8, text, len))
-                                {
-                                    found = slot;
-                                    break;
-                                }
-                                if empty && free == usize::MAX {
-                                    free = slot;
-                                }
-                            }
-                            if found != usize::MAX {
-                                hits += 1;
-                                base.add(found * stride + kw)
-                            } else {
-                                if !hashed {
-                                    break;
-                                }
-                                let slot = if free != usize::MAX {
-                                    free
-                                } else {
-                                    // The group there leaves for its partition.
-                                    let slot =
-                                        pos + ((hash >> 32) as usize & (WINDOW - 1));
-                                    let p = base.add(slot * stride);
-                                    let to = *self.slot_part.get_unchecked(slot) as usize;
-                                    self.push(to, p, stride);
-                                    zero_row(p, stride);
-                                    evicted += 1;
-                                    slot
-                                };
-                                let p = base.add(slot * stride);
-                                for (word, value) in key.iter().enumerate() {
-                                    *p.add(word) = *value;
-                                }
-                                if string {
-                                    *p.add(K) = self.arena.put(text, len) as u64;
-                                }
-                                *self.slot_part.get_unchecked_mut(slot) =
-                                    part_of(i, hash);
-                                p.add(kw)
-                            }
-                        };
-                        hits += end - i - 1;
-                        apply_run(&ops, foff, state, lo + i, end - i);
-                        last = Some((key, state));
-                        last_string = text as usize;
-                        i = end;
-                    }
+                            *self.slot_part.get_unchecked_mut(slot) = part_of(i, hash);
+                            p.add(kw)
+                        }
+                    };
+                    hits += end - i - 1;
+                    apply_run(&ops, foff, state, lo + i, end - i);
+                    last = Some((key, state));
+                    last_string = text as usize;
+                    i = end;
                 }
-                if i == n {
-                    break;
-                }
-                self.hash(groups)?;
-                hashed = true;
             }
             if bypass {
                 for row in 0..passed {
@@ -2622,6 +3006,10 @@ impl<const K: usize> Phase1<K> {
                 last = None;
             }
             self.metrics.partitioned.add(passed + evicted);
+            if states {
+                lo += n;
+                continue;
+            }
             self.metrics.passed.add(passed);
 
             if bypass {
@@ -2635,8 +3023,13 @@ impl<const K: usize> Phase1<K> {
                 self.window_rows += n - skipped;
                 self.window_hits += hits;
                 self.window_evicted += evicted;
-                if self.window_rows >= plan.tuning.probe_rows {
+                let window = match &self.own {
+                    Some(own) if own.tries => OWN_TRY_ROWS.min(plan.tuning.probe_rows),
+                    _ => plan.tuning.probe_rows,
+                };
+                if self.window_rows >= window {
                     let (seen, hits) = (self.window_rows, self.window_hits);
+                    self.judged = Some((seen, hits));
                     let evicted = self.window_evicted * 1000 / seen;
                     let reduces = plan.tuning.preagg != Preagg::Auto
                         || hits * plan.tuning.min_hit_inverse > seen;
@@ -2802,11 +3195,12 @@ impl<const K: usize> Phase1<K> {
                 Some((arg, array.to_data(), nulls))
             })
             .collect::<Vec<_>>();
-        // The bits of the arguments without nulls: every row has a value.
-        let mut all_valid = vec![0u64; raw.words];
+        // A row before its key and arguments: the bits of the arguments without nulls, as
+        // every row has a value.
+        let mut empty = vec![0u64; width];
         for (arg, _, nulls) in &arg_data {
             if nulls.is_none() {
-                all_valid[arg.valid_word] |= 1 << arg.valid_shift;
+                empty[K + arg.valid_word] |= 1 << arg.valid_shift;
             }
         }
         let mut lo = 0;
@@ -2814,8 +3208,9 @@ impl<const K: usize> Phase1<K> {
             let n = CHUNK.min(rows - lo);
             let scratch = &mut self.raw_scratch[..n * width];
             for row in scratch.chunks_exact_mut(width) {
-                row[..K].fill(0);
-                row[K..].copy_from_slice(&all_valid);
+                // SAFETY: both are `width` words; a copy of a slice of a length known only
+                // here would call `memcpy` for each row.
+                unsafe { copy_row(empty.as_ptr(), row.as_mut_ptr(), width) };
             }
             for ((col, data), nulls) in plan.keys.iter().zip(key_data).zip(key_nulls) {
                 let offset = data.offset() + lo;
@@ -3234,6 +3629,7 @@ trait NullRows: Send {
         raw: bool,
         schema: &Schema,
         skip: Option<Skip>,
+        states: bool,
     ) -> Result<()>;
     fn turn(&mut self);
     /// The bytes of the rows it holds.
@@ -3251,9 +3647,13 @@ impl<const K: usize> NullRows for Phase1<K> {
         raw: bool,
         schema: &Schema,
         skip: Option<Skip>,
+        states: bool,
     ) -> Result<()> {
         let plan = Arc::clone(&self.plan);
         let rows = groups[0].len();
+        if states {
+            return self.rows(groups, args, None, skip, true);
+        }
         self.seen += rows;
         // The arguments are as the phase of the other rows wants them. This one makes raw
         // rows of them if they are as raw rows keep them and it would send them straight
@@ -3263,7 +3663,7 @@ impl<const K: usize> NullRows for Phase1<K> {
         if let (Some(kept), None) = (kept, raw) {
             aggregate_args(&plan, kept, args, schema)?;
         }
-        self.rows(groups, args, raw, skip)
+        self.rows(groups, args, raw, skip, false)
     }
 
     fn turn(&mut self) {
@@ -3327,6 +3727,7 @@ fn aggregate_args(
 async fn phase1<const K: usize>(
     plan: Arc<FusedPlan>,
     mut input: SendableRecordBatchStream,
+    own: Option<Own>,
     shared: Arc<Shared>,
     senders: &[DistributionSender<RecordBatch>],
     batch_size: usize,
@@ -3334,6 +3735,8 @@ async fn phase1<const K: usize>(
 ) -> Result<()> {
     let time = metrics.time.clone();
     let mut phase = Phase1::<K>::new(plan, Arc::clone(&shared), metrics);
+    phase.began_own = own.is_some();
+    phase.own = own;
     while let Some(batch) = input.next().await.transpose()? {
         let sends = {
             let _timer = time.timer();
@@ -3347,6 +3750,7 @@ async fn phase1<const K: usize>(
     }
     let sends = {
         let _timer = time.timer();
+        phase.end()?;
         phase.sends();
         phase.flush_all();
         phase.fallback
