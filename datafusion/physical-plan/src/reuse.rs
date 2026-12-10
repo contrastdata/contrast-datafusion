@@ -1573,6 +1573,52 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn collected_joins_that_run_the_partitions_keep_and_take_their_tables() {
+        let kept = Arc::new(Kept::default());
+        let a = (0..30).collect::<Vec<_>>();
+        let of = |partition: usize| {
+            let a = a.iter().filter(|a| **a as usize % 3 == partition);
+            a.copied().collect::<Vec<_>>()
+        };
+        let join = || {
+            let (left, right) = (laid_out("l", &a, 3), laid_out("r", &a, 3));
+            by_partition(left, right, JoinType::Inner, &[0])
+        };
+        let expected = rows(&join(), &context(None)).await.unwrap();
+        let session = context(Some(&kept));
+        // Each partition of the partitioned join runs as a collected join of
+        // its rows, which records into the partitioned join's metrics. A
+        // later query takes the tables that the first kept, and reads no row
+        // of its build side.
+        for (query, built, reused) in [(0, a.len(), 0), (1, 0, 3)] {
+            let join = join();
+            let mut batches = vec![];
+            for partition in 0..3 {
+                let (left, right) =
+                    (table("l", &of(partition)), table("r", &of(partition)));
+                let build = join.partition_build(&session, partition).unwrap();
+                assert!(build.is_some());
+                let collected = joining(left, right, JoinType::Inner, &[0])
+                    .with_build_partitions(3)
+                    .with_metrics(join.metrics_set().clone())
+                    .with_partition_build(build)
+                    .build()
+                    .unwrap();
+                let stream = collected.execute(0, Arc::clone(&session)).unwrap();
+                batches.extend(collect(stream).await.unwrap());
+            }
+            assert_eq!(sorted(&batches).unwrap(), expected, "query {query}");
+            assert_eq!(metric(&join, "build_input_rows"), built);
+            assert_eq!(metric(&join, "build_reused"), reused);
+            assert_eq!(kept.len(), 1);
+            drop(join);
+            assert_eq!(session.memory_pool().reserved(), 0);
+        }
+        // So does the partitioned join.
+        assert!(reused(&kept, join(), join()).await);
+    }
+
+    #[tokio::test]
     async fn a_partition_whose_table_is_not_built_lets_the_others_go() {
         let kept = Arc::new(Kept::default());
         let session = context(Some(&kept));

@@ -1722,7 +1722,8 @@ impl HashJoinExecBuilder {
 
     /// Sets the table that the join builds or takes: that of one partition
     /// of the build side of a partitioned join, which this join, a
-    /// partitioned join of one partition, runs in its place. The join then
+    /// partitioned join of one partition or a collected join whose build
+    /// side is the partition, runs in its place. The join then
     /// takes the table that an earlier query kept of the partition, and
     /// reads no row of its build side, or gives the one it builds to be kept
     /// with those of the other partitions. See
@@ -3367,6 +3368,56 @@ impl ExecutionPlan for HashJoinExec {
                         parking.as_ref(),
                     )
                     .register(context.memory_pool());
+
+                    // A join that runs one partition of a partitioned join's build side
+                    // takes the table that an earlier query kept of the partition, or gives
+                    // the one it builds to be kept with those of the other partitions, as
+                    // the partitioned join's partition would.
+                    if let Some(build) = &self.as_partition {
+                        let reuse = build
+                            .clone()
+                            .reuse(&self.metrics, build.execution.partition);
+                        if let Some(kept) =
+                            reuse.partition().and_then(PartitionBuild::kept)
+                        {
+                            reuse.taken(&kept);
+                            return Ok(Either::Left(ready(JoinLeftData::try_new(
+                                kept,
+                                reservation,
+                                &join_metrics,
+                                with_visited_indices_bitmap,
+                                right_partitions,
+                                enable_dynamic_filter_pushdown,
+                                summary_shape.as_ref(),
+                                &on_left,
+                                not_in,
+                                self.random_state.random_state(),
+                                reuse.into_partition(),
+                            ))));
+                        }
+                        let left_stream = self.left.execute(0, Arc::clone(&context))?;
+                        return Ok(Either::Right(collect_left_input(
+                            self.random_state.random_state().clone(),
+                            left_stream,
+                            on_left.clone(),
+                            join_metrics.clone(),
+                            reservation,
+                            with_visited_indices_bitmap,
+                            right_partitions,
+                            enable_dynamic_filter_pushdown,
+                            Arc::clone(context.session_config().options()),
+                            self.null_equality,
+                            not_in,
+                            array_map_created_count,
+                            BuildMode::Ordinary,
+                            self.build_partitions,
+                            summary_shape.clone(),
+                            Some(reuse),
+                            spill.clone(),
+                            self.build_room.clone(),
+                            parking,
+                        )));
+                    }
 
                     // The build side that an earlier query kept stands in for the
                     // left side, which then does not run.
