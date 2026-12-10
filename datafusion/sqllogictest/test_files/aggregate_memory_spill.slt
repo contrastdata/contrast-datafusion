@@ -210,6 +210,10 @@ FROM (
 # Assert spill happened in the final aggregation and the partial aggregation
 # reports memory-pressure emissions. Their exact counts are not deterministic,
 # so assert only the spilled_rows unit and the presence of early_emit_count.
+# The partial aggregation runs as itself only where the fused aggregation is off.
+statement ok
+SET datafusion.execution.fused_aggregation = false
+
 query TT
 EXPLAIN ANALYZE
 SELECT count(*), sum(total)
@@ -224,6 +228,9 @@ FROM (
 <slt:ignore>
 08)--------------AggregateExec: mode=Partial, gby=[v@0 * 7 % 100000 as t.v * Int64(7) % Int64(100000)], aggr=[sum(t.v)], metrics=[<slt:ignore>early_emit_count=<slt:ignore>]
 <slt:ignore>
+
+statement ok
+SET datafusion.execution.fused_aggregation = true
 
 # --- Case H: DISTINCT ON with nested FIRST_VALUE state after spilling ---
 # Merged list states must not retain the entire replay batch for every group.

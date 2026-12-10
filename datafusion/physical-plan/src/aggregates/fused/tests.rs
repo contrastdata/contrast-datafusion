@@ -499,10 +499,12 @@ impl Case {
     }
 }
 
+/// A session that runs fused aggregations tuned by `tuning`, or with none the plan's own
+/// operators.
 fn session(batch_size: usize, tuning: Option<&Tuning>) -> SessionConfig {
     let mut config = SessionConfig::new().with_batch_size(batch_size);
     let Some(tuning) = tuning else {
-        return config;
+        return config.set_bool(FUSED, false);
     };
     if tuning.probe_rows != Tuning::default().probe_rows {
         // The partial aggregation in which the tasks begin stops by the thresholds of
@@ -1289,15 +1291,24 @@ async fn time_small() -> Result<()> {
     Ok(())
 }
 
+/// Fused by default, unless the session turns it off.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn fused_only_when_asked() -> Result<()> {
+async fn fused_unless_turned_off() -> Result<()> {
     let case = simple(50_000, 5000)?;
     let expected = run(&case.plan()?, &context(session(8192, None))).await?;
     assert!(!expected.fused);
-    // Tuned, but not asked for.
+    // Tuned, but turned off.
     let tuned = session(8192, Some(&case.tuning)).set_bool(FUSED, false);
     let ran = run(&case.plan()?, &context(tuned)).await?;
     assert!(!ran.fused);
+    assert_eq!(ran.partitions, expected.partitions);
+
+    let ran = run(
+        &case.plan()?,
+        &context(SessionConfig::new().with_batch_size(8192)),
+    )
+    .await?;
+    assert!(ran.fused);
     assert_eq!(ran.partitions, expected.partitions);
 
     let ran = run(&case.plan()?, &context(session(8192, Some(&case.tuning)))).await?;
