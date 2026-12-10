@@ -91,8 +91,8 @@ use datafusion_common::utils::memory::{
     RecordBatchMemoryCounter, get_record_batch_memory_size,
 };
 use datafusion_common::{
-    JoinSide, JoinType, NullEquality, Result, assert_or_internal_err, exec_err,
-    internal_datafusion_err, internal_err, plan_err, project_schema,
+    JoinSide, JoinType, NullEquality, Result, ScalarValue, assert_or_internal_err,
+    exec_err, internal_datafusion_err, internal_err, plan_err, project_schema,
 };
 use datafusion_execution::TaskContext;
 use datafusion_execution::config::SessionConfig;
@@ -4577,6 +4577,61 @@ impl CollectLeftAccumulator {
     }
 }
 
+/// The bounds of the keys `on_left` of `batches`, found on `threads` threads.
+fn key_bounds(
+    on_left: &[PhysicalExprRef],
+    schema: &SchemaRef,
+    batches: &[RecordBatch],
+    threads: usize,
+) -> Result<Vec<ColumnBounds>> {
+    let bounds = |batches: &[RecordBatch]| -> Result<Vec<ColumnBounds>> {
+        let mut accumulators = on_left
+            .iter()
+            .map(|expr| CollectLeftAccumulator::try_new(Arc::clone(expr), schema))
+            .collect::<Result<Vec<_>>>()?;
+        for batch in batches {
+            for accumulator in &mut accumulators {
+                accumulator.update_batch(batch)?;
+            }
+        }
+        accumulators
+            .into_iter()
+            .map(CollectLeftAccumulator::evaluate)
+            .collect()
+    };
+    if threads <= 1 {
+        return bounds(batches);
+    }
+    let per_thread = batches.len().div_ceil(threads).max(1);
+    let parts = std::thread::scope(|scope| {
+        let threads: Vec<_> = batches
+            .chunks(per_thread)
+            .map(|batches| scope.spawn(move || bounds(batches)))
+            .collect();
+        threads
+            .into_iter()
+            .map(|thread| thread.join().expect("finding build key bounds panicked"))
+            .collect::<Result<Vec<_>>>()
+    })?;
+    // The bounds of each key are the least of the minimums of the parts and the greatest of
+    // their maximums, which a part without values leaves out.
+    (0..on_left.len())
+        .map(|key| {
+            let mins = ScalarValue::iter_to_array(
+                parts.iter().map(|part| part[key].min.clone()),
+            )?;
+            let maxes = ScalarValue::iter_to_array(
+                parts.iter().map(|part| part[key].max.clone()),
+            )?;
+            let mut min = MinAccumulator::try_new(mins.data_type())?;
+            min.update_batch(&[mins])?;
+            let mut max = MaxAccumulator::try_new(maxes.data_type())?;
+            max.update_batch(&[maxes])?;
+            Ok(ColumnBounds::new(min.evaluate()?, max.evaluate()?))
+        })
+        .collect()
+}
+
 #[derive(PartialEq, Eq)]
 enum BuildMode {
     Ordinary,
@@ -5096,12 +5151,18 @@ async fn collect_left_input(
         shared
     });
     let partition = reuse.as_ref().and_then(BuildReuse::partition);
+    let with_bounds =
+        compute_bounds || reuse.as_ref().is_some_and(BuildReuse::needs_bounds);
+    // A build side that several probe streams share may be built on several threads, which find
+    // the bounds of its keys once its input ended, rather than the one thread that collects it,
+    // batch by batch. One that may spill finds them as its batches come, before it spills some.
+    let later_bounds = with_bounds && probe_threads_count > 1 && spill.is_none();
     let mut state = BuildSideState::try_new(
         metrics,
         reservation,
         on_left.clone(),
         &schema,
-        compute_bounds || reuse.as_ref().is_some_and(BuildReuse::needs_bounds),
+        with_bounds && !later_bounds,
     )?;
     state.spill = spill;
     state.room = room;
@@ -5243,6 +5304,12 @@ async fn collect_left_input(
                 .map(CollectLeftAccumulator::evaluate)
                 .collect::<Result<Vec<_>>>()?;
             Some(PartitionBounds::new(bounds))
+        }
+        None if later_bounds && num_rows > 0 => {
+            let threads = parallel_build::build_threads(num_rows, probe_threads_count);
+            Some(PartitionBounds::new(key_bounds(
+                &on_left, &schema, &batches, threads,
+            )?))
         }
         _ => None,
     };
@@ -7129,6 +7196,69 @@ mod tests {
         )
         .await?;
         Ok((left_data, metrics))
+    }
+
+    /// The bounds of keys found on several threads are those found on one,
+    /// whatever the batches of a thread hold: values, only nulls, or no rows.
+    #[test]
+    fn key_bounds_on_several_threads_are_those_on_one() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("b", DataType::Utf8, true),
+        ]));
+        let batch = |a: Vec<Option<i64>>, b: Vec<Option<&str>>| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(a)) as ArrayRef,
+                    Arc::new(StringArray::from(b)),
+                ],
+            )
+        };
+        let on: Vec<PhysicalExprRef> = vec![
+            Arc::new(Column::new_with_schema("a", &schema)?),
+            Arc::new(Column::new_with_schema("b", &schema)?),
+        ];
+        let batches = vec![
+            batch(
+                vec![Some(5), None, Some(-3)],
+                vec![Some("m"), Some("c"), None],
+            )?,
+            batch(vec![None, None], vec![None, None])?,
+            batch(vec![Some(40)], vec![Some("z")])?,
+            batch(vec![], vec![])?,
+            batch(vec![Some(7), Some(-9)], vec![Some("a"), Some("q")])?,
+        ];
+        let serial = key_bounds(&on, &schema, &batches, 1)?;
+        assert_eq!(
+            serial,
+            vec![
+                ColumnBounds::new(
+                    ScalarValue::Int64(Some(-9)),
+                    ScalarValue::Int64(Some(40))
+                ),
+                ColumnBounds::new(
+                    ScalarValue::Utf8(Some("a".into())),
+                    ScalarValue::Utf8(Some("z".into()))
+                ),
+            ]
+        );
+        for threads in [2, 3, 5, 8] {
+            assert_eq!(
+                key_bounds(&on, &schema, &batches, threads)?,
+                serial,
+                "{threads} threads"
+            );
+        }
+        let nulls = vec![
+            batch(vec![None], vec![None])?,
+            batch(vec![None], vec![None])?,
+        ];
+        assert_eq!(
+            key_bounds(&on, &schema, &nulls, 2)?,
+            key_bounds(&on, &schema, &nulls, 1)?
+        );
+        Ok(())
     }
 
     /// The stored build keys have `-0.0` rewritten to `+0.0`, while the build
