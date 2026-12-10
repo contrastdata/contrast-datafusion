@@ -327,7 +327,6 @@ fn tuning(rng: &mut StdRng, rows: usize) -> Tuning {
     Tuning {
         partition_bits: of(rng, &[0, 2, 5, 8, 8, 11]) as u32,
         local_bytes: of(rng, &[1, 4 << 10, 64 << 10, 64 << 10]),
-        max_local_bytes: 32 << 20,
         own: rng.random_range(0..4) != 0,
         remembers: rng.random(),
         preagg: match rng.random_range(0..4) {
@@ -436,8 +435,6 @@ fn case(seed: u64) -> Result<Case> {
     };
     // Drawn last, so that the cases of the seeds are what they were before these were.
     case.tuning.null_keys = rng.random_range(0..4) != 0;
-    case.tuning.max_local_bytes =
-        [0, 16 << 10, 256 << 10, 32 << 20][rng.random_range(0..4)];
     Ok(case)
 }
 
@@ -1024,55 +1021,10 @@ fn null_bits_take_the_room_of_the_key_words() {
     assert_eq!(words(&vec![Int8; 9], false), (2, 2));
 }
 
-/// Groups that recur, more of them than the table of phase 1 holds to begin with, stay in
-/// the table once it has grown, after the first rows: few of their rows go to a partition
-/// before the end. Keys that do not recur leave the table as small as it began.
+/// Keys that do not recur: the rows are the groups, and the memory of the operator is
+/// given back by the end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn fused_table_grows_for_groups_that_recur() -> Result<()> {
-    let partitioned = |plan: &Arc<AggregateExec>| {
-        let metrics = plan.metrics().unwrap();
-        metrics
-            .sum_by_name("fused_partitioned_rows")
-            .unwrap()
-            .as_usize()
-    };
-    for null_in in [u32::MAX, 3] {
-        let (rows, groups) = (2_000_000, 20_000);
-        let case = null_keys(&[DataType::Int64], rows, groups, null_in)?;
-        let expected = one_row_at_a_time(&case)?;
-        let plan = case.plan()?;
-        // Room for a table of the groups, in tasks that begin in the table of phase 1.
-        let large = Tuning {
-            max_local_bytes: 32 << 20,
-            own: false,
-            ..Default::default()
-        };
-        let ran = run(&plan, &context(session(8192, Some(&large)))).await?;
-        let groups_ran = batches_to_sort_string(&ran.batches.concat());
-        assert!(
-            groups_ran == expected,
-            "a table that grows, 1 in {null_in} null"
-        );
-        // Each of the four tasks has each group once at its end, and the rows that left
-        // its table before it grew.
-        let grown = partitioned(&plan);
-        assert!(grown < rows / 4, "{grown} rows partitioned");
-
-        // A table that does not grow holds a fraction of the groups.
-        let small = Tuning {
-            max_local_bytes: 0,
-            own: false,
-            ..Default::default()
-        };
-        let plan = case.plan()?;
-        let ran = run(&plan, &context(session(8192, Some(&small)))).await?;
-        let groups_ran = batches_to_sort_string(&ran.batches.concat());
-        assert!(groups_ran == expected, "a small table, 1 in {null_in} null");
-        assert!(partitioned(&plan) > 3 * grown);
-    }
-
-    // Keys that do not recur: the memory of the tables that grew for them is given back
-    // before the end, and the rows are the groups.
+async fn fused_unique_keys_give_back_their_memory() -> Result<()> {
     let case = null_keys(&[DataType::Int64], 600_000, 1 << 50, u32::MAX)?;
     let plan = case.plan()?;
     let context = context(session(8192, Some(&case.tuning)));
@@ -1203,12 +1155,10 @@ async fn seconds(
             let metrics = plan.metrics().unwrap();
             let of = |name: &str| metrics.sum_by_name(name).map_or(0, |m| m.as_usize());
             println!(
-                "  own {} partitioned {} passed {} grown {} shrunk {}",
+                "  own {} partitioned {} passed {}",
                 of("fused_own_rows"),
                 of("fused_partitioned_rows"),
                 of("fused_passed_rows"),
-                of("fused_tables_grown"),
-                of("fused_tables_shrunk")
             );
         }
     }
@@ -1257,10 +1207,6 @@ async fn time_groups() -> Result<()> {
         let (own, groups) = seconds(&case, None, own_runs).await?;
         let tuning = Tuning {
             local_bytes: setting("FUSED_LOCAL_BYTES", 64 << 10),
-            max_local_bytes: setting(
-                "FUSED_MAX_LOCAL_BYTES",
-                Tuning::default().max_local_bytes,
-            ),
             own: setting("FUSED_OWN", 1) != 0,
             ..Default::default()
         };

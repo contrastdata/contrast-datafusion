@@ -19,9 +19,6 @@
 //!   another out, to the buffer of its partition. That suits keys that recur soon after
 //!   they came. Where the table reduces little, rows go to their partitions directly, as
 //!   raw rows: the key and the arguments, packed, which is less to write than their states.
-//!   (Where a task does not begin in the partial aggregation, as tests ask, a table that
-//!   puts many groups out grows once, up to a limit, to the size that would hold them were
-//!   each as likely as another, and stays as large only while it then puts few out.)
 //! - A group's partition is the output partition the exchange would send it to (so the output
 //!   is hash partitioned as the plan says), split again by bits of the hash of its key. The
 //!   partitions are few, because a row costs phase 1 more the more there are.
@@ -97,11 +94,8 @@ pub(crate) enum Preagg {
 pub(crate) struct Tuning {
     /// log2 of all partitions (output partitions x sub-partitions).
     pub(crate) partition_bits: u32,
-    /// Bytes of a phase 1 table, to begin with.
+    /// Bytes of a phase 1 table.
     pub(crate) local_bytes: usize,
-    /// The most bytes it grows to, where the groups that recur are more than it holds:
-    /// about what stays in a core's own cache.
-    pub(crate) max_local_bytes: usize,
     /// Whether a task of phase 1 begins in the partial aggregation of the plan, which it
     /// leaves when that would stop aggregating: see [`Own`].
     pub(crate) own: bool,
@@ -138,7 +132,6 @@ impl Default for Tuning {
         Self {
             partition_bits: 8,
             local_bytes: 64 << 10,
-            max_local_bytes: 1 << 20,
             own: true,
             remembers: true,
             preagg: Preagg::Auto,
@@ -301,7 +294,6 @@ pub(super) struct FusedPlan {
     outputs: usize,
     sub_bits: u32,
     local_slots: usize,
-    max_local_slots: usize,
     tuning: Tuning,
     /// How rows go straight to their partitions, where that takes less than their states.
     raw: Option<RawPlan>,
@@ -335,21 +327,11 @@ impl FusedPlan {
     fn first_partition(&self) -> usize {
         self.of_nulls as usize * self.partitions()
     }
-    /// The slots of a table of phase 1 to begin with, and the most it grows to.
-    fn local_slots(&self) -> (usize, usize) {
-        let slots = |bytes: usize| {
-            let slots = (bytes / (self.stride() * 8)).max(1);
-            // The largest power of two no more than `slots`.
-            (1usize << (usize::BITS - 1 - slots.leading_zeros())).clamp(1 << 8, 1 << 22)
-        };
-        let first = slots(self.tuning.local_bytes);
-        if self.begins_own {
-            // Groups that recur and are more than the table holds are few enough for the
-            // partial aggregation of the plan, which a task leaves only for more than a
-            // core's cache holds: a table that grows holds them no better.
-            return (first, first);
-        }
-        (first, slots(self.tuning.max_local_bytes).max(first))
+    /// The slots of a table of phase 1: the largest power of two whose rows take no more
+    /// than `local_bytes`.
+    fn table_slots(&self) -> usize {
+        let slots = (self.tuning.local_bytes / (self.stride() * 8)).max(1);
+        (1usize << (usize::BITS - 1 - slots.leading_zeros())).clamp(1 << 8, 1 << 22)
     }
 }
 
@@ -673,14 +655,13 @@ pub(super) fn try_plan(agg: &AggregateExec, context: &TaskContext) -> Option<Fus
         outputs,
         sub_bits,
         local_slots: 0,
-        max_local_slots: 0,
         tuning: cfg,
         raw,
         nulls: None,
         of_nulls: false,
         begins_own,
     };
-    (plan.local_slots, plan.max_local_slots) = plan.local_slots();
+    plan.local_slots = plan.table_slots();
     if let Some((keys, k)) = null_keys {
         let mut nulls = FusedPlan {
             keys,
@@ -688,7 +669,7 @@ pub(super) fn try_plan(agg: &AggregateExec, context: &TaskContext) -> Option<Fus
             of_nulls: true,
             ..plan.clone()
         };
-        (nulls.local_slots, nulls.max_local_slots) = nulls.local_slots();
+        nulls.local_slots = nulls.table_slots();
         plan.nulls = Some(Arc::new(nulls));
     }
     Some(plan)
@@ -1286,10 +1267,6 @@ struct Phase1Metrics {
     partitioned: Count,
     /// The rows aggregated in the partial aggregation of the plan.
     own: Count,
-    /// The times a table of phase 1 grew, and the times one that had grown was made as
-    /// small as it began again.
-    grown: Count,
-    shrunk: Count,
 }
 
 /// Counts an output stream that is dropped, done or not, and stops the tasks of phase 1 with
@@ -1425,10 +1402,6 @@ impl Fused {
                 partitioned: MetricBuilder::new(&agg.metrics)
                     .global_counter("fused_partitioned_rows"),
                 own: MetricBuilder::new(&agg.metrics).global_counter("fused_own_rows"),
-                grown: MetricBuilder::new(&agg.metrics)
-                    .global_counter("fused_tables_grown"),
-                shrunk: MetricBuilder::new(&agg.metrics)
-                    .global_counter("fused_tables_shrunk"),
             };
             let mut guard = Done {
                 remaining: Arc::clone(&remaining),
@@ -2233,21 +2206,6 @@ const BLOCK_ROWS: usize = 4096;
 /// The rows that go straight to their partitions, for each row of those after which phase
 /// 1 decided that its table does not reduce them.
 const BYPASS: usize = 16;
-/// Of the decisions in a row that the table does not reduce the rows, the one after which
-/// it may grow again: the keys may have changed.
-const REGROW: usize = 16;
-/// A table of phase 1 that pushes groups out for at least one row in this many is too
-/// small for the groups that recur, if any do: it grows, once, to the slots that would
-/// hold them all were each as likely as another. It stays as large for as long as it
-/// pushes groups out for at most a row in [`GROW_FEWER`] of those before, window of rows
-/// after window: a table that holds its groups pushes few out, once it is full as before
-/// it is. Else it is as small as it began again: keys that recur soon after they came,
-/// and not later, find their groups in a small table, and a large one adds few and costs
-/// every row a slower look.
-const GROW_EVICTED: usize = 16;
-const GROW_FEWER: usize = 4;
-/// The slots a table grows to, for each group it is thought to need room for.
-const GROW_ROOM: usize = 4;
 
 /// The bytes of a table of phase 1 of `cap` slots, of rows of `stride` words.
 fn slots_bytes(cap: usize, stride: usize) -> usize {
@@ -2263,11 +2221,8 @@ fn slots_bytes(cap: usize, stride: usize) -> usize {
 /// leaves is never more than what came in. A row with the key of the row before it is
 /// added to where that one went, without a lookup.
 ///
-/// The table begins small enough for the processor's cache. While rows find their groups
-/// in it and it is crowded, it grows, up to a limit: a few thousand groups that all recur
-/// then stay in it, and none of their rows goes to a partition before the end. Where rows
-/// do not find their groups, it is flushed, becomes small again, and rows go straight to
-/// their partitions for a while.
+/// The table is small enough for the processor's cache. Where rows do not find their
+/// groups in it, rows go straight to their partitions for a while.
 struct Phase1<const K: usize> {
     plan: Arc<FusedPlan>,
     /// Rows `[key][state]`: `cap + WINDOW` slots, then that of the zero key. An empty slot's
@@ -2276,13 +2231,6 @@ struct Phase1<const K: usize> {
     /// The partition of the group of each slot.
     slot_part: Vec<u32>,
     cap: usize,
-    /// Whether the table may grow: see [`GROW_EVICTED`].
-    grows: bool,
-    /// The rows in a thousand for which a group was pushed out in the window before the
-    /// table grew, while it is as large.
-    evicted_before: Option<usize>,
-    /// The decisions in a row that rows do not find their groups in the table.
-    misses: usize,
     has_zero: bool,
     bufs: Vec<PartBuf>,
     /// Per partition, the addresses of the next row of its current block and of its end.
@@ -2302,11 +2250,9 @@ struct Phase1<const K: usize> {
     scratch_parts: Vec<u32>,
     /// The rows that still go straight to their partitions.
     bypass_left: usize,
-    /// The rows seen, those that found their group and the groups pushed out of the table
-    /// since the last decision.
+    /// The rows seen, and those that found their group, since the last decision.
     window_rows: usize,
     window_hits: usize,
-    window_evicted: usize,
     /// The rows of the last window decided on, and those of them that found their group.
     judged: Option<(usize, usize)>,
     /// The partial aggregation of the plan, while the task is in it, and whether the
@@ -2354,9 +2300,6 @@ impl<const K: usize> Phase1<K> {
             data: vec![0; (cap + WINDOW + 1) * stride],
             slot_part: vec![0; cap + WINDOW + 1],
             cap,
-            grows: true,
-            evicted_before: None,
-            misses: 0,
             has_zero: false,
             bufs: (0..partitions).map(|_| PartBuf::default()).collect(),
             cursors: vec![[0, 0]; partitions],
@@ -2379,7 +2322,6 @@ impl<const K: usize> Phase1<K> {
             },
             window_rows: 0,
             window_hits: 0,
-            window_evicted: 0,
             judged: None,
             own: None,
             began_own: false,
@@ -2674,7 +2616,6 @@ impl<const K: usize> Phase1<K> {
         self.bypass_left = 0;
         self.window_rows = 0;
         self.window_hits = 0;
-        self.window_evicted = 0;
         Ok(())
     }
 
@@ -3035,12 +2976,10 @@ impl<const K: usize> Phase1<K> {
                 if self.bypass_left == 0 {
                     self.window_rows = 0;
                     self.window_hits = 0;
-                    self.window_evicted = 0;
                 }
             } else {
                 self.window_rows += n - skipped;
                 self.window_hits += hits;
-                self.window_evicted += evicted;
                 let window = match &self.own {
                     Some(own) if own.tries => OWN_TRY_ROWS.min(plan.tuning.probe_rows),
                     _ => plan.tuning.probe_rows,
@@ -3048,55 +2987,13 @@ impl<const K: usize> Phase1<K> {
                 if self.window_rows >= window {
                     let (seen, hits) = (self.window_rows, self.window_hits);
                     self.judged = Some((seen, hits));
-                    let evicted = self.window_evicted * 1000 / seen;
-                    let reduces = plan.tuning.preagg != Preagg::Auto
-                        || hits * plan.tuning.min_hit_inverse > seen;
-                    let held = self
-                        .evicted_before
-                        .map(|before| evicted * GROW_FEWER <= before);
-                    if held == Some(false) {
-                        // The table that grew does not hold the groups either.
-                        self.flush();
-                        self.reset();
-                        last = None;
-                        self.grows = false;
-                    }
-                    if held.is_none()
-                        && self.grows
-                        && self.cap < plan.max_local_slots
-                        && !self.fallback
-                        && self.window_evicted * GROW_EVICTED >= seen
+                    if plan.tuning.preagg == Preagg::Auto
+                        && hits * plan.tuning.min_hit_inverse <= seen
                     {
-                        // As many groups as the table holds for each row in `seen / hits`
-                        // that finds its group, were each as likely as another.
-                        let groups = self.cap.saturating_mul(seen) / hits.max(1);
-                        let cap = groups
-                            .saturating_mul(GROW_ROOM)
-                            .checked_next_power_of_two()
-                            .unwrap_or(usize::MAX)
-                            .clamp(self.cap * 2, plan.max_local_slots);
-                        if self.grow(cap) {
-                            self.evicted_before = Some(evicted);
-                            last = None;
-                        } else {
-                            self.grows = false;
-                        }
-                    } else if !reduces {
                         self.bypass_left = plan.tuning.probe_rows.saturating_mul(BYPASS);
-                        self.misses += 1;
-                        self.grows = self.misses.is_multiple_of(REGROW);
-                        if self.cap > plan.local_slots {
-                            // A table that grew and holds groups that do not recur.
-                            self.flush();
-                            self.reset();
-                            last = None;
-                        }
-                    } else if held != Some(false) {
-                        self.misses = 0;
                     }
                     self.window_rows = 0;
                     self.window_hits = 0;
-                    self.window_evicted = 0;
                 }
             }
             lo += n;
@@ -3116,74 +3013,9 @@ impl<const K: usize> Phase1<K> {
         Ok(())
     }
 
-    /// Grows the table to `cap` slots, unless the memory pool has no room for it. A group
-    /// that finds no slot in the larger table leaves for its partition.
-    #[cold]
-    #[inline(never)]
-    fn grow(&mut self, cap: usize) -> bool {
-        let stride = self.plan.stride();
-        let more = slots_bytes(cap, stride) - slots_bytes(self.cap, stride);
-        if self.shared.reservation.try_grow(more).is_err() {
-            return false;
-        }
-        self.table_bytes += more;
-        let slots = cap + WINDOW + 1;
-        let old = std::mem::replace(&mut self.data, vec![0; slots * stride]);
-        let old_parts = std::mem::replace(&mut self.slot_part, vec![0; slots]);
-        let old_cap = std::mem::replace(&mut self.cap, cap);
-        let mut left = 0;
-        for (slot, row) in old.chunks_exact(stride).enumerate() {
-            if slot == old_cap + WINDOW {
-                if self.has_zero {
-                    let to = cap + WINDOW;
-                    self.data[to * stride..][..stride].copy_from_slice(row);
-                    self.slot_part[to] = old_parts[slot];
-                }
-                break;
-            }
-            if row[..K].iter().all(|word| *word == 0) {
-                continue;
-            }
-            let mut key = [0u64; K];
-            key.copy_from_slice(&row[..K]);
-            let pos = hash_of(&key, self.plan.string) as usize & (cap - 1);
-            let free = (pos..pos + WINDOW).find(|slot| {
-                self.data[slot * stride..][..K]
-                    .iter()
-                    .all(|word| *word == 0)
-            });
-            match free {
-                Some(to) => {
-                    self.data[to * stride..][..stride].copy_from_slice(row);
-                    self.slot_part[to] = old_parts[slot];
-                }
-                None => {
-                    // SAFETY: the row is one of `stride` words, of a partition.
-                    unsafe { self.push(old_parts[slot] as usize, row.as_ptr(), stride) };
-                    left += 1;
-                }
-            }
-        }
-        self.metrics.partitioned.add(left);
-        self.metrics.grown.add(1);
-        true
-    }
-
-    /// Empties the table, whose groups are flushed, and makes it as small as it began.
+    /// Empties the table, whose groups are flushed.
     fn reset(&mut self) {
-        let (cap, stride) = (self.plan.local_slots, self.plan.stride());
-        if self.cap > cap {
-            let less = slots_bytes(self.cap, stride) - slots_bytes(cap, stride);
-            self.shared.reservation.shrink(less);
-            self.table_bytes -= less;
-            self.cap = cap;
-            self.evicted_before = None;
-            self.metrics.shrunk.add(1);
-            self.data = vec![0; (cap + WINDOW + 1) * stride];
-            self.slot_part = vec![0; cap + WINDOW + 1];
-        } else {
-            self.data.fill(0);
-        }
+        self.data.fill(0);
         self.has_zero = false;
     }
 
