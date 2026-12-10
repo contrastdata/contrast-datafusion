@@ -40,8 +40,8 @@
 //! are not reserved).
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use arrow::array::{
     Array, ArrayRef, AsArray, BooleanArray, Float64Array, Int8Array, Int16Array,
@@ -60,6 +60,7 @@ use datafusion_execution::{TaskContext, async_try_stream};
 use datafusion_physical_expr::expressions::{CastExpr, Column, Literal};
 use datafusion_physical_expr::{Partitioning, PhysicalExpr};
 use futures::StreamExt;
+use futures::future::BoxFuture;
 use parking_lot::Mutex;
 use tokio::sync::watch;
 
@@ -1239,9 +1240,31 @@ enum Stage {
 struct Run {
     shared: Arc<Shared>,
     stage: watch::Receiver<Stage>,
-    started: Instant,
+    /// When the tasks of phase 1 started.
+    started: OnceLock<Instant>,
     /// The tasks of phase 1. Dropped, they stop.
     tasks: Mutex<Vec<SpawnedTask<()>>>,
+    /// The tasks of phase 1 until an output partition is first read. Like the exchange's
+    /// own, they read their input only then: what it waits for, such as the dynamic filter
+    /// of a hash join that reads the output after its other side, is in place by then.
+    pending: Mutex<Vec<BoxFuture<'static, ()>>>,
+}
+
+impl Run {
+    /// Starts the tasks of phase 1, unless they have started.
+    fn start(&self) {
+        let pending = std::mem::take(&mut *self.pending.lock());
+        if !pending.is_empty() {
+            self.started();
+            self.tasks
+                .lock()
+                .extend(pending.into_iter().map(SpawnedTask::spawn));
+        }
+    }
+
+    fn started(&self) -> Instant {
+        *self.started.get_or_init(Instant::now)
+    }
 }
 
 /// One fused aggregation: its plan and, once a partition executes, its run.
@@ -1280,6 +1303,7 @@ impl Drop for Reader {
     fn drop(&mut self) {
         let shared = &self.run.shared;
         if shared.dropped.fetch_add(1, Ordering::AcqRel) + 1 >= self.outputs {
+            self.run.pending.lock().clear();
             self.run.tasks.lock().clear();
         }
     }
@@ -1390,9 +1414,8 @@ impl Fused {
                 .is_some_and(|agg| agg.group_counts.fused_left(agg) == Some(true))
         });
         let remaining = Arc::new(AtomicUsize::new(inputs));
-        let mut tasks = vec![];
+        let mut pending: Vec<BoxFuture<'static, ()>> = vec![];
         for partition in 0..inputs {
-            let input = plan.input.execute(partition, Arc::clone(context))?;
             let metrics = Phase1Metrics {
                 time: MetricBuilder::new(&agg.metrics)
                     .subset_time("fused_phase1_time", partition),
@@ -1418,57 +1441,62 @@ impl Fused {
             } else {
                 Own::new(&plan, context, partition)?
             };
-            tasks.push(SpawnedTask::spawn(async move {
+            let context = Arc::clone(context);
+            pending.push(Box::pin(async move {
                 let failed = Arc::clone(&shared);
-                let result = match plan.k {
-                    1 => {
-                        phase1::<1>(
-                            plan,
-                            input,
-                            own,
-                            shared,
-                            &guard.senders,
-                            batch_size,
-                            metrics,
-                        )
-                        .await
-                    }
-                    2 => {
-                        phase1::<2>(
-                            plan,
-                            input,
-                            own,
-                            shared,
-                            &guard.senders,
-                            batch_size,
-                            metrics,
-                        )
-                        .await
-                    }
-                    3 => {
-                        phase1::<3>(
-                            plan,
-                            input,
-                            own,
-                            shared,
-                            &guard.senders,
-                            batch_size,
-                            metrics,
-                        )
-                        .await
-                    }
-                    _ => {
-                        phase1::<4>(
-                            plan,
-                            input,
-                            own,
-                            shared,
-                            &guard.senders,
-                            batch_size,
-                            metrics,
-                        )
-                        .await
-                    }
+                let input = plan.input.execute(partition, context);
+                let result = match input.map(|input| (input, plan.k)) {
+                    Err(error) => Err(error),
+                    Ok((input, k)) => match k {
+                        1 => {
+                            phase1::<1>(
+                                plan,
+                                input,
+                                own,
+                                shared,
+                                &guard.senders,
+                                batch_size,
+                                metrics,
+                            )
+                            .await
+                        }
+                        2 => {
+                            phase1::<2>(
+                                plan,
+                                input,
+                                own,
+                                shared,
+                                &guard.senders,
+                                batch_size,
+                                metrics,
+                            )
+                            .await
+                        }
+                        3 => {
+                            phase1::<3>(
+                                plan,
+                                input,
+                                own,
+                                shared,
+                                &guard.senders,
+                                batch_size,
+                                metrics,
+                            )
+                            .await
+                        }
+                        _ => {
+                            phase1::<4>(
+                                plan,
+                                input,
+                                own,
+                                shared,
+                                &guard.senders,
+                                batch_size,
+                                metrics,
+                            )
+                            .await
+                        }
+                    },
                 };
                 if let Err(error) = result {
                     failed.error.lock().get_or_insert_with(|| error.to_string());
@@ -1483,8 +1511,9 @@ impl Fused {
         let created = Arc::new(Run {
             shared,
             stage,
-            started: Instant::now(),
-            tasks: Mutex::new(tasks),
+            started: OnceLock::new(),
+            tasks: Mutex::new(vec![]),
+            pending: Mutex::new(pending),
         });
         let mut taken = vec![false; plan.outputs];
         if let Some(taken) = taken.get_mut(partition) {
@@ -1522,6 +1551,7 @@ impl Fused {
         let stream = async_try_stream(move |mut emitter| async move {
             // Dropped with the stream, polled or not.
             let _reader = reader;
+            run.start();
             let mut stage = run.stage.clone();
             let reached = loop {
                 let now = *stage.borrow();
@@ -1547,14 +1577,14 @@ impl Fused {
                 while let Some(batch) = output.next().await.transpose()? {
                     emitter.emit(batch).await;
                 }
-                total_wall.set_max(run.started.elapsed().as_micros() as usize);
+                total_wall.set_max(run.started().elapsed().as_micros() as usize);
                 return Ok(());
             }
             drop((final_agg, context));
             if let Some(error) = run.shared.error.lock().clone() {
                 return Err(exec_datafusion_err!("fused aggregation: {error}"));
             }
-            phase1_wall.set_max(run.started.elapsed().as_micros() as usize);
+            phase1_wall.set_max(run.started().elapsed().as_micros() as usize);
             let elapsed = baseline.elapsed_compute().clone();
             // What phase 2 holds, a partition at a time: it is reserved after the fact,
             // as nothing can be done about it then but to say so.
@@ -1611,7 +1641,7 @@ impl Fused {
                 false,
                 &mut batches,
             )?;
-            total_wall.set_max(run.started.elapsed().as_micros() as usize);
+            total_wall.set_max(run.started().elapsed().as_micros() as usize);
             for batch in batches {
                 baseline.record_output(batch.num_rows());
                 emitter.emit(batch).await;

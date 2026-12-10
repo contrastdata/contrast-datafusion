@@ -1307,6 +1307,34 @@ async fn fused_only_when_asked() -> Result<()> {
     Ok(())
 }
 
+/// Phase 1 reads its input only once an output partition is read, as the exchange does:
+/// what that input waits for, such as a hash join's dynamic filter, is in place by then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fused_reads_its_input_when_its_output_is_read() -> Result<()> {
+    let case = simple(50_000, 5000)?;
+    let expected = run(&case.plan()?, &context(session(8192, None))).await?;
+    let plan = case.plan()?;
+    let context = context(session(8192, Some(&case.tuning)));
+    let streams = (0..case.outputs)
+        .map(|partition| plan.execute(partition, Arc::clone(&context)))
+        .collect::<Result<Vec<_>>>()?;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let read = |plan: &Arc<AggregateExec>| {
+        plan.metrics()
+            .and_then(|metrics| metrics.sum_by_name("fused_input_rows"))
+            .map_or(0, |rows| rows.as_usize())
+    };
+    assert_eq!(read(&plan), 0);
+    let ran = try_join_all(streams.into_iter().map(collect)).await?;
+    assert_eq!(read(&plan), 50_000);
+    let partitions = ran
+        .iter()
+        .map(|batches| batches_to_sort_string(batches))
+        .collect::<Vec<_>>();
+    assert_eq!(partitions, expected.partitions);
+    Ok(())
+}
+
 /// A plan that is run again runs fused again, and gives the same.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fused_runs_again() -> Result<()> {
@@ -1374,7 +1402,15 @@ async fn fused_stops_when_its_output_is_dropped() -> Result<()> {
             .sum_by_name("fused_fallbacks")
             .is_some()
     );
-    // The input's streams, and the input itself.
+    // The input's streams, once the tasks that the first read started open them, and the
+    // input itself.
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while std::sync::Weak::strong_count(&refs) < 4 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the tasks of phase 1 read their input");
     assert_eq!(std::sync::Weak::strong_count(&refs), 4);
     drop(streams);
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
