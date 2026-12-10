@@ -574,8 +574,8 @@ async fn run(plan: &Arc<AggregateExec>, context: &Arc<TaskContext>) -> Result<Ra
 }
 
 /// How many of the cases `seeds` ran fused, how many of those handed over, and how many
-/// had too little memory for the plan's own operators too. Each other must give what the
-/// plan's own operators give.
+/// had too little memory for the plan's own operators too. Each other, fused or not, must
+/// give what the plan's own operators give with the option off.
 async fn compare(seeds: std::ops::Range<u64>) -> Result<Compared> {
     let mut compared = Compared::default();
     for seed in seeds {
@@ -625,10 +625,6 @@ async fn compare(seeds: std::ops::Range<u64>) -> Result<Compared> {
         let rows = |name: &str| metrics.sum_by_name(name).map_or(0, |m| m.as_usize());
         let (own, input) = (rows("fused_own_rows"), rows("fused_input_rows"));
         drop(plan);
-        if !ran.fused {
-            // The plan's own operators twice: what they give is not this test's to judge.
-            continue;
-        }
         for (partition, (ran, expected)) in
             ran.partitions.iter().zip(&expected.partitions).enumerate()
         {
