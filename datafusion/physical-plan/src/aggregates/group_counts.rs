@@ -34,6 +34,10 @@ const MIN_GROUPS: usize = 1 << 14;
 /// The groups of a partition of each aggregation, by the hash of its plan.
 static GROUPS: LazyLock<Mutex<HashMap<u64, usize>>> = LazyLock::new(Default::default);
 
+/// Whether most tasks of the last fused run of each partial aggregation left it, by the
+/// hash of its plan: see [`GroupCounts::fused_left`].
+static FUSED_LEFT: LazyLock<Mutex<HashMap<u64, bool>>> = LazyLock::new(Default::default);
+
 /// Hashes plans, with one seed for the whole process.
 static PLAN_HASHER: LazyLock<DefaultHashBuilder> = LazyLock::new(Default::default);
 
@@ -82,6 +86,25 @@ impl GroupCounts {
             hash_plan(agg, &mut hasher);
             hasher.finish()
         })
+    }
+
+    /// Whether most tasks of the last fused aggregation over `agg`, a partial
+    /// aggregation, began in it and left it, if one did. A fused run of the same plan
+    /// then begins past it, where the tasks ended up the last time.
+    pub(super) fn fused_left(&self, agg: &AggregateExec) -> Option<bool> {
+        let key = self.key(agg);
+        let left = FUSED_LEFT.lock().unwrap_or_else(|e| e.into_inner());
+        left.get(&key).copied()
+    }
+
+    /// Records whether most tasks of a fused aggregation over `agg` left it.
+    pub(super) fn record_fused_left(&self, agg: &AggregateExec, most_left: bool) {
+        let key = self.key(agg);
+        let mut left = FUSED_LEFT.lock().unwrap_or_else(|e| e.into_inner());
+        if left.len() >= MAX_ENTRIES && !left.contains_key(&key) {
+            left.clear();
+        }
+        left.insert(key, most_left);
     }
 
     /// The groups an earlier run of `agg` reached in a partition, if enough

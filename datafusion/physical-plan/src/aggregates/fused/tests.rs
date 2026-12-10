@@ -13,6 +13,8 @@ use arrow::array::{
     UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
+use datafusion_common::hash_utils::create_hashes;
+use datafusion_common::instant::Instant;
 use datafusion_common::test_util::batches_to_sort_string;
 use datafusion_common::{
     DataFusionError, Result, exec_datafusion_err, internal_datafusion_err,
@@ -33,11 +35,11 @@ use futures::future::try_join_all;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
-use super::{Preagg, Tuning};
+use super::{OWN_FIRST_ROWS, Preagg, Tuning};
 use crate::ExecutionPlan;
 use crate::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
 use crate::common::collect;
-use crate::repartition::RepartitionExec;
+use crate::repartition::{REPARTITION_RANDOM_STATE, RepartitionExec};
 use crate::test::exec::{BlockingExec, MockExec, assert_strong_count_converges_to_zero};
 use crate::test::{TestMemoryExec, assert_is_pending};
 
@@ -325,6 +327,8 @@ fn tuning(rng: &mut StdRng, rows: usize) -> Tuning {
     Tuning {
         partition_bits: of(rng, &[0, 2, 5, 8, 8, 11]) as u32,
         local_bytes: of(rng, &[1, 4 << 10, 64 << 10, 64 << 10]),
+        own: rng.random_range(0..4) != 0,
+        remembers: rng.random(),
         preagg: match rng.random_range(0..4) {
             0 => Preagg::Always,
             1 => Preagg::Never,
@@ -334,6 +338,7 @@ fn tuning(rng: &mut StdRng, rows: usize) -> Tuning {
         min_hit_inverse: of(rng, &[1, 2, 8, 1000]),
         final_slots: of(rng, &[1, 1 << 12, 1 << 16]),
         strings: rng.random_range(0..4) != 0,
+        null_keys: true,
         raw: rng.random_range(0..4) != 0,
         split_rows: of(rng, &[0, 1, 50, 1000, 16 << 10]),
         fallback_after_rows: match rng.random_range(0..5) {
@@ -414,7 +419,7 @@ fn case(seed: u64) -> Result<Case> {
         }
     }
 
-    Ok(Case {
+    let mut case = Case {
         schema,
         keys,
         partitions,
@@ -427,7 +432,10 @@ fn case(seed: u64) -> Result<Case> {
         memory: (rng.random_range(0..6) == 0)
             .then(|| [64 << 10, 1 << 20, 8 << 20][rng.random_range(0..3)]),
         rows,
-    })
+    };
+    // Drawn last, so that the cases of the seeds are what they were before these were.
+    case.tuning.null_keys = rng.random_range(0..4) != 0;
+    Ok(case)
 }
 
 /// partial aggregation, hash exchange, final aggregation: the plan a fused aggregation runs.
@@ -491,14 +499,25 @@ impl Case {
     }
 }
 
+/// A session that runs fused aggregations tuned by `tuning`, or with none the plan's own
+/// operators.
 fn session(batch_size: usize, tuning: Option<&Tuning>) -> SessionConfig {
-    let config = SessionConfig::new().with_batch_size(batch_size);
-    match tuning {
-        Some(tuning) => config
-            .set_bool(FUSED, true)
-            .with_extension(Arc::new(tuning.clone())),
-        None => config,
+    let mut config = SessionConfig::new().with_batch_size(batch_size);
+    let Some(tuning) = tuning else {
+        return config.set_bool(FUSED, false);
+    };
+    if tuning.probe_rows != Tuning::default().probe_rows {
+        // The partial aggregation in which the tasks begin stops by the thresholds of
+        // the session: here as soon as the table of phase 1 decides, so that few rows
+        // see the tasks leave it.
+        let execution = &mut config.options_mut().execution;
+        execution.skip_partial_aggregation_probe_rows_threshold = tuning.probe_rows;
+        execution.skip_partial_aggregation_probe_ratio_threshold =
+            1.0 / tuning.min_hit_inverse as f64;
     }
+    config
+        .set_bool(FUSED, true)
+        .with_extension(Arc::new(tuning.clone()))
 }
 
 fn context(config: SessionConfig) -> Arc<TaskContext> {
@@ -521,6 +540,7 @@ fn limited(config: SessionConfig, memory: usize) -> Result<Arc<TaskContext>> {
 struct Ran {
     /// The rows of each output partition, in order.
     partitions: Vec<String>,
+    batches: Vec<Vec<RecordBatch>>,
     /// Whether the aggregation ran fused, and how many of its output partitions read the
     /// states of a fused aggregation that had handed over to the plan's own.
     fused: bool,
@@ -547,16 +567,17 @@ async fn run(plan: &Arc<AggregateExec>, context: &Arc<TaskContext>) -> Result<Ra
         .and_then(|metrics| metrics.sum_by_name("fused_fallbacks"));
     Ok(Ran {
         partitions,
+        batches,
         fused: fallbacks.is_some(),
         fallbacks: fallbacks.map_or(0, |fallbacks| fallbacks.as_usize()),
     })
 }
 
 /// How many of the cases `seeds` ran fused, how many of those handed over, and how many
-/// had too little memory for the plan's own operators too. Each other must give what the
-/// plan's own operators give.
-async fn compare(seeds: std::ops::Range<u64>) -> Result<(usize, usize, usize)> {
-    let (mut fused, mut fallbacks, mut out_of_memory) = (0, 0, 0);
+/// had too little memory for the plan's own operators too. Each other, fused or not, must
+/// give what the plan's own operators give with the option off.
+async fn compare(seeds: std::ops::Range<u64>) -> Result<Compared> {
+    let mut compared = Compared::default();
     for seed in seeds {
         let case = case(seed)?;
         let expected = run(&case.plan()?, &context(session(case.batch_size, None)))
@@ -568,31 +589,42 @@ async fn compare(seeds: std::ops::Range<u64>) -> Result<(usize, usize, usize)> {
             Some(memory) => limited(config, memory)?,
             None => context(config),
         };
-        let ran = match run(&case.plan()?, &fused_context).await {
+        let plan = case.plan()?;
+        let ran = match run(&plan, &fused_context).await {
             Ok(ran) => ran,
             Err(error) => {
                 // With too little memory the plan's own operators fail too: a fused
-                // aggregation may fail only where they do.
+                // aggregation may fail only where they do. A plan that did not run
+                // fused failed as its own operators do, which with little memory is
+                // not every time.
+                let fused = plan
+                    .metrics()
+                    .is_some_and(|m| m.sum_by_name("fused_fallbacks").is_some());
                 let own = match case.memory {
-                    Some(memory) => {
+                    Some(memory) if fused => {
                         let context = limited(session(case.batch_size, None), memory)?;
                         run(&case.plan()?, &context).await.err()
                     }
-                    None => None,
+                    _ => None,
                 };
                 assert!(
-                    own.is_some(),
+                    case.memory.is_some() && (!fused || own.is_some()),
                     "seed {seed}, only the fused run failed: {error}: {case:?}"
                 );
-                out_of_memory += 1;
+                compared.out_of_memory += 1;
                 continue;
             }
         };
+        // Nothing stays reserved once the output has ended, though the plan lives on.
         assert_eq!(
             fused_context.memory_pool().reserved(),
             0,
             "seed {seed}: {case:?}"
         );
+        let metrics = plan.metrics().unwrap();
+        let rows = |name: &str| metrics.sum_by_name(name).map_or(0, |m| m.as_usize());
+        let (own, input) = (rows("fused_own_rows"), rows("fused_input_rows"));
+        drop(plan);
         for (partition, (ran, expected)) in
             ran.partitions.iter().zip(&expected.partitions).enumerate()
         {
@@ -602,10 +634,25 @@ async fn compare(seeds: std::ops::Range<u64>) -> Result<(usize, usize, usize)> {
                  fused:\n{ran}\nnot fused:\n{expected}"
             );
         }
-        fused += ran.fused as usize;
-        fallbacks += (ran.fallbacks > 0) as usize;
+        compared.fused += ran.fused as usize;
+        compared.fallbacks += (ran.fallbacks > 0) as usize;
+        compared.began_own += (own > 0) as usize;
+        compared.left_own += (own > 0 && own < input) as usize;
     }
-    Ok((fused, fallbacks, out_of_memory))
+    Ok(compared)
+}
+
+/// How many of the cases compared went which way.
+#[derive(Default)]
+struct Compared {
+    fused: usize,
+    /// Those that handed over to the plan's own final aggregations.
+    fallbacks: usize,
+    out_of_memory: usize,
+    /// Those whose tasks aggregated rows in the partial aggregation of the plan, and
+    /// those of them that left it before the end of the input.
+    began_own: usize,
+    left_own: usize,
 }
 
 /// The seeds are split so that the tests run side by side.
@@ -615,10 +662,15 @@ macro_rules! fuzz {
         async fn $name() -> Result<()> {
             let seeds: std::ops::Range<u64> = $seeds;
             let cases = seeds.clone().count();
-            let (fused, fallbacks, _) = compare(seeds).await?;
+            let compared = compare(seeds).await?;
             // The generator is of little use if few of its plans are ones that fuse.
+            let fused = compared.fused;
             assert!(fused * 2 > cases, "{fused} of {cases} cases ran fused");
-            assert!(fallbacks > 0);
+            assert!(compared.fallbacks > 0);
+            // Nor if its tasks do not begin in the partial aggregation of the plan and
+            // leave it, and do not stay in it either.
+            assert!(compared.left_own > 0);
+            assert!(compared.began_own > compared.left_own);
             Ok(())
         }
     )*};
@@ -643,11 +695,40 @@ async fn fuzz_seeds() -> Result<()> {
         seed.parse::<u64>()
             .map_err(|e| DataFusionError::External(Box::new(e)))
     };
-    let (fused, fallbacks, out_of_memory) = compare(parse(from)?..parse(to)?).await?;
+    let compared = compare(parse(from)?..parse(to)?).await?;
     println!(
-        "{fused} cases ran fused, {fallbacks} handed over, {out_of_memory} ran out of memory"
+        "{} cases ran fused, {} handed over, {} ran out of memory; {} began in the \
+         partial aggregation, {} of them left it",
+        compared.fused,
+        compared.fallbacks,
+        compared.out_of_memory,
+        compared.began_own,
+        compared.left_own
     );
     Ok(())
+}
+
+/// One aggregate of each kind, over the value columns of `schema`.
+fn one_of_each(schema: &SchemaRef) -> Result<Vec<Arc<AggregateFunctionExpr>>> {
+    let aggregate = |function, argument, alias| {
+        AggregateExprBuilder::new(function, vec![argument])
+            .schema(Arc::clone(schema))
+            .alias(alias)
+            .build()
+            .map(Arc::new)
+    };
+    Ok(vec![
+        aggregate(count_udaf(), lit(1i64), "rows")?,
+        aggregate(count_udaf(), col("v_i32", schema)?, "count")?,
+        aggregate(
+            sum_udaf(),
+            cast(col("v_i32", schema)?, schema, DataType::Int64)?,
+            "sum",
+        )?,
+        aggregate(avg_udaf(), col("v_f64", schema)?, "avg")?,
+        aggregate(min_udaf(), col("v_ts", schema)?, "min")?,
+        aggregate(max_udaf(), col("v_u16", schema)?, "max")?,
+    ])
 }
 
 /// Two keys, one of them null at times, and one aggregate of each kind.
@@ -682,31 +763,12 @@ fn simple(rows: usize, groups: u64) -> Result<Case> {
     for (i, from) in (0..rows).step_by(1000).enumerate() {
         partitions[i % 4].push(all.slice(from, 1000.min(rows - from)));
     }
-    let aggregate = |function, argument, alias| {
-        AggregateExprBuilder::new(function, vec![argument])
-            .schema(Arc::clone(&schema))
-            .alias(alias)
-            .build()
-            .map(Arc::new)
-    };
-    let aggregates = vec![
-        aggregate(count_udaf(), lit(1i64), "rows")?,
-        aggregate(count_udaf(), col("v_i32", &schema)?, "count")?,
-        aggregate(
-            sum_udaf(),
-            cast(col("v_i32", &schema)?, &schema, DataType::Int64)?,
-            "sum",
-        )?,
-        aggregate(avg_udaf(), col("v_f64", &schema)?, "avg")?,
-        aggregate(min_udaf(), col("v_ts", &schema)?, "min")?,
-        aggregate(max_udaf(), col("v_u16", &schema)?, "max")?,
-    ];
     Ok(Case {
-        schema,
         keys: 2,
         partitions,
         names: vec![],
-        aggregates,
+        aggregates: one_of_each(&schema)?,
+        schema,
         hashed: vec![0, 1],
         outputs: 4,
         batch_size: 8192,
@@ -716,21 +778,567 @@ fn simple(rows: usize, groups: u64) -> Result<Case> {
     })
 }
 
+/// Keys of `types`, each null in a row out of `one_null_in`, with `values` values each,
+/// and the aggregates of [`simple`].
+fn null_keys(
+    types: &[DataType],
+    rows: usize,
+    values: u64,
+    one_null_in: u32,
+) -> Result<Case> {
+    let mut case = simple(rows, 1)?;
+    let mut fields = types
+        .iter()
+        .enumerate()
+        .map(|(i, data_type)| Field::new(format!("k{i}"), data_type.clone(), true))
+        .collect::<Vec<_>>();
+    fields.extend(value_fields(true));
+    let schema = Arc::new(Schema::new(fields));
+    let rng = &mut StdRng::seed_from_u64(rows as u64 ^ values);
+    let all =
+        arrow::compute::concat_batches(&case.schema, case.partitions.iter().flatten())?;
+    let mut columns = types
+        .iter()
+        .map(|data_type| {
+            let bits = (0..rows)
+                .map(|_| rng.random_range(0..values))
+                .collect::<Vec<_>>();
+            let nulls = (0..rows)
+                .map(|_| rng.random_ratio(1, one_null_in))
+                .collect::<Vec<_>>();
+            column(data_type, &bits, &nulls)
+        })
+        .collect::<Vec<_>>();
+    columns.extend_from_slice(&all.columns()[case.keys..]);
+    let all = RecordBatch::try_new(Arc::clone(&schema), columns)?;
+    for partition in &mut case.partitions {
+        partition.clear();
+    }
+    for (i, from) in (0..rows).step_by(1000).enumerate() {
+        case.partitions[i % 4].push(all.slice(from, 1000.min(rows - from)));
+    }
+    case.aggregates = one_of_each(&schema)?;
+    case.keys = types.len();
+    case.hashed = (0..types.len()).collect();
+    case.schema = schema;
+    Ok(case)
+}
+
+/// The groups of a case of [`one_of_each`] and their aggregates, one row at a time.
+#[allow(clippy::allow_attributes, clippy::mutable_key_type)] // ScalarValue has interior mutability but is intentionally used as hash key
+fn one_row_at_a_time(case: &Case) -> Result<String> {
+    use arrow::array::{Array, AsArray};
+    use arrow::datatypes::{
+        Float64Type, Int32Type, TimestampMicrosecondType, UInt16Type,
+    };
+    use datafusion_common::ScalarValue;
+    #[derive(Default)]
+    struct Group {
+        rows: i64,
+        count: i64,
+        sum: Option<i64>,
+        avg: (f64, u64),
+        min: Option<i64>,
+        max: Option<u16>,
+    }
+    let mut groups = std::collections::HashMap::<Vec<ScalarValue>, Group>::new();
+    for batch in case.partitions.iter().flatten() {
+        let column = |name: &str| batch.column_by_name(name).expect("a value column");
+        let v_i32 = column("v_i32").as_primitive::<Int32Type>();
+        let v_f64 = column("v_f64").as_primitive::<Float64Type>();
+        let v_ts = column("v_ts").as_primitive::<TimestampMicrosecondType>();
+        let v_u16 = column("v_u16").as_primitive::<UInt16Type>();
+        for row in 0..batch.num_rows() {
+            let key = (0..case.keys)
+                .map(|key| ScalarValue::try_from_array(batch.column(key), row))
+                .collect::<Result<Vec<_>>>()?;
+            let group = groups.entry(key).or_default();
+            group.rows += 1;
+            if v_i32.is_valid(row) {
+                group.count += 1;
+                let sum = group.sum.unwrap_or(0);
+                group.sum = Some(sum.wrapping_add(v_i32.value(row) as i64));
+            }
+            if v_f64.is_valid(row) {
+                group.avg = (group.avg.0 + v_f64.value(row), group.avg.1 + 1);
+            }
+            if v_ts.is_valid(row) {
+                let value = v_ts.value(row);
+                group.min = Some(group.min.map_or(value, |min| min.min(value)));
+            }
+            if v_u16.is_valid(row) {
+                let value = v_u16.value(row);
+                group.max = Some(group.max.map_or(value, |max| max.max(value)));
+            }
+        }
+    }
+    let schema = case.plan()?.schema();
+    if groups.is_empty() {
+        return Ok(batches_to_sort_string(&[RecordBatch::new_empty(schema)]));
+    }
+    let mut columns = (0..case.keys)
+        .map(|key| ScalarValue::iter_to_array(groups.keys().map(|k| k[key].clone())))
+        .collect::<Result<Vec<_>>>()?;
+    let of = |value: fn(&Group) -> ScalarValue| {
+        ScalarValue::iter_to_array(groups.values().map(value))
+    };
+    columns.push(of(|group| group.rows.into())?);
+    columns.push(of(|group| group.count.into())?);
+    columns.push(of(|group| group.sum.into())?);
+    columns.push(of(|group| {
+        let (sum, count) = group.avg;
+        (count > 0).then(|| sum / count as f64).into()
+    })?);
+    columns.push(of(|group| {
+        ScalarValue::TimestampMicrosecond(group.min, None)
+    })?);
+    columns.push(of(|group| group.max.into())?);
+    let batch = RecordBatch::try_new(schema, columns)?;
+    Ok(batches_to_sort_string(&[batch]))
+}
+
+/// Whether each group is in the output partition that the exchange of `case` sends its
+/// key to.
+fn in_their_partitions(case: &Case, ran: &Ran) -> Result<bool> {
+    let mut hashes = vec![];
+    for (partition, batches) in ran.batches.iter().enumerate() {
+        for batch in batches {
+            hashes.clear();
+            hashes.resize(batch.num_rows(), 0);
+            create_hashes(
+                case.hashed.iter().map(|key| batch.column(*key)),
+                REPARTITION_RANDOM_STATE.random_state(),
+                &mut hashes,
+            )?;
+            if hashes
+                .iter()
+                .any(|hash| (hash % case.outputs as u64) as usize != partition)
+            {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Rows with null keys give the groups that taking the rows one at a time gives, in the
+/// output partitions of their keys: as keys with a bit for each null or in one map, with
+/// memory and without, whatever the words of the keys.
+///
+/// The plan's own operators are not what this compares with: over several nullable
+/// fixed-width keys they may give other groups.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn fused_only_when_asked() -> Result<()> {
+async fn fused_groups_null_keys() -> Result<()> {
+    use DataType::*;
+    let keys: [&[DataType]; 7] = [
+        // The bit for the null takes a second word.
+        &[Int64],
+        // The bits fit the word of the columns.
+        &[Int32, Int16],
+        &[Int8],
+        // Two words, and a third for the bits.
+        &[Int64, UInt64],
+        &[Date32, Int16, UInt8, Int64],
+        // With a string, the hash and the length are words of the key too.
+        &[Utf8, Int32],
+        // Too many words for keys with bits: one map.
+        &[Int64, Utf8View, Int64],
+    ];
+    for types in keys {
+        for (values, one_null_in) in [(3, 2), (1 << 40, 3), (500, 50)] {
+            let case = null_keys(types, 8000, values, one_null_in)?;
+            let expected = one_row_at_a_time(&case)?;
+            for (null_keys, preagg, memory) in [
+                (true, Preagg::Auto, None),
+                (true, Preagg::Always, None),
+                (true, Preagg::Never, None),
+                (true, Preagg::Auto, Some(1 << 20)),
+                (false, Preagg::Auto, None),
+                (false, Preagg::Never, Some(1 << 20)),
+            ] {
+                let tuning = Tuning {
+                    null_keys,
+                    preagg,
+                    strings: true,
+                    probe_rows: 256,
+                    ..Default::default()
+                };
+                let config = session(8192, Some(&tuning));
+                let context = match memory {
+                    Some(memory) => limited(config, memory)?,
+                    None => context(config),
+                };
+                let ran = run(&case.plan()?, &context).await?;
+                let what = format!(
+                    "{types:?}, {values} values, {null_keys}, {preagg:?}, {memory:?}"
+                );
+                assert!(ran.fused, "{what}");
+                let groups = batches_to_sort_string(&ran.batches.concat());
+                assert!(groups == expected, "{what}");
+                assert!(in_their_partitions(&case, &ran)?, "{what}");
+                assert_eq!(context.memory_pool().reserved(), 0, "{what}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The bits of null keys take the room the columns leave before they take another word.
+#[test]
+fn null_bits_take_the_room_of_the_key_words() {
+    use DataType::*;
+    let words = |types: &[DataType], string: bool| {
+        let (plain, fixed) = super::key_cols(types, string, false).unwrap();
+        assert!(plain.iter().all(|col| col.null.is_none()));
+        let (keys, with_nulls) = super::key_cols(types, string, true).unwrap();
+        // The values are where they are without the bits, and no bit is on another or on
+        // a value.
+        let mut taken = vec![0u64; with_nulls + string as usize];
+        for (col, plain) in keys.iter().zip(&plain) {
+            assert_eq!((col.word, col.shift), (plain.word, plain.shift));
+            let (word, shift) = col.null.unwrap();
+            let value = match col.width {
+                0 => 0,
+                width => u64::MAX >> (64 - 8 * width) << col.shift,
+            };
+            for (word, bits) in [(col.word, value), (word, 1 << shift)] {
+                assert_eq!(taken[word] & bits, 0, "{types:?}");
+                taken[word] |= bits;
+            }
+        }
+        (fixed, with_nulls)
+    };
+    assert_eq!(words(&[Int64], false), (1, 2));
+    assert_eq!(words(&[Int32], false), (1, 1));
+    assert_eq!(words(&[Int32, Int16, Int8], false), (1, 1));
+    assert_eq!(words(&[Int32, Int64], false), (2, 2));
+    assert_eq!(words(&[Int64, Int64], false), (2, 3));
+    assert_eq!(words(&[Utf8], true), (0, 1));
+    assert_eq!(words(&[Int64, Utf8], true), (1, 2));
+    assert_eq!(words(&vec![Int8; 16], false), (2, 3));
+    assert_eq!(words(&vec![Int8; 9], false), (2, 2));
+}
+
+/// Keys that do not recur: the rows are the groups, and the memory of the operator is
+/// given back by the end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fused_unique_keys_give_back_their_memory() -> Result<()> {
+    let case = null_keys(&[DataType::Int64], 600_000, 1 << 50, u32::MAX)?;
+    let plan = case.plan()?;
+    let context = context(session(8192, Some(&case.tuning)));
+    let streams = (0..case.outputs)
+        .map(|partition| plan.execute(partition, Arc::clone(&context)))
+        .collect::<Result<Vec<_>>>()?;
+    let ran = try_join_all(streams.into_iter().map(collect)).await?;
+    let rows = ran
+        .iter()
+        .flatten()
+        .map(RecordBatch::num_rows)
+        .sum::<usize>();
+    assert_eq!(rows, 600_000);
+    assert_eq!(context.memory_pool().reserved(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn fused_tasks_begin_in_the_partial_aggregation() -> Result<()> {
+    // Not where the last run of a plan of the same shape ended up.
+    let tuning = Tuning {
+        remembers: false,
+        ..Default::default()
+    };
+    // A few groups, a third of them with a null key: the tasks stay to the end, and only
+    // the states of their groups go to the partitions.
+    let case = null_keys(&[DataType::Int64], 200_000, 300, 3)?;
+    let expected = one_row_at_a_time(&case)?;
+    let plan = case.plan()?;
+    let ran = run(&plan, &context(session(8192, Some(&tuning)))).await?;
+    assert!(ran.fused);
+    assert_eq!(batches_to_sort_string(&ran.batches.concat()), expected);
+    assert_eq!(rows_of(&plan, "fused_own_rows"), 200_000);
+    let states = rows_of(&plan, "fused_partitioned_rows");
+    assert!(states > 0 && states <= 4 * 301, "{states} states");
+
+    // Nearly unique keys: each task leaves after its first rows.
+    let case = null_keys(&[DataType::Int64], 400_000, 1 << 50, u32::MAX)?;
+    let expected = one_row_at_a_time(&case)?;
+    let plan = case.plan()?;
+    let ran = run(&plan, &context(session(8192, Some(&tuning)))).await?;
+    assert_eq!(batches_to_sort_string(&ran.batches.concat()), expected);
+    let own = rows_of(&plan, "fused_own_rows");
+    assert!((4 * OWN_FIRST_ROWS..=4 * (OWN_FIRST_ROWS + 1000)).contains(&own));
+    assert_eq!(rows_of(&plan, "fused_partitioned_rows"), 400_000);
+
+    // Asked not to, the tasks begin in the table of phase 1.
+    let tuning = Tuning {
+        own: false,
+        ..tuning
+    };
+    let plan = case.plan()?;
+    let ran = run(&plan, &context(session(8192, Some(&tuning)))).await?;
+    assert_eq!(batches_to_sort_string(&ran.batches.concat()), expected);
+    assert_eq!(rows_of(&plan, "fused_own_rows"), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn fused_runs_begin_where_the_last_ended_up() -> Result<()> {
+    // Keys of types no other test groups by, so that no other plan is of the same shape.
+    let types = [DataType::UInt32, DataType::Int16];
+    let tuning = Tuning::default();
+    // Nearly unique keys: the tasks of the first run leave the partial aggregation, and
+    // those of the runs after begin past it.
+    let case = null_keys(&types, 300_000, 1 << 30, u32::MAX)?;
+    let expected = one_row_at_a_time(&case)?;
+    let mut own = vec![];
+    for _ in 0..2 {
+        let plan = case.plan()?;
+        let ran = run(&plan, &context(session(8192, Some(&tuning)))).await?;
+        assert_eq!(batches_to_sort_string(&ran.batches.concat()), expected);
+        own.push(rows_of(&plan, "fused_own_rows"));
+    }
+    assert!(own[0] > 0 && own[1] == 0, "{own:?}");
+    Ok(())
+}
+
+/// The rows a metric of `plan` counted.
+fn rows_of(plan: &Arc<AggregateExec>, name: &str) -> usize {
+    let metrics = plan.metrics().unwrap();
+    metrics.sum_by_name(name).map_or(0, |m| m.as_usize())
+}
+
+/// `rows` rows of the value columns of `case` with keys of `types` made by `key`, in
+/// batches of 8192 rows over four input partitions.
+fn with_keys(
+    case: &mut Case,
+    types: &[DataType],
+    rows: usize,
+    mut key: impl FnMut() -> (u64, bool),
+) -> Result<()> {
+    let batch = case.partitions.concat().swap_remove(0);
+    for partition in &mut case.partitions {
+        partition.clear();
+    }
+    for i in 0..rows / batch.num_rows() {
+        let mut columns = batch.columns().to_vec();
+        for (column, data_type) in columns.iter_mut().zip(types) {
+            let (bits, nulls): (Vec<_>, Vec<_>) =
+                (0..batch.num_rows()).map(|_| key()).unzip();
+            *column = self::column(data_type, &bits, &nulls);
+        }
+        case.partitions[i % 4].push(RecordBatch::try_new(batch.schema(), columns)?);
+    }
+    Ok(())
+}
+
+/// The least seconds of `runs` runs of the plan of `case`, fused with `tuning` or not,
+/// and the groups it gives.
+async fn seconds(
+    case: &Case,
+    tuning: Option<&Tuning>,
+    runs: usize,
+) -> Result<(f64, usize)> {
+    let mut best = (f64::MAX, 0);
+    for _ in 0..runs {
+        let plan = case.plan()?;
+        let context = context(session(8192, tuning));
+        let started = Instant::now();
+        let streams = (0..case.outputs)
+            .map(|partition| plan.execute(partition, Arc::clone(&context)))
+            .collect::<Result<Vec<_>>>()?;
+        let ran = try_join_all(streams.into_iter().map(collect)).await?;
+        let groups = ran.iter().flatten().map(RecordBatch::num_rows).sum();
+        best = (best.0.min(started.elapsed().as_secs_f64()), groups);
+        if tuning.is_some() && setting("FUSED_METRICS", 0) != 0 {
+            let metrics = plan.metrics().unwrap();
+            let of = |name: &str| metrics.sum_by_name(name).map_or(0, |m| m.as_usize());
+            println!(
+                "  own {} partitioned {} passed {}",
+                of("fused_own_rows"),
+                of("fused_partitioned_rows"),
+                of("fused_passed_rows"),
+            );
+        }
+    }
+    Ok(best)
+}
+
+/// What the measurements below take from the environment.
+fn setting<T: std::str::FromStr>(name: &str, default: T) -> T {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(default)
+}
+
+/// How long the plan's own operators and the fused aggregation take over 4M rows of one
+/// key column, by the number of its values: next to one another or, with `FUSED_SPARSE`,
+/// all over the range of the type; one `count(*)` with `FUSED_NARROW`, or six aggregates.
+/// `cargo test --profile release-nonlto ... time_groups -- --ignored --nocapture`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "a measurement"]
+async fn time_groups() -> Result<()> {
+    let step = match setting("FUSED_SPARSE", 0) {
+        0 => 1,
+        _ => 0x9e37_79b9_7f4a_7c15u64,
+    };
+    let runs = setting("FUSED_RUNS", 5);
+    let only = setting("FUSED_VALUES", 0u64);
+    for values in [300u64, 1000, 10_000, 100_000, 1_000_000, 1 << 40] {
+        if only != 0 && only != values {
+            continue;
+        }
+        let types = [DataType::Int64];
+        let mut case = null_keys(&types, 8192, values, u32::MAX)?;
+        if setting("FUSED_NARROW", 0) != 0 {
+            case.aggregates.truncate(1);
+        }
+        let rng = &mut StdRng::seed_from_u64(values);
+        with_keys(&mut case, &types, 4_000_000, || {
+            (rng.random_range(0..values).wrapping_mul(step), false)
+        })?;
+        let own_runs = if setting("FUSED_ONLY", 0) != 0 {
+            1
+        } else {
+            runs
+        };
+        let (own, groups) = seconds(&case, None, own_runs).await?;
+        let tuning = Tuning {
+            local_bytes: setting("FUSED_LOCAL_BYTES", 64 << 10),
+            own: setting("FUSED_OWN", 1) != 0,
+            ..Default::default()
+        };
+        let (fused, fused_groups) = seconds(&case, Some(&tuning), runs).await?;
+        assert_eq!(groups, fused_groups);
+        println!(
+            "{groups} groups: own {:.0} ms, fused {:.0} ms",
+            own * 1e3,
+            fused * 1e3
+        );
+    }
+    Ok(())
+}
+
+/// How long the plan's own operators and the fused aggregation take over 4M rows with
+/// null keys, in one map and as keys with a bit for each null.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "a measurement"]
+async fn time_null_keys() -> Result<()> {
+    use DataType::*;
+    let shapes: [(&[DataType], u64, u32); 7] = [
+        (&[Int64], 1000, 100),
+        (&[Int64], 1000, 4),
+        (&[Int64, Int32], 30, 4),
+        (&[Int64], 1 << 40, 4),
+        (&[Int64, Int32], 1 << 40, 100),
+        (&[Int64, Int32], 1 << 40, 4),
+        (&[Int64, Int32], 1 << 40, 2),
+    ];
+    let runs = setting("FUSED_RUNS", 5);
+    for (types, values, one_null_in) in shapes {
+        let mut case = null_keys(types, 8192, values, one_null_in)?;
+        let rng = &mut StdRng::seed_from_u64(values);
+        with_keys(&mut case, types, 4_000_000, || {
+            (
+                rng.random_range(0..values),
+                rng.random_ratio(1, one_null_in),
+            )
+        })?;
+        let (own, groups) = seconds(&case, None, runs).await?;
+        let map = Tuning {
+            null_keys: false,
+            ..Default::default()
+        };
+        let (map, map_groups) = seconds(&case, Some(&map), runs).await?;
+        let (bits, bits_groups) = seconds(&case, Some(&Tuning::default()), runs).await?;
+        assert_eq!((groups, groups), (map_groups, bits_groups));
+        println!(
+            "{types:?}, {groups} groups, 1 in {one_null_in} null: own {:.0} ms, \
+             one map {:.0} ms, bits {:.0} ms",
+            own * 1e3,
+            map * 1e3,
+            bits * 1e3
+        );
+    }
+    Ok(())
+}
+
+/// How long a small aggregation takes, fused and not: what a fused aggregation costs
+/// before its first row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "a measurement"]
+async fn time_small() -> Result<()> {
+    for (rows, inputs, outputs) in [(100, 1, 1), (100, 16, 16), (10_000, 16, 16)] {
+        let mut case = null_keys(&[DataType::Int64], rows, 50, u32::MAX)?;
+        let all = case.partitions.concat();
+        case.partitions = vec![vec![]; inputs];
+        for (i, batch) in all.into_iter().enumerate() {
+            case.partitions[i % inputs].push(batch);
+        }
+        case.outputs = outputs;
+        let (own, _) = seconds(&case, None, 1000).await?;
+        let (fused, _) = seconds(&case, Some(&Tuning::default()), 1000).await?;
+        println!(
+            "{rows} rows, {inputs} to {outputs} partitions: own {:.0} us, fused {:.0} us",
+            own * 1e6,
+            fused * 1e6
+        );
+    }
+    Ok(())
+}
+
+/// Fused by default, unless the session turns it off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fused_unless_turned_off() -> Result<()> {
     let case = simple(50_000, 5000)?;
     let expected = run(&case.plan()?, &context(session(8192, None))).await?;
     assert!(!expected.fused);
-    // Tuned, but not asked for.
+    // Tuned, but turned off.
     let tuned = session(8192, Some(&case.tuning)).set_bool(FUSED, false);
     let ran = run(&case.plan()?, &context(tuned)).await?;
     assert!(!ran.fused);
+    assert_eq!(ran.partitions, expected.partitions);
+
+    let ran = run(
+        &case.plan()?,
+        &context(SessionConfig::new().with_batch_size(8192)),
+    )
+    .await?;
+    assert!(ran.fused);
     assert_eq!(ran.partitions, expected.partitions);
 
     let ran = run(&case.plan()?, &context(session(8192, Some(&case.tuning)))).await?;
     assert!(ran.fused);
     assert_eq!(ran.fallbacks, 0);
     assert_eq!(ran.partitions, expected.partitions);
+    Ok(())
+}
+
+/// Phase 1 reads its input only once an output partition is read, as the exchange does:
+/// what that input waits for, such as a hash join's dynamic filter, is in place by then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fused_reads_its_input_when_its_output_is_read() -> Result<()> {
+    let case = simple(50_000, 5000)?;
+    let expected = run(&case.plan()?, &context(session(8192, None))).await?;
+    let plan = case.plan()?;
+    let context = context(session(8192, Some(&case.tuning)));
+    let streams = (0..case.outputs)
+        .map(|partition| plan.execute(partition, Arc::clone(&context)))
+        .collect::<Result<Vec<_>>>()?;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let read = |plan: &Arc<AggregateExec>| {
+        plan.metrics()
+            .and_then(|metrics| metrics.sum_by_name("fused_input_rows"))
+            .map_or(0, |rows| rows.as_usize())
+    };
+    assert_eq!(read(&plan), 0);
+    let ran = try_join_all(streams.into_iter().map(collect)).await?;
+    assert_eq!(read(&plan), 50_000);
+    let partitions = ran
+        .iter()
+        .map(|batches| batches_to_sort_string(batches))
+        .collect::<Vec<_>>();
+    assert_eq!(partitions, expected.partitions);
     Ok(())
 }
 
@@ -766,7 +1374,8 @@ async fn fused_hands_over_when_memory_runs_out() -> Result<()> {
     Ok(())
 }
 
-/// The fused aggregation gives back what it reserved.
+/// The fused aggregation gives back what it reserved when its output ends, not when its
+/// plan is dropped: the plan lives for as long as the query does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fused_frees_its_memory() -> Result<()> {
     let case = simple(100_000, 1 << 40)?;
@@ -774,7 +1383,6 @@ async fn fused_frees_its_memory() -> Result<()> {
     let plan = case.plan()?;
     let ran = run(&plan, &context).await?;
     assert!(ran.fused);
-    drop(plan);
     assert_eq!(context.memory_pool().reserved(), 0);
     Ok(())
 }
@@ -801,7 +1409,15 @@ async fn fused_stops_when_its_output_is_dropped() -> Result<()> {
             .sum_by_name("fused_fallbacks")
             .is_some()
     );
-    // The input's streams, and the input itself.
+    // The input's streams, once the tasks that the first read started open them, and the
+    // input itself.
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while std::sync::Weak::strong_count(&refs) < 4 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the tasks of phase 1 read their input");
     assert_eq!(std::sync::Weak::strong_count(&refs), 4);
     drop(streams);
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
