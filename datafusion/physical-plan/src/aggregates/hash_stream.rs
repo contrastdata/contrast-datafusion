@@ -203,7 +203,7 @@ const CLUSTERED_SKIP_RATE: f64 = 0.2;
 /// final aggregation merges them; otherwise it grows as before. If it merges
 /// few rows per group, partial aggregation stops instead.
 #[derive(Debug, Default)]
-struct CacheFlush {
+pub(super) struct CacheFlush {
     /// The rows aggregated into the table since it was last empty.
     rows: usize,
     state: CacheFlushState,
@@ -232,9 +232,27 @@ impl CacheFlush {
         }
     }
 
+    /// The rule for the table of the partial aggregation `agg`.
+    pub(super) fn of(agg: &AggregateExec) -> Self {
+        // Grouping sets keep their groups: emitting the table when it outgrows the cache
+        // would emit the coarser sets' groups again each time (fork-head aggregated them in
+        // the grouped hash stream, which never emits for the cache).
+        if agg.states_merged_again || !agg.group_by().is_single() {
+            Self::growable()
+        } else {
+            Self::default()
+        }
+    }
+
+    /// Whether the table outgrew the cache and was found to hold its groups better
+    /// than a cached one: it grows as it needs from then on.
+    pub(super) fn grows(&self) -> bool {
+        matches!(self.state, CacheFlushState::Growable)
+    }
+
     /// Records `rows` more rows aggregated into a table of `groups` groups;
     /// returns whether the table emits its groups now.
-    fn emits_after(&mut self, rows: usize, groups: usize) -> bool {
+    pub(super) fn emits_after(&mut self, rows: usize, groups: usize) -> bool {
         self.rows += rows;
         match self.state {
             CacheFlushState::Measuring if groups > CACHED_GROUPS => {
@@ -267,7 +285,7 @@ impl CacheFlush {
     }
 
     /// Whether partial aggregation of the clustered input stops.
-    fn skips(&self) -> bool {
+    pub(super) fn skips(&self) -> bool {
         matches!(self.state, CacheFlushState::Emitting { skips: true })
     }
 
@@ -610,6 +628,52 @@ impl PartitionReplay {
     }
 }
 
+/// The probe that says when partition `partition` of the partial aggregation `agg` stops
+/// aggregating its input, as the session has it; none where it never does.
+pub(super) fn skip_aggregation_probe(
+    agg: &AggregateExec,
+    context: &TaskContext,
+    partition: usize,
+) -> Option<SkipAggregationProbe> {
+    if agg.group_by().is_single() && !agg.keeps_aggregating {
+        let options = &context.session_config().options().execution;
+        let probe_ratio_threshold =
+            options.skip_partial_aggregation_probe_ratio_threshold;
+        // A threshold >= 1.0 means the ratio (num_groups / input_rows) can
+        // never exceed it, so the feature is effectively disabled.
+        if probe_ratio_threshold >= 1.0 {
+            None
+        } else {
+            let skipped_aggregation_rows = MetricBuilder::new(&agg.metrics)
+                .with_category(MetricCategory::Rows)
+                .counter("skipped_aggregation_rows", partition);
+            let probe_rows = options.skip_partial_aggregation_probe_rows_threshold;
+            let probe = SkipAggregationProbe::new(
+                if agg.states_merged_again {
+                    probe_rows.saturating_mul(super::MERGED_AGAIN_PROBE_FACTOR)
+                } else {
+                    probe_rows
+                },
+                probe_ratio_threshold,
+                skipped_aggregation_rows,
+            );
+            // States that other aggregations merge again are worth reducing
+            // in a table of any size, as `CacheFlush::growable` has it.
+            Some(if agg.states_merged_again {
+                probe
+            } else {
+                probe.with_uncached(
+                    CACHED_GROUPS,
+                    options.skip_partial_aggregation_uncached_ratio_threshold,
+                    probe_rows.saturating_mul(super::UNCACHED_PROBE_FACTOR),
+                )
+            })
+        }
+    } else {
+        None
+    }
+}
+
 #[derive(PartialEq)]
 enum HandleInputResult {
     ProcessNext,
@@ -649,45 +713,7 @@ impl PartialHashAggregateStream {
             Arc::clone(&schema),
             batch_size,
         )?;
-        let skip_aggregation_probe = if agg.group_by().is_single()
-            && !agg.keeps_aggregating
-        {
-            let options = &context.session_config().options().execution;
-            let probe_ratio_threshold =
-                options.skip_partial_aggregation_probe_ratio_threshold;
-            // A threshold >= 1.0 means the ratio (num_groups / input_rows) can
-            // never exceed it, so the feature is effectively disabled.
-            if probe_ratio_threshold >= 1.0 {
-                None
-            } else {
-                let skipped_aggregation_rows = MetricBuilder::new(&agg.metrics)
-                    .with_category(MetricCategory::Rows)
-                    .counter("skipped_aggregation_rows", partition);
-                let probe_rows = options.skip_partial_aggregation_probe_rows_threshold;
-                let probe = SkipAggregationProbe::new(
-                    if agg.states_merged_again {
-                        probe_rows.saturating_mul(super::MERGED_AGAIN_PROBE_FACTOR)
-                    } else {
-                        probe_rows
-                    },
-                    probe_ratio_threshold,
-                    skipped_aggregation_rows,
-                );
-                // States that other aggregations merge again are worth reducing
-                // in a table of any size, as `CacheFlush::growable` has it.
-                Some(if agg.states_merged_again {
-                    probe
-                } else {
-                    probe.with_uncached(
-                        CACHED_GROUPS,
-                        options.skip_partial_aggregation_uncached_ratio_threshold,
-                        probe_rows.saturating_mul(super::UNCACHED_PROBE_FACTOR),
-                    )
-                })
-            }
-        } else {
-            None
-        };
+        let skip_aggregation_probe = skip_aggregation_probe(agg, context, partition);
 
         let reservation =
             MemoryConsumer::new(format!("PartialHashAggregateStream[{partition}]"))
@@ -723,14 +749,7 @@ impl PartialHashAggregateStream {
             group_values_soft_limit: agg.limit_options().map(|config| config.limit()),
             group_counts: agg.group_counts.shared(),
             partition,
-            // Grouping sets keep their groups: emitting the table when it outgrows the cache
-            // would emit the coarser sets' groups again each time (fork-head aggregated them in
-            // the grouped hash stream, which never emits for the cache).
-            cache_flush: if agg.states_merged_again || !agg.group_by().is_single() {
-                CacheFlush::growable()
-            } else {
-                CacheFlush::default()
-            },
+            cache_flush: CacheFlush::of(agg),
             hash_table: Some(hash_table),
         })
     }
