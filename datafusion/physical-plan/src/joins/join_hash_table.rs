@@ -171,37 +171,6 @@ fn place<T: ArrowNativeType>(
     }
 }
 
-/// The `next` links of a table that the threads of a parallel build write
-/// apart: each row's link is written by the one thread that places the row.
-pub(crate) struct Links<T> {
-    next: *mut T,
-    len: usize,
-}
-
-// SAFETY: threads write the links of different rows, see [`Links::set`].
-unsafe impl<T: Send> Sync for Links<T> {}
-
-impl<T> Links<T> {
-    /// The links of `next`, which the caller does not touch while it shares them.
-    pub(crate) fn new(next: &mut [T]) -> Self {
-        Self {
-            next: next.as_mut_ptr(),
-            len: next.len(),
-        }
-    }
-
-    /// Sets the link of `row`.
-    ///
-    /// # Safety
-    /// No other thread reads or writes the link of `row` meanwhile.
-    #[inline(always)]
-    pub(crate) unsafe fn set(&self, row: usize, first: T) {
-        assert!(row < self.len);
-        // SAFETY: in bounds, and the caller has the row to itself.
-        unsafe { self.next.add(row).write(first) }
-    }
-}
-
 /// The rows of a part of a parallel build whose lookups start in one region
 /// of the table, each with its hash, in the order the region adds them.
 #[derive(Debug, Default)]
@@ -282,7 +251,7 @@ fn first_group(hash: u64, groups: usize) -> usize {
 }
 
 /// `len` values, not yet written.
-fn uninit_vec<T>(len: usize) -> Vec<MaybeUninit<T>> {
+pub(crate) fn uninit_vec<T>(len: usize) -> Vec<MaybeUninit<T>> {
     let mut values = Vec::with_capacity(len);
     // SAFETY: the capacity is `len`, and uninitialized values need no
     // initialization.
@@ -294,7 +263,7 @@ fn uninit_vec<T>(len: usize) -> Vec<MaybeUninit<T>> {
 ///
 /// # Safety
 /// All zero bytes are a valid `T`.
-unsafe fn zeroed<T>(values: &mut [MaybeUninit<T>]) -> &mut [T] {
+pub(crate) unsafe fn zeroed<T>(values: &mut [MaybeUninit<T>]) -> &mut [T] {
     // SAFETY: the values are written as all zero bytes, a valid `T`, before
     // they are read as one, and `MaybeUninit<T>` has the layout of `T`.
     unsafe {
@@ -307,7 +276,7 @@ unsafe fn zeroed<T>(values: &mut [MaybeUninit<T>]) -> &mut [T] {
 ///
 /// # Safety
 /// Every value is initialized.
-unsafe fn assume_init<T>(values: Vec<MaybeUninit<T>>) -> Vec<T> {
+pub(crate) unsafe fn assume_init<T>(values: Vec<MaybeUninit<T>>) -> Vec<T> {
     let mut values = std::mem::ManuallyDrop::new(values);
     // SAFETY: `MaybeUninit<T>` has the layout of `T`, the caller vouches for
     // the values, and the vector gives up its allocation.
