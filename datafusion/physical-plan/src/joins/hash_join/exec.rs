@@ -5072,6 +5072,20 @@ fn parallel_build_threads(
     .then_some(threads)
 }
 
+/// The fewest bytes of a build side that a thread copying it takes, so that
+/// a thread does enough to be worth starting: about a millisecond of copying.
+const COPY_BYTES_PER_THREAD: usize = 4 << 20;
+
+/// The threads that concatenate a build side of `bytes` bytes for `probe_threads`
+/// probe streams that wait for it: one for a narrow one.
+fn copy_threads(bytes: usize, probe_threads: usize) -> usize {
+    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    probe_threads
+        .min(cores)
+        .min(bytes / COPY_BYTES_PER_THREAD)
+        .max(1)
+}
+
 /// Collects all batches from the left (build) side stream and creates a hash map for joining.
 ///
 /// This function is responsible for:
@@ -5654,43 +5668,90 @@ fn build_in_memory(
                             }
                             // The maximum is known: avoid geometric growth and its excess capacity.
                             let mut hashes_buffer = Vec::with_capacity(max_batch_rows);
-                            let mut offset = num_rows;
+                            let mut hash = |batches: &[RecordBatch]| -> Result<()> {
+                                let mut offset = num_rows;
+                                // Update the hashmap starting from the last batch, so rows with
+                                // smaller indices end up on top of the chains. Each batch is
+                                // indexed at its position in the forward concatenation.
+                                for batch in batches.iter().rev() {
+                                    offset -= batch.num_rows();
+                                    hashes_buffer.clear();
+                                    hashes_buffer.resize(batch.num_rows(), 0);
+                                    update_hash(
+                                        on_left,
+                                        batch,
+                                        &mut *hashmap,
+                                        offset,
+                                        random_state,
+                                        &mut hashes_buffer,
+                                        0,
+                                        true,
+                                        null_equality,
+                                    )?;
+                                }
+                                Ok(())
+                            };
 
-                            // Update the hashmap starting from the last batch, so rows with smaller
-                            // indices end up on top of the chains. Each batch is indexed at its
-                            // position in the forward concatenation below.
-                            for batch in batches.iter().rev() {
-                                offset -= batch.num_rows();
-                                hashes_buffer.clear();
-                                hashes_buffer.resize(batch.num_rows(), 0);
-                                update_hash(
-                                    on_left,
-                                    batch,
-                                    &mut *hashmap,
-                                    offset,
-                                    random_state,
-                                    &mut hashes_buffer,
-                                    0,
-                                    true,
-                                    null_equality,
-                                )?;
-                            }
-
-                            // Merge all batches into a single batch, so we can directly index into the arrays
-                            let batch = if copy_bytes.is_some() {
-                                concat_batches(schema, batches.iter())?
+                            // A wide build side of too few rows to hash on several threads is
+                            // still copied on several, while this one hashes it.
+                            let copy_threads = copy_threads(input_bytes, probe_threads);
+                            let batch = if copy_threads > 1 {
+                                let mut hashed = None;
+                                let mut build = |batches: &[RecordBatch]| {
+                                    let ordered: Vec<&RecordBatch> =
+                                        batches.iter().collect();
+                                    std::thread::scope(|scope| {
+                                        let concat = scope.spawn(|| {
+                                            concat_build_batches_in_parallel(
+                                                schema,
+                                                &ordered,
+                                                copy_threads,
+                                            )
+                                        });
+                                        hashed = Some(hash(batches));
+                                        concat.join().expect(
+                                            "concatenating the build side panicked",
+                                        )
+                                    })
+                                };
+                                let batch = if copy_bytes.is_some() {
+                                    build(batches.as_slice())
+                                } else {
+                                    concat_build_batches_funded_with(
+                                        batches,
+                                        input_bytes,
+                                        &mut reservation,
+                                        metrics,
+                                        &mut headroom,
+                                        room.as_deref(),
+                                        partition,
+                                        give_back.as_deref(),
+                                        build,
+                                    )
+                                };
+                                // The copy may have been refused before the map was built.
+                                let batch = batch?;
+                                hashed.expect("the build map is built with its batch")?;
+                                batch
                             } else {
-                                concat_build_batches_funded(
-                                    schema,
-                                    batches,
-                                    input_bytes,
-                                    &mut reservation,
-                                    metrics,
-                                    &mut headroom,
-                                    room.as_deref(),
-                                    partition,
-                                    give_back.as_deref(),
-                                )?
+                                hash(batches.as_slice())?;
+                                // Merge all batches into a single batch, so we can directly
+                                // index into the arrays
+                                if copy_bytes.is_some() {
+                                    concat_batches(schema, batches.iter())?
+                                } else {
+                                    concat_build_batches_funded(
+                                        schema,
+                                        batches,
+                                        input_bytes,
+                                        &mut reservation,
+                                        metrics,
+                                        &mut headroom,
+                                        room.as_deref(),
+                                        partition,
+                                        give_back.as_deref(),
+                                    )?
+                                }
                             };
                             (hashmap, batch)
                         }
@@ -7196,6 +7257,107 @@ mod tests {
         )
         .await?;
         Ok((left_data, metrics))
+    }
+
+    /// A wide build side of too few rows to hash on several threads is copied on
+    /// several while one thread hashes it, and joins as one copied on one.
+    #[tokio::test]
+    async fn wide_build_sides_copied_on_several_threads_join_alike() -> Result<()> {
+        const COLUMNS: usize = 32;
+        const ROWS: usize = 8192;
+        const BATCHES: usize = 5;
+        let fields: Vec<Field> = (0..COLUMNS)
+            .map(|c| Field::new(format!("l{c}"), DataType::Int64, false))
+            .collect();
+        let left_schema = Arc::new(Schema::new(fields));
+        let left_batches = (0..BATCHES)
+            .map(|b| {
+                let columns = (0..COLUMNS)
+                    .map(|c| {
+                        Arc::new(Int64Array::from_iter_values((0..ROWS).map(|r| {
+                            let row = (b * ROWS + r) as i64;
+                            if c == 0 {
+                                row % 1000 * 1_000_003
+                            } else {
+                                row * c as i64
+                            }
+                        }))) as ArrayRef
+                    })
+                    .collect();
+                RecordBatch::try_new(Arc::clone(&left_schema), columns)
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let bytes: usize = left_batches.iter().map(get_record_batch_memory_size).sum();
+        assert!(bytes >= 2 * COPY_BYTES_PER_THREAD && BATCHES * ROWS < 1 << 18);
+        let left = TestMemoryExec::try_new_exec(
+            &[left_batches],
+            Arc::clone(&left_schema),
+            None,
+        )?;
+        let right_schema =
+            Arc::new(Schema::new(vec![Field::new("r", DataType::Int64, false)]));
+        let right_batch = RecordBatch::try_new(
+            Arc::clone(&right_schema),
+            vec![Arc::new(Int64Array::from_iter_values(
+                (0..2000).map(|k| k * 1_000_003),
+            ))],
+        )?;
+        let right =
+            TestMemoryExec::try_new_exec(&[vec![right_batch]], right_schema, None)?;
+        let on: JoinOn = vec![(
+            Arc::new(Column::new_with_schema("l0", &left.schema())?) as _,
+            Arc::new(Column::new_with_schema("r", &right.schema())?) as _,
+        )];
+        let (_, batches, _) = join_collect_with_partition_mode(
+            left,
+            right,
+            on,
+            &JoinType::Inner,
+            PartitionMode::CollectLeft,
+            NullEquality::NullEqualsNothing,
+            prepare_task_ctx(8192, false),
+        )
+        .await?;
+        // Every left row matches one right row, of its key (sparse keys: a hash map).
+        let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(rows, BATCHES * ROWS);
+        let mut sums = vec![0i64; COLUMNS];
+        for batch in &batches {
+            for (c, sum) in sums.iter_mut().enumerate() {
+                *sum += batch
+                    .column(c)
+                    .as_primitive::<arrow::datatypes::Int64Type>()
+                    .values()
+                    .iter()
+                    .sum::<i64>();
+                if c == 0 {
+                    let right = batch
+                        .column(COLUMNS)
+                        .as_primitive::<arrow::datatypes::Int64Type>();
+                    let left = batch
+                        .column(0)
+                        .as_primitive::<arrow::datatypes::Int64Type>();
+                    assert_eq!(left.values(), right.values());
+                }
+            }
+        }
+        let all = (BATCHES * ROWS) as i64;
+        for (c, sum) in sums.iter().enumerate() {
+            let expected: i64 = if c == 0 {
+                (0..all).map(|row| row % 1000 * 1_000_003).sum()
+            } else {
+                (0..all).map(|row| row * c as i64).sum()
+            };
+            assert_eq!(*sum, expected, "column {c}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn narrow_build_sides_or_one_probe_stream_take_one_copy_thread() {
+        assert_eq!(copy_threads(COPY_BYTES_PER_THREAD - 1, 16), 1);
+        assert_eq!(copy_threads(64 * COPY_BYTES_PER_THREAD, 1), 1);
+        assert!((1..=4).contains(&copy_threads(64 * COPY_BYTES_PER_THREAD, 4)));
     }
 
     /// The bounds of keys found on several threads are those found on one,

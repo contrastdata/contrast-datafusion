@@ -109,6 +109,9 @@ pub(crate) const PARALLEL_FILL_MIN_ROWS: usize = 1 << 20;
 /// The fewest rows each thread of a parallel fill takes.
 pub(crate) const PARALLEL_FILL_ROWS_PER_THREAD: usize = 1 << 17;
 
+/// The links of rows to the rows they are chained to, as `(row, next)`, by range of rows.
+type ByRange = Vec<Vec<(u32, u32)>>;
+
 impl ArrayMap {
     pub fn is_supported_type(data_type: &DataType) -> bool {
         matches!(
@@ -291,7 +294,7 @@ impl ArrayMap {
             .trailing_zeros();
         let ranges = rows.div_ceil(1 << range_shift);
         let mut data = uninit_vec::<u32>(size);
-        let filled: Vec<(usize, Vec<Vec<(u32, u32)>>)> = std::thread::scope(|scope| {
+        let filled: Vec<(usize, ByRange)> = std::thread::scope(|scope| {
             let listed = &listed;
             let handles: Vec<_> = data
                 .chunks_mut(slice_len)
@@ -302,7 +305,7 @@ impl ArrayMap {
                         let part = unsafe { zeroed(part) };
                         let base = slice * slice_len;
                         let mut distinct = 0;
-                        let mut links: Vec<Vec<(u32, u32)>> = vec![vec![]; ranges];
+                        let mut links: ByRange = vec![vec![]; ranges];
                         // Last row first, as `fill_data` does, so that chains keep row order.
                         for run in listed.iter().rev() {
                             for &(row, idx) in run[slice].iter().rev() {
