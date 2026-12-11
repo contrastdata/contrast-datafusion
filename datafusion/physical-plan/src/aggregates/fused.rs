@@ -34,11 +34,12 @@
 //!   table and in partitions of their own, so that the keys of the others stay as they are:
 //!   most nullable columns hold no null. Where such keys would take more words than a key
 //!   may (a string and two full words of other columns), these rows go to one map.
-//!
 //! - A key may have one string column. Its row holds the string's length and first 4 bytes
 //!   among its key words, and in the word after them the rest of a string of up to 12
 //!   bytes, or the address of a copy of a longer one in an arena of its task: the 16 bytes
-//!   of an Arrow string view. The arenas are reserved, and held until the run ends.
+//!   of an Arrow string view. An arena is reserved as memory that does not spill, and is
+//!   freed with the last rows that point to it: when phase 2 has emitted their groups, or
+//!   after the fallback when they were sent on as states, which hold copies of the strings.
 //!
 //! Not done: a say for the memory pool in what phase 2 holds for a partition, which it
 //! reserves only once it holds it (no more than a partition's rows and their table).
@@ -980,6 +981,13 @@ impl Arena {
         }
     }
 
+    /// Frees the strings, keeping the current block for the next ones.
+    fn clear(&mut self) {
+        self.full.clear();
+        self.cur.clear();
+        self.bytes = self.cur.capacity();
+    }
+
     #[cold]
     #[inline(never)]
     fn next_block(&mut self, len: usize) {
@@ -1075,6 +1083,15 @@ struct PartBuf {
     rows: usize,
     /// The bytes reserved for the blocks.
     bytes: usize,
+    /// The strings its rows point to, once a task left it: freed with the last rows that do.
+    strings: Option<Arc<HandedStrings>>,
+}
+
+/// The strings of a task's arena, and their reservation, from when the task leaves the rows
+/// that point to them: they are freed when the last of those rows is.
+struct HandedStrings {
+    _arena: Arena,
+    _reservation: MemoryReservation,
 }
 
 impl PartBuf {
@@ -1342,11 +1359,12 @@ struct Shared {
     /// hold no more than half.
     fallback_bytes: usize,
     side: Mutex<SideMap>,
-    /// The strings the rows of the partitions point to.
-    arenas: Mutex<Vec<Arena>>,
     error: Mutex<Option<String>>,
     /// The memory of the tables of phase 1 and of the rows of the partitions.
     reservation: MemoryReservation,
+    /// The memory of the arenas that the tasks hold: it cannot spill, as rows point to them.
+    /// A task's arena, and its share of this, go with the rows it leaves.
+    strings: MemoryReservation,
     /// Whether the memory pool refused the rows of the partitions. From then on the tasks of
     /// phase 1 send what they have and what they make as states to `receivers`, and the final
     /// aggregation of the plan, which spills, aggregates them.
@@ -1562,10 +1580,11 @@ impl Fused {
                 MemoryLimit::Infinite | MemoryLimit::Unknown => FALLBACK_BYTES,
             },
             side: Mutex::new(HashMap::new()),
-            arenas: Mutex::new(vec![]),
             error: Mutex::new(None),
             reservation: MemoryConsumer::new("FusedAggregate")
                 .with_can_spill(true)
+                .register(context.memory_pool()),
+            strings: MemoryConsumer::new("FusedAggregateStrings")
                 .register(context.memory_pool()),
             fallback: AtomicBool::new(false),
             stage: Arc::new(stage_sender),
@@ -1777,12 +1796,21 @@ impl Fused {
             for plan in std::iter::once(&plan).chain(&plan.nulls) {
                 let mut phase2 = Phase2::new(Arc::clone(plan));
                 let first = plan.first_partition() + partition * subs;
+                // The strings of the groups carried from one part to the next.
+                let mut strings = vec![];
                 for part in first..first + subs {
                     let bufs = std::mem::take(&mut *run.shared.parts[part].lock());
                     let raws = std::mem::take(&mut *run.shared.raw_parts[part].lock());
                     if bufs.is_empty() && raws.is_empty() {
                         continue;
                     }
+                    strings.extend(
+                        bufs.iter()
+                            .chain(&raws)
+                            .filter_map(|buf| buf.strings.clone()),
+                    );
+                    strings.sort_unstable_by_key(Arc::as_ptr);
+                    strings.dedup_by(|a, b| Arc::ptr_eq(a, b));
                     let timer = elapsed.timer();
                     let bytes: usize =
                         bufs.iter().chain(&raws).map(|buf| buf.bytes).sum();
@@ -1813,6 +1841,7 @@ impl Fused {
                     }
                 }
                 phase2.flush(batch_size, &mut batches)?;
+                drop(strings);
             }
             drop(held);
             side_groups(
@@ -3261,14 +3290,15 @@ impl<const K: usize> Phase1<K> {
     }
 
     /// Reserves the blocks the arena took since the last time. Its strings stay until the
-    /// run ends, as the rows that point to them may, and so does the reservation.
+    /// run ends, as the rows that point to them may, and so does the reservation, which is
+    /// therefore not of memory that spills.
     #[cold]
     fn reserve_arena(&mut self) {
         let bytes = self.arena.bytes - self.arena_reserved;
         if self.over || self.fallback {
-            self.shared.reservation.grow(bytes);
-        } else if self.shared.reservation.try_grow(bytes).is_err() {
-            self.shared.reservation.grow(bytes);
+            self.shared.strings.grow(bytes);
+        } else if self.shared.strings.try_grow(bytes).is_err() {
+            self.shared.strings.grow(bytes);
             self.over = true;
         }
         self.arena_reserved = self.arena.bytes;
@@ -3656,6 +3686,7 @@ impl<const K: usize> Phase1<K> {
         let stride = self.plan.stride();
         let width = self.plan.k + self.plan.raw.as_ref().map_or(0, |raw| raw.words);
         let first = self.plan.first_partition();
+        let strings = self.hand_over_strings();
         let mut unused = 0;
         for part in 0..self.bufs.len() {
             self.sync(part, false);
@@ -3677,6 +3708,7 @@ impl<const K: usize> Phase1<K> {
             buf.rows = (buf.full.iter().map(Vec::len).sum::<usize>() + buf.cur.len())
                 .checked_div(width)
                 .unwrap_or(0);
+            buf.strings.clone_from(&strings);
             if buf.rows > 0 {
                 shared.raw_parts[first + part].lock().push(buf);
             } else {
@@ -3685,6 +3717,7 @@ impl<const K: usize> Phase1<K> {
             let mut buf = std::mem::take(&mut self.bufs[part]);
             buf.rows =
                 (buf.full.iter().map(Vec::len).sum::<usize>() + buf.cur.len()) / stride;
+            buf.strings.clone_from(&strings);
             if buf.rows > 0 {
                 shared.parts[first + part].lock().push(buf);
             } else {
@@ -3695,17 +3728,58 @@ impl<const K: usize> Phase1<K> {
         }
         shared.reservation.shrink(unused);
         self.held = 0;
-        // The rows left point to the strings of the arena, which must outlive this task.
-        shared.arenas.lock().push(std::mem::take(&mut self.arena));
         shared.handed.fetch_add(1, Ordering::AcqRel);
     }
 
+    /// The arena, with its reservation, for the rows the task leaves, which point to it; none
+    /// if it holds no string.
+    fn hand_over_strings(&mut self) -> Option<Arc<HandedStrings>> {
+        if self.arena.bytes == 0 {
+            return None;
+        }
+        if self.arena.bytes > self.arena_reserved {
+            self.shared
+                .strings
+                .grow(self.arena.bytes - self.arena_reserved);
+        }
+        let reservation = self.shared.strings.split(self.arena.bytes);
+        self.arena_reserved = 0;
+        Some(Arc::new(HandedStrings {
+            _arena: std::mem::take(&mut self.arena),
+            _reservation: reservation,
+        }))
+    }
+
+    /// After the fallback, once the task sent its rows on, as batches that hold copies of
+    /// their strings, and holds no group in its table: frees the strings of its arena.
+    fn sent(&mut self) {
+        debug_assert!(
+            self.bufs
+                .iter()
+                .chain(&self.raw_bufs)
+                .all(|buf| buf.bytes == 0)
+        );
+        self.arena.clear();
+        let kept = self.arena.bytes;
+        let reserved = std::mem::replace(&mut self.arena_reserved, kept);
+        if reserved > kept {
+            self.shared.strings.shrink(reserved - kept);
+        } else {
+            self.shared.strings.grow(kept - reserved);
+        }
+        if let Some(nulls) = &mut self.nulls {
+            nulls.sent();
+        }
+    }
+
     /// Moves the groups of its table and of that of the rows with a null key column to
-    /// their partitions.
+    /// their partitions, and empties the tables.
     fn flush_all(&mut self) {
         self.flush();
+        self.reset();
         if let Some(nulls) = &mut self.nulls {
             nulls.flush();
+            nulls.reset();
         }
     }
 
@@ -3774,7 +3848,9 @@ trait NullRows: Send {
     /// The bytes of the rows it holds.
     fn held(&self) -> usize;
     fn flush(&mut self);
+    fn reset(&mut self);
     fn drain(&mut self, output: usize, batch_size: usize) -> Result<Vec<RecordBatch>>;
+    fn sent(&mut self);
     fn finish(self: Box<Self>, shared: &Shared);
 }
 
@@ -3817,8 +3893,16 @@ impl<const K: usize> NullRows for Phase1<K> {
         Phase1::flush(self)
     }
 
+    fn reset(&mut self) {
+        Phase1::reset(self)
+    }
+
     fn drain(&mut self, output: usize, batch_size: usize) -> Result<Vec<RecordBatch>> {
         self.drain_own(output, batch_size)
+    }
+
+    fn sent(&mut self) {
+        Phase1::sent(self)
     }
 
     fn finish(self: Box<Self>, shared: &Shared) {
@@ -3910,6 +3994,9 @@ async fn send_states<const K: usize>(
 ) -> Result<()> {
     let mut side = {
         let _timer = time.timer();
+        // The groups of the tables go too, so that no row points to the strings of the
+        // arenas once the rows are sent.
+        phase.flush_all();
         phase.drain_side(batch_size)?
     };
     for (output, sender) in senders.iter().enumerate() {
@@ -3926,6 +4013,7 @@ async fn send_states<const K: usize>(
             }
         }
     }
+    phase.sent();
     Ok(())
 }
 

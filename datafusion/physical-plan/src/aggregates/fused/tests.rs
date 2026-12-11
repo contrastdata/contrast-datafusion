@@ -1046,6 +1046,27 @@ async fn fused_unique_keys_give_back_their_memory() -> Result<()> {
     Ok(())
 }
 
+/// Keys with long strings: the arenas are reserved while the run holds them, and given back
+/// with the rest by the end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fused_string_keys_give_back_their_memory() -> Result<()> {
+    // Without and with the fallback, after which the tasks free their strings as they send
+    // their rows on.
+    for fallback_after_rows in [usize::MAX, 30_000] {
+        let mut case = null_keys(&[DataType::Utf8View], 200_000, 1 << 50, u32::MAX)?;
+        case.tuning.fallback_after_rows = fallback_after_rows;
+        let expected = one_row_at_a_time(&case)?;
+        let plan = case.plan()?;
+        let context = context(session(8192, Some(&case.tuning)));
+        let ran = run(&plan, &context).await?;
+        assert!(ran.fused);
+        assert_eq!(ran.fallbacks > 0, fallback_after_rows < usize::MAX);
+        assert_eq!(batches_to_sort_string(&ran.batches.concat()), expected);
+        assert_eq!(context.memory_pool().reserved(), 0);
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn fused_tasks_begin_in_the_partial_aggregation() -> Result<()> {
     // Not where the last run of a plan of the same shape ended up.

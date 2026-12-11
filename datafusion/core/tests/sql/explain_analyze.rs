@@ -19,7 +19,10 @@ async fn explain_analyze_baseline_metrics() {
     // and then validate the presence of baseline metrics for supported operators
     let config = SessionConfig::new()
         .with_target_partitions(3)
-        .with_batch_size(4096);
+        .with_batch_size(4096)
+        // The metrics of the partial and final aggregations, which a fused
+        // aggregation would run as one operator.
+        .set_bool("datafusion.execution.fused_aggregation", false);
     let ctx = SessionContext::new_with_config(config);
     register_aggregate_csv_by_sql(&ctx).await;
     // a query with as many operators as we have metrics for
