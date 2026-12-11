@@ -288,10 +288,11 @@ pub(super) struct FusedPlan {
     group_exprs: Vec<Arc<dyn PhysicalExpr>>,
     keys: Vec<KeyCol>,
     /// Key words: those two rows of one group have equal. With a string in the key they are
-    /// a hash of the key, the words of the other columns, and the length of the string.
+    /// a hash of the key, the words of the other columns, and the string's length and first
+    /// 4 bytes (see [`view_words`]).
     k: usize,
     /// Whether a column of the key is a string. The word after the key words is then the
-    /// address of its bytes.
+    /// rest of a string of up to [`INLINE_BYTES`] bytes, or the address of a longer one.
     string: bool,
     /// The group columns the exchange hashes.
     hash_cols: Vec<usize>,
@@ -370,7 +371,11 @@ fn key_cols(
         if is_string(data_type) {
             keys.push(KeyCol {
                 data_type: data_type.clone(),
-                natural: DataType::Utf8,
+                // Views are made from the string words; other strings from their bytes.
+                natural: match data_type {
+                    DataType::Utf8View => DataType::Utf8View,
+                    _ => DataType::Utf8,
+                },
                 width: 0,
                 word: 0,
                 shift: 0,
@@ -870,11 +875,82 @@ unsafe fn bytes_eq(a: *const u8, b: *const u8, len: usize) -> bool {
         }
 }
 
+/// The most bytes of a string that its row holds itself.
+const INLINE_BYTES: usize = 12;
+
+/// The two words of the string of a key, as the 16 bytes of an Arrow string view: the
+/// length and the first 4 bytes, then the rest of a string of up to [`INLINE_BYTES`] bytes,
+/// zero beyond its end. The second word of a longer string is the address of a copy.
+#[inline(always)]
+fn view_words(view: u128) -> (u64, u64) {
+    (view as u64, (view >> 64) as u64)
+}
+
+/// The view of the `len` bytes at `text`, with the bytes after the first 4 of a string of
+/// more than [`INLINE_BYTES`] bytes left to the caller.
+///
+/// # Safety
+/// `text` is readable for `len` bytes, if it is not 0.
+#[inline(always)]
+unsafe fn make_view(text: *const u8, len: usize) -> u128 {
+    let mut bytes = [0u8; 16];
+    let take = if len > INLINE_BYTES { 4 } else { len };
+    // SAFETY: `text` has `len` >= `take` bytes, and `bytes` 12 after its first 4.
+    unsafe { std::ptr::copy_nonoverlapping(text, bytes.as_mut_ptr().add(4), take) };
+    u128::from_le_bytes(bytes) | len as u128
+}
+
+/// The length of the string of a key, from its first string word.
+#[inline(always)]
+fn string_len(word: u64) -> usize {
+    word as u32 as usize
+}
+
+/// The bytes of the string of the row at `row`, whose string words are words `k - 1` and
+/// `k`: in the row where it holds them, or at the address its second word holds.
+///
+/// # Safety
+/// `row` is that of a row of `k + 1` readable words, whose long string is readable.
+#[inline(always)]
+unsafe fn string_bytes<'a>(row: *const u64, k: usize) -> &'a [u8] {
+    // SAFETY: by the contract of this function.
+    unsafe {
+        let len = string_len(*row.add(k - 1));
+        let text = if len <= INLINE_BYTES {
+            row.add(k - 1).cast::<u8>().add(4)
+        } else {
+            *row.add(k) as *const u8
+        };
+        if len == 0 {
+            &[]
+        } else {
+            std::slice::from_raw_parts(text, len)
+        }
+    }
+}
+
+/// Whether the strings of two keys whose words are equal are: their second words where
+/// they hold the bytes, else the bytes after the first 4 at the addresses.
+///
+/// # Safety
+/// A string of more than [`INLINE_BYTES`] bytes is readable at each address.
+#[inline(always)]
+unsafe fn strings_eq(len: usize, a: u64, b: u64) -> bool {
+    if len <= INLINE_BYTES {
+        return a == b;
+    }
+    // SAFETY: by the contract of this function.
+    a == b
+        || unsafe { bytes_eq((a as *const u8).add(4), (b as *const u8).add(4), len - 4) }
+}
+
 /// The bytes of the strings of groups, in blocks that never move.
 #[derive(Default)]
 struct Arena {
     full: Vec<Vec<u8>>,
     cur: Vec<u8>,
+    /// The bytes of its blocks.
+    bytes: usize,
 }
 
 impl Arena {
@@ -904,6 +980,7 @@ impl Arena {
     #[inline(never)]
     fn next_block(&mut self, len: usize) {
         let done = std::mem::replace(&mut self.cur, Vec::with_capacity(len.max(1 << 18)));
+        self.bytes += self.cur.capacity();
         if !done.is_empty() {
             self.full.push(done);
         }
@@ -952,6 +1029,28 @@ impl<'a> Strings<'a> {
                 (hi - lo, array.value_data().as_ptr() as usize + lo)
             }
         }
+    }
+
+    /// The view of the string of `row` (see [`view_words`]), and the address of its bytes.
+    #[inline(always)]
+    fn view(&self, row: usize) -> (u128, usize) {
+        if let Self::View(array) = self {
+            let view = array.views()[row];
+            let len = view as u32 as usize;
+            if len <= INLINE_BYTES {
+                // The bytes after the string are not said to be zero.
+                let view = view & (u128::MAX >> (8 * (INLINE_BYTES - len)));
+                return (
+                    view,
+                    std::ptr::from_ref::<u128>(&array.views()[row]) as usize + 4,
+                );
+            }
+            // Its first word is the length and the first 4 bytes.
+            return (view, self.get(row).1);
+        }
+        let (len, address) = self.get(row);
+        // SAFETY: the string of `row` is `len` readable bytes at `address`.
+        (unsafe { make_view(address as *const u8, len) }, address)
     }
 }
 
@@ -1750,8 +1849,15 @@ fn side_groups(
                 let fixed = plan.k - 2;
                 rows.push(1);
                 rows.extend_from_slice(&words[1..=fixed]);
-                rows.push(bytes.len() as u64);
-                rows.push(bytes.as_ptr() as u64);
+                // SAFETY: the bytes are readable while the map holds them.
+                let view = unsafe { make_view(bytes.as_ptr(), bytes.len()) };
+                let (first, tail) = view_words(view);
+                rows.push(first);
+                rows.push(if bytes.len() <= INLINE_BYTES {
+                    tail
+                } else {
+                    bytes.as_ptr() as u64
+                });
             } else {
                 rows.extend_from_slice(&words[1..=plan.k]);
             }
@@ -2363,8 +2469,12 @@ struct Phase1<const K: usize> {
     keys: Vec<[u64; K]>,
     /// The addresses of the strings of the keys of a chunk, in its batch.
     strings: Vec<usize>,
-    /// The strings of the groups that left the batch they came in.
+    /// The second string words of the keys of a chunk (see [`view_words`]).
+    tails: Vec<u64>,
+    /// The long strings of the groups that left the batch they came in.
     arena: Arena,
+    /// The bytes of the arena reserved.
+    arena_reserved: usize,
     exchange_hashes: Vec<u64>,
     /// The rows of a chunk that go straight to their partitions, and those partitions.
     scratch: Vec<u64>,
@@ -2432,7 +2542,9 @@ impl<const K: usize> Phase1<K> {
             },
             keys: vec![],
             strings: vec![],
+            tails: vec![],
             arena: Arena::default(),
+            arena_reserved: 0,
             exchange_hashes: vec![],
             scratch: vec![0; CHUNK * stride],
             scratch_parts: vec![0; CHUNK],
@@ -2900,24 +3012,27 @@ impl<const K: usize> Phase1<K> {
             }
             if let Some((strings, nulls)) = &strings {
                 self.strings.clear();
+                self.tails.clear();
                 for ((i, key), exchange) in self
                     .keys
                     .iter_mut()
                     .enumerate()
                     .zip(&self.exchange_hashes[lo..lo + n])
                 {
-                    let (mut len, mut address) = strings.get(lo + i);
+                    let (mut view, mut address) = strings.view(lo + i);
                     if let Some(((word, shift), nulls)) = nulls
                         && nulls.is_null(lo + i)
                     {
-                        (len, address) = (0, 0);
+                        (view, address) = (0, 0);
                         key[*word] |= 1 << shift;
                     }
                     // The exchange's hash chooses the output partition, so the bits that
                     // choose the rest must not be its own.
                     key[0] = mix(*exchange).max(1);
-                    key[K - 1] = len as u64;
+                    let (first, tail) = view_words(view);
+                    key[K - 1] = first;
                     self.strings.push(address);
+                    self.tails.push(tail);
                 }
             }
 
@@ -2966,23 +3081,33 @@ impl<const K: usize> Phase1<K> {
                         continue;
                     }
                     let key = *self.keys.get_unchecked(i);
-                    let (text, len) = if string {
-                        (
-                            *self.strings.get_unchecked(i) as *const u8,
-                            key[K - 1] as usize,
-                        )
+                    // The string's bytes in the batch, its length, and its second word:
+                    // the address of a copy where it is long.
+                    let (text, len, tail) = if string {
+                        let text = *self.strings.get_unchecked(i);
+                        let len = string_len(key[K - 1]);
+                        let tail = if len <= INLINE_BYTES {
+                            *self.tails.get_unchecked(i)
+                        } else {
+                            text as u64
+                        };
+                        (text as *const u8, len, tail)
                     } else {
-                        (std::ptr::null(), 0)
+                        (std::ptr::null(), 0, 0)
                     };
                     // The rows after this one with its key are of its group too.
                     let mut end = i + 1;
                     while end < n
                         && *self.keys.get_unchecked(end) == key
                         && (!string
-                            || bytes_eq(
-                                *self.strings.get_unchecked(end) as *const u8,
-                                text,
+                            || strings_eq(
                                 len,
+                                if len <= INLINE_BYTES {
+                                    *self.tails.get_unchecked(end)
+                                } else {
+                                    *self.strings.get_unchecked(end) as u64
+                                },
+                                tail,
                             ))
                         && !(SKIPS && skip.is_some_and(|skip| skip.skips(lo + end)))
                     {
@@ -2990,7 +3115,7 @@ impl<const K: usize> Phase1<K> {
                     }
                     let state = if let Some((last_key, state)) = last
                         && last_key == key
-                        && (!string || bytes_eq(last_string as *const u8, text, len))
+                        && (!string || strings_eq(len, last_string as u64, tail))
                     {
                         hits += 1;
                         state
@@ -3003,7 +3128,11 @@ impl<const K: usize> Phase1<K> {
                             *row.add(word) = *value;
                         }
                         if string {
-                            *row.add(K) = self.arena.put(text, len) as u64;
+                            *row.add(K) = if len <= INLINE_BYTES {
+                                tail
+                            } else {
+                                self.arena.put(text, len) as u64
+                            };
                         }
                         *self.scratch_parts.get_unchecked_mut(passed) =
                             part_of(i, hash_of(&key, string));
@@ -3031,10 +3160,7 @@ impl<const K: usize> Phase1<K> {
                                 same &= held == *value;
                                 empty &= held == 0;
                             }
-                            if same
-                                && (!string
-                                    || bytes_eq(*p.add(K) as *const u8, text, len))
-                            {
+                            if same && (!string || strings_eq(len, *p.add(K), tail)) {
                                 found = slot;
                                 break;
                             }
@@ -3063,7 +3189,11 @@ impl<const K: usize> Phase1<K> {
                                 *p.add(word) = *value;
                             }
                             if string {
-                                *p.add(K) = self.arena.put(text, len) as u64;
+                                *p.add(K) = if len <= INLINE_BYTES {
+                                    tail
+                                } else {
+                                    self.arena.put(text, len) as u64
+                                };
                             }
                             *self.slot_part.get_unchecked_mut(slot) = part_of(i, hash);
                             p.add(kw)
@@ -3072,7 +3202,7 @@ impl<const K: usize> Phase1<K> {
                     hits += end - i - 1;
                     apply_run(&ops, foff, state, lo + i, end - i);
                     last = Some((key, state));
-                    last_string = text as usize;
+                    last_string = tail as usize;
                     i = end;
                 }
             }
@@ -3120,7 +3250,24 @@ impl<const K: usize> Phase1<K> {
             }
             lo += n;
         }
+        if self.arena.bytes > self.arena_reserved {
+            self.reserve_arena();
+        }
         Ok(())
+    }
+
+    /// Reserves the blocks the arena took since the last time. Its strings stay until the
+    /// run ends, as the rows that point to them may, and so does the reservation.
+    #[cold]
+    fn reserve_arena(&mut self) {
+        let bytes = self.arena.bytes - self.arena_reserved;
+        if self.over || self.fallback {
+            self.shared.reservation.grow(bytes);
+        } else if self.shared.reservation.try_grow(bytes).is_err() {
+            self.shared.reservation.grow(bytes);
+            self.over = true;
+        }
+        self.arena_reserved = self.arena.bytes;
     }
 
     /// Makes the hashes for the exchange of the rows of a batch, of its key columns.
@@ -3786,6 +3933,8 @@ enum Values {
     I64(Vec<i64>),
     /// The ends of the strings, and their bytes.
     Str(Vec<i32>, Vec<u8>),
+    /// The views of the strings, and the buffers of the bytes of the long ones.
+    View(Vec<u128>, Vec<Vec<u8>>),
     U8(Vec<u8>),
     U16(Vec<u16>),
     U32(Vec<u32>),
@@ -3827,6 +3976,7 @@ unsafe fn build(
         .keys
         .iter()
         .map(|col| match &col.natural {
+            DataType::Utf8View => Values::View(Vec::with_capacity(n), vec![]),
             _ if col.string => Values::Str(Vec::with_capacity(n), vec![]),
             DataType::Int8 => Values::I8(Vec::with_capacity(n)),
             DataType::Int16 => Values::I16(Vec::with_capacity(n)),
@@ -3890,15 +4040,43 @@ unsafe fn build(
                 Values::U16(values) => column!(values, u16, u16),
                 Values::U32(values) => column!(values, u32, u32),
                 Values::U64(values) => column!(values, u64, u64),
+                Values::View(views, buffers) => {
+                    for row in block {
+                        let (first, second) = (word(row, k - 1), word(row, k));
+                        let len = string_len(first);
+                        if len <= INLINE_BYTES {
+                            views.push(u128::from(first) | (u128::from(second) << 64));
+                            continue;
+                        }
+                        // An offset into a buffer is of 32 bits.
+                        if buffers
+                            .last()
+                            .is_none_or(|buffer| buffer.len() + len > u32::MAX as usize)
+                        {
+                            buffers.push(Vec::with_capacity(len.max(1 << 16)));
+                        }
+                        let index = buffers.len() - 1;
+                        let buffer = &mut buffers[index];
+                        let offset = buffer.len();
+                        // SAFETY: the row has `k + 1` words, and its long string is
+                        // readable while its arena is.
+                        buffer.extend_from_slice(unsafe {
+                            string_bytes(*row as *const u64, k)
+                        });
+                        views.push(
+                            u128::from(first)
+                                | ((index as u128) << 64)
+                                | ((offset as u128) << 96),
+                        );
+                    }
+                }
                 Values::Str(ends, bytes) => {
                     for row in block {
-                        let (len, address) = (word(row, k - 1) as usize, word(row, k));
-                        if len > 0 {
-                            // SAFETY: the string of a row is readable while its arena is.
-                            bytes.extend_from_slice(unsafe {
-                                std::slice::from_raw_parts(address as *const u8, len)
-                            });
-                        }
+                        // SAFETY: the row has `k + 1` words, and its long string is
+                        // readable while its arena is.
+                        bytes.extend_from_slice(unsafe {
+                            string_bytes(*row as *const u64, k)
+                        });
                         ends.push(bytes.len() as i32);
                     }
                 }
@@ -3989,6 +4167,18 @@ unsafe fn build(
             Values::I16(values) => Arc::new(Int16Array::new(values.into(), nulls)),
             Values::I32(values) => Arc::new(Int32Array::new(values.into(), nulls)),
             Values::I64(values) => Arc::new(Int64Array::new(values.into(), nulls)),
+            Values::View(views, buffers) => {
+                let buffers = buffers.into_iter().map(arrow::buffer::Buffer::from_vec);
+                // SAFETY: each view is that of a string, whole: held in it where it is
+                // short, else of its bytes in the buffer and at the offset it says.
+                Arc::new(unsafe {
+                    arrow::array::StringViewArray::new_unchecked(
+                        views.into(),
+                        buffers.collect(),
+                        nulls,
+                    )
+                })
+            }
             Values::Str(ends, bytes) => {
                 let mut offsets = Vec::with_capacity(ends.len() + 1);
                 offsets.push(0i32);
@@ -4346,15 +4536,14 @@ impl Phase2 {
                             )
                         };
                         self.hashes.push(hash_of(&key, string));
-                        if string {
-                            // The strings of the rows are far apart, where phase 1 left them.
+                        let len = string_len(key[K - 1]);
+                        if string && len > INLINE_BYTES {
+                            // Long strings are far apart, where phase 1 left them.
                             // SAFETY: the row is within the block.
                             let text =
                                 unsafe { *base.add(row * stride + K) } as *const u64;
-                            if key[K - 1] > 0 {
-                                prefetch(text);
-                            }
-                            if key[K - 1] > 64 {
+                            prefetch(text);
+                            if len > 64 {
                                 prefetch(text.wrapping_byte_add(64));
                             }
                         }
@@ -4388,10 +4577,10 @@ impl Phase2 {
                                     }
                                     if same
                                         && (!string
-                                            || bytes_eq(
-                                                *first.add(K) as *const u8,
-                                                *row.add(K) as *const u8,
-                                                *row.add(K - 1) as usize,
+                                            || strings_eq(
+                                                string_len(*row.add(K - 1)),
+                                                *first.add(K),
+                                                *row.add(K),
                                             ))
                                     {
                                         self.into.push(first.add(kw) as usize);

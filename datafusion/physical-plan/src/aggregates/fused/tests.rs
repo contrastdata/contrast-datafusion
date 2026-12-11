@@ -155,9 +155,14 @@ fn column(data_type: &DataType, bits: &[u64], nulls: &[bool]) -> ArrayRef {
             ) as ArrayRef
         };
     }
-    let text = |bits: u64| match bits % 7 {
+    // Strings a key holds whole, of up to 12 bytes, and longer ones, many of the same
+    // length and first bytes.
+    let text = |bits: u64| match bits % 10 {
         0 => String::new(),
         1..=3 => format!("{:x}", bits % 4096),
+        4 => format!("{:08}", bits % 100_000),
+        5 => format!("{:012}", bits % 100_000),
+        6 => format!("{:013}", bits % 100_000),
         _ => format!("{bits:020}-{bits:x}"),
     };
     match data_type {
