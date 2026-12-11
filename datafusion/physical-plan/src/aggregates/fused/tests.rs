@@ -1048,6 +1048,114 @@ async fn fused_unique_keys_give_back_their_memory() -> Result<()> {
 
 /// Keys with long strings: the arenas are reserved while the run holds them, and given back
 /// with the rest by the end.
+/// A pool that refuses nothing and, once it holds `at` bytes, asks the reclaimers of the
+/// consumers registered with it to give memory back, as one does when others need it.
+#[derive(Debug)]
+struct ReclaimingPool {
+    at: usize,
+    reserved: std::sync::atomic::AtomicUsize,
+    reclaimed: std::sync::atomic::AtomicUsize,
+    reclaimers: parking_lot::Mutex<
+        Vec<Arc<dyn datafusion_execution::memory_pool::MemoryReclaimer>>,
+    >,
+}
+
+impl std::fmt::Display for ReclaimingPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ReclaimingPool")
+    }
+}
+
+impl datafusion_execution::memory_pool::MemoryPool for ReclaimingPool {
+    fn name(&self) -> &str {
+        "reclaiming"
+    }
+
+    fn register(&self, consumer: &datafusion_execution::memory_pool::MemoryConsumer) {
+        if let Some(reclaimer) = consumer.reclaimer() {
+            self.reclaimers.lock().push(Arc::clone(reclaimer));
+        }
+    }
+
+    fn grow(
+        &self,
+        _reservation: &datafusion_execution::memory_pool::MemoryReservation,
+        additional: usize,
+    ) {
+        use std::sync::atomic::Ordering;
+        let held = self.reserved.fetch_add(additional, Ordering::Relaxed) + additional;
+        if held >= self.at {
+            let reclaimers = self.reclaimers.lock().clone();
+            for reclaimer in reclaimers {
+                if reclaimer.reclaimable() > 0 {
+                    let bytes = reclaimer.reclaim(usize::MAX);
+                    self.reclaimed.fetch_add(bytes, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    fn shrink(
+        &self,
+        _reservation: &datafusion_execution::memory_pool::MemoryReservation,
+        shrink: usize,
+    ) {
+        self.reserved
+            .fetch_sub(shrink, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn try_grow(
+        &self,
+        reservation: &datafusion_execution::memory_pool::MemoryReservation,
+        additional: usize,
+    ) -> Result<()> {
+        self.grow(reservation, additional);
+        Ok(())
+    }
+
+    fn reserved(&self) -> usize {
+        self.reserved.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// A run that the pool asks for memory back while phase 1 runs falls back, gives the answer
+/// it would have, and gives back what it held; one asked once phase 1 is done goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fused_runs_fall_back_when_the_pool_reclaims() -> Result<()> {
+    use datafusion_execution::memory_pool::MemoryPool as _;
+    for (types, at) in [
+        (vec![DataType::Int64], 1 << 20),
+        (vec![DataType::Utf8View], 1 << 20),
+        (vec![DataType::Int64], usize::MAX),
+    ] {
+        let case = null_keys(&types, 200_000, 1 << 50, 50)?;
+        let expected = one_row_at_a_time(&case)?;
+        let plan = case.plan()?;
+        let pool = Arc::new(ReclaimingPool {
+            at,
+            reserved: Default::default(),
+            reclaimed: Default::default(),
+            reclaimers: Default::default(),
+        });
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&pool) as _)
+            .build_arc()?;
+        let context = Arc::new(
+            TaskContext::default()
+                .with_session_config(session(8192, Some(&case.tuning)))
+                .with_runtime(runtime),
+        );
+        let ran = run(&plan, &context).await?;
+        assert!(ran.fused);
+        let reclaimed = pool.reclaimed.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(ran.fallbacks > 0, reclaimed > 0, "{types:?} at {at}");
+        assert_eq!(reclaimed > 0, at < usize::MAX, "{types:?} at {at}");
+        assert_eq!(batches_to_sort_string(&ran.batches.concat()), expected);
+        assert_eq!(pool.reserved(), 0);
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fused_string_keys_give_back_their_memory() -> Result<()> {
     // Without and with the fallback, after which the tasks free their strings as they send

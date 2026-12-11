@@ -46,7 +46,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 
 use arrow::array::{
     Array, ArrayRef, AsArray, BooleanArray, Float64Array, Int8Array, Int16Array,
@@ -60,7 +60,9 @@ use datafusion_common::hash_utils::create_hashes;
 use datafusion_common::instant::Instant;
 use datafusion_common::{DataFusionError, Result, exec_datafusion_err};
 use datafusion_common_runtime::SpawnedTask;
-use datafusion_execution::memory_pool::{MemoryConsumer, MemoryLimit, MemoryReservation};
+use datafusion_execution::memory_pool::{
+    MemoryConsumer, MemoryLimit, MemoryReclaimer, MemoryReservation,
+};
 use datafusion_execution::{TaskContext, async_try_stream};
 use datafusion_physical_expr::expressions::{CastExpr, Column, Literal};
 use datafusion_physical_expr::{Partitioning, PhysicalExpr};
@@ -1413,6 +1415,50 @@ impl Shared {
     }
 }
 
+/// Lets the memory pool have a run fall back while phase 1 runs, when others need what it
+/// holds: the final aggregation of the plan, which spills, then takes over the rows, and they
+/// leave the run's reservation as it reads them. So the run may hold more than its query's
+/// share of what spills while no one else needs it.
+#[derive(Debug)]
+struct Reclaimer(Weak<Shared>);
+
+impl MemoryReclaimer for Reclaimer {
+    fn can_reclaim_ahead(&self) -> bool {
+        // The fallback makes batches of the rows before it frees them.
+        false
+    }
+
+    fn reclaimable(&self) -> usize {
+        self.0.upgrade().map_or(0, |shared| {
+            if *shared.stage.borrow() == Stage::Running {
+                shared.reservation.size()
+            } else {
+                0
+            }
+        })
+    }
+
+    fn reclaim(&self, _bytes: usize) -> usize {
+        let Some(shared) = self.0.upgrade() else {
+            return 0;
+        };
+        // Only while phase 1 runs: once it is done, phase 2 holds a partition at a time.
+        let started = shared.stage.send_if_modified(|stage| {
+            let running = *stage == Stage::Running;
+            if running {
+                *stage = Stage::Fallback;
+            }
+            running
+        });
+        if !started {
+            return 0;
+        }
+        // The tasks see it after their batch.
+        shared.fallback.store(true, Ordering::Release);
+        shared.reservation.size()
+    }
+}
+
 /// Where a run is.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Stage {
@@ -1568,7 +1614,7 @@ impl Fused {
             Stage::Running
         });
         let (senders, receivers) = channels::<RecordBatch>(plan.outputs);
-        let shared = Arc::new(Shared {
+        let shared = Arc::new_cyclic(|weak| Shared {
             parts: (0..partitions).map(|_| Mutex::new(vec![])).collect(),
             raw_parts: (0..partitions).map(|_| Mutex::new(vec![])).collect(),
             handed: AtomicUsize::new(0),
@@ -1583,6 +1629,7 @@ impl Fused {
             error: Mutex::new(None),
             reservation: MemoryConsumer::new("FusedAggregate")
                 .with_can_spill(true)
+                .with_reclaimer(Arc::new(Reclaimer(Weak::clone(weak))))
                 .register(context.memory_pool()),
             strings: MemoryConsumer::new("FusedAggregateStrings")
                 .register(context.memory_pool()),
