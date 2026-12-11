@@ -6,6 +6,7 @@
 //! chains of their rows.
 
 use std::fmt::Debug;
+use std::mem::MaybeUninit;
 use std::ops::Sub;
 
 use arrow::array::{BooleanArray, BooleanBufferBuilder};
@@ -170,41 +171,122 @@ fn place<T: ArrowNativeType>(
     }
 }
 
-/// The `next` links of a table that the threads of a parallel build write
-/// apart: each row's link is written by the one thread that places the row.
-pub(crate) struct Links<T> {
-    next: *mut T,
-    len: usize,
+/// The rows of a part of a parallel build whose lookups start in one region
+/// of the table, each with its hash, in the order the region adds them.
+#[derive(Debug, Default)]
+pub(crate) struct RegionRows {
+    rows: Vec<u32>,
+    hashes: Vec<u64>,
 }
 
-// SAFETY: threads write the links of different rows, see [`Links::set`].
-unsafe impl<T: Send> Sync for Links<T> {}
-
-impl<T> Links<T> {
-    /// The links of `next`, which the caller does not touch while it shares them.
-    pub(crate) fn new(next: &mut [T]) -> Self {
+impl RegionRows {
+    /// Room for `rows` rows.
+    pub(crate) fn with_capacity(rows: usize) -> Self {
         Self {
-            next: next.as_mut_ptr(),
-            len: next.len(),
+            rows: Vec::with_capacity(rows),
+            hashes: Vec::with_capacity(rows),
         }
     }
 
-    /// Sets the link of `row`.
-    ///
-    /// # Safety
-    /// No other thread reads or writes the link of `row` meanwhile.
-    #[inline(always)]
-    pub(crate) unsafe fn set(&self, row: usize, first: T) {
-        assert!(row < self.len);
-        // SAFETY: in bounds, and the caller has the row to itself.
-        unsafe { self.next.add(row).write(first) }
+    #[inline]
+    pub(crate) fn push(&mut self, row: u32, hash: u64) {
+        self.rows.push(row);
+        self.hashes.push(hash);
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (u32, u64)> + '_ {
+        self.rows.iter().copied().zip(self.hashes.iter().copied())
     }
 }
 
-/// The first group of region `region` of `regions` equal ranges of `groups`
-/// groups, such that the group `group` lies in region `group * regions / groups`.
-fn region_start(region: usize, regions: usize, groups: usize) -> usize {
-    (region * groups).div_ceil(regions)
+/// Which of the regions of a table for a number of rows, filled on several
+/// threads, the lookup of a hash starts in: one of `regions` equal ranges of
+/// the table's groups, such that the group `group` lies in region
+/// `group * regions / groups`.
+#[derive(Debug, Clone)]
+pub(crate) struct Regions {
+    groups: usize,
+    /// The first group of each region, and the number of groups last.
+    starts: Vec<usize>,
+}
+
+impl Regions {
+    /// The regions of a table for `capacity` rows, filled on `threads`
+    /// threads: one for each, but at most one for each group.
+    pub(crate) fn new(capacity: usize, threads: usize) -> Self {
+        let groups = JoinHashTable::<u32>::groups_for(capacity);
+        let regions = threads.clamp(1, groups);
+        Self {
+            groups,
+            starts: (0..=regions)
+                .map(|region| (region * groups).div_ceil(regions))
+                .collect(),
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.starts.len() - 1
+    }
+
+    /// The region that a lookup of `hash` starts in. Its top bits scaled to
+    /// the regions give that region or the next: the group the lookup starts
+    /// at, its top bits scaled to the groups, settles which.
+    #[inline]
+    pub(crate) fn of(&self, hash: u64) -> usize {
+        let region = ((u128::from(hash) * self.len() as u128) >> 64) as usize;
+        region - usize::from(first_group(hash, self.groups) < self.starts[region])
+    }
+
+    /// The first group of `region`.
+    fn start(&self, region: usize) -> usize {
+        self.starts[region]
+    }
+}
+
+/// The group a lookup of `hash` starts at in a table of `groups` groups: its
+/// top bits scaled to the groups.
+#[inline]
+fn first_group(hash: u64, groups: usize) -> usize {
+    ((u128::from(hash) * groups as u128) >> 64) as usize
+}
+
+/// `len` values, not yet written.
+pub(crate) fn uninit_vec<T>(len: usize) -> Vec<MaybeUninit<T>> {
+    let mut values = Vec::with_capacity(len);
+    // SAFETY: the capacity is `len`, and uninitialized values need no
+    // initialization.
+    unsafe { values.set_len(len) };
+    values
+}
+
+/// `values`, each written as all zero bytes.
+///
+/// # Safety
+/// All zero bytes are a valid `T`.
+pub(crate) unsafe fn zeroed<T>(values: &mut [MaybeUninit<T>]) -> &mut [T] {
+    // SAFETY: the values are written as all zero bytes, a valid `T`, before
+    // they are read as one, and `MaybeUninit<T>` has the layout of `T`.
+    unsafe {
+        std::ptr::write_bytes(values.as_mut_ptr(), 0, values.len());
+        &mut *(std::ptr::from_mut(values) as *mut [T])
+    }
+}
+
+/// `values`, every one of which was written.
+///
+/// # Safety
+/// Every value is initialized.
+pub(crate) unsafe fn assume_init<T>(values: Vec<MaybeUninit<T>>) -> Vec<T> {
+    let mut values = std::mem::ManuallyDrop::new(values);
+    // SAFETY: `MaybeUninit<T>` has the layout of `T`, the caller vouches for
+    // the values, and the vector gives up its allocation.
+    unsafe {
+        Vec::from_raw_parts(
+            values.as_mut_ptr().cast::<T>(),
+            values.len(),
+            values.capacity(),
+        )
+    }
 }
 
 /// One region of a table that a thread of a parallel build fills.
@@ -216,43 +298,39 @@ struct Region<'a> {
 }
 
 impl Region<'_> {
-    /// Places the rows `rows` of `hashes`, whose lookups start in this
-    /// region, in order. Returns how many hashes were new, and the rows that
-    /// would have been placed past the region's last group, in their order.
+    /// Places `rows`, whose lookups start in this region, in order, and calls
+    /// `link` with each row chained to another and the row it is chained to.
+    /// Returns how many hashes were new, and the rows that would have been
+    /// placed past the region's last group, in their order.
     fn extend(
         &mut self,
         table_groups: usize,
-        hashes: &[u64],
-        rows: impl Iterator<Item = u32>,
-        links: &Links<u32>,
-    ) -> (usize, Vec<u32>) {
-        let first_group =
-            |hash: u64| ((u128::from(hash) * table_groups as u128) >> 64) as usize;
+        rows: impl Iterator<Item = (u32, u64)>,
+        mut link: impl FnMut(u32, u32),
+    ) -> (usize, Vec<(u32, u64)>) {
         let mut new = 0;
         let mut overflow = vec![];
-        let mut add = |region: &mut Self, row: u32| {
-            let hash = hashes[row as usize];
+        let mut add = |region: &mut Self, (row, hash): (u32, u64)| {
             let placed = place(
                 region.tags,
                 region.groups,
-                first_group(hash) - region.start,
+                first_group(hash, table_groups) - region.start,
                 false,
                 hash,
                 row + 1,
-                // SAFETY: only the thread that places a row sets its link.
-                |first| unsafe { links.set(row as usize, first) },
+                |first| link(row, first),
             );
             match placed {
                 Some(Placed::New) => new += 1,
                 Some(Placed::Chained) => {}
-                None => overflow.push(row),
+                None => overflow.push((row, hash)),
             }
         };
         // Rows wait here, in the order they came, while their groups load.
-        let mut ahead = [0; PREFETCH_ROWS];
+        let mut ahead = [(0, 0); PREFETCH_ROWS];
         let mut seen = 0;
-        for row in rows {
-            let group = first_group(hashes[row as usize]) - self.start;
+        for (row, hash) in rows {
+            let group = first_group(hash, table_groups) - self.start;
             prefetch(&self.tags[group]);
             prefetch(&self.groups[group][0]);
             prefetch(&self.groups[group][GROUP_SLOTS - 1]);
@@ -261,7 +339,7 @@ impl Region<'_> {
                 let row = *waiting;
                 add(self, row);
             }
-            *waiting = row;
+            *waiting = (row, hash);
             seen += 1;
         }
         for waiting in seen.saturating_sub(PREFETCH_ROWS)..seen {
@@ -272,65 +350,72 @@ impl Region<'_> {
 }
 
 impl JoinHashTable<u32> {
-    /// The region of `regions` equal ranges of this table's groups that a
-    /// lookup of `hash` starts in.
-    pub(crate) fn region_of(&self, hash: u64, regions: usize) -> usize {
-        self.first_group(hash) * self.regions(regions) / self.tags.len()
-    }
-
-    /// The regions a table is split into for `regions` threads: at most one
-    /// for each group.
-    fn regions(&self, regions: usize) -> usize {
-        regions.clamp(1, self.tags.len())
-    }
-
-    /// Adds rows on `regions` threads at once, each the rows whose lookups
-    /// start in a region of its own: `parts[p][r]` are the rows of part `p`
-    /// whose lookups start in region `r` (see [`Self::region_of`]), and each
-    /// region adds its rows part by part, in order. A hash's rows all start in
-    /// one region, so they are chained in that order, as [`Self::extend`]
-    /// chains the rows it is given one by one. A row that a region cannot place
-    /// without passing its last group is placed afterwards, as `extend` would,
-    /// as are the rows chained to it, which cannot be placed in the region
-    /// either. This is how Velox's `HashTable::parallelJoinBuild` fills its
-    /// table. Rows must not have been pruned.
-    pub(crate) fn extend_in_regions(
-        &mut self,
-        hashes: &[u64],
-        parts: &[Vec<Vec<u32>>],
-        regions: usize,
-    ) {
-        let table_groups = self.tags.len();
-        let regions = self.regions(regions);
-        let links = Links::new(&mut self.next);
-        let mut tags = self.tags.as_mut_slice();
-        let mut groups = self.groups.as_mut_slice();
-        let mut split = Vec::with_capacity(regions);
-        for region in 0..regions {
-            let start = region_start(region, regions, table_groups);
-            let len = region_start(region + 1, regions, table_groups) - start;
-            let (region_tags, rest_tags) = std::mem::take(&mut tags).split_at_mut(len);
-            let (region_groups, rest_groups) =
-                std::mem::take(&mut groups).split_at_mut(len);
-            tags = rest_tags;
-            groups = rest_groups;
-            split.push(Region {
-                tags: region_tags,
-                groups: region_groups,
-                start,
-            });
-        }
+    /// The table of the rows `0..capacity`, filled on `regions.len()` threads
+    /// at once, each the rows whose lookups start in a region of its own:
+    /// `parts[p][r]` are the rows of part `p` whose lookups start in region
+    /// `r`, and each region adds its rows part by part, in order. A hash's rows
+    /// all start in one region, so they are chained in that order, as
+    /// [`Self::extend`] chains the rows it is given one by one. A row that a
+    /// region cannot place without passing its last group is placed
+    /// afterwards, as `extend` would, as are the rows chained to it, which
+    /// cannot be placed in the region either. This is how Velox's
+    /// `HashTable::parallelJoinBuild` fills its table. Rows must not have been
+    /// pruned.
+    ///
+    /// Each thread writes only memory of its own, which it zeroes first: a
+    /// region its groups, and then a range of rows their links, which the
+    /// regions set aside by range as they chain rows. Rows of one range start
+    /// in every region, so regions that set their links in place would share
+    /// every line of them.
+    pub(crate) fn build_in_regions(
+        capacity: usize,
+        parts: &[Vec<RegionRows>],
+        regions: &Regions,
+    ) -> Self {
+        let table_groups = regions.groups;
+        debug_assert_eq!(table_groups, Self::groups_for(capacity));
+        let mut tags = uninit_vec::<u64>(table_groups);
+        let mut groups = uninit_vec::<[Slot<u32>; GROUP_SLOTS]>(table_groups);
+        let mut next = uninit_vec::<u32>(capacity);
+        // Ranges of a power of two rows, one for each region or a few fewer.
+        let range_shift = capacity
+            .div_ceil(regions.len())
+            .max(1)
+            .next_power_of_two()
+            .trailing_zeros();
+        let range_rows = 1 << range_shift;
+        let ranges = capacity.div_ceil(range_rows);
         let placed = std::thread::scope(|scope| {
-            let links = &links;
-            let threads: Vec<_> = split
-                .into_iter()
-                .enumerate()
-                .map(|(index, mut region)| {
+            let mut tags = tags.as_mut_slice();
+            let mut groups = groups.as_mut_slice();
+            let threads: Vec<_> = (0..regions.len())
+                .map(|index| {
+                    let start = regions.start(index);
+                    let len = regions.start(index + 1) - start;
+                    let (region_tags, rest) = std::mem::take(&mut tags).split_at_mut(len);
+                    tags = rest;
+                    let (region_groups, rest) =
+                        std::mem::take(&mut groups).split_at_mut(len);
+                    groups = rest;
                     scope.spawn(move || {
+                        // SAFETY: an empty slot is all zero bytes: a zero hash,
+                        // `first` zero and `chained` false; so is an empty tag.
+                        let mut region = unsafe {
+                            Region {
+                                tags: zeroed(region_tags),
+                                groups: zeroed(region_groups),
+                                start,
+                            }
+                        };
                         let rows = parts.iter().flat_map(|part| {
-                            part.get(index).into_iter().flatten().copied()
+                            part.get(index).into_iter().flat_map(RegionRows::iter)
                         });
-                        region.extend(table_groups, hashes, rows, links)
+                        let mut links: Vec<Vec<(u32, u32)>> = vec![vec![]; ranges];
+                        let (new, overflow) =
+                            region.extend(table_groups, rows, |row, first| {
+                                links[(row >> range_shift) as usize].push((row, first));
+                            });
+                        (new, overflow, links)
                     })
                 })
                 .collect();
@@ -339,14 +424,40 @@ impl JoinHashTable<u32> {
                 .map(|thread| thread.join().expect("a hash table region panicked"))
                 .collect::<Vec<_>>()
         });
+        std::thread::scope(|scope| {
+            for (range, next) in next.chunks_mut(range_rows).enumerate() {
+                let placed = &placed;
+                scope.spawn(move || {
+                    // SAFETY: a zero link ends a chain.
+                    let next = unsafe { zeroed(next) };
+                    let first_row = range * range_rows;
+                    for (_, _, links) in placed {
+                        for &(row, first) in &links[range] {
+                            next[row as usize - first_row] = first;
+                        }
+                    }
+                });
+            }
+        });
+        // SAFETY: every region zeroed its groups and tags, and every range its
+        // links: the regions and the ranges cover them all.
+        let mut table = unsafe {
+            Self {
+                tags: assume_init(tags),
+                groups: assume_init(groups),
+                next: assume_init(next),
+                len: 0,
+            }
+        };
         let mut overflow = vec![];
-        for (new, rows) in placed {
-            self.len += new;
+        for (new, rows, _) in placed {
+            table.len += new;
             overflow.extend(rows);
         }
-        for row in overflow {
-            self.insert(row as usize, hashes[row as usize], 0);
+        for (row, hash) in overflow {
+            table.insert(row as usize, hash, 0);
         }
+        table
     }
 }
 
@@ -444,7 +555,7 @@ where
     /// groups.
     #[inline]
     fn first_group(&self, hash: u64) -> usize {
-        ((u128::from(hash) * self.tags.len() as u128) >> 64) as usize
+        first_group(hash, self.tags.len())
     }
 
     #[inline]
@@ -819,21 +930,55 @@ mod tests {
         regions: usize,
         parts: usize,
     ) -> JoinHashTable<u32> {
-        let mut table = JoinHashTable::with_capacity(hashes.len());
+        let regions = Regions::new(hashes.len(), regions);
         let per_part = hashes.len().div_ceil(parts);
         let order: Vec<u32> = (0..hashes.len() as u32).rev().collect();
-        let parts: Vec<Vec<Vec<u32>>> = order
+        let parts: Vec<Vec<RegionRows>> = order
             .chunks(per_part)
             .map(|rows| {
-                let mut part = vec![vec![]; regions];
+                let mut part: Vec<RegionRows> =
+                    (0..regions.len()).map(|_| RegionRows::default()).collect();
                 for &row in rows {
-                    part[table.region_of(hashes[row as usize], regions)].push(row);
+                    let hash = hashes[row as usize];
+                    part[regions.of(hash)].push(row, hash);
                 }
                 part
             })
             .collect();
-        table.extend_in_regions(hashes, &parts, regions);
-        table
+        JoinHashTable::build_in_regions(hashes.len(), &parts, &regions)
+    }
+
+    /// The region of a hash, found without dividing, is the region of the
+    /// group its lookup starts at, for hashes on either side of every
+    /// region's first group as for any other.
+    #[test]
+    fn regions_of_hashes_are_the_regions_of_their_first_groups() {
+        for (rows, threads) in
+            [(1, 1), (100, 3), (4_000, 16), (1 << 20, 7), (7_200_000, 16)]
+        {
+            let regions = Regions::new(rows, threads);
+            let groups = JoinHashTable::<u32>::groups_for(rows);
+            let boundaries = (1..regions.len()).flat_map(|region| {
+                let start = regions.start(region) as u128;
+                // The least hash whose lookup starts at the region's first group.
+                let first = (start << 64).div_ceil(groups as u128) as u64;
+                [first - 1, first, first + 1]
+            });
+            let mut x = 0x0123_4567_89ab_cdef_u64;
+            let random = (0..10_000).map(move |_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x
+            });
+            for hash in boundaries.chain(random).chain([0, u64::MAX]) {
+                assert_eq!(
+                    regions.of(hash),
+                    first_group(hash, groups) * regions.len() / groups,
+                    "{rows} rows on {threads} threads, hash {hash}"
+                );
+            }
+        }
     }
 
     /// Rows whose lookups start just before a region's end fill the rest of

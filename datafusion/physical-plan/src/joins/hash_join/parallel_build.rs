@@ -10,10 +10,10 @@
 //! more while the others idle. Here threads first hash runs of the batches,
 //! each sorting its rows by the region of the table their lookups start in,
 //! then fill the regions of the table at once, one thread each (see
-//! [`JoinHashTable::extend_in_regions`]). The table is the one a build on one
+//! [`JoinHashTable::build_in_regions`]). The table is the one a build on one
 //! thread makes, with each hash's rows chained in the same order.
 //!
-//! [`JoinHashTable::extend_in_regions`]: crate::joins::join_hash_table::JoinHashTable::extend_in_regions
+//! [`JoinHashTable::build_in_regions`]: crate::joins::join_hash_table::JoinHashTable::build_in_regions
 
 use std::num::NonZero;
 
@@ -24,6 +24,7 @@ use datafusion_physical_expr::PhysicalExprRef;
 use datafusion_physical_expr_common::utils::evaluate_expressions_to_arrays;
 
 use crate::joins::join_hash_map::JoinHashMapU32;
+use crate::joins::join_hash_table::{RegionRows, Regions};
 use crate::joins::utils::matchable_join_keys;
 
 /// Build sides of fewer rows are built on one thread, which takes a few
@@ -45,9 +46,10 @@ pub(super) fn build_threads(rows: usize, partitions: usize) -> usize {
 }
 
 /// The bytes a build of `rows` rows on several threads holds besides its
-/// table: each row's hash and its place among the rows of its region.
+/// table: each row with its hash, by the region of the table it starts in,
+/// and each row's link to the row it is chained to, by its range of rows.
 pub(super) fn transient_size(rows: usize) -> usize {
-    rows * (size_of::<u64>() + size_of::<u32>())
+    rows * (size_of::<u64>() + 3 * size_of::<u32>())
 }
 
 /// The table of the rows of `batches`, numbered as the join concatenates them
@@ -62,29 +64,13 @@ pub(super) fn build_map(
     threads: usize,
 ) -> Result<JoinHashMapU32> {
     let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
-    let mut map = JoinHashMapU32::with_capacity(rows);
-    let runs = runs(batches, threads);
-    let mut hashes = vec![0; rows];
+    let regions = &Regions::new(rows, threads);
     let parts = std::thread::scope(|scope| {
-        let map = &map;
-        let mut rest = hashes.as_mut_slice();
-        let threads: Vec<_> = runs
+        let threads: Vec<_> = runs(batches, threads)
             .into_iter()
             .map(|run| {
-                let run_rows = run.iter().map(|(_, batch)| batch.num_rows()).sum();
-                let (run_hashes, others) =
-                    std::mem::take(&mut rest).split_at_mut(run_rows);
-                rest = others;
                 scope.spawn(move || {
-                    hash_run(
-                        on_left,
-                        &run,
-                        run_hashes,
-                        random_state,
-                        null_equality,
-                        map,
-                        threads,
-                    )
+                    hash_run(on_left, &run, random_state, null_equality, regions)
                 })
             })
             .collect();
@@ -96,8 +82,7 @@ pub(super) fn build_map(
     // Rows are added last batch first: the last run's first.
     let mut parts = parts;
     parts.reverse();
-    map.extend_in_regions(&hashes, &parts, threads);
-    Ok(map)
+    Ok(JoinHashMapU32::build_in_regions(rows, &parts, regions))
 }
 
 /// The batches, each with the index of its first row, in at most `threads`
@@ -123,34 +108,36 @@ fn runs(batches: &[RecordBatch], threads: usize) -> Vec<Vec<(usize, &RecordBatch
     runs
 }
 
-/// Hashes the rows of `run` into `hashes`, and returns the rows that can
-/// match, by the region of `map`'s `regions` that their lookups start in, in
-/// the order `update_hash` adds them: last batch first, each batch's rows last
-/// first.
+/// The rows of `run` that can match, with their hashes, by the region of
+/// `regions` that their lookups start in, in the order `update_hash` adds
+/// them: last batch first, each batch's rows last first.
 fn hash_run(
     on_left: &[PhysicalExprRef],
     run: &[(usize, &RecordBatch)],
-    hashes: &mut [u64],
     random_state: &RandomState,
     null_equality: NullEquality,
-    map: &JoinHashMapU32,
-    regions: usize,
-) -> Result<Vec<Vec<u32>>> {
-    let mut parts = vec![vec![]; regions];
-    let run_first = run.first().map_or(0, |&(first, _)| first);
+    regions: &Regions,
+) -> Result<Vec<RegionRows>> {
+    let run_rows: usize = run.iter().map(|(_, batch)| batch.num_rows()).sum();
+    // A region takes about its share of the rows; a few take more.
+    let share = run_rows / regions.len();
+    let mut parts: Vec<RegionRows> = (0..regions.len())
+        .map(|_| RegionRows::with_capacity(share + share / 8))
+        .collect();
+    let mut hashes = vec![];
     for &(first, batch) in run.iter().rev() {
         let rows = batch.num_rows();
-        let at = first - run_first;
         let keys = evaluate_expressions_to_arrays(on_left, batch)?;
-        let batch_hashes =
-            create_hashes(&keys, random_state, &mut hashes[at..at + rows])?;
+        hashes.clear();
+        hashes.resize(rows, 0);
+        create_hashes(&keys, random_state, &mut hashes)?;
         let valid = matchable_join_keys(&keys, null_equality);
         for row in (0..rows).rev() {
             if valid.as_ref().is_some_and(|valid| valid.is_null(row)) {
                 continue;
             }
-            let region = map.region_of(batch_hashes[row], regions);
-            parts[region].push((first + row) as u32);
+            let hash = hashes[row];
+            parts[regions.of(hash)].push((first + row) as u32, hash);
         }
     }
     Ok(parts)

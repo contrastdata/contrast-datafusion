@@ -9,7 +9,7 @@ use std::mem::size_of;
 use crate::joins::chain::traverse_chain;
 use crate::joins::join_hash_map::ProbeOffset;
 use crate::joins::join_hash_map::ProbeOffset::{AtRow, MidChain};
-use crate::joins::join_hash_table::Links;
+use crate::joins::join_hash_table::{assume_init, uninit_vec, zeroed};
 use arrow::array::{Array, ArrayRef, AsArray, BooleanArray};
 use arrow::buffer::BooleanBuffer;
 use arrow::datatypes::ArrowNumericType;
@@ -108,6 +108,9 @@ pub(crate) const PARALLEL_FILL_MIN_ROWS: usize = 1 << 20;
 
 /// The fewest rows each thread of a parallel fill takes.
 pub(crate) const PARALLEL_FILL_ROWS_PER_THREAD: usize = 1 << 17;
+
+/// The links of rows to the rows they are chained to, as `(row, next)`, by range of rows.
+type ByRange = Vec<Vec<(u32, u32)>>;
 
 impl ArrayMap {
     pub fn is_supported_type(data_type: &DataType) -> bool {
@@ -280,45 +283,77 @@ impl ArrayMap {
         let listed_rows: usize =
             listed.iter().flat_map(|run| run.iter().map(Vec::len)).sum();
 
-        let mut data: Vec<u32> = vec![0; size];
-        let mut next: Vec<u32> = vec![0; rows];
-        let links = Links::new(&mut next);
-        let distinct: usize = std::thread::scope(|scope| {
-            let (listed, links) = (&listed, &links);
+        // Each thread writes only memory of its own, which it zeroes first: a slice its part of
+        // `data`, and then a range of rows their links, which the slices set aside by range as
+        // they chain rows. Rows of one range have keys in every slice, so slices that set their
+        // links in place would share every line of them.
+        let range_shift = rows
+            .div_ceil(threads.max(1))
+            .max(1)
+            .next_power_of_two()
+            .trailing_zeros();
+        let ranges = rows.div_ceil(1 << range_shift);
+        let mut data = uninit_vec::<u32>(size);
+        let filled: Vec<(usize, ByRange)> = std::thread::scope(|scope| {
+            let listed = &listed;
             let handles: Vec<_> = data
                 .chunks_mut(slice_len)
                 .enumerate()
                 .map(|(slice, part)| {
                     scope.spawn(move || {
+                        // SAFETY: a zero entry holds no row.
+                        let part = unsafe { zeroed(part) };
                         let base = slice * slice_len;
                         let mut distinct = 0;
+                        let mut links: ByRange = vec![vec![]; ranges];
                         // Last row first, as `fill_data` does, so that chains keep row order.
                         for run in listed.iter().rev() {
                             for &(row, idx) in run[slice].iter().rev() {
                                 let local = idx as usize - base;
                                 if part[local] != 0 {
-                                    // SAFETY: a row's key is in one slice only, so
-                                    // only the thread that fills this slice sets its link.
-                                    unsafe { links.set(row as usize, part[local]) };
+                                    links[(row >> range_shift) as usize]
+                                        .push((row, part[local]));
                                 } else {
                                     distinct += 1;
                                 }
                                 part[local] = row + 1;
                             }
                         }
-                        distinct
+                        (distinct, links)
                     })
                 })
                 .collect();
             handles
                 .into_iter()
                 .map(|handle| handle.join().expect("filling an array map panicked"))
-                .sum()
+                .collect()
         });
+        // SAFETY: the slices zeroed all of `data` before filling it.
+        let data = unsafe { assume_init(data) };
+        let distinct: usize = filled.iter().map(|(distinct, _)| distinct).sum();
         // As `fill_data` leaves it, `next` is empty when no key repeats.
-        if distinct == listed_rows {
-            next = vec![];
-        }
+        let next = if distinct == listed_rows {
+            vec![]
+        } else {
+            let mut next = uninit_vec::<u32>(rows);
+            std::thread::scope(|scope| {
+                for (range, next) in next.chunks_mut(1 << range_shift).enumerate() {
+                    let filled = &filled;
+                    scope.spawn(move || {
+                        // SAFETY: a zero link ends a chain.
+                        let next = unsafe { zeroed(next) };
+                        let first_row = range << range_shift;
+                        for (_, links) in filled {
+                            for &(row, first) in &links[range] {
+                                next[row as usize - first_row] = first;
+                            }
+                        }
+                    });
+                }
+            });
+            // SAFETY: the ranges zeroed all of `next` before linking rows.
+            unsafe { assume_init(next) }
+        };
         Ok(Self {
             data,
             offset: offset_val,

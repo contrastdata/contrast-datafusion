@@ -91,8 +91,8 @@ use datafusion_common::utils::memory::{
     RecordBatchMemoryCounter, get_record_batch_memory_size,
 };
 use datafusion_common::{
-    JoinSide, JoinType, NullEquality, Result, assert_or_internal_err, exec_err,
-    internal_datafusion_err, internal_err, plan_err, project_schema,
+    JoinSide, JoinType, NullEquality, Result, ScalarValue, assert_or_internal_err,
+    exec_err, internal_datafusion_err, internal_err, plan_err, project_schema,
 };
 use datafusion_execution::TaskContext;
 use datafusion_execution::config::SessionConfig;
@@ -1463,6 +1463,7 @@ impl HashJoinExecBuilder {
                 dynamic_filter: None,
                 spill_level: None,
                 build_room: None,
+                build_partitions: 1,
                 // Will be computed at when plan will be built.
                 cache: stub_properties(),
                 join_schema: Arc::new(Schema::empty()),
@@ -1509,6 +1510,13 @@ impl HashJoinExecBuilder {
     pub fn with_partition_mode(mut self, mode: PartitionMode) -> Self {
         self.exec.mode = mode;
         self.preserve_properties = false;
+        self
+    }
+
+    /// Set the metrics the join records into: those of another plan, to share them with it, as
+    /// with a join that runs in the place of another.
+    pub fn with_metrics(mut self, metrics: ExecutionPlanMetricsSet) -> Self {
+        self.exec.metrics = metrics;
         self
     }
 
@@ -1652,6 +1660,7 @@ impl HashJoinExecBuilder {
             fetch,
             spill_level,
             build_room,
+            build_partitions,
             // Recomputed.
             join_schema: _,
             column_indices: _,
@@ -1707,18 +1716,30 @@ impl HashJoinExecBuilder {
             fetch,
             spill_level,
             build_room,
+            build_partitions,
         })
     }
 
     /// Sets the table that the join builds or takes: that of one partition
     /// of the build side of a partitioned join, which this join, a
-    /// partitioned join of one partition, runs in its place. The join then
+    /// partitioned join of one partition or a collected join whose build
+    /// side is the partition, runs in its place. The join then
     /// takes the table that an earlier query kept of the partition, and
     /// reads no row of its build side, or gives the one it builds to be kept
     /// with those of the other partitions. See
     /// [`HashJoinExec::partition_build`].
     pub fn with_partition_build(mut self, build: Option<PartitionBuild>) -> Self {
         self.exec.as_partition = build;
+        self
+    }
+
+    /// Has a join that collects its build side build it as one of `partitions` partitions of a
+    /// hash-partitioned build side, as when it runs one partition of a partitioned join whose
+    /// probe rows several threads share: its keys are then that many times sparser than those
+    /// of a whole build side, which a table of its keys' range can still hold (see
+    /// `array_map_key_range`).
+    pub fn with_build_partitions(mut self, partitions: usize) -> Self {
+        self.exec.build_partitions = partitions.max(1);
         self
     }
 
@@ -1772,6 +1793,7 @@ impl From<&HashJoinExec> for HashJoinExecBuilder {
                 fetch: exec.fetch,
                 spill_level: exec.spill_level,
                 build_room: exec.build_room.clone(),
+                build_partitions: exec.build_partitions,
             },
             preserve_properties: true,
         }
@@ -2076,6 +2098,9 @@ pub struct HashJoinExec {
     /// The room a spilled join's table left, which this join of one of its groups takes its
     /// build side's bytes from before the pool.
     build_room: Option<Arc<Room>>,
+    /// The partitions of a hash-partitioned build side that the build side of this join, which
+    /// collects it, is one of: see [`HashJoinExecBuilder::with_build_partitions`].
+    build_partitions: usize,
 }
 
 #[derive(Clone)]
@@ -2334,6 +2359,12 @@ impl HashJoinExec {
     /// if there is a projection, the schema isn't the same as the output schema.
     pub fn join_schema(&self) -> &SchemaRef {
         &self.join_schema
+    }
+
+    /// The set of metrics the join records into, to share with a join that runs in its place,
+    /// see [`HashJoinExecBuilder::with_metrics`].
+    pub fn metrics_set(&self) -> &ExecutionPlanMetricsSet {
+        &self.metrics
     }
 
     /// The partitioning mode of this hash join
@@ -2987,6 +3018,7 @@ impl ExecutionPlan for HashJoinExec {
             as_partition: _,
             spill_level: _,
             build_room: _,
+            build_partitions: _,
             // How the rows of the build side are hashed, and whether it is
             // collected or partitioned: neither changes a row.
             random_state: _,
@@ -3337,6 +3369,56 @@ impl ExecutionPlan for HashJoinExec {
                     )
                     .register(context.memory_pool());
 
+                    // A join that runs one partition of a partitioned join's build side
+                    // takes the table that an earlier query kept of the partition, or gives
+                    // the one it builds to be kept with those of the other partitions, as
+                    // the partitioned join's partition would.
+                    if let Some(build) = &self.as_partition {
+                        let reuse = build
+                            .clone()
+                            .reuse(&self.metrics, build.execution.partition);
+                        if let Some(kept) =
+                            reuse.partition().and_then(PartitionBuild::kept)
+                        {
+                            reuse.taken(&kept);
+                            return Ok(Either::Left(ready(JoinLeftData::try_new(
+                                kept,
+                                reservation,
+                                &join_metrics,
+                                with_visited_indices_bitmap,
+                                right_partitions,
+                                enable_dynamic_filter_pushdown,
+                                summary_shape.as_ref(),
+                                &on_left,
+                                not_in,
+                                self.random_state.random_state(),
+                                reuse.into_partition(),
+                            ))));
+                        }
+                        let left_stream = self.left.execute(0, Arc::clone(&context))?;
+                        return Ok(Either::Right(collect_left_input(
+                            self.random_state.random_state().clone(),
+                            left_stream,
+                            on_left.clone(),
+                            join_metrics.clone(),
+                            reservation,
+                            with_visited_indices_bitmap,
+                            right_partitions,
+                            enable_dynamic_filter_pushdown,
+                            Arc::clone(context.session_config().options()),
+                            self.null_equality,
+                            not_in,
+                            array_map_created_count,
+                            BuildMode::Ordinary,
+                            self.build_partitions,
+                            summary_shape.clone(),
+                            Some(reuse),
+                            spill.clone(),
+                            self.build_room.clone(),
+                            parking,
+                        )));
+                    }
+
                     // The build side that an earlier query kept stands in for the
                     // left side, which then does not run.
                     let mut reuse = self.build_reuse(&context, partition);
@@ -3381,7 +3463,7 @@ impl ExecutionPlan for HashJoinExec {
                         not_in,
                         array_map_created_count,
                         BuildMode::Ordinary,
-                        1,
+                        self.build_partitions,
                         summary_shape.clone(),
                         reuse,
                         spill.clone(),
@@ -3819,6 +3901,7 @@ impl ExecutionPlan for HashJoinExec {
             // spilled parent's table its groups' joins take bytes from
             spill_level: _,
             build_room: _,
+            build_partitions: _,
         } = self;
 
         if prepared_build.is_some() {
@@ -4577,6 +4660,61 @@ impl CollectLeftAccumulator {
     }
 }
 
+/// The bounds of the keys `on_left` of `batches`, found on `threads` threads.
+fn key_bounds(
+    on_left: &[PhysicalExprRef],
+    schema: &SchemaRef,
+    batches: &[RecordBatch],
+    threads: usize,
+) -> Result<Vec<ColumnBounds>> {
+    let bounds = |batches: &[RecordBatch]| -> Result<Vec<ColumnBounds>> {
+        let mut accumulators = on_left
+            .iter()
+            .map(|expr| CollectLeftAccumulator::try_new(Arc::clone(expr), schema))
+            .collect::<Result<Vec<_>>>()?;
+        for batch in batches {
+            for accumulator in &mut accumulators {
+                accumulator.update_batch(batch)?;
+            }
+        }
+        accumulators
+            .into_iter()
+            .map(CollectLeftAccumulator::evaluate)
+            .collect()
+    };
+    if threads <= 1 {
+        return bounds(batches);
+    }
+    let per_thread = batches.len().div_ceil(threads).max(1);
+    let parts = std::thread::scope(|scope| {
+        let threads: Vec<_> = batches
+            .chunks(per_thread)
+            .map(|batches| scope.spawn(move || bounds(batches)))
+            .collect();
+        threads
+            .into_iter()
+            .map(|thread| thread.join().expect("finding build key bounds panicked"))
+            .collect::<Result<Vec<_>>>()
+    })?;
+    // The bounds of each key are the least of the minimums of the parts and the greatest of
+    // their maximums, which a part without values leaves out.
+    (0..on_left.len())
+        .map(|key| {
+            let mins = ScalarValue::iter_to_array(
+                parts.iter().map(|part| part[key].min.clone()),
+            )?;
+            let maxes = ScalarValue::iter_to_array(
+                parts.iter().map(|part| part[key].max.clone()),
+            )?;
+            let mut min = MinAccumulator::try_new(mins.data_type())?;
+            min.update_batch(&[mins])?;
+            let mut max = MaxAccumulator::try_new(maxes.data_type())?;
+            max.update_batch(&[maxes])?;
+            Ok(ColumnBounds::new(min.evaluate()?, max.evaluate()?))
+        })
+        .collect()
+}
+
 #[derive(PartialEq, Eq)]
 enum BuildMode {
     Ordinary,
@@ -5017,6 +5155,20 @@ fn parallel_build_threads(
     .then_some(threads)
 }
 
+/// The fewest bytes of a build side that a thread copying it takes, so that
+/// a thread does enough to be worth starting: about a millisecond of copying.
+const COPY_BYTES_PER_THREAD: usize = 4 << 20;
+
+/// The threads that concatenate a build side of `bytes` bytes for `probe_threads`
+/// probe streams that wait for it: one for a narrow one.
+fn copy_threads(bytes: usize, probe_threads: usize) -> usize {
+    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    probe_threads
+        .min(cores)
+        .min(bytes / COPY_BYTES_PER_THREAD)
+        .max(1)
+}
+
 /// Collects all batches from the left (build) side stream and creates a hash map for joining.
 ///
 /// This function is responsible for:
@@ -5096,12 +5248,18 @@ async fn collect_left_input(
         shared
     });
     let partition = reuse.as_ref().and_then(BuildReuse::partition);
+    let with_bounds =
+        compute_bounds || reuse.as_ref().is_some_and(BuildReuse::needs_bounds);
+    // A build side that several probe streams share may be built on several threads, which find
+    // the bounds of its keys once its input ended, rather than the one thread that collects it,
+    // batch by batch. One that may spill finds them as its batches come, before it spills some.
+    let later_bounds = with_bounds && probe_threads_count > 1 && spill.is_none();
     let mut state = BuildSideState::try_new(
         metrics,
         reservation,
         on_left.clone(),
         &schema,
-        compute_bounds || reuse.as_ref().is_some_and(BuildReuse::needs_bounds),
+        with_bounds && !later_bounds,
     )?;
     state.spill = spill;
     state.room = room;
@@ -5243,6 +5401,12 @@ async fn collect_left_input(
                 .map(CollectLeftAccumulator::evaluate)
                 .collect::<Result<Vec<_>>>()?;
             Some(PartitionBounds::new(bounds))
+        }
+        None if later_bounds && num_rows > 0 => {
+            let threads = parallel_build::build_threads(num_rows, probe_threads_count);
+            Some(PartitionBounds::new(key_bounds(
+                &on_left, &schema, &batches, threads,
+            )?))
         }
         _ => None,
     };
@@ -5587,43 +5751,90 @@ fn build_in_memory(
                             }
                             // The maximum is known: avoid geometric growth and its excess capacity.
                             let mut hashes_buffer = Vec::with_capacity(max_batch_rows);
-                            let mut offset = num_rows;
+                            let mut hash = |batches: &[RecordBatch]| -> Result<()> {
+                                let mut offset = num_rows;
+                                // Update the hashmap starting from the last batch, so rows with
+                                // smaller indices end up on top of the chains. Each batch is
+                                // indexed at its position in the forward concatenation.
+                                for batch in batches.iter().rev() {
+                                    offset -= batch.num_rows();
+                                    hashes_buffer.clear();
+                                    hashes_buffer.resize(batch.num_rows(), 0);
+                                    update_hash(
+                                        on_left,
+                                        batch,
+                                        &mut *hashmap,
+                                        offset,
+                                        random_state,
+                                        &mut hashes_buffer,
+                                        0,
+                                        true,
+                                        null_equality,
+                                    )?;
+                                }
+                                Ok(())
+                            };
 
-                            // Update the hashmap starting from the last batch, so rows with smaller
-                            // indices end up on top of the chains. Each batch is indexed at its
-                            // position in the forward concatenation below.
-                            for batch in batches.iter().rev() {
-                                offset -= batch.num_rows();
-                                hashes_buffer.clear();
-                                hashes_buffer.resize(batch.num_rows(), 0);
-                                update_hash(
-                                    on_left,
-                                    batch,
-                                    &mut *hashmap,
-                                    offset,
-                                    random_state,
-                                    &mut hashes_buffer,
-                                    0,
-                                    true,
-                                    null_equality,
-                                )?;
-                            }
-
-                            // Merge all batches into a single batch, so we can directly index into the arrays
-                            let batch = if copy_bytes.is_some() {
-                                concat_batches(schema, batches.iter())?
+                            // A wide build side of too few rows to hash on several threads is
+                            // still copied on several, while this one hashes it.
+                            let copy_threads = copy_threads(input_bytes, probe_threads);
+                            let batch = if copy_threads > 1 {
+                                let mut hashed = None;
+                                let mut build = |batches: &[RecordBatch]| {
+                                    let ordered: Vec<&RecordBatch> =
+                                        batches.iter().collect();
+                                    std::thread::scope(|scope| {
+                                        let concat = scope.spawn(|| {
+                                            concat_build_batches_in_parallel(
+                                                schema,
+                                                &ordered,
+                                                copy_threads,
+                                            )
+                                        });
+                                        hashed = Some(hash(batches));
+                                        concat.join().expect(
+                                            "concatenating the build side panicked",
+                                        )
+                                    })
+                                };
+                                let batch = if copy_bytes.is_some() {
+                                    build(batches.as_slice())
+                                } else {
+                                    concat_build_batches_funded_with(
+                                        batches,
+                                        input_bytes,
+                                        &mut reservation,
+                                        metrics,
+                                        &mut headroom,
+                                        room.as_deref(),
+                                        partition,
+                                        give_back.as_deref(),
+                                        build,
+                                    )
+                                };
+                                // The copy may have been refused before the map was built.
+                                let batch = batch?;
+                                hashed.expect("the build map is built with its batch")?;
+                                batch
                             } else {
-                                concat_build_batches_funded(
-                                    schema,
-                                    batches,
-                                    input_bytes,
-                                    &mut reservation,
-                                    metrics,
-                                    &mut headroom,
-                                    room.as_deref(),
-                                    partition,
-                                    give_back.as_deref(),
-                                )?
+                                hash(batches.as_slice())?;
+                                // Merge all batches into a single batch, so we can directly
+                                // index into the arrays
+                                if copy_bytes.is_some() {
+                                    concat_batches(schema, batches.iter())?
+                                } else {
+                                    concat_build_batches_funded(
+                                        schema,
+                                        batches,
+                                        input_bytes,
+                                        &mut reservation,
+                                        metrics,
+                                        &mut headroom,
+                                        room.as_deref(),
+                                        partition,
+                                        give_back.as_deref(),
+                                    )?
+                                }
                             };
                             (hashmap, batch)
                         }
@@ -6531,6 +6742,50 @@ mod tests {
     ) {
     }
 
+    /// A collected join that builds one of 16 partitions of a hash-partitioned build side takes
+    /// keys 16 times sparser for an array map, as a partitioned join does, and records into the
+    /// metrics it is given.
+    #[tokio::test]
+    async fn a_collected_join_of_one_of_many_build_partitions_maps_sparser_keys()
+    -> Result<()> {
+        // A quarter of the keys of their range, below the density of 0.5 set here.
+        let keys: Vec<i32> = (0..100).map(|k| k * 4).collect();
+        let left = build_table(("a1", &keys), ("b1", &keys), ("c1", &keys));
+        let right = build_table(("a2", &keys), ("b1", &keys), ("c2", &keys));
+        let on: JoinOn = vec![(
+            Arc::new(Column::new_with_schema("b1", &left.schema())?) as _,
+            Arc::new(Column::new_with_schema("b1", &right.schema())?) as _,
+        )];
+        let mut session_config = SessionConfig::default();
+        let execution = &mut session_config.options_mut().execution;
+        execution.perfect_hash_join_small_build_threshold = 0;
+        execution.perfect_hash_join_min_key_density = 0.5;
+        let context =
+            Arc::new(TaskContext::default().with_session_config(session_config));
+        for (partitions, array_map) in [(1, false), (16, true)] {
+            let metrics = ExecutionPlanMetricsSet::new();
+            let join = HashJoinExecBuilder::new(
+                Arc::clone(&left),
+                Arc::clone(&right),
+                on.clone(),
+                JoinType::Inner,
+            )
+            .with_partition_mode(PartitionMode::CollectLeft)
+            .with_build_partitions(partitions)
+            .with_metrics(metrics.clone())
+            .build_exec()?;
+            let batches = common::collect(join.execute(0, Arc::clone(&context))?).await?;
+            assert_eq!(
+                batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+                100
+            );
+            let recorded = metrics.clone_inner();
+            assert_eq!(recorded.output_rows(), Some(100), "{partitions} partitions");
+            assert_phj_used(&recorded, array_map);
+        }
+        Ok(())
+    }
+
     fn prepare_task_ctx(
         batch_size: usize,
         use_perfect_hash_join_as_possible: bool,
@@ -7129,6 +7384,170 @@ mod tests {
         )
         .await?;
         Ok((left_data, metrics))
+    }
+
+    /// A wide build side of too few rows to hash on several threads is copied on
+    /// several while one thread hashes it, and joins as one copied on one.
+    #[tokio::test]
+    async fn wide_build_sides_copied_on_several_threads_join_alike() -> Result<()> {
+        const COLUMNS: usize = 32;
+        const ROWS: usize = 8192;
+        const BATCHES: usize = 5;
+        let fields: Vec<Field> = (0..COLUMNS)
+            .map(|c| Field::new(format!("l{c}"), DataType::Int64, false))
+            .collect();
+        let left_schema = Arc::new(Schema::new(fields));
+        let left_batches = (0..BATCHES)
+            .map(|b| {
+                let columns = (0..COLUMNS)
+                    .map(|c| {
+                        Arc::new(Int64Array::from_iter_values((0..ROWS).map(|r| {
+                            let row = (b * ROWS + r) as i64;
+                            if c == 0 {
+                                row % 1000 * 1_000_003
+                            } else {
+                                row * c as i64
+                            }
+                        }))) as ArrayRef
+                    })
+                    .collect();
+                RecordBatch::try_new(Arc::clone(&left_schema), columns)
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let bytes: usize = left_batches.iter().map(get_record_batch_memory_size).sum();
+        assert!(bytes >= 2 * COPY_BYTES_PER_THREAD && BATCHES * ROWS < 1 << 18);
+        let left = TestMemoryExec::try_new_exec(
+            &[left_batches],
+            Arc::clone(&left_schema),
+            None,
+        )?;
+        let right_schema =
+            Arc::new(Schema::new(vec![Field::new("r", DataType::Int64, false)]));
+        let right_batch = RecordBatch::try_new(
+            Arc::clone(&right_schema),
+            vec![Arc::new(Int64Array::from_iter_values(
+                (0..2000).map(|k| k * 1_000_003),
+            ))],
+        )?;
+        let right =
+            TestMemoryExec::try_new_exec(&[vec![right_batch]], right_schema, None)?;
+        let on: JoinOn = vec![(
+            Arc::new(Column::new_with_schema("l0", &left.schema())?) as _,
+            Arc::new(Column::new_with_schema("r", &right.schema())?) as _,
+        )];
+        let (_, batches, _) = join_collect_with_partition_mode(
+            left,
+            right,
+            on,
+            &JoinType::Inner,
+            PartitionMode::CollectLeft,
+            NullEquality::NullEqualsNothing,
+            prepare_task_ctx(8192, false),
+        )
+        .await?;
+        // Every left row matches one right row, of its key (sparse keys: a hash map).
+        let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(rows, BATCHES * ROWS);
+        let mut sums = vec![0i64; COLUMNS];
+        for batch in &batches {
+            for (c, sum) in sums.iter_mut().enumerate() {
+                *sum += batch
+                    .column(c)
+                    .as_primitive::<arrow::datatypes::Int64Type>()
+                    .values()
+                    .iter()
+                    .sum::<i64>();
+                if c == 0 {
+                    let right = batch
+                        .column(COLUMNS)
+                        .as_primitive::<arrow::datatypes::Int64Type>();
+                    let left = batch
+                        .column(0)
+                        .as_primitive::<arrow::datatypes::Int64Type>();
+                    assert_eq!(left.values(), right.values());
+                }
+            }
+        }
+        let all = (BATCHES * ROWS) as i64;
+        for (c, sum) in sums.iter().enumerate() {
+            let expected: i64 = if c == 0 {
+                (0..all).map(|row| row % 1000 * 1_000_003).sum()
+            } else {
+                (0..all).map(|row| row * c as i64).sum()
+            };
+            assert_eq!(*sum, expected, "column {c}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn narrow_build_sides_or_one_probe_stream_take_one_copy_thread() {
+        assert_eq!(copy_threads(COPY_BYTES_PER_THREAD - 1, 16), 1);
+        assert_eq!(copy_threads(64 * COPY_BYTES_PER_THREAD, 1), 1);
+        assert!((1..=4).contains(&copy_threads(64 * COPY_BYTES_PER_THREAD, 4)));
+    }
+
+    /// The bounds of keys found on several threads are those found on one,
+    /// whatever the batches of a thread hold: values, only nulls, or no rows.
+    #[test]
+    fn key_bounds_on_several_threads_are_those_on_one() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("b", DataType::Utf8, true),
+        ]));
+        let batch = |a: Vec<Option<i64>>, b: Vec<Option<&str>>| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(a)) as ArrayRef,
+                    Arc::new(StringArray::from(b)),
+                ],
+            )
+        };
+        let on: Vec<PhysicalExprRef> = vec![
+            Arc::new(Column::new_with_schema("a", &schema)?),
+            Arc::new(Column::new_with_schema("b", &schema)?),
+        ];
+        let batches = vec![
+            batch(
+                vec![Some(5), None, Some(-3)],
+                vec![Some("m"), Some("c"), None],
+            )?,
+            batch(vec![None, None], vec![None, None])?,
+            batch(vec![Some(40)], vec![Some("z")])?,
+            batch(vec![], vec![])?,
+            batch(vec![Some(7), Some(-9)], vec![Some("a"), Some("q")])?,
+        ];
+        let serial = key_bounds(&on, &schema, &batches, 1)?;
+        assert_eq!(
+            serial,
+            vec![
+                ColumnBounds::new(
+                    ScalarValue::Int64(Some(-9)),
+                    ScalarValue::Int64(Some(40))
+                ),
+                ColumnBounds::new(
+                    ScalarValue::Utf8(Some("a".into())),
+                    ScalarValue::Utf8(Some("z".into()))
+                ),
+            ]
+        );
+        for threads in [2, 3, 5, 8] {
+            assert_eq!(
+                key_bounds(&on, &schema, &batches, threads)?,
+                serial,
+                "{threads} threads"
+            );
+        }
+        let nulls = vec![
+            batch(vec![None], vec![None])?,
+            batch(vec![None], vec![None])?,
+        ];
+        assert_eq!(
+            key_bounds(&on, &schema, &nulls, 2)?,
+            key_bounds(&on, &schema, &nulls, 1)?
+        );
+        Ok(())
     }
 
     /// The stored build keys have `-0.0` rewritten to `+0.0`, while the build

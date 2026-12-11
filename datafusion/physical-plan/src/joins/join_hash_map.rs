@@ -192,19 +192,15 @@ impl JoinHashMapU32 {
         size_of::<Self>() + JoinHashTable::<u32>::size_for(cap)
     }
 
-    /// See [`JoinHashTable::region_of`].
-    pub(crate) fn region_of(&self, hash: u64, regions: usize) -> usize {
-        self.table.region_of(hash, regions)
-    }
-
-    /// See [`JoinHashTable::extend_in_regions`].
-    pub(crate) fn extend_in_regions(
-        &mut self,
-        hashes: &[u64],
-        parts: &[Vec<Vec<u32>>],
-        regions: usize,
-    ) {
-        self.table.extend_in_regions(hashes, parts, regions);
+    /// See [`JoinHashTable::build_in_regions`].
+    pub(crate) fn build_in_regions(
+        cap: usize,
+        parts: &[Vec<RegionRows>],
+        regions: &Regions,
+    ) -> Self {
+        Self {
+            table: JoinHashTable::build_in_regions(cap, parts, regions),
+        }
     }
 }
 
@@ -373,8 +369,8 @@ impl JoinHashMapType for JoinHashMapU64 {
 
 use crate::joins::chain::traverse_chain;
 use crate::joins::join_hash_map::ProbeOffset::{AtRow, MidChain};
-use crate::joins::join_hash_table::JoinHashTable;
 pub use crate::joins::join_hash_table::RowsByHash;
+use crate::joins::join_hash_table::{JoinHashTable, RegionRows, Regions};
 
 /// Inserts the rows of `iter` into `map` and `next`. Returns `true` if any row
 /// was chained onto an existing hash value.
