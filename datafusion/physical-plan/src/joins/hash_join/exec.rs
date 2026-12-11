@@ -1737,7 +1737,7 @@ impl HashJoinExecBuilder {
     /// hash-partitioned build side, as when it runs one partition of a partitioned join whose
     /// probe rows several threads share: its keys are then that many times sparser than those
     /// of a whole build side, which a table of its keys' range can still hold (see
-    /// [`array_map_key_range`]).
+    /// `array_map_key_range`).
     pub fn with_build_partitions(mut self, partitions: usize) -> Self {
         self.exec.build_partitions = partitions.max(1);
         self
