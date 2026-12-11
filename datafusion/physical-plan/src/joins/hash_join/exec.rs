@@ -30,6 +30,7 @@ use crate::joins::hash_join::build_concat::{
     concat_build_batches_in_parallel, concat_compacted,
 };
 use crate::joins::hash_join::build_lookup::BuildLookup;
+use crate::joins::hash_join::final_rows::FinalRows;
 use crate::joins::hash_join::inlist_builder::build_struct_inlist_values;
 use crate::joins::hash_join::not_in::{NotIn, NotInBuild};
 use crate::joins::hash_join::parallel_build;
@@ -1249,6 +1250,10 @@ pub(super) struct JoinLeftData {
     /// Tracks the final probe partition and what every partition observed.
     /// See [`ProbeCompletion`] for the completion invariant.
     probe_completion: ProbeCompletion,
+    /// Hands the final build-side rows out to every probe partition, for a
+    /// build side large enough that one partition emitting them all would be a
+    /// serial step of the query.
+    final_rows: Option<FinalRows>,
     /// The bounds of the join keys that this execution pushes down, if it does and the build
     /// side has rows: see [`JoinBuild::bounds_for`].
     bounds: Option<PartitionBounds>,
@@ -1309,10 +1314,17 @@ impl JoinLeftData {
                 )
             })
             .transpose()?;
+        let final_rows = FinalRows::for_build(
+            num_rows,
+            probe_threads_count,
+            with_visited_indices_bitmap,
+            not_in.is_some(),
+        );
         Ok(Self {
             not_in,
             visited_indices_bitmap: Mutex::new(visited_indices_bitmap),
             probe_completion: ProbeCompletion::new(probe_threads_count),
+            final_rows,
             bounds: build.bounds_for(with_bounds, summary_shape, on_left)?,
             spilled: None,
             build: Arc::new(JoinBuildData {
@@ -1410,6 +1422,24 @@ impl JoinLeftData {
     /// decrement. See [`ProbeCompletion`] for why that ordering matters.
     pub(super) fn report_probe_completed(&self) -> Completion {
         self.probe_completion.report_completed()
+    }
+
+    /// The final build-side rows, when every probe partition emits a share of
+    /// them rather than the last one emitting all.
+    pub(super) fn final_rows(&self) -> Option<&FinalRows> {
+        self.final_rows
+            .as_ref()
+            .filter(|_| self.spilled().is_none())
+    }
+
+    /// Marks a probe partition that stopped before it finished, so that the
+    /// partitions waiting for the final rows learn that there are none.
+    pub(super) fn abandon_probe(&self) {
+        if let Some(final_rows) = self.final_rows()
+            && self.probe_completion.abandon(1)
+        {
+            final_rows.publish(None);
+        }
     }
 }
 
@@ -6068,6 +6098,12 @@ fn build_in_memory(
         // partition. Dropping this execution must not abandon the pending group.
         partition.execution.built.store(true, Ordering::Relaxed);
     }
+    let final_rows = FinalRows::for_build(
+        build.batch.num_rows(),
+        probe_threads_count,
+        with_visited_indices_bitmap,
+        not_in.is_some(),
+    );
     let data = JoinLeftData {
         bounds: build.bounds_for(
             should_compute_dynamic_filters,
@@ -6087,6 +6123,7 @@ fn build_in_memory(
         not_in,
         visited_indices_bitmap: Mutex::new(visited_indices_bitmap),
         probe_completion: ProbeCompletion::new(probe_threads_count),
+        final_rows,
         spilled: None,
     };
 
