@@ -15,11 +15,16 @@ use std::hash::{BuildHasher, Hash, Hasher};
 use std::ops::Deref;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
-use datafusion_common::tree_node::TreeNodeRecursion;
-use datafusion_physical_expr_common::physical_expr::snapshot_physical_expr;
+use datafusion_common::ScalarValue;
+use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion_physical_expr::expressions::Literal;
+use datafusion_physical_expr_common::physical_expr::{
+    PhysicalExpr, snapshot_physical_expr,
+};
 use hashbrown::DefaultHashBuilder;
 
 use crate::ExecutionPlan;
+use crate::projection::ProjectionExec;
 
 use super::AggregateExec;
 
@@ -37,6 +42,11 @@ static GROUPS: LazyLock<Mutex<HashMap<u64, usize>>> = LazyLock::new(Default::def
 /// Whether most tasks of the last fused run of each partial aggregation left it, by the
 /// hash of its plan: see [`GroupCounts::fused_left`].
 static FUSED_LEFT: LazyLock<Mutex<HashMap<u64, bool>>> = LazyLock::new(Default::default);
+
+/// The same by the shape of the plan, which leaves out the literals that choose rows and
+/// the data its leaves read: see [`GroupCounts::fused_left_shape`].
+static FUSED_LEFT_SHAPE: LazyLock<Mutex<HashMap<u64, bool>>> =
+    LazyLock::new(Default::default);
 
 /// Hashes plans, with one seed for the whole process.
 static PLAN_HASHER: LazyLock<DefaultHashBuilder> = LazyLock::new(Default::default);
@@ -73,6 +83,7 @@ impl Deref for PlanGroupCounts {
 #[derive(Debug, Default)]
 pub(super) struct GroupCounts {
     key: OnceLock<u64>,
+    shape: OnceLock<u64>,
     /// By partition, for the partitions that aggregated all their input.
     groups: Mutex<Vec<Option<usize>>>,
 }
@@ -88,6 +99,17 @@ impl GroupCounts {
         })
     }
 
+    /// The plan of `agg` without the literals that choose rows or the data its leaves
+    /// read: the same query with other constants in its filters, or over files added
+    /// since, has the same shape.
+    fn shape_key(&self, agg: &AggregateExec) -> u64 {
+        *self.shape.get_or_init(|| {
+            let mut hasher = PLAN_HASHER.build_hasher();
+            hash_shape(agg, &mut hasher);
+            hasher.finish()
+        })
+    }
+
     /// Whether most tasks of the last fused aggregation over `agg`, a partial
     /// aggregation, began in it and left it, if one did. A fused run of the same plan
     /// then begins past it, where the tasks ended up the last time.
@@ -97,14 +119,29 @@ impl GroupCounts {
         left.get(&key).copied()
     }
 
-    /// Records whether most tasks of a fused aggregation over `agg` left it.
+    /// Whether most tasks of the last fused aggregation over a partial aggregation of
+    /// the shape of `agg` left it, if one did. It says less than [`Self::fused_left`]:
+    /// other rows may hold fewer groups. A run whose own plan has not run leaves
+    /// the partial aggregation as soon as its table outgrows the cache if so.
+    pub(super) fn fused_left_shape(&self, agg: &AggregateExec) -> Option<bool> {
+        let key = self.shape_key(agg);
+        let left = FUSED_LEFT_SHAPE.lock().unwrap_or_else(|e| e.into_inner());
+        left.get(&key).copied()
+    }
+
+    /// Records whether most tasks of a fused aggregation over `agg` left it, by its
+    /// plan and by its shape.
     pub(super) fn record_fused_left(&self, agg: &AggregateExec, most_left: bool) {
-        let key = self.key(agg);
-        let mut left = FUSED_LEFT.lock().unwrap_or_else(|e| e.into_inner());
-        if left.len() >= MAX_ENTRIES && !left.contains_key(&key) {
-            left.clear();
+        for (map, key) in [
+            (&FUSED_LEFT, self.key(agg)),
+            (&FUSED_LEFT_SHAPE, self.shape_key(agg)),
+        ] {
+            let mut left = map.lock().unwrap_or_else(|e| e.into_inner());
+            if left.len() >= MAX_ENTRIES && !left.contains_key(&key) {
+                left.clear();
+            }
+            left.insert(key, most_left);
         }
-        left.insert(key, most_left);
     }
 
     /// The groups an earlier run of `agg` reached in a partition, if enough
@@ -171,6 +208,46 @@ fn hash_plan(plan: &dyn ExecutionPlan, hasher: &mut impl Hasher) {
             None => hash_plan(child.as_ref(), hasher),
         }
     }
+}
+
+/// Hashes `plan` as [`hash_plan`] does, but with no limit, of each leaf only its name and
+/// schema, and each literal as a null of its type where it chooses rows: in filters, the
+/// predicates of scans and joins. Those of projections and aggregations compute keys and
+/// values, and stay: `x % 300` and `x % 3000000` group the same rows apart.
+fn hash_shape(plan: &dyn ExecutionPlan, hasher: &mut impl Hasher) {
+    let computes = plan.is::<AggregateExec>() || plan.is::<ProjectionExec>();
+    plan.name().hash(hasher);
+    plan.schema().hash(hasher);
+    plan.properties()
+        .output_partitioning()
+        .partition_count()
+        .hash(hasher);
+    let _ = plan.apply_expressions(&mut |expr| {
+        let expr = snapshot_physical_expr(Arc::clone(expr))?;
+        if computes { expr } else { shape_of(expr) }.hash(hasher);
+        Ok(TreeNodeRecursion::Continue)
+    });
+    let children = plan.children();
+    children.len().hash(hasher);
+    for child in children {
+        match child.downcast_ref::<AggregateExec>() {
+            Some(agg) => agg.group_counts.shape_key(agg).hash(hasher),
+            None => hash_shape(child.as_ref(), hasher),
+        }
+    }
+}
+
+/// `expr` with each literal a null of its type.
+fn shape_of(expr: Arc<dyn PhysicalExpr>) -> Arc<dyn PhysicalExpr> {
+    let whole = Arc::clone(&expr);
+    expr.transform_up(|expr| {
+        let Some(literal) = expr.downcast_ref::<Literal>() else {
+            return Ok(Transformed::no(expr));
+        };
+        let null = ScalarValue::try_from(literal.value().data_type())?;
+        Ok(Transformed::yes(Arc::new(Literal::new(null)) as _))
+    })
+    .map_or(whole, |shape| shape.data)
 }
 
 #[cfg(test)]
@@ -253,9 +330,13 @@ mod tests {
         }
     }
 
-    /// The final aggregation of `SELECT a FROM files WHERE a = value GROUP BY
-    /// a`, over its partial aggregation.
-    fn aggregate(files: &[&'static str], value: i64) -> Result<AggregateExec> {
+    /// The final aggregation of `SELECT a % modulus FROM files WHERE a = value GROUP BY
+    /// 1`, over its partial aggregation.
+    fn aggregate(
+        files: &[&'static str],
+        value: i64,
+        modulus: i64,
+    ) -> Result<AggregateExec> {
         let schema: SchemaRef =
             Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
         let scan = Arc::new(FilesExec {
@@ -271,7 +352,10 @@ mod tests {
         let filter = Arc::new(FilterExec::try_new(predicate, scan)?);
         let partial = Arc::new(AggregateExec::try_new(
             AggregateMode::Partial,
-            PhysicalGroupBy::new_single(vec![(col("a", &schema)?, "a".to_string())]),
+            PhysicalGroupBy::new_single(vec![(
+                binary(col("a", &schema)?, Operator::Modulo, lit(modulus), &schema)?,
+                "a".to_string(),
+            )]),
             vec![],
             vec![],
             filter,
@@ -294,12 +378,26 @@ mod tests {
     #[test]
     fn plans_key_their_sizes_by_files_and_literals() -> Result<()> {
         let key = |files: &[&'static str], value| {
-            aggregate(files, value).map(|agg| agg.group_counts.key(&agg))
+            aggregate(files, value, 300).map(|agg| agg.group_counts.key(&agg))
         };
         let planned = key(&["a.parquet", "b.parquet"], 62)?;
         assert_eq!(planned, key(&["a.parquet", "b.parquet"], 62)?);
         assert_ne!(planned, key(&["a.parquet", "c.parquet"], 62)?);
         assert_ne!(planned, key(&["a.parquet", "b.parquet"], 63)?);
+        Ok(())
+    }
+
+    #[test]
+    fn shapes_leave_out_files_and_the_literals_of_filters() -> Result<()> {
+        let shape = |files: &[&'static str], value, modulus| {
+            aggregate(files, value, modulus).map(|agg| agg.group_counts.shape_key(&agg))
+        };
+        let shaped = shape(&["a.parquet", "b.parquet"], 62, 300)?;
+        assert_eq!(shaped, shape(&["a.parquet", "c.parquet"], 62, 300)?);
+        assert_eq!(shaped, shape(&["a.parquet", "b.parquet"], 63, 300)?);
+        assert_ne!(shaped, shape(&["a.parquet"], 62, 300)?, "one task fewer");
+        // Other keys.
+        assert_ne!(shaped, shape(&["a.parquet", "b.parquet"], 62, 3000)?);
         Ok(())
     }
 }

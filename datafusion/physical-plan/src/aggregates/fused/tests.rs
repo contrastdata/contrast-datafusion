@@ -329,6 +329,7 @@ fn tuning(rng: &mut StdRng, rows: usize) -> Tuning {
         local_bytes: of(rng, &[1, 4 << 10, 64 << 10, 64 << 10]),
         own: rng.random_range(0..4) != 0,
         remembers: rng.random(),
+        priors: rng.random(),
         preagg: match rng.random_range(0..4) {
             0 => Preagg::Always,
             1 => Preagg::Never,
@@ -1098,6 +1099,109 @@ async fn fused_runs_begin_where_the_last_ended_up() -> Result<()> {
         own.push(rows_of(&plan, "fused_own_rows"));
     }
     assert!(own[0] > 0 && own[1] == 0, "{own:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn fused_first_runs_leave_at_the_cache_where_their_shape_left() -> Result<()> {
+    // Keys of types no other test groups by, so that no other plan is of the same shape.
+    let types = [DataType::Int16, DataType::UInt32];
+    // About 100,000 groups over 4 tasks of 200,000 rows: alone, each grows its table to
+    // twice the cache before it judges it.
+    let many = null_keys(&types, 800_000, 317, u32::MAX)?;
+    let expected = one_row_at_a_time(&many)?;
+    let alone = Tuning {
+        remembers: false,
+        priors: false,
+        ..Default::default()
+    };
+    let plan = many.plan()?;
+    let ran = run(&plan, &context(session(8192, Some(&alone)))).await?;
+    assert_eq!(batches_to_sort_string(&ran.batches.concat()), expected);
+    let own_alone = rows_of(&plan, "fused_own_rows");
+    assert!(own_alone > 4 * 90_000, "{own_alone}");
+
+    // Nearly unique keys of the same types: the tasks leave.
+    let unique = null_keys(&types, 300_000, 1 << 14, u32::MAX)?;
+    let plan = unique.plan()?;
+    run(&plan, &context(session(8192, Some(&Tuning::default())))).await?;
+
+    // The first run of the other plan of that shape leaves once its table outgrows the
+    // cache, at about 39,000 rows a task.
+    let plan = many.plan()?;
+    let ran = run(&plan, &context(session(8192, Some(&Tuning::default())))).await?;
+    assert_eq!(batches_to_sort_string(&ran.batches.concat()), expected);
+    let own = rows_of(&plan, "fused_own_rows");
+    assert!((4 * 32_000..4 * 48_000).contains(&own), "{own}");
+
+    // Groups that fit in the cache never get there: the tasks stay to the end.
+    let few = null_keys(&types, 200_000, 100, u32::MAX)?;
+    let expected = one_row_at_a_time(&few)?;
+    let plan = few.plan()?;
+    let ran = run(&plan, &context(session(8192, Some(&Tuning::default())))).await?;
+    assert_eq!(batches_to_sort_string(&ran.batches.concat()), expected);
+    assert_eq!(rows_of(&plan, "fused_own_rows"), 200_000);
+    Ok(())
+}
+
+#[test]
+fn statistics_put_groups_past_the_cache() -> Result<()> {
+    use datafusion_common::stats::Precision;
+    use datafusion_common::{ColumnStatistics, Statistics};
+    use datafusion_expr::Operator;
+    use datafusion_physical_expr::expressions::binary;
+
+    use crate::test::exec::StatisticsExec;
+
+    let schema = Schema::new(vec![
+        Field::new("a", DataType::Int64, false),
+        Field::new("b", DataType::Int64, false),
+    ]);
+    // A partial aggregation by `keys` over two tasks of `rows` rows, `distinct` values of
+    // each column.
+    let many = |rows: usize, distinct: [Option<usize>; 2], keys: &[&str]| {
+        let column = |distinct: Option<usize>| ColumnStatistics {
+            distinct_count: distinct.map_or(Precision::Absent, Precision::Inexact),
+            ..ColumnStatistics::new_unknown()
+        };
+        let statistics = Statistics {
+            num_rows: Precision::Inexact(rows),
+            total_byte_size: Precision::Absent,
+            column_statistics: distinct.map(column).to_vec(),
+        };
+        let input = Arc::new(StatisticsExec::new(statistics, schema.clone()));
+        let schema = input.schema();
+        let group_by = keys
+            .iter()
+            .map(|&key| {
+                let expr = match key {
+                    "a + 1" => {
+                        binary(col("a", &schema)?, Operator::Plus, lit(1i64), &schema)?
+                    }
+                    _ => col(key, &schema)?,
+                };
+                Ok((expr, key.to_string()))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let partial = AggregateExec::try_new(
+            AggregateMode::Partial,
+            PhysicalGroupBy::new_single(group_by),
+            vec![],
+            vec![],
+            input,
+            schema,
+        )?;
+        Ok::<_, DataFusionError>(super::many_groups(&partial))
+    };
+    assert!(many(10_000_000, [Some(1_000_000), None], &["a"])?);
+    // Their product: 400 by 400 values.
+    assert!(many(10_000_000, [Some(400), Some(400)], &["a", "b"])?);
+    assert!(!many(10_000_000, [Some(400), Some(100)], &["a", "b"])?);
+    // No task meets more groups than its rows.
+    assert!(!many(100_000, [Some(1_000_000), None], &["a"])?);
+    // Nothing is known of a key without a count, or of one that is not a column.
+    assert!(!many(10_000_000, [Some(1_000_000), None], &["a", "b"])?);
+    assert!(!many(10_000_000, [Some(1_000_000), None], &["a + 1"])?);
     Ok(())
 }
 
