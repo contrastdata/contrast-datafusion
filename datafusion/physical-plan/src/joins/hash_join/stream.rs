@@ -15,6 +15,7 @@ use crate::coalesce::{LimitedBatchCoalescer, PushBatchStatus};
 use crate::joins::Map;
 use crate::joins::PartitionMode;
 use crate::joins::hash_join::exec::JoinLeftData;
+use crate::joins::hash_join::final_rows::{FinalRowsWait, FinalStage};
 use crate::joins::hash_join::not_in::NotInProbe;
 use crate::joins::hash_join::shared_bounds::{
     PartitionBounds, PartitionBuildData, SharedBuildAccumulator,
@@ -112,17 +113,23 @@ impl BuildSide {
 ///             │
 ///             ▼
 ///  ┌─► FetchProbeBatch ───► ExhaustedProbeSide ──────────► Completed
-///  │          │                     │                          ▲
-///  │          ▼                     ▼                          │
-///  └─ ProcessProbeBatch      ┌─► EmitUnmatchedBuildRows ───────┘
-///                            └──────────┘
+///  │          │                │       │                   ▲
+///  │          ▼                │       ▼                   │
+///  └─ ProcessProbeBatch        │  WaitFinalRows ───────────┤
+///                              │       │                   │
+///                              ▼       ▼                   │
+///                       ┌─► EmitUnmatchedBuildRows ────────┘
+///                       └──────────┘
 /// ```
 ///
 /// `ExhaustedProbeSide` moves to `EmitUnmatchedBuildRows` only for join types
 /// that emit build-side rows after the probe side is exhausted (see
 /// [`need_produce_result_in_final`]), and only in the partition that finished
-/// probing last. That state re-enters itself once per emitted chunk of at most
-/// `batch_size` rows.
+/// probing last, or in those that share the final rows of a large collected
+/// build side with it after `WaitFinalRows` (see [`FinalRows`]). That state
+/// re-enters itself once per emitted chunk of at most `batch_size` rows.
+///
+/// [`FinalRows`]: crate::joins::hash_join::final_rows::FinalRows
 #[derive(Debug)]
 pub(super) enum HashJoinStreamState {
     /// Initial state for HashJoinStream indicating that build-side data not collected yet
@@ -135,6 +142,10 @@ pub(super) enum HashJoinStreamState {
     ProcessProbeBatch(ProcessProbeBatchState),
     /// Indicates that probe-side has been fully processed
     ExhaustedProbeSide,
+    /// This partition has finished probing and waits for the last one to
+    /// finish, after which it emits the share of the final build-side rows
+    /// numbered by the second field
+    WaitFinalRows(FinalRowsWait, usize),
     /// Indicates that the probe side has been fully processed by every
     /// partition, and this stream is emitting the final build-side rows
     /// (unmatched rows, or matched rows for `LeftSemi`) in chunks
@@ -238,6 +249,8 @@ pub(super) struct EmitUnmatchedBuildRowsState {
     visited: BooleanBuffer,
     /// Index of the next build row to examine
     cursor: usize,
+    /// Index past the last build row that this partition examines
+    end: usize,
     /// What every probe partition together saw, needed by the null-aware
     /// post-processing of each chunk. Captured with the bitmap snapshot
     /// because [`JoinLeftData::report_probe_completed`] hands it out once.
@@ -417,6 +430,14 @@ pub(super) struct HashJoinStream {
     spilling_probe: Option<SpillingProbe>,
     /// The joins of the spilled groups, once the probe side is done, in the stream that runs them.
     spilled_groups: Option<SendableRecordBatchStream>,
+    /// Whether this partition reported that it finished probing
+    probe_reported: bool,
+}
+
+impl Drop for HashJoinStream {
+    fn drop(&mut self) {
+        self.stop_probing();
+    }
 }
 
 impl RecordBatchStream for HashJoinStream {
@@ -603,6 +624,19 @@ impl HashJoinStream {
             group_join,
             spilling_probe: None,
             spilled_groups: None,
+            probe_reported: false,
+        }
+    }
+
+    /// Ends this partition's probe if it has not reported that it finished,
+    /// as when it reached its limit or its consumer has seen enough rows: the
+    /// other partitions must not wait for it to share the final rows.
+    fn stop_probing(&mut self) {
+        if std::mem::replace(&mut self.probe_reported, true) {
+            return;
+        }
+        if let BuildSide::Ready(state) = &self.build_side {
+            state.left_data.abandon_probe();
         }
     }
 
@@ -705,6 +739,7 @@ impl HashJoinStream {
 
             // Check if the coalescer has finished (limit reached and flushed)
             if self.output_buffer.is_finished() {
+                self.stop_probing();
                 return Poll::Ready(None);
             }
 
@@ -730,6 +765,9 @@ impl HashJoinStream {
                         return Poll::Ready(Some(Err(e)));
                     }
                     handle_state!(self.prepare_unmatched_build_rows())
+                }
+                HashJoinStreamState::WaitFinalRows(..) => {
+                    handle_state!(ready!(self.wait_final_rows(cx)))
                 }
                 HashJoinStreamState::EmitUnmatchedBuildRows(_) => {
                     handle_state!(self.emit_unmatched_build_rows())
@@ -767,7 +805,10 @@ impl HashJoinStream {
                     // Continue loop to emit the flushed batch
                     continue;
                 }
-                HashJoinStreamState::Completed => Poll::Ready(None),
+                HashJoinStreamState::Completed => {
+                    self.stop_probing();
+                    Poll::Ready(None)
+                }
             };
         }
     }
@@ -808,6 +849,9 @@ impl HashJoinStream {
                 .get_shared(cx)
         )?;
         build_timer.done();
+        if let Some(final_rows) = left_data.final_rows() {
+            final_rows.start();
+        }
 
         // Note: For null-aware anti join, we need to check the probe side (right) for NULLs,
         // not the build side (left). The probe-side NULL check happens during process_probe_batch.
@@ -1174,10 +1218,14 @@ impl HashJoinStream {
     /// Decides whether this stream emits the final build-side rows (unmatched
     /// rows, or matched rows for `LeftSemi`) once the probe side is exhausted.
     ///
-    /// Only the last partition to finish probing emits them, since the shared
-    /// visited bitmap is complete only at that point. Updates state to
-    /// `EmitUnmatchedBuildRows` when there are rows to emit, and to `Completed`
-    /// otherwise.
+    /// The shared visited bitmap is complete only once the last partition
+    /// finishes probing. That partition emits them, alone or, for a large
+    /// collected build side, with the partitions that wait to share them (see
+    /// [`FinalRows`]). Updates state to `EmitUnmatchedBuildRows` when there are
+    /// rows to emit, to `WaitFinalRows` for a partition that waits, and to
+    /// `Completed` otherwise.
+    ///
+    /// [`FinalRows`]: crate::joins::hash_join::final_rows::FinalRows
     fn prepare_unmatched_build_rows(
         &mut self,
     ) -> Result<StatefulStreamResult<Option<RecordBatch>>> {
@@ -1189,15 +1237,46 @@ impl HashJoinStream {
             return Ok(StatefulStreamResult::Continue);
         }
 
-        let build_side = self.build_side.try_as_ready()?;
+        let left_data = Arc::clone(&self.build_side.try_as_ready()?.left_data);
 
-        // Only the last probe partition to finish emits the build-side rows,
-        // and only it receives the shared probe-side summary (see
-        // `JoinLeftData::report_probe_completed` for why the flags are not
-        // readable any other way here).
-        let Completion::Emit(probe_summary) =
-            build_side.left_data.report_probe_completed()
-        else {
+        // A partition that shares the final rows joins the sharers before it
+        // reports, so that the last partition counts it.
+        let final_rows = left_data.final_rows();
+        let share = final_rows.and_then(|final_rows| final_rows.share());
+
+        // Only the last probe partition to finish receives the shared
+        // probe-side summary (see `JoinLeftData::report_probe_completed` for
+        // why the flags are not readable any other way here).
+        let completion = left_data.report_probe_completed();
+        self.probe_reported = true;
+
+        if let Some(final_rows) = final_rows {
+            timer.done();
+            match (completion, share) {
+                (Completion::NotLast, Some(share)) => {
+                    self.state =
+                        HashJoinStreamState::WaitFinalRows(final_rows.wait(), share);
+                }
+                (Completion::NotLast, None) => {
+                    self.state = HashJoinStreamState::Completed;
+                }
+                (Completion::Emit(summary), share) => {
+                    let visited =
+                        left_data.visited_indices_bitmap().lock().finish_cloned();
+                    let (stage, share) =
+                        final_rows.publish_final(visited, summary, share);
+                    self.start_final_share(Some(stage), share);
+                }
+                (Completion::Abandoned, _) => {
+                    final_rows.publish(None);
+                    self.state = HashJoinStreamState::Completed;
+                }
+            }
+            return Ok(StatefulStreamResult::Continue);
+        }
+
+        // Otherwise only the last partition emits them.
+        let Completion::Emit(probe_summary) = completion else {
             timer.done();
             self.state = HashJoinStreamState::Completed;
             return Ok(StatefulStreamResult::Continue);
@@ -1205,11 +1284,7 @@ impl HashJoinStream {
 
         // Every probe partition has finished, so the bitmap is final: snapshot
         // it once and release the lock for the whole emission phase.
-        let visited = build_side
-            .left_data
-            .visited_indices_bitmap()
-            .lock()
-            .finish_cloned();
+        let visited = left_data.visited_indices_bitmap().lock().finish_cloned();
 
         // The final build rows count as one logical input batch; the rows are
         // added chunk by chunk in `emit_unmatched_build_rows`.
@@ -1218,12 +1293,54 @@ impl HashJoinStream {
         timer.done();
         self.state =
             HashJoinStreamState::EmitUnmatchedBuildRows(EmitUnmatchedBuildRowsState {
+                end: visited.len(),
                 visited,
                 cursor: 0,
                 probe_summary,
             });
 
         Ok(StatefulStreamResult::Continue)
+    }
+
+    /// Waits for the last probe partition to publish the final bitmap, then
+    /// emits this partition's share of the final build-side rows.
+    fn wait_final_rows(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> Poll<Result<StatefulStreamResult<Option<RecordBatch>>>> {
+        let HashJoinStreamState::WaitFinalRows(wait, share) = &mut self.state else {
+            return Poll::Ready(internal_err!(
+                "Expected hash join stream in WaitFinalRows state"
+            ));
+        };
+        let share = *share;
+        let stage = ready!(wait.poll(cx));
+        self.start_final_share(stage, share);
+        Poll::Ready(Ok(StatefulStreamResult::Continue))
+    }
+
+    /// Starts emitting the share numbered `share` of the final build-side rows
+    /// of `stage`, or completes when there are none.
+    fn start_final_share(&mut self, stage: Option<FinalStage>, share: usize) {
+        let Some(stage) = stage else {
+            self.state = HashJoinStreamState::Completed;
+            return;
+        };
+        let rows = stage.rows(share);
+        if rows.is_empty() {
+            self.state = HashJoinStreamState::Completed;
+            return;
+        }
+        // This partition's share of the final build rows counts as one
+        // logical input batch, as all of them do when one partition emits them.
+        self.join_metrics.input_batches.add(1);
+        self.state =
+            HashJoinStreamState::EmitUnmatchedBuildRows(EmitUnmatchedBuildRowsState {
+                visited: stage.visited,
+                cursor: rows.start,
+                end: rows.end,
+                probe_summary: stage.summary,
+            });
     }
 
     /// Emits the next chunk of at most `batch_size` final build-side rows and
@@ -1240,7 +1357,7 @@ impl HashJoinStream {
         let timer = self.join_metrics.join_time.timer();
 
         let state = self.state.try_as_emit_unmatched_build_rows_mut()?;
-        if state.cursor >= state.visited.len() {
+        if state.cursor >= state.end {
             timer.done();
             self.state = HashJoinStreamState::Completed;
             return Ok(StatefulStreamResult::Continue);
@@ -1254,6 +1371,7 @@ impl HashJoinStream {
         let (left_side, right_side) = next_final_indices_chunk(
             &state.visited,
             &mut state.cursor,
+            state.end,
             self.join_type,
             self.batch_size,
         );
@@ -1296,8 +1414,9 @@ impl HashJoinStream {
 
 /// Returns the next chunk of final build-side indices for join types that
 /// produce build rows once the probe side is exhausted, starting at `cursor`
-/// and holding at most `batch_size` rows. Advances `cursor` past the build
-/// rows examined; `cursor == visited.len()` means every row has been examined.
+/// and holding at most `batch_size` rows of those before `end`. Advances
+/// `cursor` past the build rows examined; `cursor == end` means every row up
+/// to `end` has been examined.
 ///
 /// The build indices are always valid. The probe indices are NULL for every
 /// row (`Left`, `LeftAnti`, `Full`, `LeftSemi`), except for `LeftMark`, where
@@ -1310,29 +1429,29 @@ impl HashJoinStream {
 fn next_final_indices_chunk(
     visited: &BooleanBuffer,
     cursor: &mut usize,
+    end: usize,
     join_type: JoinType,
     batch_size: usize,
 ) -> (UInt64Array, UInt32Array) {
-    let num_rows = visited.len();
     let start = *cursor;
 
     if join_type == JoinType::LeftMark {
         // Every build row is emitted, so a chunk is a plain range of rows.
-        let end = (start + batch_size).min(num_rows);
-        let build_indices = (start as u64..end as u64).collect::<UInt64Array>();
-        let probe_indices = (start..end)
+        let chunk_end = (start + batch_size).min(end);
+        let build_indices = (start as u64..chunk_end as u64).collect::<UInt64Array>();
+        let probe_indices = (start..chunk_end)
             .map(|idx| visited.value(idx).then_some(0))
             .collect::<UInt32Array>();
-        *cursor = end;
+        *cursor = chunk_end;
         return (build_indices, probe_indices);
     }
 
     // `LeftSemi` emits the matched build rows; `Left`, `LeftAnti` and `Full`
     // emit the unmatched ones.
     let emit_visited = join_type == JoinType::LeftSemi;
-    let mut build_indices = Vec::with_capacity(batch_size.min(num_rows - start));
+    let mut build_indices = Vec::with_capacity(batch_size.min(end - start));
     let mut idx = start;
-    while idx < num_rows && build_indices.len() < batch_size {
+    while idx < end && build_indices.len() < batch_size {
         if visited.value(idx) == emit_visited {
             build_indices.push(idx as u64);
         }

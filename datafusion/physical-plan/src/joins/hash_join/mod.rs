@@ -24,6 +24,7 @@ mod bloom;
 mod build_concat;
 mod build_lookup;
 mod exec;
+mod final_rows;
 mod inlist_builder;
 mod not_in;
 mod parallel_build;
