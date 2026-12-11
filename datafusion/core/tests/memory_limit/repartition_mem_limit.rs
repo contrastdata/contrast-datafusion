@@ -166,7 +166,10 @@ mod spill_pool_deadlock {
             // Small batches so many small batches reach the repartition spill
             // path while the spill file stays far below
             // `max_spill_file_size_bytes` and so never rotates.
-            .with_batch_size(64);
+            .with_batch_size(64)
+            // The plan's own repartition is what this tests: a fused
+            // aggregation would take its place.
+            .set_bool("datafusion.execution.fused_aggregation", false);
 
         let state = SessionStateBuilder::new()
             .with_config(config)

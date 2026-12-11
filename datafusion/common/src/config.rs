@@ -1164,9 +1164,10 @@ config_namespace! {
         /// leaves the decision to `skip_partial_aggregation_probe_ratio_threshold`
         pub skip_partial_aggregation_uncached_ratio_threshold: f64, default = 0.2
 
-        /// Whether a hash aggregation of fixed-width group keys
-        /// and `count`, `sum`, `avg`, `min` or `max` of numbers runs as one fused
-        /// operator in place of its partial aggregation, hash repartition and
+        /// Whether a hash aggregation of fixed-width group keys, with at most one
+        /// string among them, and `count`, `sum`, `avg`, `min` or `max` of numbers
+        /// runs as one fused operator in place of its partial aggregation, hash
+        /// repartition and
         /// final aggregation. Each input partition begins in the partial
         /// aggregation, and leaves it when that would stop aggregating or its
         /// table outgrows a core's cache: then it aggregates in a small table
