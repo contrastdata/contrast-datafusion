@@ -66,7 +66,9 @@ use tokio::sync::watch;
 
 use super::aggregate_hash_table::{AggregateHashTable, PartialMarker};
 use super::group_counts::GroupCounts;
-use super::hash_stream::{CacheFlush, FinalHashAggregateStream, skip_aggregation_probe};
+use super::hash_stream::{
+    CACHED_GROUPS, CacheFlush, FinalHashAggregateStream, skip_aggregation_probe,
+};
 use super::pool_share::PoolShare;
 use super::skip_partial::SkipAggregationProbe;
 use super::{AggregateExec, AggregateMode};
@@ -76,6 +78,7 @@ use crate::repartition::distributor_channels::{
     DistributionReceiver, DistributionSender, channels,
 };
 use crate::repartition::{REPARTITION_RANDOM_STATE, RepartitionExec};
+use crate::statistics::{StatisticsArgs, StatisticsContext};
 use crate::stream::RecordBatchStreamAdapter;
 use crate::{ExecutionPlan, ExecutionPlanProperties, SendableRecordBatchStream};
 
@@ -103,6 +106,10 @@ pub(crate) struct Tuning {
     /// Whether a run begins where most tasks of the last run of the same plan ended up:
     /// past the partial aggregation if they left it.
     pub(crate) remembers: bool,
+    /// Whether a run whose plan has not run leaves the partial aggregation as soon as its
+    /// table outgrows the cache, where a plan of the same shape left it the last time or
+    /// the statistics of the input put the groups of a task well past the cache.
+    pub(crate) priors: bool,
     pub(crate) preagg: Preagg,
     /// The rows after which phase 1 decides whether its table reduces them. Sixteen times
     /// as many then go straight to their partitions before it tries its table again.
@@ -135,6 +142,7 @@ impl Default for Tuning {
             local_bytes: 64 << 10,
             own: true,
             remembers: true,
+            priors: true,
             preagg: Preagg::Auto,
             probe_rows: 1 << 16,
             min_hit_inverse: 8,
@@ -307,6 +315,9 @@ pub(super) struct FusedPlan {
     /// Whether the tasks of phase 1 begin in the partial aggregation of the plan: see
     /// [`Own`].
     begins_own: bool,
+    /// Whether the statistics of the input put the groups of a task well past what the
+    /// partial aggregation holds in the cache: see [`many_groups`].
+    many_groups: bool,
 }
 
 impl FusedPlan {
@@ -639,6 +650,7 @@ pub(super) fn try_plan(agg: &AggregateExec, context: &TaskContext) -> Option<Fus
     let begins_own = cfg.own && cfg.preagg == Preagg::Auto && null_keys.is_some();
     let outputs = *outputs;
     let output_bits = outputs.next_power_of_two().trailing_zeros();
+    let many_groups = begins_own && cfg.priors && many_groups(partial);
     let sub_bits = cfg.partition_bits.saturating_sub(output_bits).min(12);
     let mut plan = FusedPlan {
         input,
@@ -661,6 +673,7 @@ pub(super) fn try_plan(agg: &AggregateExec, context: &TaskContext) -> Option<Fus
         nulls: None,
         of_nulls: false,
         begins_own,
+        many_groups,
     };
     plan.local_slots = plan.table_slots();
     if let Some((keys, k)) = null_keys {
@@ -674,6 +687,44 @@ pub(super) fn try_plan(agg: &AggregateExec, context: &TaskContext) -> Option<Fus
         plan.nulls = Some(Arc::new(nulls));
     }
     Some(plan)
+}
+
+/// Whether the statistics of the input of `partial` put the groups a task of phase 1
+/// reaches at more than twice as many as the partial aggregation holds in the cache, past
+/// which it would leave it anyway. Each key must be a column of the input with a count of
+/// distinct values: a task meets at most their product, and no more than its rows.
+fn many_groups(partial: &AggregateExec) -> bool {
+    let Some(columns) = partial
+        .group_expr()
+        .expr()
+        .iter()
+        .map(|(expr, _)| expr.downcast_ref::<Column>().map(Column::index))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return false;
+    };
+    let input = partial.input();
+    let Ok(statistics) =
+        StatisticsContext::new().compute(input.as_ref(), &StatisticsArgs::new())
+    else {
+        return false;
+    };
+    let Some(&rows) = statistics.num_rows.get_value() else {
+        return false;
+    };
+    let tasks = input.output_partitioning().partition_count().max(1);
+    let mut groups = 1usize;
+    for column in columns {
+        let Some(&distinct) = statistics
+            .column_statistics
+            .get(column)
+            .and_then(|column| column.distinct_count.get_value())
+        else {
+            return false;
+        };
+        groups = groups.saturating_mul(distinct);
+    }
+    groups.min(rows / tasks) > 2 * CACHED_GROUPS
 }
 
 /// The layout of the raw rows of `aggs`.
@@ -1423,11 +1474,24 @@ impl Fused {
         });
         // Where most tasks of the last run of the plan left the partial aggregation, the
         // tasks of this one begin past it.
-        let past_own = shared.remember.as_ref().is_some_and(|partial| {
-            partial
-                .downcast_ref::<AggregateExec>()
-                .is_some_and(|agg| agg.group_counts.fused_left(agg) == Some(true))
-        });
+        let (left, shape_left) = shared
+            .remember
+            .as_ref()
+            .and_then(|partial| partial.downcast_ref::<AggregateExec>())
+            .map_or((None, None), |agg| {
+                (
+                    agg.group_counts.fused_left(agg),
+                    agg.group_counts.fused_left_shape(agg),
+                )
+            });
+        let past_own = left == Some(true);
+        // Where the plan has not run, but one of its shape left the partial aggregation or
+        // the statistics put the groups well past the cache, the tasks leave it once its
+        // table outgrows the cache. Those whose groups fit stay: a filter's other constant
+        // may keep fewer, and then they never get there.
+        let leaves_at_cache = left.is_none()
+            && plan.tuning.priors
+            && (shape_left == Some(true) || plan.many_groups);
         let remaining = Arc::new(AtomicUsize::new(inputs));
         let mut pending: Vec<BoxFuture<'static, ()>> = vec![];
         for partition in 0..inputs {
@@ -1454,7 +1518,7 @@ impl Fused {
             let own = if past_own {
                 None
             } else {
-                Own::new(&plan, context, partition)?
+                Own::new(&plan, context, partition, leaves_at_cache)?
             };
             let context = Arc::clone(context);
             pending.push(Box::pin(async move {
@@ -2114,7 +2178,9 @@ fn state_ops(plan: &FusedPlan, states: &[Option<ArrayRef>]) -> Vec<Op> {
 ///
 /// Where most tasks of the last run of the same plan left, those of the next begin past it
 /// ([`Tuning::remembers`]): what a task aggregates before it leaves costs more than it
-/// would in the table of phase 1.
+/// would in the table of phase 1. Where the plan has not run, but the last run of one of its
+/// shape left, or the statistics of the input put its groups well past the cache, the tasks
+/// leave as soon as their table outgrows the cache ([`Tuning::priors`]).
 struct Own {
     table: AggregateHashTable<PartialMarker>,
     skip: Option<SkipAggregationProbe>,
@@ -2132,6 +2198,9 @@ struct Own {
     partition: usize,
     /// The rows aggregated.
     rows: usize,
+    /// Whether it leaves as soon as its table outgrows the cache, rather than first
+    /// growing it to twice that to see whether it holds the groups better.
+    leaves_at_cache: bool,
 }
 
 /// What a task in the partial aggregation of the plan does after a batch.
@@ -2162,6 +2231,7 @@ impl Own {
         plan: &FusedPlan,
         context: &Arc<TaskContext>,
         partition: usize,
+        leaves_at_cache: bool,
     ) -> Result<Option<Self>> {
         if !plan.begins_own {
             return Ok(None);
@@ -2194,6 +2264,7 @@ impl Own {
             counts: agg.group_counts.shared(),
             partition,
             rows: 0,
+            leaves_at_cache,
         }))
     }
 
@@ -2209,6 +2280,9 @@ impl Own {
             && self.rows >= OWN_FIRST_ROWS
             && groups * 1000 >= self.rows * OWN_FIRST_PERMILLE
         {
+            return Ok(After::Leaves);
+        }
+        if self.leaves_at_cache && groups > CACHED_GROUPS {
             return Ok(After::Leaves);
         }
         if let Some(skip) = &mut self.skip {

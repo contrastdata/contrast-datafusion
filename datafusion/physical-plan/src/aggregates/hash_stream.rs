@@ -185,7 +185,7 @@ pub(crate) struct PartialHashAggregateStream {
 }
 
 /// The groups a partial aggregation's table holds in about a core's cache.
-const CACHED_GROUPS: usize = 1 << 15;
+pub(super) const CACHED_GROUPS: usize = 1 << 15;
 
 /// The fewest groups per row of clustered input at which partial aggregation
 /// stops: the final aggregation finds the rows of a group together as well, and
