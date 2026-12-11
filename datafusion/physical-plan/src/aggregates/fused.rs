@@ -5,7 +5,8 @@
 //! Fused hash aggregation, unless `datafusion.execution.fused_aggregation` is turned off.
 //!
 //! `AggregateExec(FinalPartitioned) <- RepartitionExec(Hash) <- AggregateExec(Partial)` over
-//! fixed-width group keys and count / sum / avg / min / max runs as one operator:
+//! fixed-width group keys, with at most one string among them, and count / sum / avg / min /
+//! max runs as one operator:
 //!
 //! - Group keys pack into one or two words, and a group's aggregate states sit beside its key in
 //!   one row, so that a row of input touches one place in memory.
@@ -34,10 +35,13 @@
 //!   most nullable columns hold no null. Where such keys would take more words than a key
 //!   may (a string and two full words of other columns), these rows go to one map.
 //!
+//! - A key may have one string column. Its row holds the string's length and first 4 bytes
+//!   among its key words, and in the word after them the rest of a string of up to 12
+//!   bytes, or the address of a copy of a longer one in an arena of its task: the 16 bytes
+//!   of an Arrow string view. The arenas are reserved, and held until the run ends.
+//!
 //! Not done: a say for the memory pool in what phase 2 holds for a partition, which it
-//! reserves only once it holds it (no more than a partition's rows and their table);
-//! string keys (the code is here and tested, but [`Tuning::strings`] is off: their bytes
-//! are not reserved).
+//! reserves only once it holds it (no more than a partition's rows and their table).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -147,7 +151,7 @@ impl Default for Tuning {
             probe_rows: 1 << 16,
             min_hit_inverse: 8,
             final_slots: 1 << 16,
-            strings: false,
+            strings: true,
             null_keys: true,
             raw: true,
             split_rows: 16 << 10,
@@ -3956,6 +3960,18 @@ enum Form {
 /// The rows `build` takes the columns of at a time, so that it reads them from the cache.
 const BUILD_ROWS: usize = 256;
 
+/// The bytes of the strings of more than `inline` bytes of `rows`, whose string words are
+/// words `k - 1` and `k`.
+fn string_bytes_of(rows: &[usize], k: usize, inline: usize) -> usize {
+    rows.iter()
+        .map(|row| {
+            // SAFETY: the rows are of `k + 1` readable words, by the contract of `build`.
+            let len = string_len(unsafe { *(*row as *const u64).add(k - 1) });
+            if len > inline { len } else { 0 }
+        })
+        .sum()
+}
+
 /// A batch of the groups whose rows `[key][state]` are at the addresses `rows`; `masks` says
 /// which key columns of each are null.
 ///
@@ -3976,8 +3992,18 @@ unsafe fn build(
         .keys
         .iter()
         .map(|col| match &col.natural {
-            DataType::Utf8View => Values::View(Vec::with_capacity(n), vec![]),
-            _ if col.string => Values::Str(Vec::with_capacity(n), vec![]),
+            // The bytes of the strings, which a buffer that grows would copy again.
+            DataType::Utf8View => {
+                let long = string_bytes_of(rows, k, INLINE_BYTES);
+                Values::View(
+                    Vec::with_capacity(n),
+                    vec![Vec::with_capacity(long.min(u32::MAX as usize))],
+                )
+            }
+            _ if col.string => Values::Str(
+                Vec::with_capacity(n),
+                Vec::with_capacity(string_bytes_of(rows, k, 0)),
+            ),
             DataType::Int8 => Values::I8(Vec::with_capacity(n)),
             DataType::Int16 => Values::I16(Vec::with_capacity(n)),
             DataType::Int32 => Values::I32(Vec::with_capacity(n)),
@@ -4168,7 +4194,11 @@ unsafe fn build(
             Values::I32(values) => Arc::new(Int32Array::new(values.into(), nulls)),
             Values::I64(values) => Arc::new(Int64Array::new(values.into(), nulls)),
             Values::View(views, buffers) => {
-                let buffers = buffers.into_iter().map(arrow::buffer::Buffer::from_vec);
+                // Without long strings, no buffer.
+                let buffers = buffers
+                    .into_iter()
+                    .filter(|buffer| !buffer.is_empty())
+                    .map(arrow::buffer::Buffer::from_vec);
                 // SAFETY: each view is that of a string, whole: held in it where it is
                 // short, else of its bytes in the buffer and at the offset it says.
                 Arc::new(unsafe {
