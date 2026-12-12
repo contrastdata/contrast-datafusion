@@ -470,23 +470,27 @@ fn create_local_dirs(local_dirs: &[PathBuf]) -> Result<Vec<Arc<TempDir>>> {
 /// Bytes a [`FileSpillWriter`] gathers before it writes them to its file.
 const SPILL_WRITE_CHUNK: usize = 1 << 20;
 
+const SPILL_ADVICE_RANGE: u64 = SPILL_WRITE_CHUNK as u64 * 8;
+
 /// Writes a spill file a chunk at a time, keeping the file out of the page cache.
 ///
 /// Spilling happens when memory is short, and pages a spill leaves in the page cache count
 /// against a cgroup's memory as much as the batches they replaced: dirty pages cannot even be
 /// reclaimed until they are written back. So on Linux each chunk's write-back starts as soon as it
 /// is written, the writer waits for the chunk before it to reach the device, and drops that chunk
-/// from the page cache: an open spill file holds at most two chunks of the page cache, a finished
-/// one none.
+/// from the page cache. Partition writers with smaller buffers interleave many short writes
+/// and replay immediately. They start write-back in larger ranges and leave eviction to the
+/// reader and kernel rather than waiting for each partition and reading it back cold.
 pub struct FileSpillWriter {
     file: std::fs::File,
     disk_manager: Arc<DiskManager>,
     current_file_disk_usage: Arc<AtomicU64>,
     /// Bytes not yet written to the file.
     chunk: Vec<u8>,
+    chunk_size: usize,
     /// Where the file's written bytes end.
     written: u64,
-    /// The start of the chunk whose write-back was started last, and not yet waited for.
+    /// Start of the outstanding chunk, or of the next range for partition writers.
     writing_back: u64,
 }
 
@@ -495,6 +499,7 @@ impl FileSpillWriter {
         file: std::fs::File,
         disk_manager: Arc<DiskManager>,
         current_file_disk_usage: Arc<AtomicU64>,
+        chunk_size: usize,
     ) -> Self {
         // A writer that appends to what earlier writers wrote starts where they ended.
         let written = file.metadata().map_or(0, |metadata| metadata.len());
@@ -503,6 +508,7 @@ impl FileSpillWriter {
             disk_manager,
             current_file_disk_usage,
             chunk: Vec::new(),
+            chunk_size,
             written,
             writing_back: written,
         }
@@ -510,21 +516,32 @@ impl FileSpillWriter {
 
     /// Writes the gathered bytes to the file, starts their write-back, and drops what was
     /// written before them from the page cache.
-    fn write_chunk(&mut self) -> std::io::Result<()> {
-        if self.chunk.is_empty() {
+    fn write_chunk(&mut self, extra: &[u8]) -> std::io::Result<()> {
+        if self.chunk.is_empty() && extra.is_empty() {
             return Ok(());
         }
-        std::io::Write::write_all(&mut self.file, &self.chunk)?;
         let start = self.written;
+        std::io::Write::write_all(&mut self.file, &self.chunk)?;
         self.written += self.chunk.len() as u64;
         self.chunk.clear();
-        page_cache::start_write_back(&self.file, start, self.written - start);
-        page_cache::drop_written(
-            &self.file,
-            self.writing_back,
-            start - self.writing_back,
-        );
-        self.writing_back = start;
+        std::io::Write::write_all(&mut self.file, extra)?;
+        self.written += extra.len() as u64;
+        if self.chunk_size == SPILL_WRITE_CHUNK {
+            page_cache::start_write_back(&self.file, start, self.written - start);
+            page_cache::drop_written(
+                &self.file,
+                self.writing_back,
+                start - self.writing_back,
+            );
+            self.writing_back = start;
+        } else if self.written - self.writing_back >= SPILL_ADVICE_RANGE {
+            page_cache::start_write_back(
+                &self.file,
+                self.writing_back,
+                self.written - self.writing_back,
+            );
+            self.writing_back = self.written;
+        }
         Ok(())
     }
 }
@@ -550,7 +567,7 @@ impl std::io::Write for FileSpillWriter {
                 .fetch_sub(len, Ordering::Relaxed);
             // What this writer accepted before is in the file, as callers that read a spill file
             // back while writing it expect.
-            self.write_chunk()?;
+            self.write_chunk(&[])?;
 
             return Err(std::io::Error::other(format!(
                 "The used disk space during the spilling process has exceeded the allowable limit of {}. \
@@ -559,12 +576,29 @@ impl std::io::Write for FileSpillWriter {
             )));
         }
 
-        if self.chunk.capacity() == 0 {
-            self.chunk.reserve_exact(SPILL_WRITE_CHUNK);
+        let direct = self.chunk_size < SPILL_WRITE_CHUNK && buf.len() >= self.chunk_size;
+        if !direct {
+            if self.chunk_size < SPILL_WRITE_CHUNK
+                && self.chunk.len() + buf.len() > self.chunk_size
+            {
+                self.write_chunk(&[]).inspect_err(|_| {
+                    self.disk_manager
+                        .used_disk_space
+                        .fetch_sub(len, Ordering::Relaxed);
+                })?;
+            }
+            if self.chunk.capacity() == 0 {
+                self.chunk.reserve_exact(self.chunk_size);
+            }
+            self.chunk.extend_from_slice(buf);
         }
-        self.chunk.extend_from_slice(buf);
-        if self.chunk.len() >= SPILL_WRITE_CHUNK {
-            self.write_chunk()?;
+        if (direct || self.chunk.len() >= self.chunk_size)
+            && let Err(error) = self.write_chunk(if direct { buf } else { &[] })
+        {
+            self.disk_manager
+                .used_disk_space
+                .fetch_sub(len, Ordering::Relaxed);
+            return Err(error);
         }
 
         self.current_file_disk_usage
@@ -574,7 +608,7 @@ impl std::io::Write for FileSpillWriter {
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        self.write_chunk()?;
+        self.write_chunk(&[])?;
         self.file.flush()
     }
 }
@@ -582,19 +616,20 @@ impl std::io::Write for FileSpillWriter {
 impl Drop for FileSpillWriter {
     fn drop(&mut self) {
         // Bytes accepted and not flushed still reach the file.
-        let _ = self.write_chunk();
+        let _ = self.write_chunk(&[]);
     }
 }
 
 impl SpillWriter for FileSpillWriter {
     fn finish(&mut self) -> Result<()> {
         std::io::Write::flush(self).map_err(DataFusionError::IoError)?;
-        // The file is read back later, maybe much later: none of it stays in the page cache.
-        page_cache::drop_written(
-            &self.file,
-            self.writing_back,
-            self.written - self.writing_back,
-        );
+        if self.chunk_size == SPILL_WRITE_CHUNK {
+            page_cache::drop_written(
+                &self.file,
+                self.writing_back,
+                self.written - self.writing_back,
+            );
+        }
         self.writing_back = self.written;
         self.chunk = Vec::new();
         Ok(())
@@ -727,7 +762,7 @@ impl SpillFile for RefCountedTempFile {
                             .map(move |r| {
                                 let bytes = r.map_err(DataFusionError::IoError)?;
                                 read += bytes.len() as u64;
-                                if read - dropped >= SPILL_WRITE_CHUNK as u64 * 8
+                                if read - dropped >= SPILL_ADVICE_RANGE
                                     && let Some(advice) = &advice
                                 {
                                     page_cache::drop_read(
@@ -760,6 +795,10 @@ impl SpillFile for RefCountedTempFile {
     }
 
     fn open_writer(&self) -> Result<Box<dyn SpillWriter>> {
+        self.open_writer_with_capacity(SPILL_WRITE_CHUNK)
+    }
+
+    fn open_writer_with_capacity(&self, capacity: usize) -> Result<Box<dyn SpillWriter>> {
         // Appends to what earlier writers wrote, as a writer sharing their handle would.
         let file = std::fs::OpenOptions::new()
             .append(true)
@@ -769,6 +808,7 @@ impl SpillFile for RefCountedTempFile {
             file,
             Arc::clone(&self.disk_manager),
             Arc::clone(&self.current_file_disk_usage),
+            capacity.clamp(1, SPILL_WRITE_CHUNK),
         )))
     }
 }
@@ -827,6 +867,31 @@ mod tests {
         assert_eq!(file.size(), Some(expected.len() as u64));
         let read: Vec<Bytes> = file.read_stream()?.try_collect().await?;
         assert_eq!(read.concat(), expected);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn small_spill_buffers_preserve_appends_and_large_writes() -> Result<()> {
+        use futures::TryStreamExt;
+        use std::io::Write;
+
+        let dm = Arc::new(DiskManagerBuilder::default().build()?);
+        let file = dm.create_tmp_file("Testing")?;
+        let mut expected = Vec::new();
+        for size in [1, 512, 8192] {
+            let mut writer = file.open_writer_with_capacity(size)?;
+            for length in [24, 500, 100_000, 128_000, 17] {
+                let part = vec![length as u8; length];
+                writer.write_all(&part)?;
+                expected.extend_from_slice(&part);
+            }
+            writer.finish()?;
+            assert_eq!(dm.used_disk_space(), expected.len() as u64);
+            let read: Vec<Bytes> = file.read_stream()?.try_collect().await?;
+            assert_eq!(read.concat(), expected);
+        }
+        drop(file);
+        assert_eq!(dm.used_disk_space(), 0);
         Ok(())
     }
 

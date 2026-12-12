@@ -1118,15 +1118,16 @@ impl datafusion_execution::memory_pool::MemoryPool for ReclaimingPool {
     }
 }
 
-/// A run that the pool asks for memory back while phase 1 runs falls back, gives the answer
-/// it would have, and gives back what it held; one asked once phase 1 is done goes on.
+/// Reclamation during phase one spills packed rows without switching operators.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn fused_runs_fall_back_when_the_pool_reclaims() -> Result<()> {
+async fn fused_spills_when_the_pool_reclaims() -> Result<()> {
+    use datafusion_execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
     use datafusion_execution::memory_pool::MemoryPool as _;
-    for (types, at) in [
-        (vec![DataType::Int64], 1 << 20),
-        (vec![DataType::Utf8View], 1 << 20),
-        (vec![DataType::Int64], usize::MAX),
+    for (types, at, disk) in [
+        (vec![DataType::Int64], 1 << 20, true),
+        (vec![DataType::Utf8View], 1 << 20, true),
+        (vec![DataType::Int64], usize::MAX, true),
+        (vec![DataType::Int64], 1 << 20, false),
     ] {
         let case = null_keys(&types, 200_000, 1 << 50, 50)?;
         let expected = one_row_at_a_time(&case)?;
@@ -1137,7 +1138,13 @@ async fn fused_runs_fall_back_when_the_pool_reclaims() -> Result<()> {
             reclaimed: Default::default(),
             reclaimers: Default::default(),
         });
-        let runtime = RuntimeEnvBuilder::new()
+        let mut builder = RuntimeEnvBuilder::new();
+        if !disk {
+            builder = builder.with_disk_manager_builder(
+                DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled),
+            );
+        }
+        let runtime = builder
             .with_memory_pool(Arc::clone(&pool) as _)
             .build_arc()?;
         let context = Arc::new(
@@ -1148,7 +1155,12 @@ async fn fused_runs_fall_back_when_the_pool_reclaims() -> Result<()> {
         let ran = run(&plan, &context).await?;
         assert!(ran.fused);
         let reclaimed = pool.reclaimed.load(std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(ran.fallbacks > 0, reclaimed > 0, "{types:?} at {at}");
+        assert_eq!(ran.fallbacks > 0, !disk && reclaimed > 0);
+        assert_eq!(
+            plan.metrics().unwrap().spilled_bytes().unwrap_or(0) > 0,
+            disk && reclaimed > 0,
+            "{types:?} at {at}"
+        );
         assert_eq!(reclaimed > 0, at < usize::MAX, "{types:?} at {at}");
         assert_eq!(batches_to_sort_string(&ran.batches.concat()), expected);
         assert_eq!(pool.reserved(), 0);
@@ -1379,7 +1391,10 @@ async fn seconds(
     let mut best = (f64::MAX, 0);
     for _ in 0..runs {
         let plan = case.plan()?;
-        let context = context(session(8192, tuning));
+        let context = match setting("FUSED_MEMORY", case.memory.unwrap_or_default()) {
+            0 => context(session(case.batch_size, tuning)),
+            limit => limited(session(case.batch_size, tuning), limit)?,
+        };
         let started = Instant::now();
         let streams = (0..case.outputs)
             .map(|partition| plan.execute(partition, Arc::clone(&context)))
@@ -1432,7 +1447,7 @@ async fn time_groups() -> Result<()> {
             case.aggregates.truncate(1);
         }
         let rng = &mut StdRng::seed_from_u64(values);
-        with_keys(&mut case, &types, 4_000_000, || {
+        with_keys(&mut case, &types, setting("FUSED_ROWS", 4_000_000), || {
             (rng.random_range(0..values).wrapping_mul(step), false)
         })?;
         let own_runs = if setting("FUSED_ONLY", 0) != 0 {
@@ -1595,20 +1610,214 @@ async fn fused_runs_again() -> Result<()> {
     Ok(())
 }
 
-/// Nearly every row its own group, and a memory pool that holds a fraction of them: the
-/// fused aggregation hands over to the plan's own, which spills.
+/// Nearly every row is its own group and the pool holds only a fraction of them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn fused_hands_over_when_memory_runs_out() -> Result<()> {
+async fn fused_spills_when_memory_runs_out() -> Result<()> {
     let case = simple(400_000, 1 << 40)?;
     let expected = run(&case.plan()?, &context(session(8192, None))).await?;
-    for limit in [4 << 20, 16 << 20] {
+    for limit in [1 << 20, 4 << 20, 16 << 20] {
         let context = limited(session(8192, Some(&case.tuning)), limit)?;
-        let ran = run(&case.plan()?, &context).await?;
+        let plan = case.plan()?;
+        let ran = run(&plan, &context).await?;
         assert!(ran.fused);
-        assert_eq!(ran.fallbacks, case.outputs, "limit {limit}");
+        assert_eq!(ran.fallbacks, 0, "limit {limit}");
+        assert!(plan.metrics().unwrap().spilled_bytes().unwrap_or(0) > 0);
+        assert_eq!(context.runtime_env().disk_manager.used_disk_space(), 0);
         assert_eq!(ran.partitions, expected.partitions, "limit {limit}");
         assert_eq!(context.memory_pool().reserved(), 0, "limit {limit}");
     }
+    Ok(())
+}
+
+fn scrambled_sum() -> Result<Case> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("key", DataType::Int64, false),
+        Field::new("value", DataType::Int64, false),
+    ]));
+    let sum = Arc::new(
+        AggregateExprBuilder::new(sum_udaf(), vec![col("value", &schema)?])
+            .schema(Arc::clone(&schema))
+            .alias("total")
+            .build()?,
+    );
+    let mut batches = vec![];
+    for start in (1..=100_000i64).step_by(128) {
+        let values = start..(start + 128).min(100_001);
+        let keys = values.clone().map(|value| value * 7 % 100_000);
+        batches.push(RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from_iter_values(keys)),
+                Arc::new(Int64Array::from_iter_values(values)),
+            ],
+        )?);
+    }
+    Ok(Case {
+        schema,
+        keys: 1,
+        partitions: vec![batches],
+        names: vec![],
+        aggregates: vec![sum],
+        hashed: vec![0],
+        outputs: 4,
+        batch_size: 128,
+        tuning: Tuning::default(),
+        memory: Some(1 << 20),
+        rows: 100_000,
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a measurement"]
+async fn time_scrambled_sum() -> Result<()> {
+    let case = scrambled_sum()?;
+    let runs = setting("FUSED_RUNS", 5);
+    let (own, groups) = seconds(&case, None, runs).await?;
+    let (fused, fused_groups) = seconds(&case, Some(&case.tuning), runs).await?;
+    assert_eq!(groups, fused_groups);
+    println!(
+        "{groups} groups: own {:.1} ms, fused {:.1} ms",
+        own * 1e3,
+        fused * 1e3
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fused_spills_scrambled_sum_in_small_batches() -> Result<()> {
+    let case = scrambled_sum()?;
+    let expected = run(&case.plan()?, &context(session(128, None))).await?;
+    let plan = case.plan()?;
+    let context = limited(session(128, Some(&case.tuning)), 1 << 20)?;
+    let ran = run(&plan, &context).await?;
+    assert!(ran.fused);
+    assert_eq!(ran.fallbacks, 0);
+    assert_eq!(ran.partitions, expected.partitions);
+    let metrics = plan.metrics().unwrap();
+    assert!(metrics.spilled_bytes().unwrap_or(0) > 0);
+    assert!((1..256).contains(&metrics.spill_count().unwrap_or(0)));
+    assert_eq!(context.memory_pool().reserved(), 0);
+    assert_eq!(context.runtime_env().disk_manager.used_disk_space(), 0);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fused_streams_reducing_partials_before_spilling() -> Result<()> {
+    let case = null_keys(&[DataType::Int64], 400_000, 10_000, u32::MAX)?;
+    let expected = run(&case.plan()?, &context(session(8192, None))).await?;
+    let context = limited(session(8192, Some(&case.tuning)), 4 << 20)?;
+    let plan = case.plan()?;
+    let ran = run(&plan, &context).await?;
+    assert_eq!(ran.fallbacks, case.outputs);
+    assert_eq!(ran.partitions, expected.partitions);
+    assert_eq!(context.memory_pool().reserved(), 0);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fused_repartitions_large_spills() -> Result<()> {
+    for (types, values) in [
+        (vec![DataType::Utf8View, DataType::Int64], 1),
+        (vec![DataType::Utf8View, DataType::Int64], 1 << 50),
+        (vec![DataType::Int64], 10_000),
+    ] {
+        let mut case = null_keys(&types, 50_000, values, 5)?;
+        case.tuning.partition_bits = 0;
+        case.tuning.own = false;
+        case.tuning.preagg = Preagg::Never;
+        let expected = one_row_at_a_time(&case)?;
+        let plan = case.plan()?;
+        let context = limited(session(257, Some(&case.tuning)), 1 << 20)?;
+        for _ in 0..2 {
+            let ran = run(&plan, &context).await?;
+            assert!(ran.fused);
+            assert_eq!(ran.fallbacks, 0);
+            assert!(plan.metrics().unwrap().spilled_bytes().unwrap_or(0) > 0);
+            assert_eq!(batches_to_sort_string(&ran.batches.concat()), expected);
+            assert_eq!(context.runtime_env().disk_manager.used_disk_space(), 0);
+            assert_eq!(context.memory_pool().reserved(), 0);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fused_spill_handles_oversized_strings() -> Result<()> {
+    let mut case = null_keys(&[DataType::Utf8View], 32, 1, 5)?;
+    case.tuning.partition_bits = 0;
+    case.tuning.own = false;
+    case.tuning.preagg = Preagg::Never;
+    let long = "🌲".repeat(40_000);
+    let keys: Vec<_> = (0..8).map(|index| format!("{long}{index}")).collect();
+    for batch in case.partitions.iter_mut().flatten() {
+        let mut columns = batch.columns().to_vec();
+        columns[0] = Arc::new(StringViewArray::from_iter((0..batch.num_rows()).map(
+            |index| match index % 4 {
+                0 => None,
+                1 => Some("short"),
+                _ => Some(keys[index / 4].as_str()),
+            },
+        )));
+        *batch = RecordBatch::try_new(batch.schema(), columns)?;
+    }
+    let expected = one_row_at_a_time(&case)?;
+    let plan = case.plan()?;
+    let context = limited(session(257, Some(&case.tuning)), 1 << 20)?;
+    let ran = run(&plan, &context).await?;
+    assert_eq!(ran.fallbacks, 0);
+    assert!(plan.metrics().unwrap().spilled_bytes().unwrap_or(0) > 0);
+    assert_eq!(batches_to_sort_string(&ran.batches.concat()), expected);
+    assert_eq!(context.memory_pool().reserved(), 0);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fused_spill_releases_resources_on_error_or_cancellation() -> Result<()> {
+    use futures::StreamExt;
+
+    let case = simple(40_000, 1 << 40)?;
+    for cancel in [false, true] {
+        let context = limited(session(257, Some(&case.tuning)), 1 << 20)?;
+        let disk = &context.runtime_env().disk_manager;
+        let plan = case.plan()?;
+        if cancel {
+            let mut streams = (0..case.outputs)
+                .map(|partition| plan.execute(partition, Arc::clone(&context)))
+                .collect::<Result<Vec<_>>>()?;
+            assert!(streams[0].next().await.transpose()?.is_some());
+            assert!(disk.used_disk_space() > 0);
+            drop(streams);
+        } else {
+            disk.set_max_temp_directory_size(1)?;
+            let Err(error) = run(&plan, &context).await else {
+                panic!("expected spill quota error");
+            };
+            assert!(error.to_string().contains("allowable limit"), "{error}");
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while context.memory_pool().reserved() != 0
+                || disk.spilling_progress().active_files_count != 0
+                || disk.used_disk_space() != 0
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("release spill files and reservations with the plan still alive");
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fused_side_map_keeps_the_conventional_spill_path() -> Result<()> {
+    let mut case = simple(100_000, 1 << 40)?;
+    case.tuning.null_keys = false;
+    let expected = run(&case.plan()?, &context(session(8192, None))).await?;
+    let context = limited(session(8192, Some(&case.tuning)), 4 << 20)?;
+    let ran = run(&case.plan()?, &context).await?;
+    assert_eq!(ran.fallbacks, case.outputs);
+    assert_eq!(ran.partitions, expected.partitions);
+    assert_eq!(context.memory_pool().reserved(), 0);
     Ok(())
 }
 

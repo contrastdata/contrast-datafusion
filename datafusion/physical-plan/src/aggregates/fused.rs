@@ -27,8 +27,9 @@
 //!   the hash where it is large, is aggregated in a table that fits the cache, and its groups
 //!   are emitted. A group of one raw row is emitted from that row.
 //! - The rows of the partitions are reserved in the memory pool. When the pool refuses them,
-//!   the final aggregation of the plan, which spills, takes over: it reads what phase 1 holds
-//!   and what it makes from then on as the states of a partial aggregation.
+//!   phase 1 spills packed partitions and phase 2 reads them back one at a time. If a
+//!   separate null-key map is needed, disk is disabled, or the partial tables suggest
+//!   that the final groups fit, the plan's final aggregation streams partial states instead.
 //! - A row with a null key column has a key with a bit for each column that is null, which
 //!   may take a word more. Such rows are aggregated as the others are, but apart, in a
 //!   table and in partitions of their own, so that the keys of the others stay as they are:
@@ -1367,9 +1368,9 @@ struct Shared {
     /// The memory of the arenas that the tasks hold: it cannot spill, as rows point to them.
     /// A task's arena, and its share of this, go with the rows it leaves.
     strings: MemoryReservation,
-    /// Whether the memory pool refused the rows of the partitions. From then on the tasks of
-    /// phase 1 send what they have and what they make as states to `receivers`, and the final
-    /// aggregation of the plan, which spills, aggregates them.
+    spill: Option<spill::Spill>,
+    spilling: AtomicBool,
+    /// Whether the tasks must send states to the original final aggregation.
     fallback: AtomicBool,
     stage: Arc<watch::Sender<Stage>>,
     /// Per output partition, where the states arrive after the fallback.
@@ -1403,22 +1404,32 @@ impl Shared {
         agg.group_counts.record_fused_left(agg, most_left);
     }
 
-    fn start_fallback(&self) {
-        self.fallback.store(true, Ordering::Release);
+    fn request_spill(&self) -> bool {
+        let mut started = false;
         self.stage.send_if_modified(|stage| {
-            let running = *stage == Stage::Running;
-            if running {
-                *stage = Stage::Fallback;
+            if *stage != Stage::Running {
+                return false;
             }
-            running
+            if let Some(spill) = &self.spill {
+                if self.spilling.load(Ordering::Acquire) {
+                    return false;
+                }
+                if !spill.prefers_streaming() {
+                    self.spilling.store(true, Ordering::Release);
+                    started = true;
+                    return false;
+                }
+            }
+            started = true;
+            self.fallback.store(true, Ordering::Release);
+            *stage = Stage::Fallback;
+            true
         });
+        started
     }
 }
 
-/// Lets the memory pool have a run fall back while phase 1 runs, when others need what it
-/// holds: the final aggregation of the plan, which spills, then takes over the rows, and they
-/// leave the run's reservation as it reads them. So the run may hold more than its query's
-/// share of what spills while no one else needs it.
+/// Requests a spill at the next batch boundary without doing I/O under a pool lock.
 #[derive(Debug)]
 struct Reclaimer(Weak<Shared>);
 
@@ -1430,7 +1441,9 @@ impl MemoryReclaimer for Reclaimer {
 
     fn reclaimable(&self) -> usize {
         self.0.upgrade().map_or(0, |shared| {
-            if *shared.stage.borrow() == Stage::Running {
+            if *shared.stage.borrow() == Stage::Running
+                && !shared.spilling.load(Ordering::Acquire)
+            {
                 shared.reservation.size()
             } else {
                 0
@@ -1443,18 +1456,9 @@ impl MemoryReclaimer for Reclaimer {
             return 0;
         };
         // Only while phase 1 runs: once it is done, phase 2 holds a partition at a time.
-        let started = shared.stage.send_if_modified(|stage| {
-            let running = *stage == Stage::Running;
-            if running {
-                *stage = Stage::Fallback;
-            }
-            running
-        });
-        if !started {
+        if !shared.request_spill() {
             return 0;
         }
-        // The tasks see it after their batch.
-        shared.fallback.store(true, Ordering::Release);
         shared.reservation.size()
     }
 }
@@ -1633,6 +1637,8 @@ impl Fused {
                 .register(context.memory_pool()),
             strings: MemoryConsumer::new("FusedAggregateStrings")
                 .register(context.memory_pool()),
+            spill: spill::Spill::new(plan, context, &agg.metrics),
+            spilling: AtomicBool::new(false),
             fallback: AtomicBool::new(false),
             stage: Arc::new(stage_sender),
             receivers: Mutex::new(receivers.into_iter().map(Some).collect()),
@@ -1846,6 +1852,22 @@ impl Fused {
                 // The strings of the groups carried from one part to the next.
                 let mut strings = vec![];
                 for part in first..first + subs {
+                    if let Some(spill) = &run.shared.spill
+                        && let Some(bucket) = spill.take(part)
+                    {
+                        let mut output = std::pin::pin!(spill.replay(
+                            bucket,
+                            Arc::clone(plan),
+                            batch_size,
+                            held.new_empty(),
+                            elapsed.clone()
+                        ));
+                        while let Some(batch) = output.next().await.transpose()? {
+                            baseline.record_output(batch.num_rows());
+                            emitter.emit(batch).await;
+                        }
+                        continue;
+                    }
                     let bufs = std::mem::take(&mut *run.shared.parts[part].lock());
                     let raws = std::mem::take(&mut *run.shared.raw_parts[part].lock());
                     if bufs.is_empty() && raws.is_empty() {
@@ -1861,20 +1883,7 @@ impl Fused {
                     let timer = elapsed.timer();
                     let bytes: usize =
                         bufs.iter().chain(&raws).map(|buf| buf.bytes).sum();
-                    match plan.k {
-                        1 => {
-                            phase2.partition::<1>(bufs, raws, batch_size, &mut batches)?
-                        }
-                        2 => {
-                            phase2.partition::<2>(bufs, raws, batch_size, &mut batches)?
-                        }
-                        3 => {
-                            phase2.partition::<3>(bufs, raws, batch_size, &mut batches)?
-                        }
-                        _ => {
-                            phase2.partition::<4>(bufs, raws, batch_size, &mut batches)?
-                        }
-                    }
+                    phase2.reduce(bufs, raws, batch_size, &mut batches)?;
                     run.shared.reservation.shrink(bytes);
                     held.resize(phase2.bytes());
                     timer.done();
@@ -2583,6 +2592,7 @@ struct Phase1<const K: usize> {
     over: bool,
     /// Whether this task sends its rows on as states rather than keeping them for phase 2.
     fallback: bool,
+    spilling: bool,
     /// The bytes of the blocks of the partitions, and of the table.
     held: usize,
     /// The bytes reserved for the groups of `side`.
@@ -2604,6 +2614,7 @@ impl<const K: usize> Phase1<K> {
             subs: plan.subs(),
             over: false,
             fallback: false,
+            spilling: false,
             held: 0,
             side_bytes: 0,
             table_bytes,
@@ -2670,14 +2681,15 @@ impl<const K: usize> Phase1<K> {
         };
         let most = (BLOCK_BYTES / (stride * 8)).max(16);
         let rows = if buf.cur.capacity() == 0 {
-            16.min(most)
+            (self.shared.fallback_bytes / self.plan.partitions() / (stride * 8))
+                .clamp(1, 16)
         } else {
             (buf.cur.capacity() / stride * 2).min(most)
         };
         let bytes = rows * stride * 8;
         // After the fallback a task holds no more than `FALLBACK_BYTES`, and takes them
         // without asking: a pool that has nothing left may make the one who asks wait.
-        if self.over || self.fallback {
+        if self.over || self.fallback || self.spilling {
             self.shared.reservation.grow(bytes);
         } else if self.shared.reservation.try_grow(bytes).is_err() {
             self.shared.reservation.grow(bytes);
@@ -2942,6 +2954,9 @@ impl<const K: usize> Phase1<K> {
         let Some(states) = own.table.take_state_batch()? else {
             return Ok(());
         };
+        if let Some(spill) = &self.shared.spill {
+            spill.observe_partial(own.rows, &states);
+        }
         own.reservation.resize(states.get_array_memory_size());
         let plan = Arc::clone(&self.plan);
         let keys = plan.group_exprs.len();
@@ -3342,7 +3357,7 @@ impl<const K: usize> Phase1<K> {
     #[cold]
     fn reserve_arena(&mut self) {
         let bytes = self.arena.bytes - self.arena_reserved;
-        if self.over || self.fallback {
+        if self.over || self.fallback || self.spilling {
             self.shared.strings.grow(bytes);
         } else if self.shared.strings.try_grow(bytes).is_err() {
             self.shared.strings.grow(bytes);
@@ -3639,16 +3654,18 @@ impl<const K: usize> Phase1<K> {
         if let Some(nulls) = &mut self.nulls {
             nulls.turn();
         }
+        let was_spilling = self.spilling;
         self.turn();
-        let mut held = self.held + self.side_bytes;
+        let mut held = self.held + self.side_bytes + self.arena_reserved;
         if let Some(nulls) = &mut self.nulls {
-            if self.fallback {
+            if self.fallback || self.spilling {
                 // Whichever of the two was refused, both send their rows on.
                 nulls.turn();
             }
             held += nulls.held();
         }
-        self.fallback && held >= self.shared.fallback_bytes
+        (self.spilling && !was_spilling)
+            || ((self.fallback || self.spilling) && held >= self.shared.fallback_bytes)
     }
 
     /// Sees, after a batch, whether the memory pool refused this task or another, and from
@@ -3659,9 +3676,10 @@ impl<const K: usize> Phase1<K> {
             self.over = true;
         }
         if self.over {
-            self.shared.start_fallback();
+            self.shared.request_spill();
         }
-        self.fallback = was || self.over || self.shared.fallback.load(Ordering::Acquire);
+        self.spilling |= self.shared.spilling.load(Ordering::Acquire);
+        self.fallback = was || self.shared.fallback.load(Ordering::Acquire);
         self.over = false;
         if self.fallback && !was {
             // The final aggregations take the rows held as they are, when they ask for
@@ -3830,9 +3848,9 @@ impl<const K: usize> Phase1<K> {
         }
     }
 
-    fn finish(mut self, shared: &Shared) {
+    fn finish(mut self, shared: &Shared) -> bool {
         if let Some(nulls) = self.nulls.take() {
-            nulls.finish(shared);
+            self.over |= nulls.finish(shared);
         }
         self.hand_over();
         shared.reservation.shrink(self.table_bytes);
@@ -3857,6 +3875,7 @@ impl<const K: usize> Phase1<K> {
                 }
             }
         }
+        self.over
     }
 }
 
@@ -3898,7 +3917,8 @@ trait NullRows: Send {
     fn reset(&mut self);
     fn drain(&mut self, output: usize, batch_size: usize) -> Result<Vec<RecordBatch>>;
     fn sent(&mut self);
-    fn finish(self: Box<Self>, shared: &Shared);
+    fn hand_over(&mut self);
+    fn finish(self: Box<Self>, shared: &Shared) -> bool;
 }
 
 impl<const K: usize> NullRows for Phase1<K> {
@@ -3933,7 +3953,7 @@ impl<const K: usize> NullRows for Phase1<K> {
     }
 
     fn held(&self) -> usize {
-        self.held
+        self.held + self.arena_reserved
     }
 
     fn flush(&mut self) {
@@ -3952,7 +3972,11 @@ impl<const K: usize> NullRows for Phase1<K> {
         Phase1::sent(self)
     }
 
-    fn finish(self: Box<Self>, shared: &Shared) {
+    fn hand_over(&mut self) {
+        Phase1::hand_over(self)
+    }
+
+    fn finish(self: Box<Self>, shared: &Shared) -> bool {
         Phase1::finish(*self, shared)
     }
 }
@@ -4004,7 +4028,7 @@ async fn phase1<const K: usize>(
     metrics: Phase1Metrics,
 ) -> Result<()> {
     let time = metrics.time.clone();
-    let mut phase = Phase1::<K>::new(plan, Arc::clone(&shared), metrics);
+    let mut phase = Phase1::<K>::new(Arc::clone(&plan), Arc::clone(&shared), metrics);
     phase.began_own = own.is_some();
     phase.own = own;
     while let Some(batch) = input.next().await.transpose()? {
@@ -4014,21 +4038,42 @@ async fn phase1<const K: usize>(
             phase.sends()
         };
         drop(batch);
-        if sends {
+        if sends && phase.spilling {
+            let timer = time.timer();
+            phase.leave_own()?;
+            phase.flush_all();
+            phase.hand_over();
+            if let Some(nulls) = &mut phase.nulls {
+                nulls.hand_over();
+            }
+            timer.done();
+            spill::drain(&shared, &plan).await?;
+        } else if sends {
             send_states(&mut phase, senders, batch_size, &time).await?;
         }
     }
     let sends = {
         let _timer = time.timer();
         phase.end()?;
-        phase.sends();
+        if shared.spill.is_none() {
+            phase.sends();
+        }
         phase.flush_all();
         phase.fallback
     };
     if sends {
         send_states(&mut phase, senders, batch_size, &time).await?;
     }
-    phase.finish(&shared);
+    let refused_during_flush = phase.finish(&shared);
+    if refused_during_flush
+        && shared.spill.is_some()
+        && shared.reservation.try_grow_optional(0).is_err()
+    {
+        shared.request_spill();
+    }
+    if shared.spilling.load(Ordering::Acquire) {
+        spill::drain(&shared, &plan).await?;
+    }
     Ok::<(), DataFusionError>(())
 }
 
@@ -4476,6 +4521,21 @@ struct Phase2 {
 }
 
 impl Phase2 {
+    fn reduce(
+        &mut self,
+        bufs: Vec<PartBuf>,
+        raws: Vec<PartBuf>,
+        batch_size: usize,
+        batches: &mut Vec<RecordBatch>,
+    ) -> Result<()> {
+        match self.plan.k {
+            1 => self.partition::<1>(bufs, raws, batch_size, batches),
+            2 => self.partition::<2>(bufs, raws, batch_size, batches),
+            3 => self.partition::<3>(bufs, raws, batch_size, batches),
+            _ => self.partition::<4>(bufs, raws, batch_size, batches),
+        }
+    }
+
     /// The bytes of its table and its buffers.
     fn bytes(&self) -> usize {
         let words = self.slots.capacity()
@@ -4965,6 +5025,565 @@ impl Phase2 {
         build_rows(&self.plan, &self.carry, None, batch_size, false, batches)?;
         self.carry.clear();
         self.flush_raw(batch_size, batches)
+    }
+}
+
+mod spill {
+    //! Spill packed partitions without materializing Arrow states. Each frame contains a
+    //! block of either raw rows or states, followed by its long strings in row order.
+    //! Addresses never cross the file boundary. Replay keeps the backing strings alive
+    //! through emission, including the last incomplete batch.
+
+    use std::hash::{BuildHasher, DefaultHasher, Hasher, RandomState};
+    use std::io::Write;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, OnceLock};
+
+    use arrow::datatypes::ToByteSlice;
+    use datafusion_common::{Result, exec_datafusion_err, exec_err};
+    use datafusion_common_runtime::SpawnedTask;
+    use datafusion_execution::memory_pool::{MemoryLimit, MemoryReservation};
+    use datafusion_execution::{
+        DiskManager, SpillFile, SpillWriter, TaskContext, async_try_stream,
+    };
+    use futures::{AsyncReadExt, Stream, TryStreamExt};
+    use parking_lot::Mutex;
+
+    use super::{
+        FusedPlan, INLINE_BYTES, PartBuf, Phase2, RecordBatch, Shared, string_bytes,
+        string_len,
+    };
+    use crate::metrics::{ExecutionPlanMetricsSet, SpillMetrics, Time};
+    use crate::statistics::{StatisticsArgs, StatisticsContext};
+
+    pub(super) struct Spill {
+        layout: OnceLock<Layout>,
+        storage: Arc<Storage>,
+        limit: usize,
+        compact: AtomicBool,
+    }
+
+    struct Layout {
+        span: usize,
+        buckets: Vec<Mutex<Option<Bucket>>>,
+    }
+
+    impl Layout {
+        /// Adjacent subpartitions of one output can share a file and a reduction.
+        /// Aim for three quarters of a window, leaving room for framing and skew.
+        /// Statistics only affect fan-out: replay splits oversized files as usual.
+        fn new(plan: &FusedPlan, target: usize, parts: usize) -> Self {
+            let mut span = 1;
+            if !plan.string
+                && let Ok(stats) = StatisticsContext::new()
+                    .compute(plan.input.as_ref(), &StatisticsArgs::new())
+                && let Some(&rows) = stats.num_rows.get_value()
+            {
+                let bytes = rows.saturating_mul(plan.stride() * 8);
+                let files = bytes.div_ceil(target * 3 / 4);
+                while span < plan.subs() && plan.partitions() / (span * 2) >= files {
+                    span *= 2;
+                }
+            }
+            Self {
+                span,
+                buckets: (0..parts / span).map(|_| Mutex::new(None)).collect(),
+            }
+        }
+    }
+
+    struct Storage {
+        disk: Arc<DiskManager>,
+        metrics: SpillMetrics,
+        target: usize,
+        capacity: usize,
+    }
+
+    impl Spill {
+        pub(super) fn new(
+            plan: &FusedPlan,
+            context: &TaskContext,
+            metrics: &ExecutionPlanMetricsSet,
+        ) -> Option<Self> {
+            let disk = Arc::clone(&context.runtime_env().disk_manager);
+            if !disk.tmp_files_enabled()
+                || plan.nulls.is_none()
+                || plan.tuning.fallback_after_rows != usize::MAX
+            {
+                return None;
+            }
+            let limit = match context.memory_pool().memory_limit() {
+                MemoryLimit::Finite(bytes) => bytes,
+                _ => usize::MAX,
+            };
+            Some(Self {
+                layout: OnceLock::new(),
+                limit,
+                compact: AtomicBool::new(false),
+                storage: Arc::new(Storage {
+                    disk,
+                    metrics: SpillMetrics::new(metrics, 0),
+                    target: (limit / 3 / plan.outputs).clamp(128 << 10, 64 << 20),
+                    capacity: (limit / 8 / (2 * plan.partitions())).clamp(512, 64 << 10),
+                }),
+            })
+        }
+
+        /// Where the partial already combines many rows, streaming into a final table
+        /// can avoid I/O altogether. Allow space for unseen groups in inverse proportion
+        /// to the observed duplicate rate, and half the budget for table overhead.
+        pub(super) fn observe_partial(&self, rows: usize, states: &RecordBatch) {
+            let duplicates = rows.saturating_sub(states.num_rows());
+            if rows > 0
+                && duplicates >= rows.div_ceil(4)
+                && (states.get_array_memory_size() as u128) * rows as u128
+                    <= (self.limit / 2) as u128 * duplicates as u128
+            {
+                self.compact.store(true, Ordering::Relaxed);
+            }
+        }
+
+        pub(super) fn prefers_streaming(&self) -> bool {
+            self.compact.load(Ordering::Relaxed)
+        }
+
+        pub(super) fn take(&self, part: usize) -> Option<Bucket> {
+            let layout = self.layout.get()?;
+            if !part.is_multiple_of(layout.span) {
+                return None;
+            }
+            layout.buckets[part / layout.span].lock().take()
+        }
+
+        pub(super) fn replay(
+            &self,
+            bucket: Bucket,
+            plan: Arc<FusedPlan>,
+            batch_size: usize,
+            held: MemoryReservation,
+            elapsed: Time,
+        ) -> impl Stream<Item = Result<RecordBatch>> + use<> {
+            let storage = Arc::clone(&self.storage);
+            async_try_stream(move |mut emitter| async move {
+                let mut pending = vec![bucket];
+                while let Some(mut bucket) = pending.pop() {
+                    if bucket.writer.is_some() {
+                        bucket = blocking(move || {
+                            bucket.finish()?;
+                            Ok(bucket)
+                        })
+                        .await?;
+                    }
+                    let mut reader = bucket
+                        .file
+                        .read_stream_with_capacity(storage.target.min(64 << 10))?
+                        .map_err(std::io::Error::other)
+                        .into_async_read();
+                    let mut children = Children::default();
+                    while bucket.bytes != 0 {
+                        let mut window = Window::default();
+                        while bucket.bytes != 0
+                            && (window.bytes < storage.target || window.rows < 2)
+                        {
+                            window.read(&plan, &mut bucket, &mut reader, &held).await?;
+                        }
+                        if bucket.bytes != 0 || children.started {
+                            let storage = Arc::clone(&storage);
+                            let plan = Arc::clone(&plan);
+                            let reservation = held.new_empty();
+                            let elapsed = elapsed.clone();
+                            children = blocking(move || {
+                                let _timer = elapsed.timer();
+                                children.scatter(
+                                    &storage,
+                                    &plan,
+                                    window,
+                                    &reservation,
+                                )?;
+                                Ok(children)
+                            })
+                            .await?;
+                        } else {
+                            let timer = elapsed.timer();
+                            let mut reducer = Phase2::new(Arc::clone(&plan));
+                            let mut batches = vec![];
+                            reducer.reduce(
+                                window.states,
+                                window.raw,
+                                batch_size,
+                                &mut batches,
+                            )?;
+                            held.resize(window.bytes + reducer.bytes());
+                            reducer.flush(batch_size, &mut batches)?;
+                            drop((reducer, window.strings));
+                            timer.done();
+                            held.resize(
+                                batches
+                                    .iter()
+                                    .map(RecordBatch::get_array_memory_size)
+                                    .sum(),
+                            );
+                            for batch in batches {
+                                emitter.emit(batch).await;
+                            }
+                        }
+                        held.free();
+                    }
+                    if reader.read(&mut [0]).await? != 0 {
+                        return exec_err!("Trailing data in fused aggregation spill");
+                    }
+                    if children.started {
+                        pending.extend(blocking(move || children.finish()).await?);
+                    }
+                }
+                Ok(())
+            })
+        }
+    }
+
+    async fn blocking<Output: Send + 'static>(
+        work: impl FnOnce() -> Result<Output> + Send + 'static,
+    ) -> Result<Output> {
+        SpawnedTask::spawn_blocking(work)
+            .join_unwind()
+            .await
+            .map_err(|error| exec_datafusion_err!("Fused spill task failed: {error}"))?
+    }
+
+    pub(super) async fn drain(shared: &Arc<Shared>, plan: &Arc<FusedPlan>) -> Result<()> {
+        let shared = Arc::clone(shared);
+        let plan = Arc::clone(plan);
+        blocking(move || {
+            let spill = shared.spill.as_ref().expect("native spill requested");
+            let layout = spill.layout.get_or_init(|| {
+                Layout::new(&plan, spill.storage.target, shared.parts.len())
+            });
+            for plan in std::iter::once(&plan).chain(&plan.nulls) {
+                for index in (0..plan.partitions()).step_by(layout.span) {
+                    let first = plan.first_partition() + index;
+                    let file = first / layout.span;
+                    let mut slot = layout.buckets[file].lock();
+                    for part in first..first + layout.span {
+                        for (raw, source) in
+                            [(false, &shared.parts), (true, &shared.raw_parts)]
+                        {
+                            let buffers = std::mem::take(&mut *source[part].lock());
+                            for buffer in buffers {
+                                let bucket = spill.storage.bucket(
+                                    &mut slot,
+                                    &shared.reservation,
+                                    layout.span,
+                                )?;
+                                for block in buffer.full.into_iter().chain([buffer.cur]) {
+                                    bucket.write(plan, block, raw, &spill.storage)?;
+                                }
+                                shared.reservation.shrink(buffer.bytes);
+                            }
+                        }
+                    }
+                    if file >= MAX_OPEN_WRITERS
+                        && let Some(bucket) = slot.as_mut()
+                    {
+                        bucket.finish()?;
+                    }
+                }
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    pub(super) struct Bucket {
+        file: Arc<dyn SpillFile>,
+        writer: Option<Box<dyn SpillWriter>>,
+        reserved: MemoryReservation,
+        capacity: usize,
+        bytes: usize,
+        max_frame: usize,
+        rows: usize,
+    }
+
+    impl Storage {
+        fn bucket<'slot>(
+            &self,
+            slot: &'slot mut Option<Bucket>,
+            held: &MemoryReservation,
+            span: usize,
+        ) -> Result<&'slot mut Bucket> {
+            if slot.is_none() {
+                let file = self.disk.create_tmp_file("fused aggregation")?;
+                self.metrics.spill_file_count.add(1);
+                *slot = Some(Bucket {
+                    file,
+                    writer: None,
+                    reserved: held.new_empty(),
+                    capacity: (self.capacity * span).min(64 << 10),
+                    bytes: 0,
+                    max_frame: 0,
+                    rows: 0,
+                });
+            }
+            Ok(slot.as_mut().expect("created bucket"))
+        }
+    }
+
+    const MAX_OPEN_WRITERS: usize = 512;
+    const HEADER: usize = 24;
+
+    fn width(plan: &FusedPlan, raw: bool) -> usize {
+        if raw {
+            plan.k + plan.raw.as_ref().expect("raw plan").words
+        } else {
+            plan.stride()
+        }
+    }
+
+    impl Bucket {
+        fn write(
+            &mut self,
+            plan: &FusedPlan,
+            mut words: Vec<u64>,
+            raw: bool,
+            storage: &Storage,
+        ) -> Result<()> {
+            let stride = width(plan, raw);
+            let limit = storage.target / 4;
+            let mut rest = words.as_mut_slice();
+            while !rest.is_empty() {
+                let mut count = (limit / (stride * 8)).max(1).min(rest.len() / stride);
+                if plan.string {
+                    let mut bytes = 0;
+                    for (index, row) in
+                        rest[..count * stride].chunks_exact(stride).enumerate()
+                    {
+                        let length = string_len(row[plan.k - 1]);
+                        bytes +=
+                            stride * 8 + if length > INLINE_BYTES { length } else { 0 };
+                        if bytes > limit {
+                            count = index.max(1);
+                            break;
+                        }
+                    }
+                }
+                let (frame, tail) = rest.split_at_mut(count * stride);
+                self.write_frame(plan, frame, raw, storage)?;
+                rest = tail;
+            }
+            Ok(())
+        }
+
+        fn write_frame(
+            &mut self,
+            plan: &FusedPlan,
+            words: &mut [u64],
+            raw: bool,
+            storage: &Storage,
+        ) -> Result<()> {
+            let stride = width(plan, raw);
+            let rows = words.len() / stride;
+            let mut strings = vec![];
+            if plan.string {
+                for row in words.chunks_exact_mut(stride) {
+                    if string_len(row[plan.k - 1]) > INLINE_BYTES {
+                        strings.extend_from_slice(unsafe {
+                            string_bytes(row.as_ptr(), plan.k)
+                        });
+                        row[plan.k] = 0;
+                    }
+                }
+            }
+            if self.writer.is_none() {
+                self.reserved.resize(self.capacity);
+                self.writer = Some(self.file.open_writer_with_capacity(self.capacity)?);
+            }
+            let writer = self.writer.as_mut().expect("opened writer");
+            let data = words.to_byte_slice();
+            let mut header = [
+                ((rows as u64) << 1) | u64::from(raw),
+                strings.len() as u64,
+                0,
+            ];
+            header[2] = checksum(&header[..2], data, &strings);
+            writer.write_all(header.to_byte_slice())?;
+            writer.write_all(data)?;
+            writer.write_all(&strings)?;
+            let bytes = HEADER + data.len() + strings.len();
+            self.max_frame = self.max_frame.max(bytes);
+            self.bytes += bytes;
+            self.rows += rows;
+            storage.metrics.spilled_rows.add(rows);
+            storage.metrics.spilled_bytes.add(bytes);
+            Ok(())
+        }
+
+        fn finish(&mut self) -> Result<()> {
+            if let Some(mut writer) = self.writer.take() {
+                writer.finish()?;
+                self.reserved.free();
+            }
+            Ok(())
+        }
+    }
+
+    fn checksum(header: &[u64], data: &[u8], strings: &[u8]) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        hasher.write(header.to_byte_slice());
+        hasher.write(data);
+        hasher.write(strings);
+        hasher.finish()
+    }
+
+    #[derive(Default)]
+    struct Window {
+        states: Vec<PartBuf>,
+        raw: Vec<PartBuf>,
+        strings: Vec<Vec<u8>>,
+        bytes: usize,
+        rows: usize,
+    }
+
+    impl Window {
+        async fn read(
+            &mut self,
+            plan: &FusedPlan,
+            bucket: &mut Bucket,
+            reader: &mut (impl futures::AsyncRead + Unpin),
+            held: &MemoryReservation,
+        ) -> Result<()> {
+            let invalid =
+                || exec_datafusion_err!("Invalid fused aggregation spill frame");
+            let mut header = [0; HEADER];
+            reader.read_exact(&mut header).await?;
+            let [tag, length, digest] = std::array::from_fn(|index| {
+                u64::from_ne_bytes(header[8 * index..8 * index + 8].try_into().unwrap())
+            });
+            let raw = tag & 1 != 0;
+            let rows = usize::try_from(tag >> 1).map_err(|_| invalid())?;
+            let length = usize::try_from(length).map_err(|_| invalid())?;
+            if rows == 0 || rows > bucket.rows || (raw && plan.raw.is_none()) {
+                return Err(invalid());
+            }
+            let stride = width(plan, raw);
+            let size = rows.checked_mul(stride * 8).ok_or_else(invalid)?;
+            let bytes = size
+                .checked_add(length)
+                .and_then(|value| value.checked_add(HEADER))
+                .ok_or_else(invalid)?;
+            if bytes > bucket.max_frame || bytes > bucket.bytes {
+                return Err(invalid());
+            }
+            self.bytes += bytes;
+            self.rows += rows;
+            held.resize(self.bytes + size);
+            let mut data = vec![0; size];
+            let mut strings = vec![0; length];
+            reader.read_exact(&mut data).await?;
+            reader.read_exact(&mut strings).await?;
+            if checksum(&[tag, length as u64], &data, &strings) != digest {
+                return Err(invalid());
+            }
+            let mut words = data
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .copied()
+                .map(u64::from_ne_bytes)
+                .collect::<Vec<_>>();
+            let mut remaining = strings.as_slice();
+            if plan.string {
+                for row in words.chunks_exact_mut(stride) {
+                    let len = string_len(row[plan.k - 1]);
+                    let text = if len > INLINE_BYTES {
+                        let (text, rest) =
+                            remaining.split_at_checked(len).ok_or_else(invalid)?;
+                        remaining = rest;
+                        row[plan.k] = text.as_ptr() as u64;
+                        text
+                    } else {
+                        &row[plan.k - 1..=plan.k].to_byte_slice()[4..4 + len]
+                    };
+                    std::str::from_utf8(text).map_err(|_| invalid())?;
+                }
+            }
+            if !remaining.is_empty() {
+                return Err(invalid());
+            }
+            if !strings.is_empty() {
+                self.strings.push(strings);
+            }
+            let buffers = if raw { &mut self.raw } else { &mut self.states };
+            buffers.push(PartBuf {
+                cur: words,
+                rows,
+                ..Default::default()
+            });
+            bucket.bytes -= bytes;
+            bucket.rows -= rows;
+            if (bucket.bytes == 0) != (bucket.rows == 0) {
+                return Err(invalid());
+            }
+            Ok(())
+        }
+    }
+
+    /// Compact before scattering: even a partition made up of one hot key shrinks.
+    /// A fresh hash per level also separates distinct keys with the same original hash.
+    #[derive(Default)]
+    struct Children {
+        hash: RandomState,
+        slots: [Option<Bucket>; 8],
+        started: bool,
+    }
+
+    impl Children {
+        fn scatter(
+            &mut self,
+            storage: &Storage,
+            plan: &Arc<FusedPlan>,
+            window: Window,
+            held: &MemoryReservation,
+        ) -> Result<()> {
+            self.started = true;
+            let mut reducer = Phase2::new(Arc::clone(plan));
+            let mut batches = vec![];
+            reducer.reduce(window.states, window.raw, window.rows + 1, &mut batches)?;
+            assert!(batches.is_empty());
+            held.resize(reducer.bytes());
+            for (raw, words) in [(false, reducer.carry), (true, reducer.raw_carry)] {
+                if words.is_empty() {
+                    continue;
+                }
+                let mut parts: [Vec<u64>; 8] = Default::default();
+                for row in words.chunks_exact(width(plan, raw)) {
+                    let mut hash = self.hash.build_hasher();
+                    hash.write(row[..plan.k].to_byte_slice());
+                    if plan.string {
+                        hash.write(unsafe { string_bytes(row.as_ptr(), plan.k) });
+                    }
+                    parts[hash.finish() as usize % parts.len()].extend_from_slice(row);
+                }
+                for (slot, block) in self.slots.iter_mut().zip(parts) {
+                    if !block.is_empty() {
+                        storage
+                            .bucket(slot, held, 1)?
+                            .write(plan, block, raw, storage)?;
+                    }
+                }
+            }
+            drop(window.strings);
+            Ok(())
+        }
+
+        fn finish(self) -> Result<Vec<Bucket>> {
+            self.slots
+                .into_iter()
+                .flatten()
+                .map(|mut bucket| {
+                    bucket.finish()?;
+                    Ok(bucket)
+                })
+                .collect()
+        }
     }
 }
 
