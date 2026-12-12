@@ -1239,6 +1239,39 @@ async fn fused_tasks_begin_in_the_partial_aggregation() -> Result<()> {
 }
 
 #[tokio::test]
+async fn reducing_multi_string_partials_avoid_repacking_on_repeat() -> Result<()> {
+    let types = [DataType::Utf8View, DataType::Int16, DataType::Utf8];
+    let case = null_keys(&types, 20_000, 3, 5)?;
+    let expected = run(&case.plan()?, &context(session(8192, None))).await?;
+    for (remembers, fused) in [(true, true), (true, false), (false, true)] {
+        let tuning = Tuning {
+            remembers,
+            ..Default::default()
+        };
+        let ran = run(&case.plan()?, &context(session(8192, Some(&tuning)))).await?;
+        assert_eq!(ran.fused, fused);
+        assert_eq!(ran.partitions, expected.partitions);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn unique_multi_string_keys_stay_fused_on_repeat() -> Result<()> {
+    let types = [DataType::LargeUtf8, DataType::Utf8View];
+    let case = null_keys(&types, 160_000, 1 << 30, u32::MAX)?;
+    let tuning = Tuning::default();
+    let mut own = vec![];
+    for _ in 0..2 {
+        let plan = case.plan()?;
+        let ran = run(&plan, &context(session(8192, Some(&tuning)))).await?;
+        assert!(ran.fused);
+        own.push(rows_of(&plan, "fused_own_rows"));
+    }
+    assert!(own[0] > 0 && own[1] == 0, "{own:?}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn fused_runs_begin_where_the_last_ended_up() -> Result<()> {
     // Keys of types no other test groups by, so that no other plan is of the same shape.
     let types = [DataType::UInt32, DataType::Int16];

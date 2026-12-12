@@ -685,6 +685,14 @@ pub(super) fn try_plan(agg: &AggregateExec, context: &TaskContext) -> Option<Fus
 
     // The states of groups with a null key column go to partitions of their own.
     let begins_own = cfg.own && cfg.preagg == Preagg::Auto && null_keys.is_some();
+    if begins_own
+        && cfg.remembers
+        && strings > 1
+        && extrema.is_empty()
+        && partial.group_counts.fused_left(partial) == Some(false)
+    {
+        return None;
+    }
     let outputs = *outputs;
     let output_bits = outputs.next_power_of_two().trailing_zeros();
     let many_groups = begins_own && cfg.priors && many_groups(partial);
