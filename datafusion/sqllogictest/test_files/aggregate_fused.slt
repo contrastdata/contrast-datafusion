@@ -90,6 +90,20 @@ t1 2273 11361365
 t2 2273 11366362
 t3 2272 11361360
 
+query TTTTI rowsort
+select a, b, min(v), max(v), count(*)
+from (values
+  ('ab', 'c', '0123456789ab'), ('a', 'bc', '0123456789abc'),
+  ('ab', 'c', '0123456789abé'), ('a', 'bc', '0123456789abd'),
+  (null, 'c', null), ('', 'c', '🌲'), ('', 'c', 'é'), ('ab', null, 'x')
+) as data(a, b, v) group by a, b
+----
+(empty) c é 🌲 2
+NULL c NULL NULL 1
+a bc 0123456789abc 0123456789abd 2
+ab NULL x x 1
+ab c 0123456789ab 0123456789abé 2
+
 statement ok
 set datafusion.execution.fused_aggregation = false;
 
@@ -140,6 +154,20 @@ t0 2273 11366368
 t1 2273 11361365
 t2 2273 11366362
 t3 2272 11361360
+
+query TTTTI rowsort
+select a, b, min(v), max(v), count(*)
+from (values
+  ('ab', 'c', '0123456789ab'), ('a', 'bc', '0123456789abc'),
+  ('ab', 'c', '0123456789abé'), ('a', 'bc', '0123456789abd'),
+  (null, 'c', null), ('', 'c', '🌲'), ('', 'c', 'é'), ('ab', null, 'x')
+) as data(a, b, v) group by a, b
+----
+(empty) c é 🌲 2
+NULL c NULL NULL 1
+a bc 0123456789abc 0123456789abd 2
+ab NULL x x 1
+ab c 0123456789ab 0123456789abé 2
 
 statement ok
 drop table fused_t;
