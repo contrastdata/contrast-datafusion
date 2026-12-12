@@ -159,7 +159,9 @@ fn column(data_type: &DataType, bits: &[u64], nulls: &[bool]) -> ArrayRef {
     // length and first bytes.
     let text = |bits: u64| match bits % 10 {
         0 => String::new(),
-        1..=3 => format!("{:x}", bits % 4096),
+        1 => format!("\0{:x}", bits % 4096),
+        2 => format!("🌲{:x}", bits % 4096),
+        3 => format!("{:x}", bits % 4096),
         4 => format!("{:08}", bits % 100_000),
         5 => format!("{:012}", bits % 100_000),
         6 => format!("{:013}", bits % 100_000),
@@ -186,6 +188,7 @@ fn column(data_type: &DataType, bits: &[u64], nulls: &[bool]) -> ArrayRef {
             _ => ((v >> 8) % 2_000_001) as f64 - 1e6,
         }),
         DataType::Utf8 => make!(StringArray, text),
+        DataType::LargeUtf8 => make!(arrow::array::LargeStringArray, text),
         DataType::Utf8View => make!(StringViewArray, text),
         other => unreachable!("no column of {other}"),
     }
@@ -945,9 +948,9 @@ async fn fused_groups_null_keys() -> Result<()> {
         // Two words, and a third for the bits.
         &[Int64, UInt64],
         &[Date32, Int16, UInt8, Int64],
-        // With a string, the hash and the length are words of the key too.
+        // The string pairs follow the hash and fixed words.
         &[Utf8, Int32],
-        // Too many words for keys with bits: one map.
+        // A hash, two full words and a word for the null bits.
         &[Int64, Utf8View, Int64],
     ];
     for types in keys {
@@ -1001,7 +1004,13 @@ fn null_bits_take_the_room_of_the_key_words() {
         // a value.
         let mut taken = vec![0u64; with_nulls + string as usize];
         for (col, plain) in keys.iter().zip(&plain) {
-            assert_eq!((col.word, col.shift), (plain.word, plain.shift));
+            if col.string {
+                assert_eq!(col.word, plain.word + with_nulls - fixed);
+                assert_eq!(col.word, taken.len());
+                taken.extend([0, 0]);
+            } else {
+                assert_eq!((col.word, col.shift), (plain.word, plain.shift));
+            }
             let (word, shift) = col.null.unwrap();
             let value = match col.width {
                 0 => 0,
@@ -1020,6 +1029,7 @@ fn null_bits_take_the_room_of_the_key_words() {
     assert_eq!(words(&[Int32, Int64], false), (2, 2));
     assert_eq!(words(&[Int64, Int64], false), (2, 3));
     assert_eq!(words(&[Utf8], true), (0, 1));
+    assert_eq!(words(&[Utf8, Int32, LargeUtf8, Utf8View], true), (1, 1));
     assert_eq!(words(&[Int64, Utf8], true), (1, 2));
     assert_eq!(words(&vec![Int8; 16], false), (2, 3));
     assert_eq!(words(&vec![Int8; 9], false), (2, 2));
@@ -1736,6 +1746,116 @@ async fn fused_repartitions_large_spills() -> Result<()> {
             assert_eq!(batches_to_sort_string(&ran.batches.concat()), expected);
             assert_eq!(context.runtime_env().disk_manager.used_disk_space(), 0);
             assert_eq!(context.memory_pool().reserved(), 0);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn string_views_share_dense_buffers_but_compact_sparse_ones() -> Result<()> {
+    use arrow::array::AsArray;
+    use arrow::buffer::Buffer;
+    let texts = ["prefix-🌲-0123456789", "prefix-\0-0123456789"];
+    for sparse in [false, true] {
+        let mut buffers = vec![];
+        let pairs = texts.map(|text| {
+            let mut bytes =
+                Vec::with_capacity(if sparse { 4096 } else { text.len() + 1 });
+            bytes.push(0);
+            bytes.extend_from_slice(text.as_bytes());
+            let buffer = Buffer::from_vec(bytes);
+            let address = buffer[1..].as_ptr();
+            buffers.push(buffer);
+            let first = unsafe { super::make_view(address, text.len()) } as u64;
+            [first, address as u64]
+        });
+        buffers.sort_unstable_by_key(Buffer::as_ptr);
+        let rows = pairs.each_ref().map(|pair| pair.as_ptr() as usize);
+        let output = unsafe {
+            super::build_strings(&DataType::Utf8View, &rows, 0, None, &buffers)?
+        };
+        drop(buffers);
+        let views = output.as_string_view();
+        for (index, text) in texts.iter().enumerate() {
+            let value = views.value(index);
+            assert_eq!(value, *text);
+            assert_eq!(value.as_ptr() as u64 == pairs[index][1], !sparse);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fused_string_keys_and_extrema() -> Result<()> {
+    use DataType::*;
+    for keys in [&[Int32][..], &[Utf8View, Int32, LargeUtf8, Utf8]] {
+        let mut types = keys.to_vec();
+        types.extend([Utf8View, LargeUtf8, Utf8]);
+        let values = if keys.len() == 1 { 5000 } else { 11 };
+        let mut case = null_keys(&types, 20000, values, 5)?;
+        case.keys = keys.len();
+        case.hashed.truncate(case.keys);
+        for index in case.keys..types.len() {
+            let argument = col(&format!("k{index}"), &case.schema)?;
+            for function in [min_udaf(), max_udaf()] {
+                let alias = format!("{}_k{index}", function.name());
+                case.aggregates.push(Arc::new(
+                    AggregateExprBuilder::new(function, vec![Arc::clone(&argument)])
+                        .schema(Arc::clone(&case.schema))
+                        .alias(alias)
+                        .build()?,
+                ));
+            }
+        }
+        let expected = run(&case.plan()?, &context(session(123, None))).await?;
+        let disabled = Tuning {
+            strings: false,
+            ..Default::default()
+        };
+        let ran = run(&case.plan()?, &context(session(123, Some(&disabled)))).await?;
+        assert!(!ran.fused);
+        assert_eq!(ran.partitions, expected.partitions);
+        let fallback = Tuning {
+            preagg: Preagg::Always,
+            fallback_after_rows: 1000,
+            ..Default::default()
+        };
+        let ran = run(&case.plan()?, &context(session(123, Some(&fallback)))).await?;
+        assert_eq!(ran.fallbacks, case.outputs);
+        assert_eq!(ran.partitions, expected.partitions);
+        for (preagg, spill) in [
+            (Preagg::Always, false),
+            (Preagg::Auto, false),
+            (Preagg::Never, false),
+            (Preagg::Never, true),
+        ] {
+            let tuning = Tuning {
+                preagg,
+                strings: true,
+                probe_rows: 256,
+                partition_bits: 0,
+                ..Default::default()
+            };
+            let config = session(123, Some(&tuning));
+            let context = if spill {
+                limited(config, 1 << 20)?
+            } else {
+                context(config)
+            };
+            let plan = case.plan()?;
+            let ran = run(&plan, &context).await?;
+            let what = format!("{keys:?} {preagg:?} spill={spill}");
+            assert!(ran.fused, "{what}");
+            assert!(ran.partitions == expected.partitions, "{what}");
+            assert!(in_their_partitions(&case, &ran)?, "{what}");
+            if spill {
+                assert!(
+                    plan.metrics().unwrap().spilled_bytes().unwrap_or(0) > 0,
+                    "{what}"
+                );
+                assert_eq!(ran.fallbacks, 0, "{what}");
+            }
+            assert_eq!(context.memory_pool().reserved(), 0, "{what}");
         }
     }
     Ok(())

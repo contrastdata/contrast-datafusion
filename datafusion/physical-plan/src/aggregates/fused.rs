@@ -5,11 +5,11 @@
 //! Fused hash aggregation, unless `datafusion.execution.fused_aggregation` is turned off.
 //!
 //! `AggregateExec(FinalPartitioned) <- RepartitionExec(Hash) <- AggregateExec(Partial)` over
-//! fixed-width group keys, with at most one string among them, and count / sum / avg / min /
-//! max runs as one operator:
+//! fixed-width and string group keys, with count / sum / avg and numeric or string min / max,
+//! runs as one operator:
 //!
-//! - Group keys pack into one or two words, and a group's aggregate states sit beside its key in
-//!   one row, so that a row of input touches one place in memory.
+//! - Fixed-width columns pack into one or two words. String keys add a hash and a pair of
+//!   words per column. The aggregate states sit beside the key in the same row.
 //! - Phase 1, one task per input partition, begins in the partial aggregation of the plan,
 //!   which aggregates few groups fastest, a column at a time ([`Own`]). It leaves it where
 //!   the groups are many: where that would stop aggregating, where nearly every row starts
@@ -33,14 +33,13 @@
 //! - A row with a null key column has a key with a bit for each column that is null, which
 //!   may take a word more. Such rows are aggregated as the others are, but apart, in a
 //!   table and in partitions of their own, so that the keys of the others stay as they are:
-//!   most nullable columns hold no null. Where such keys would take more words than a key
-//!   may (a string and two full words of other columns), these rows go to one map.
-//! - A key may have one string column. Its row holds the string's length and first 4 bytes
-//!   among its key words, and in the word after them the rest of a string of up to 12
-//!   bytes, or the address of a copy of a longer one in an arena of its task: the 16 bytes
-//!   of an Arrow string view. An arena is reserved as memory that does not spill, and is
-//!   freed with the last rows that point to it: when phase 2 has emitted their groups, or
-//!   after the fallback when they were sent on as states, which hold copies of the strings.
+//!   most nullable columns hold no null. With this path disabled, a separate map handles
+//!   null keys for plans with at most one string key and no string aggregates.
+//! - Each string key or min / max state holds its length and first 4 bytes in one word,
+//!   then the rest of a string of up to 12 bytes, or the address of a longer one. Phase 1
+//!   borrows extrema from the input batch and flushes the winners to its arena before the
+//!   batch goes away. Phase 2 borrows from those arenas or from spill replay buffers.
+//!   String view results can share dense buffers; sparse results copy only live strings.
 //!
 //! Not done: a say for the memory pool in what phase 2 holds for a partition, which it
 //! reserves only once it holds it (no more than a partition's rows and their table).
@@ -54,12 +53,12 @@ use arrow::array::{
     Int32Array, Int64Array, RecordBatch, UInt8Array, UInt16Array, UInt32Array,
     UInt64Array,
 };
-use arrow::buffer::NullBuffer;
+use arrow::buffer::{Buffer, NullBuffer, OffsetBuffer};
 use arrow::compute::{FilterBuilder, can_cast_types, cast, not};
 use arrow::datatypes::{DataType, Float64Type, Int64Type, Schema, SchemaRef, UInt64Type};
 use datafusion_common::hash_utils::create_hashes;
 use datafusion_common::instant::Instant;
-use datafusion_common::{DataFusionError, Result, exec_datafusion_err};
+use datafusion_common::{DataFusionError, Result, exec_datafusion_err, exec_err};
 use datafusion_common_runtime::SpawnedTask;
 use datafusion_execution::memory_pool::{
     MemoryConsumer, MemoryLimit, MemoryReclaimer, MemoryReservation,
@@ -126,7 +125,7 @@ pub(crate) struct Tuning {
     pub(crate) min_hit_inverse: usize,
     /// Most slots a phase 2 table starts with.
     pub(crate) final_slots: usize,
-    /// Whether keys with a string are handled.
+    /// Whether string keys and string extrema are handled.
     pub(crate) strings: bool,
     /// Whether rows with a null key column are partitioned and aggregated as the others
     /// are, by keys with a bit for each column that is null. Otherwise, and where such
@@ -164,7 +163,7 @@ impl Default for Tuning {
     }
 }
 
-/// A group key column: `width` bytes at `shift` of key word `word`, or the string of the key.
+/// A group key column: `width` bytes at `shift` of key word `word`, or a string pair at `word`.
 #[derive(Debug, Clone)]
 struct KeyCol {
     data_type: DataType,
@@ -191,6 +190,8 @@ enum Kind {
     MaxI64,
     MinU64,
     MaxU64,
+    MinStr,
+    MaxStr,
 }
 
 #[derive(Debug, Clone)]
@@ -295,13 +296,11 @@ pub(super) struct FusedPlan {
     state_schema: SchemaRef,
     group_exprs: Vec<Arc<dyn PhysicalExpr>>,
     keys: Vec<KeyCol>,
-    /// Key words: those two rows of one group have equal. With a string in the key they are
-    /// a hash of the key, the words of the other columns, and the string's length and first
-    /// 4 bytes (see [`view_words`]).
+    /// Fixed key words, including the hash when there are string keys.
     k: usize,
-    /// Whether a column of the key is a string. The word after the key words is then the
-    /// rest of a string of up to [`INLINE_BYTES`] bytes, or the address of a longer one.
-    string: bool,
+    /// String key columns, each two words after the fixed key (see [`view_words`]).
+    string_count: usize,
+    extrema: Vec<usize>,
     /// The group columns the exchange hashes.
     hash_cols: Vec<usize>,
     aggs: Vec<Agg>,
@@ -335,7 +334,13 @@ impl FusedPlan {
     }
     /// The words of a row before its state.
     fn kw(&self) -> usize {
-        self.k + self.string as usize
+        self.k + 2 * self.string_count
+    }
+    fn string_offsets(&self) -> impl Iterator<Item = usize> + '_ {
+        let kw = self.kw();
+        (self.k..kw)
+            .step_by(2)
+            .chain(self.extrema.iter().map(move |off| kw + off))
     }
     fn subs(&self) -> usize {
         1 << self.sub_bits
@@ -379,11 +384,7 @@ fn key_cols(
         if is_string(data_type) {
             keys.push(KeyCol {
                 data_type: data_type.clone(),
-                // Views are made from the string words; other strings from their bytes.
-                natural: match data_type {
-                    DataType::Utf8View => DataType::Utf8View,
-                    _ => DataType::Utf8,
-                },
+                natural: data_type.clone(),
                 width: 0,
                 word: 0,
                 shift: 0,
@@ -424,6 +425,9 @@ fn key_cols(
             col.null = Some((first + word, used[word]));
             used[word] += 1;
         }
+    }
+    for (index, col) in keys.iter_mut().filter(|col| col.string).enumerate() {
+        col.word = first + used.len() + 2 * index;
     }
     Some((keys, used.len()))
 }
@@ -492,7 +496,7 @@ pub(super) fn try_plan(agg: &AggregateExec, context: &TaskContext) -> Option<Fus
         return None;
     }
 
-    // Keys: each fixed-width column whole in one word, in order; at most one string.
+    // Keys: each fixed-width column whole in one word, in order, followed by strings.
     let types = group_exprs
         .iter()
         .map(|expr| expr.data_type(&input_schema).ok())
@@ -503,20 +507,19 @@ pub(super) fn try_plan(agg: &AggregateExec, context: &TaskContext) -> Option<Fus
         return None;
     }
     let strings = types.iter().filter(|t| is_string(t)).count();
-    if strings > 1 || (strings == 1 && !cfg.strings) {
+    if strings > 0 && !cfg.strings {
         return None;
     }
-    let string = strings == 1;
+    let string = strings != 0;
     let (keys, fixed) = key_cols(&types, string, false)?;
     if fixed > 2 {
         return None;
     }
-    // The hash and the length, with a string.
-    let k = fixed + 2 * string as usize;
+    let k = fixed + string as usize;
     let null_keys = (cfg.null_keys)
         .then(|| key_cols(&types, string, true))
         .flatten()
-        .map(|(keys, fixed)| (keys, fixed + 2 * string as usize))
+        .map(|(keys, fixed)| (keys, fixed + string as usize))
         .filter(|(_, k)| *k <= 4);
 
     let mut hash_cols = vec![];
@@ -571,6 +574,19 @@ pub(super) fn try_plan(agg: &AggregateExec, context: &TaskContext) -> Option<Fus
                 (DataType::Float64, DataType::Float64) => (Kind::Avg, 2, false),
                 _ => return None,
             },
+            name @ ("min" | "max")
+                if cfg.strings && is_string(&arg_type) && out == arg_type =>
+            {
+                (
+                    if name == "min" {
+                        Kind::MinStr
+                    } else {
+                        Kind::MaxStr
+                    },
+                    2,
+                    true,
+                )
+            }
             name @ ("min" | "max") => {
                 if out != arg_type {
                     return None;
@@ -654,7 +670,15 @@ pub(super) fn try_plan(agg: &AggregateExec, context: &TaskContext) -> Option<Fus
         return None;
     }
 
-    let raw = (cfg.raw && !string)
+    let extrema = aggs
+        .iter()
+        .filter(|agg| matches!(agg.kind, Kind::MinStr | Kind::MaxStr))
+        .map(|agg| agg.off)
+        .collect::<Vec<_>>();
+    if null_keys.is_none() && (strings > 1 || !extrema.is_empty()) {
+        return None;
+    }
+    let raw = (cfg.raw && !string && extrema.is_empty())
         .then(|| raw_plan(&aggs, &input_schema))
         .flatten()
         .filter(|raw| raw.words < w);
@@ -673,7 +697,8 @@ pub(super) fn try_plan(agg: &AggregateExec, context: &TaskContext) -> Option<Fus
         group_exprs,
         keys,
         k,
-        string,
+        string_count: strings,
+        extrema,
         hash_cols,
         aggs,
         w,
@@ -885,6 +910,7 @@ unsafe fn bytes_eq(a: *const u8, b: *const u8, len: usize) -> bool {
 
 /// The most bytes of a string that its row holds itself.
 const INLINE_BYTES: usize = 12;
+const MAX_VIEW_BUFFERS: usize = 64;
 
 /// The two words of the string of a key, as the 16 bytes of an Arrow string view: the
 /// length and the first 4 bytes, then the rest of a string of up to [`INLINE_BYTES`] bytes,
@@ -937,19 +963,57 @@ unsafe fn string_bytes<'a>(row: *const u64, k: usize) -> &'a [u8] {
     }
 }
 
-/// Whether the strings of two keys whose words are equal are: their second words where
-/// they hold the bytes, else the bytes after the first 4 at the addresses.
+/// Compares the string columns after matching the fixed key words.
 ///
 /// # Safety
-/// A string of more than [`INLINE_BYTES`] bytes is readable at each address.
+/// Each key has `count` readable pairs and readable long strings.
 #[inline(always)]
-unsafe fn strings_eq(len: usize, a: u64, b: u64) -> bool {
-    if len <= INLINE_BYTES {
-        return a == b;
-    }
+unsafe fn same_strings(left: *const u64, right: *const u64, count: usize) -> bool {
     // SAFETY: by the contract of this function.
-    a == b
-        || unsafe { bytes_eq((a as *const u8).add(4), (b as *const u8).add(4), len - 4) }
+    unsafe {
+        (0..count).all(|index| {
+            let left = left.add(2 * index);
+            let right = right.add(2 * index);
+            let len = string_len(*left);
+            let (lhs, rhs) = (*left.add(1), *right.add(1));
+            *left == *right
+                && (lhs == rhs
+                    || (len > INLINE_BYTES
+                        && bytes_eq(
+                            (lhs as *const u8).add(4),
+                            (rhs as *const u8).add(4),
+                            len - 4,
+                        )))
+        })
+    }
+}
+
+#[inline]
+unsafe fn update_extreme(
+    kind: Kind,
+    flag: u64,
+    flags: *mut u64,
+    held: *mut u64,
+    value: *const u64,
+) {
+    unsafe {
+        if *flags & flag != 0 {
+            let prefix = |word: u64| ((word >> 32) as u32).swap_bytes();
+            let order = prefix(*value)
+                .cmp(&prefix(*held))
+                .then_with(|| string_bytes(value, 1).cmp(string_bytes(held, 1)));
+            let wins = if kind == Kind::MinStr {
+                order.is_lt()
+            } else {
+                order.is_gt()
+            };
+            if !wins {
+                return;
+            }
+        }
+        *held.cast::<[u64; 2]>() = *value.cast::<[u64; 2]>();
+        *flags |= flag;
+    }
 }
 
 /// The bytes of the strings of groups, in blocks that never move.
@@ -962,6 +1026,27 @@ struct Arena {
 }
 
 impl Arena {
+    #[inline]
+    unsafe fn own_string(&mut self, pair: *mut u64) {
+        unsafe {
+            let len = string_len(*pair);
+            if len > INLINE_BYTES {
+                *pair.add(1) = self.put(*pair.add(1) as *const u8, len) as u64;
+            }
+        }
+    }
+
+    #[inline]
+    unsafe fn copy_keys(&mut self, from: *const u64, to: *mut u64, count: usize) {
+        unsafe {
+            for index in 0..count {
+                let pair = to.add(2 * index);
+                *pair.cast::<[u64; 2]>() = *from.add(2 * index).cast::<[u64; 2]>();
+                self.own_string(pair);
+            }
+        }
+    }
+
     /// Copies `len` bytes from `from`, and returns the address of the copy.
     ///
     /// # Safety
@@ -1046,6 +1131,20 @@ impl<'a> Strings<'a> {
         }
     }
 
+    #[inline(always)]
+    fn pair(&self, row: usize) -> [u64; 2] {
+        let (view, address) = self.view(row);
+        let (first, tail) = view_words(view);
+        [
+            first,
+            if string_len(first) <= INLINE_BYTES {
+                tail
+            } else {
+                address as u64
+            },
+        ]
+    }
+
     /// The view of the string of `row` (see [`view_words`]), and the address of its bytes.
     #[inline(always)]
     fn view(&self, row: usize) -> (u128, usize) {
@@ -1093,7 +1192,7 @@ struct PartBuf {
 /// The strings of a task's arena, and their reservation, from when the task leaves the rows
 /// that point to them: they are freed when the last of those rows is.
 struct HandedStrings {
-    _arena: Arena,
+    buffers: Vec<Buffer>,
     _reservation: MemoryReservation,
 }
 
@@ -1177,6 +1276,9 @@ unsafe fn update(
     // SAFETY: by the contract of this function.
     unsafe {
         match agg.kind {
+            Kind::MinStr | Kind::MaxStr => {
+                unreachable!("string extrema use the null-key lane")
+            }
             Kind::CountStar => {
                 for address in states {
                     *(*address as *mut u64).add(off) += 1;
@@ -1305,6 +1407,20 @@ unsafe fn combine(plan: &FusedPlan, into: &[usize], from: &[usize]) {
                         *d += *s;
                         let (d, s) = (d.add(1), *s.add(1));
                         *d = (f64::from_bits(*d) + f64::from_bits(s)).to_bits();
+                    }
+                }
+                Kind::MinStr | Kind::MaxStr => {
+                    for (dest, source) in into.iter().zip(from) {
+                        let (dest, source) = (*dest as *mut u64, *source as *const u64);
+                        if *source.add(foff) & flag != 0 {
+                            update_extreme(
+                                agg.kind,
+                                flag,
+                                dest.add(foff),
+                                dest.add(off),
+                                source.add(off),
+                            );
+                        }
                     }
                 }
                 Kind::MinI64 | Kind::MaxI64 | Kind::MinU64 | Kind::MaxU64 => {
@@ -1873,6 +1989,7 @@ impl Fused {
                     if bufs.is_empty() && raws.is_empty() {
                         continue;
                     }
+                    let previous = strings.len();
                     strings.extend(
                         bufs.iter()
                             .chain(&raws)
@@ -1880,6 +1997,21 @@ impl Fused {
                     );
                     strings.sort_unstable_by_key(Arc::as_ptr);
                     strings.dedup_by(|a, b| Arc::ptr_eq(a, b));
+                    if strings.len() != previous {
+                        phase2.buffers.clear();
+                        let count = strings
+                            .iter()
+                            .map(|owner| owner.buffers.len())
+                            .sum::<usize>();
+                        if count <= MAX_VIEW_BUFFERS {
+                            phase2.buffers.extend(
+                                strings
+                                    .iter()
+                                    .flat_map(|owner| owner.buffers.iter().cloned()),
+                            );
+                            phase2.buffers.sort_unstable_by_key(Buffer::as_ptr);
+                        }
+                    }
                     let timer = elapsed.timer();
                     let bytes: usize =
                         bufs.iter().chain(&raws).map(|buf| buf.bytes).sum();
@@ -1934,8 +2066,8 @@ fn side_groups(
     for (key, held) in groups.iter() {
         if (held[0] % plan.outputs as u64) as usize == partition {
             let (words, bytes) = key;
-            if plan.string {
-                let fixed = plan.k - 2;
+            if plan.string_count != 0 {
+                let fixed = plan.k - 1;
                 rows.push(1);
                 rows.extend_from_slice(&words[1..=fixed]);
                 // SAFETY: the bytes are readable while the map holds them.
@@ -1954,7 +2086,7 @@ fn side_groups(
             masks.push(words[0] as u32);
         }
     }
-    build_rows(plan, &rows, Some(&masks), batch_size, state, batches)
+    build_rows(plan, &rows, Some(&masks), batch_size, state, batches, &[])
 }
 
 /// What phase 1 made for output partition `partition`, as the states of a partial aggregation:
@@ -2011,7 +2143,9 @@ fn states_stream(
                     let mut batches = vec![];
                     for chunk in addresses.chunks(batch_size) {
                         // SAFETY: the addresses are those of rows of `bufs` and `states`.
-                        batches.push(unsafe { build(plan, chunk, None, Form::States)? });
+                        batches.push(unsafe {
+                            build(plan, chunk, None, Form::States, &[])?
+                        });
                     }
                     drop((bufs, states));
                     shared.reservation.shrink(bytes);
@@ -2081,23 +2215,29 @@ unsafe fn zero_row(row: *mut u64, stride: usize) {
 }
 
 /// An aggregate over the rows of one batch: where its argument's values are.
-struct Op {
+struct Op<'a> {
     kind: Kind,
     off: usize,
     flag: u64,
     /// The values, 8 bytes each, of the kinds that read them.
     values: *const u64,
+    strings: Option<Strings<'a>>,
     /// The validity of the argument, where some of it is null.
     nulls: Option<NullBuffer>,
 }
 
-impl Op {
-    fn new(agg: &Agg, array: Option<&ArrayRef>) -> Self {
+impl<'a> Op<'a> {
+    fn new(agg: &Agg, array: Option<&'a ArrayRef>) -> Self {
         let some = |nulls: Option<&NullBuffer>| {
             nulls.filter(|nulls| nulls.null_count() > 0).cloned()
         };
+        let mut strings = None;
         let (values, nulls) = match (agg.kind, array) {
             (Kind::CountStar, _) | (_, None) => (std::ptr::null(), None),
+            (Kind::MinStr | Kind::MaxStr, Some(array)) => {
+                strings = Some(Strings::new(array));
+                (std::ptr::null(), some(array.nulls()))
+            }
             (Kind::Count, Some(array)) => {
                 (std::ptr::null(), some(array.logical_nulls().as_ref()))
             }
@@ -2119,6 +2259,7 @@ impl Op {
             off: agg.off,
             flag: agg.flag,
             values,
+            strings,
             nulls,
         }
     }
@@ -2129,7 +2270,7 @@ impl Op {
 /// # Safety
 /// `state` is the address of `plan.w` writable words, and `row` is a row of the batch of `op`.
 #[inline(always)]
-unsafe fn apply_one(op: &Op, foff: usize, state: *mut u64, row: usize) {
+unsafe fn apply_one(op: &Op<'_>, foff: usize, state: *mut u64, row: usize) {
     // SAFETY: by the contract of this function.
     unsafe {
         let s = state.add(op.off);
@@ -2143,6 +2284,10 @@ unsafe fn apply_one(op: &Op, foff: usize, state: *mut u64, row: usize) {
             return;
         }
         match op.kind {
+            Kind::MinStr | Kind::MaxStr => {
+                let value = op.strings.as_ref().expect("string argument").pair(row);
+                update_extreme(op.kind, op.flag, state.add(foff), s, value.as_ptr());
+            }
             Kind::CountStar | Kind::Count => *s += 1,
             Kind::SumI64 | Kind::SumU64 => {
                 *s = (*s).wrapping_add(*op.values.add(row));
@@ -2185,7 +2330,7 @@ unsafe fn apply_one(op: &Op, foff: usize, state: *mut u64, row: usize) {
 /// # Safety
 /// `state` is the address of `plan.w` writable words, and the rows are of the batch of `ops`.
 #[inline(always)]
-unsafe fn apply_run(ops: &[Op], foff: usize, state: *mut u64, row: usize, n: usize) {
+unsafe fn apply_run(ops: &[Op<'_>], foff: usize, state: *mut u64, row: usize, n: usize) {
     // SAFETY: by the contract of this function.
     unsafe {
         if n == 1 {
@@ -2219,6 +2364,7 @@ unsafe fn apply_value(agg: &Agg, foff: usize, state: *mut u64, value: u64) {
     unsafe {
         let s = state.add(agg.off);
         match agg.kind {
+            Kind::MinStr | Kind::MaxStr => unreachable!("no raw string states"),
             Kind::CountStar | Kind::Count => *s += 1,
             Kind::SumI64 | Kind::SumU64 => {
                 *s = (*s).wrapping_add(value);
@@ -2315,7 +2461,7 @@ fn raw_states(plan: &FusedPlan, bufs: &[&PartBuf], states: &mut Vec<u64>) {
 
 /// What the states of a batch of the partial aggregation of the plan add to the states of
 /// their groups: `states` holds a column for each state of each aggregate, in order.
-fn state_ops(plan: &FusedPlan, states: &[Option<ArrayRef>]) -> Vec<Op> {
+fn state_ops<'a>(plan: &FusedPlan, states: &'a [Option<ArrayRef>]) -> Vec<Op<'a>> {
     let mut columns = states.iter().map(|state| state.as_ref());
     let mut next = || columns.next().flatten().expect("a column for each state");
     let mut ops = vec![];
@@ -2326,6 +2472,7 @@ fn state_ops(plan: &FusedPlan, states: &[Option<ArrayRef>]) -> Vec<Op> {
             off,
             flag: 0,
             values,
+            strings: None,
             nulls: None,
         };
         match agg.kind {
@@ -2342,6 +2489,7 @@ fn state_ops(plan: &FusedPlan, states: &[Option<ArrayRef>]) -> Vec<Op> {
                     off: agg.off + 1,
                     flag: 0,
                     values: sums.values().as_ptr().cast::<u64>(),
+                    strings: None,
                     nulls: sums.nulls().filter(|n| n.null_count() > 0).cloned(),
                 });
             }
@@ -2556,10 +2704,8 @@ struct Phase1<const K: usize> {
     raw_cursors: Vec<[usize; 2]>,
     raw_scratch: Vec<u64>,
     keys: Vec<[u64; K]>,
-    /// The addresses of the strings of the keys of a chunk, in its batch.
-    strings: Vec<usize>,
-    /// The second string words of the keys of a chunk (see [`view_words`]).
-    tails: Vec<u64>,
+    /// String key pairs in row order, borrowing long values from the current batch.
+    strings: Vec<u64>,
     /// The long strings of the groups that left the batch they came in.
     arena: Arena,
     /// The bytes of the arena reserved.
@@ -2633,7 +2779,6 @@ impl<const K: usize> Phase1<K> {
             },
             keys: vec![],
             strings: vec![],
-            tails: vec![],
             arena: Arena::default(),
             arena_reserved: 0,
             exchange_hashes: vec![],
@@ -2743,7 +2888,11 @@ impl<const K: usize> Phase1<K> {
                 self.next_block(part, stride, false);
             }
             let cursor = self.cursors.get_unchecked_mut(part);
-            copy_row(row, cursor[0] as *mut u64, stride);
+            let output = cursor[0] as *mut u64;
+            copy_row(row, output, stride);
+            for off in &self.plan.extrema {
+                self.arena.own_string(output.add(self.plan.kw() + off));
+            }
             cursor[0] += stride * 8;
         }
     }
@@ -2807,6 +2956,23 @@ impl<const K: usize> Phase1<K> {
     ) -> Result<()> {
         let plan = Arc::clone(&self.plan);
         let rows = groups[0].len();
+        if plan.string_count != 0 || !plan.extrema.is_empty() {
+            for array in groups.iter().chain(args.iter().flatten()) {
+                if array.data_type() == &DataType::LargeUtf8 {
+                    let array = array.as_string::<i64>();
+                    if array.value_data().len() > u32::MAX as usize
+                        && array
+                            .value_offsets()
+                            .windows(2)
+                            .any(|offsets| offsets[1] - offsets[0] > i64::from(u32::MAX))
+                    {
+                        return Err(exec_datafusion_err!(
+                            "String exceeds fused aggregation's 32-bit length limit"
+                        ));
+                    }
+                }
+            }
+        }
         // Rows with a null key column are aggregated apart: their keys take more bits.
         let mut nulls: Option<NullBuffer> = None;
         for array in groups {
@@ -3043,10 +3209,14 @@ impl<const K: usize> Phase1<K> {
             self.batch_raw::<SKIPS>(raw, &key_data, &key_nulls, args, skip);
             return Ok(());
         }
-        let string = plan.string;
-        let strings = (plan.keys.iter().zip(groups).zip(&key_nulls))
-            .find(|((col, _), _)| col.string)
-            .map(|((_, array), nulls)| (Strings::new(array), nulls));
+        let string = plan.string_count != 0;
+        let strings = plan
+            .keys
+            .iter()
+            .zip(groups)
+            .filter(|(col, _)| col.string)
+            .map(|(col, array)| (Strings::new(array), col.null, array.nulls()))
+            .collect::<Vec<_>>();
         let ops = if states {
             state_ops(&plan, args)
         } else {
@@ -3066,9 +3236,9 @@ impl<const K: usize> Phase1<K> {
         // key with a string is made of them.
         self.hash(groups)?;
 
-        // The key of the row before, where it went, and its string.
+        // The key of the row before and where it went.
         let mut last: Option<([u64; K], *mut u64)> = None;
-        let mut last_string = 0usize;
+        let mut used_table = false;
         let mut lo = 0;
         while lo < rows {
             let n = CHUNK.min(rows - lo);
@@ -3105,34 +3275,34 @@ impl<const K: usize> Phase1<K> {
                     }
                 }
             }
-            if let Some((strings, nulls)) = &strings {
-                self.strings.clear();
-                self.tails.clear();
-                for ((i, key), exchange) in self
-                    .keys
-                    .iter_mut()
-                    .enumerate()
-                    .zip(&self.exchange_hashes[lo..lo + n])
-                {
-                    let (mut view, mut address) = strings.view(lo + i);
-                    if let Some(((word, shift), nulls)) = nulls
-                        && nulls.is_null(lo + i)
-                    {
-                        (view, address) = (0, 0);
-                        key[*word] |= 1 << shift;
+            if string {
+                self.strings.resize(n * (kw - K), 0);
+                for (index, (column, bit, nulls)) in strings.iter().enumerate() {
+                    for (row, key) in self.keys.iter_mut().enumerate() {
+                        let pair = if nulls.is_some_and(|valid| valid.is_null(lo + row)) {
+                            if let Some((word, shift)) = bit {
+                                key[*word] |= 1 << shift;
+                            }
+                            [0; 2]
+                        } else {
+                            column.pair(lo + row)
+                        };
+                        let start = row * (kw - K) + 2 * index;
+                        self.strings[start..start + 2].copy_from_slice(&pair);
                     }
+                }
+                for (key, exchange) in
+                    self.keys.iter_mut().zip(&self.exchange_hashes[lo..])
+                {
                     // The exchange's hash chooses the output partition, so the bits that
                     // choose the rest must not be its own.
                     key[0] = mix(*exchange).max(1);
-                    let (first, tail) = view_words(view);
-                    key[K - 1] = first;
-                    self.strings.push(address);
-                    self.tails.push(tail);
                 }
             }
 
             // States go straight to their partitions: each is a group already.
             let bypass = self.bypass_left > 0 || states;
+            used_table |= !bypass;
             let mut hits = 0;
             let mut passed = 0;
             let mut evicted = 0;
@@ -3176,33 +3346,16 @@ impl<const K: usize> Phase1<K> {
                         continue;
                     }
                     let key = *self.keys.get_unchecked(i);
-                    // The string's bytes in the batch, its length, and its second word:
-                    // the address of a copy where it is long.
-                    let (text, len, tail) = if string {
-                        let text = *self.strings.get_unchecked(i);
-                        let len = string_len(key[K - 1]);
-                        let tail = if len <= INLINE_BYTES {
-                            *self.tails.get_unchecked(i)
-                        } else {
-                            text as u64
-                        };
-                        (text as *const u8, len, tail)
-                    } else {
-                        (std::ptr::null(), 0, 0)
-                    };
+                    let text = self.strings.as_ptr().add(i * (kw - K));
                     // The rows after this one with its key are of its group too.
                     let mut end = i + 1;
                     while end < n
                         && *self.keys.get_unchecked(end) == key
                         && (!string
-                            || strings_eq(
-                                len,
-                                if len <= INLINE_BYTES {
-                                    *self.tails.get_unchecked(end)
-                                } else {
-                                    *self.strings.get_unchecked(end) as u64
-                                },
-                                tail,
+                            || same_strings(
+                                text,
+                                self.strings.as_ptr().add(end * (kw - K)),
+                                plan.string_count,
                             ))
                         && !(SKIPS && skip.is_some_and(|skip| skip.skips(lo + end)))
                     {
@@ -3210,7 +3363,8 @@ impl<const K: usize> Phase1<K> {
                     }
                     let state = if let Some((last_key, state)) = last
                         && last_key == key
-                        && (!string || strings_eq(len, last_string as u64, tail))
+                        && (!string
+                            || same_strings(text, state.sub(kw - K), plan.string_count))
                     {
                         hits += 1;
                         state
@@ -3223,11 +3377,7 @@ impl<const K: usize> Phase1<K> {
                             *row.add(word) = *value;
                         }
                         if string {
-                            *row.add(K) = if len <= INLINE_BYTES {
-                                tail
-                            } else {
-                                self.arena.put(text, len) as u64
-                            };
+                            self.arena.copy_keys(text, row.add(K), plan.string_count);
                         }
                         *self.scratch_parts.get_unchecked_mut(passed) =
                             part_of(i, hash_of(&key, string));
@@ -3255,7 +3405,10 @@ impl<const K: usize> Phase1<K> {
                                 same &= held == *value;
                                 empty &= held == 0;
                             }
-                            if same && (!string || strings_eq(len, *p.add(K), tail)) {
+                            if same
+                                && (!string
+                                    || same_strings(text, p.add(K), plan.string_count))
+                            {
                                 found = slot;
                                 break;
                             }
@@ -3284,11 +3437,7 @@ impl<const K: usize> Phase1<K> {
                                 *p.add(word) = *value;
                             }
                             if string {
-                                *p.add(K) = if len <= INLINE_BYTES {
-                                    tail
-                                } else {
-                                    self.arena.put(text, len) as u64
-                                };
+                                self.arena.copy_keys(text, p.add(K), plan.string_count);
                             }
                             *self.slot_part.get_unchecked_mut(slot) = part_of(i, hash);
                             p.add(kw)
@@ -3297,7 +3446,6 @@ impl<const K: usize> Phase1<K> {
                     hits += end - i - 1;
                     apply_run(&ops, foff, state, lo + i, end - i);
                     last = Some((key, state));
-                    last_string = tail as usize;
                     i = end;
                 }
             }
@@ -3344,6 +3492,10 @@ impl<const K: usize> Phase1<K> {
                 }
             }
             lo += n;
+        }
+        if used_table && !plan.extrema.is_empty() {
+            self.flush();
+            self.reset();
         }
         if self.arena.bytes > self.arena_reserved {
             self.reserve_arena();
@@ -3560,7 +3712,7 @@ impl<const K: usize> Phase1<K> {
         let rows = hashes.len();
         let mut keys = vec![([0u64; 3], Vec::<u8>::new()); rows];
         // With a string, the words of the fixed-width columns come after the hash.
-        let first = plan.string as usize;
+        let first = (plan.string_count != 0) as usize;
         for (i, (col, array)) in plan.keys.iter().zip(groups).enumerate() {
             let nulls = array.logical_nulls();
             if col.string {
@@ -3727,7 +3879,7 @@ impl<const K: usize> Phase1<K> {
         let mut batches = vec![];
         for chunk in addresses.chunks(batch_size) {
             // SAFETY: the addresses are those of rows of the blocks, which are freed below.
-            let batch = unsafe { build(&plan, chunk, None, Form::States)? };
+            let batch = unsafe { build(&plan, chunk, None, Form::States, &[])? };
             // The reader gives it back.
             self.shared.reservation.grow(batch.get_array_memory_size());
             batches.push(batch);
@@ -3810,7 +3962,16 @@ impl<const K: usize> Phase1<K> {
         let reservation = self.shared.strings.split(self.arena.bytes);
         self.arena_reserved = 0;
         Some(Arc::new(HandedStrings {
-            _arena: std::mem::take(&mut self.arena),
+            buffers: {
+                let arena = std::mem::take(&mut self.arena);
+                arena
+                    .full
+                    .into_iter()
+                    .chain([arena.cur])
+                    .filter(|block| !block.is_empty())
+                    .map(Buffer::from_vec)
+                    .collect()
+            },
             _reservation: reservation,
         }))
     }
@@ -4115,10 +4276,7 @@ enum Values {
     I16(Vec<i16>),
     I32(Vec<i32>),
     I64(Vec<i64>),
-    /// The ends of the strings, and their bytes.
-    Str(Vec<i32>, Vec<u8>),
-    /// The views of the strings, and the buffers of the bytes of the long ones.
-    View(Vec<u128>, Vec<Vec<u8>>),
+    Strings(usize),
     U8(Vec<u8>),
     U16(Vec<u16>),
     U32(Vec<u32>),
@@ -4152,6 +4310,92 @@ fn string_bytes_of(rows: &[usize], k: usize, inline: usize) -> usize {
         .sum()
 }
 
+unsafe fn build_strings(
+    data_type: &DataType,
+    rows: &[usize],
+    offset: usize,
+    nulls: Option<NullBuffer>,
+    buffers: &[Buffer],
+) -> Result<ArrayRef> {
+    let second = offset + 1;
+    if *data_type != DataType::Utf8View {
+        let total = string_bytes_of(rows, second, 0);
+        if *data_type == DataType::Utf8 && total > i32::MAX as usize {
+            return exec_err!(
+                "Fused aggregation string output exceeds Utf8 offset range"
+            );
+        }
+        let mut bytes = Vec::with_capacity(total);
+        let lengths = rows.iter().map(|row| {
+            let text = unsafe { string_bytes(*row as *const u64, second) };
+            bytes.extend_from_slice(text);
+            text.len()
+        });
+        if *data_type == DataType::LargeUtf8 {
+            let offsets = OffsetBuffer::<i64>::from_lengths(lengths);
+            return Ok(Arc::new(unsafe {
+                arrow::array::LargeStringArray::new_unchecked(
+                    offsets,
+                    bytes.into(),
+                    nulls,
+                )
+            }));
+        }
+        let offsets = OffsetBuffer::<i32>::from_lengths(lengths);
+        return Ok(Arc::new(unsafe {
+            arrow::array::StringArray::new_unchecked(offsets, bytes.into(), nulls)
+        }));
+    }
+    let long = string_bytes_of(rows, second, INLINE_BYTES);
+    let share = long != 0
+        && !buffers.is_empty()
+        && buffers.len() <= MAX_VIEW_BUFFERS
+        && buffers.iter().map(Buffer::capacity).sum::<usize>() <= long.saturating_mul(4);
+    let mut views = Vec::with_capacity(rows.len());
+    let mut output = if share { buffers.to_vec() } else { vec![] };
+    let mut compact = Vec::with_capacity(if share {
+        0
+    } else {
+        long.min(u32::MAX as usize)
+    });
+    for row in rows {
+        let pair = unsafe { (*row as *const u64).add(offset).cast::<[u64; 2]>().read() };
+        let [first, tail] = pair;
+        let len = string_len(first);
+        if len <= INLINE_BYTES {
+            views.push(u128::from(first) | (u128::from(tail) << 64));
+            continue;
+        }
+        let (index, position) = if share {
+            let index = buffers
+                .partition_point(|buffer| buffer.as_ptr() as usize <= tail as usize)
+                .checked_sub(1)
+                .ok_or_else(|| exec_datafusion_err!("Missing fused string buffer"))?;
+            let position = tail as usize - buffers[index].as_ptr() as usize;
+            if position > u32::MAX as usize || position + len > buffers[index].len() {
+                return exec_err!("Invalid fused string buffer offset");
+            }
+            (index, position)
+        } else {
+            if compact.len() + len > u32::MAX as usize {
+                output.push(Buffer::from_vec(std::mem::take(&mut compact)));
+            }
+            let position = compact.len();
+            compact.extend_from_slice(unsafe { string_bytes(pair.as_ptr(), 1) });
+            (output.len(), position)
+        };
+        views.push(
+            u128::from(first) | ((index as u128) << 64) | ((position as u128) << 96),
+        );
+    }
+    if !compact.is_empty() {
+        output.push(Buffer::from_vec(compact));
+    }
+    Ok(Arc::new(unsafe {
+        arrow::array::StringViewArray::new_unchecked(views.into(), output.into(), nulls)
+    }))
+}
+
 /// A batch of the groups whose rows `[key][state]` are at the addresses `rows`; `masks` says
 /// which key columns of each are null.
 ///
@@ -4162,6 +4406,7 @@ unsafe fn build(
     rows: &[usize],
     masks: Option<&[u32]>,
     form: Form,
+    buffers: &[Buffer],
 ) -> Result<RecordBatch> {
     let state = form == Form::States;
     let n = rows.len();
@@ -4172,18 +4417,7 @@ unsafe fn build(
         .keys
         .iter()
         .map(|col| match &col.natural {
-            // The bytes of the strings, which a buffer that grows would copy again.
-            DataType::Utf8View => {
-                let long = string_bytes_of(rows, k, INLINE_BYTES);
-                Values::View(
-                    Vec::with_capacity(n),
-                    vec![Vec::with_capacity(long.min(u32::MAX as usize))],
-                )
-            }
-            _ if col.string => Values::Str(
-                Vec::with_capacity(n),
-                Vec::with_capacity(string_bytes_of(rows, k, 0)),
-            ),
+            _ if col.string => Values::Strings(col.word),
             DataType::Int8 => Values::I8(Vec::with_capacity(n)),
             DataType::Int16 => Values::I16(Vec::with_capacity(n)),
             DataType::Int32 => Values::I32(Vec::with_capacity(n)),
@@ -4207,6 +4441,7 @@ unsafe fn build(
                 Values::U64(Vec::with_capacity(n))
             }
             Kind::SumF64 | Kind::Avg => Values::F64(Vec::with_capacity(n)),
+            Kind::MinStr | Kind::MaxStr => Values::Strings(kw + agg.off),
         })
         .collect::<Vec<_>>();
     // Whether each group has a value, for the aggregates that may have none.
@@ -4246,46 +4481,7 @@ unsafe fn build(
                 Values::U16(values) => column!(values, u16, u16),
                 Values::U32(values) => column!(values, u32, u32),
                 Values::U64(values) => column!(values, u64, u64),
-                Values::View(views, buffers) => {
-                    for row in block {
-                        let (first, second) = (word(row, k - 1), word(row, k));
-                        let len = string_len(first);
-                        if len <= INLINE_BYTES {
-                            views.push(u128::from(first) | (u128::from(second) << 64));
-                            continue;
-                        }
-                        // An offset into a buffer is of 32 bits.
-                        if buffers
-                            .last()
-                            .is_none_or(|buffer| buffer.len() + len > u32::MAX as usize)
-                        {
-                            buffers.push(Vec::with_capacity(len.max(1 << 16)));
-                        }
-                        let index = buffers.len() - 1;
-                        let buffer = &mut buffers[index];
-                        let offset = buffer.len();
-                        // SAFETY: the row has `k + 1` words, and its long string is
-                        // readable while its arena is.
-                        buffer.extend_from_slice(unsafe {
-                            string_bytes(*row as *const u64, k)
-                        });
-                        views.push(
-                            u128::from(first)
-                                | ((index as u128) << 64)
-                                | ((offset as u128) << 96),
-                        );
-                    }
-                }
-                Values::Str(ends, bytes) => {
-                    for row in block {
-                        // SAFETY: the row has `k + 1` words, and its long string is
-                        // readable while its arena is.
-                        bytes.extend_from_slice(unsafe {
-                            string_bytes(*row as *const u64, k)
-                        });
-                        ends.push(bytes.len() as i32);
-                    }
-                }
+                Values::Strings(_) => {}
                 Values::F64(_) => unreachable!("no key is a float"),
             }
         }
@@ -4334,6 +4530,7 @@ unsafe fn build(
             }
             let off = kw + agg.off;
             match values {
+                Values::Strings(_) => {}
                 Values::F64(values) if counts.is_some() => {
                     let counts = counts.as_mut().expect("checked");
                     counts.extend(block.iter().map(|row| word(row, off)));
@@ -4367,48 +4564,25 @@ unsafe fn build(
         }
     }
 
-    let array = |values: Values, nulls: Option<NullBuffer>| -> ArrayRef {
-        match values {
+    let array = |values: Values,
+                 nulls: Option<NullBuffer>,
+                 data_type: &DataType|
+     -> Result<ArrayRef> {
+        let result: ArrayRef = match values {
             Values::I8(values) => Arc::new(Int8Array::new(values.into(), nulls)),
             Values::I16(values) => Arc::new(Int16Array::new(values.into(), nulls)),
             Values::I32(values) => Arc::new(Int32Array::new(values.into(), nulls)),
             Values::I64(values) => Arc::new(Int64Array::new(values.into(), nulls)),
-            Values::View(views, buffers) => {
-                // Without long strings, no buffer.
-                let buffers = buffers
-                    .into_iter()
-                    .filter(|buffer| !buffer.is_empty())
-                    .map(arrow::buffer::Buffer::from_vec);
-                // SAFETY: each view is that of a string, whole: held in it where it is
-                // short, else of its bytes in the buffer and at the offset it says.
-                Arc::new(unsafe {
-                    arrow::array::StringViewArray::new_unchecked(
-                        views.into(),
-                        buffers.collect(),
-                        nulls,
-                    )
-                })
-            }
-            Values::Str(ends, bytes) => {
-                let mut offsets = Vec::with_capacity(ends.len() + 1);
-                offsets.push(0i32);
-                offsets.extend_from_slice(&ends);
-                // SAFETY: the offsets start at 0 and do not decrease, and the bytes are those
-                // of strings, whole.
-                Arc::new(unsafe {
-                    arrow::array::StringArray::new_unchecked(
-                        arrow::buffer::OffsetBuffer::new_unchecked(offsets.into()),
-                        bytes.into(),
-                        nulls,
-                    )
-                })
+            Values::Strings(offset) => {
+                return unsafe { build_strings(data_type, rows, offset, nulls, buffers) };
             }
             Values::U8(values) => Arc::new(UInt8Array::new(values.into(), nulls)),
             Values::U16(values) => Arc::new(UInt16Array::new(values.into(), nulls)),
             Values::U32(values) => Arc::new(UInt32Array::new(values.into(), nulls)),
             Values::U64(values) => Arc::new(UInt64Array::new(values.into(), nulls)),
             Values::F64(values) => Arc::new(Float64Array::new(values.into(), nulls)),
-        }
+        };
+        Ok(result)
     };
     let mut columns: Vec<ArrayRef> = Vec::with_capacity(plan.schema.fields().len());
     for (i, (col, values)) in plan.keys.iter().zip(key_values).enumerate() {
@@ -4427,7 +4601,7 @@ unsafe fn build(
         let nulls = valid
             .filter(|valid: &Vec<bool>| valid.iter().any(|valid| !valid))
             .map(NullBuffer::from);
-        let array = array(values, nulls);
+        let array = array(values, nulls, &col.data_type)?;
         columns.push(if col.natural == col.data_type {
             array
         } else {
@@ -4447,10 +4621,10 @@ unsafe fn build(
         if let Some(counts) = counts {
             // As the partial aggregation gives them: both null for a group without a value.
             columns.push(Arc::new(UInt64Array::new(counts.into(), nulls.clone())));
-            columns.push(array(values, nulls));
+            columns.push(array(values, nulls, &agg.out)?);
             continue;
         }
-        let array = array(values, nulls);
+        let array = array(values, nulls, &agg.out)?;
         columns.push(if array.data_type() == &agg.out {
             array
         } else {
@@ -4473,6 +4647,7 @@ fn build_rows(
     batch_size: usize,
     state: bool,
     batches: &mut Vec<RecordBatch>,
+    buffers: &[Buffer],
 ) -> Result<()> {
     let stride = plan.stride();
     let addresses = rows
@@ -4484,7 +4659,7 @@ fn build_rows(
             masks.map(|masks| &masks[i * batch_size..i * batch_size + chunk.len()]);
         // SAFETY: each address is that of a row of `rows`.
         let form = if state { Form::States } else { Form::Results };
-        batches.push(unsafe { build(plan, chunk, masks, form)? });
+        batches.push(unsafe { build(plan, chunk, masks, form, buffers)? });
     }
     Ok(())
 }
@@ -4499,6 +4674,7 @@ const ADDRESS_BITS: u32 = 48;
 /// the rows of a group that come later are merged into its first.
 struct Phase2 {
     plan: Arc<FusedPlan>,
+    buffers: Vec<Buffer>,
     /// Open addressing: bits of the hash above the address of a group's row; 0 if empty.
     slots: Vec<u64>,
     /// The addresses of the groups' rows, in the order they were first seen.
@@ -4559,6 +4735,7 @@ impl Phase2 {
     fn new(plan: Arc<FusedPlan>) -> Self {
         Self {
             plan,
+            buffers: vec![],
             slots: vec![],
             heads: vec![],
             hashes: vec![],
@@ -4590,7 +4767,7 @@ impl Phase2 {
             unsafe {
                 std::ptr::copy_nonoverlapping(*head as *const u64, key.as_mut_ptr(), K)
             };
-            let hash = hash_of(&key, self.plan.string);
+            let hash = hash_of(&key, self.plan.string_count != 0);
             let mut pos = hash as usize & mask;
             while self.slots[pos] != 0 {
                 pos = (pos + 1) & mask;
@@ -4680,7 +4857,7 @@ impl Phase2 {
                         let mut key = [0u64; K];
                         key.copy_from_slice(&row[..K]);
                         // The bits after those that chose the partition.
-                        let hash = hash_of(&key, plan.string) << plan.sub_bits;
+                        let hash = hash_of(&key, plan.string_count != 0) << plan.sub_bits;
                         self.parts[(hash >> shift) as usize][form].extend_from_slice(row);
                     }
                 }
@@ -4727,7 +4904,7 @@ impl Phase2 {
         }
         let plan = Arc::clone(&self.plan);
         let stride = plan.stride();
-        let (string, kw) = (plan.string, plan.kw());
+        let (string, kw) = (plan.string_count != 0, plan.kw());
         // The rows bound the groups from above. Where they are many more than the groups a
         // table sized for them would not fit the cache, so it starts no larger than
         // `final_slots` and grows. It fills to 13/16.
@@ -4761,12 +4938,15 @@ impl Phase2 {
                             )
                         };
                         self.hashes.push(hash_of(&key, string));
-                        let len = string_len(key[K - 1]);
-                        if string && len > INLINE_BYTES {
+                        if string {
+                            let len = string_len(unsafe { *base.add(row * stride + K) });
+                            if len <= INLINE_BYTES {
+                                continue;
+                            }
                             // Long strings are far apart, where phase 1 left them.
                             // SAFETY: the row is within the block.
                             let text =
-                                unsafe { *base.add(row * stride + K) } as *const u64;
+                                unsafe { *base.add(row * stride + K + 1) } as *const u64;
                             prefetch(text);
                             if len > 64 {
                                 prefetch(text.wrapping_byte_add(64));
@@ -4802,10 +4982,10 @@ impl Phase2 {
                                     }
                                     if same
                                         && (!string
-                                            || strings_eq(
-                                                string_len(*row.add(K - 1)),
-                                                *first.add(K),
-                                                *row.add(K),
+                                            || same_strings(
+                                                first.add(K),
+                                                row.add(K),
+                                                plan.string_count,
                                             ))
                                     {
                                         self.into.push(first.add(kw) as usize);
@@ -4960,7 +5140,9 @@ impl Phase2 {
         let whole = self.heads.len() / batch_size * batch_size;
         for chunk in self.heads[..whole].chunks(batch_size) {
             // SAFETY: the heads are addresses of rows.
-            batches.push(unsafe { build(&plan, chunk, None, Form::Results)? });
+            batches.push(unsafe {
+                build(&plan, chunk, None, Form::Results, &self.buffers)?
+            });
         }
         for head in &self.heads[whole..] {
             // SAFETY: a head is the address of a row of `stride` words.
@@ -4970,7 +5152,15 @@ impl Phase2 {
         }
         self.heads.clear();
         if self.carry.len() >= batch_size * stride {
-            build_rows(&plan, &self.carry, None, batch_size, false, batches)?;
+            build_rows(
+                &plan,
+                &self.carry,
+                None,
+                batch_size,
+                false,
+                batches,
+                &self.buffers,
+            )?;
             self.carry.clear();
         }
         let Some(raw) = &plan.raw else {
@@ -4985,7 +5175,7 @@ impl Phase2 {
         let whole = self.raw_heads.len() / batch_size * batch_size;
         for chunk in self.raw_heads[..whole].chunks(batch_size) {
             // SAFETY: the raw heads are addresses of raw rows.
-            batches.push(unsafe { build(&plan, chunk, None, Form::Raw)? });
+            batches.push(unsafe { build(&plan, chunk, None, Form::Raw, &[])? });
         }
         for head in &self.raw_heads[whole..] {
             // SAFETY: a raw head is the address of a raw row of `width` words.
@@ -5015,14 +5205,22 @@ impl Phase2 {
             .collect::<Vec<_>>();
         for chunk in addresses.chunks(batch_size) {
             // SAFETY: each address is that of a raw row of the carry.
-            batches.push(unsafe { build(&self.plan, chunk, None, Form::Raw)? });
+            batches.push(unsafe { build(&self.plan, chunk, None, Form::Raw, &[])? });
         }
         self.raw_carry.clear();
         Ok(())
     }
 
     fn flush(&mut self, batch_size: usize, batches: &mut Vec<RecordBatch>) -> Result<()> {
-        build_rows(&self.plan, &self.carry, None, batch_size, false, batches)?;
+        build_rows(
+            &self.plan,
+            &self.carry,
+            None,
+            batch_size,
+            false,
+            batches,
+            &self.buffers,
+        )?;
         self.carry.clear();
         self.flush_raw(batch_size, batches)
     }
@@ -5074,7 +5272,7 @@ mod spill {
         /// Statistics only affect fan-out: replay splits oversized files as usual.
         fn new(plan: &FusedPlan, target: usize, parts: usize) -> Self {
             let mut span = 1;
-            if !plan.string
+            if plan.string_offsets().next().is_none()
                 && let Ok(stats) = StatisticsContext::new()
                     .compute(plan.input.as_ref(), &StatisticsArgs::new())
                 && let Some(&rows) = stats.num_rows.get_value()
@@ -5206,6 +5404,14 @@ mod spill {
                         } else {
                             let timer = elapsed.timer();
                             let mut reducer = Phase2::new(Arc::clone(&plan));
+                            reducer.buffers = window
+                                .strings
+                                .into_iter()
+                                .map(arrow::buffer::Buffer::from_vec)
+                                .collect();
+                            reducer
+                                .buffers
+                                .sort_unstable_by_key(arrow::buffer::Buffer::as_ptr);
                             let mut batches = vec![];
                             reducer.reduce(
                                 window.states,
@@ -5215,7 +5421,7 @@ mod spill {
                             )?;
                             held.resize(window.bytes + reducer.bytes());
                             reducer.flush(batch_size, &mut batches)?;
-                            drop((reducer, window.strings));
+                            drop(reducer);
                             timer.done();
                             held.resize(
                                 batches
@@ -5351,14 +5557,18 @@ mod spill {
             let mut rest = words.as_mut_slice();
             while !rest.is_empty() {
                 let mut count = (limit / (stride * 8)).max(1).min(rest.len() / stride);
-                if plan.string {
+                if plan.string_offsets().next().is_some() {
                     let mut bytes = 0;
                     for (index, row) in
                         rest[..count * stride].chunks_exact(stride).enumerate()
                     {
-                        let length = string_len(row[plan.k - 1]);
-                        bytes +=
-                            stride * 8 + if length > INLINE_BYTES { length } else { 0 };
+                        bytes += stride * 8;
+                        for offset in plan.string_offsets() {
+                            let length = string_len(row[offset]);
+                            if length > INLINE_BYTES {
+                                bytes += length;
+                            }
+                        }
                         if bytes > limit {
                             count = index.max(1);
                             break;
@@ -5382,13 +5592,15 @@ mod spill {
             let stride = width(plan, raw);
             let rows = words.len() / stride;
             let mut strings = vec![];
-            if plan.string {
+            if plan.string_offsets().next().is_some() {
                 for row in words.chunks_exact_mut(stride) {
-                    if string_len(row[plan.k - 1]) > INLINE_BYTES {
-                        strings.extend_from_slice(unsafe {
-                            string_bytes(row.as_ptr(), plan.k)
-                        });
-                        row[plan.k] = 0;
+                    for offset in plan.string_offsets() {
+                        if string_len(row[offset]) > INLINE_BYTES {
+                            strings.extend_from_slice(unsafe {
+                                string_bytes(row.as_ptr(), offset + 1)
+                            });
+                            row[offset + 1] = 0;
+                        }
                     }
                 }
             }
@@ -5490,19 +5702,26 @@ mod spill {
                 .map(u64::from_ne_bytes)
                 .collect::<Vec<_>>();
             let mut remaining = strings.as_slice();
-            if plan.string {
+            if plan.string_offsets().next().is_some() {
                 for row in words.chunks_exact_mut(stride) {
-                    let len = string_len(row[plan.k - 1]);
-                    let text = if len > INLINE_BYTES {
-                        let (text, rest) =
-                            remaining.split_at_checked(len).ok_or_else(invalid)?;
-                        remaining = rest;
-                        row[plan.k] = text.as_ptr() as u64;
-                        text
-                    } else {
-                        &row[plan.k - 1..=plan.k].to_byte_slice()[4..4 + len]
-                    };
-                    std::str::from_utf8(text).map_err(|_| invalid())?;
+                    for offset in plan.string_offsets() {
+                        let len = string_len(row[offset]);
+                        let text = if len > INLINE_BYTES {
+                            let (text, rest) =
+                                remaining.split_at_checked(len).ok_or_else(invalid)?;
+                            remaining = rest;
+                            if row[offset + 1] != 0
+                                || row[offset].to_ne_bytes()[4..] != text[..4]
+                            {
+                                return Err(invalid());
+                            }
+                            row[offset + 1] = text.as_ptr() as u64;
+                            text
+                        } else {
+                            &row[offset..=offset + 1].to_byte_slice()[4..4 + len]
+                        };
+                        std::str::from_utf8(text).map_err(|_| invalid())?;
+                    }
                 }
             }
             if !remaining.is_empty() {
@@ -5557,8 +5776,10 @@ mod spill {
                 for row in words.chunks_exact(width(plan, raw)) {
                     let mut hash = self.hash.build_hasher();
                     hash.write(row[..plan.k].to_byte_slice());
-                    if plan.string {
-                        hash.write(unsafe { string_bytes(row.as_ptr(), plan.k) });
+                    for offset in (plan.k..plan.kw()).step_by(2) {
+                        let bytes = unsafe { string_bytes(row.as_ptr(), offset + 1) };
+                        hash.write_usize(bytes.len());
+                        hash.write(bytes);
                     }
                     parts[hash.finish() as usize % parts.len()].extend_from_slice(row);
                 }
