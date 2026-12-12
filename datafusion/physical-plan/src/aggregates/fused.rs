@@ -27,8 +27,9 @@
 //!   the hash where it is large, is aggregated in a table that fits the cache, and its groups
 //!   are emitted. A group of one raw row is emitted from that row.
 //! - The rows of the partitions are reserved in the memory pool. When the pool refuses them,
-//!   the final aggregation of the plan, which spills, takes over: it reads what phase 1 holds
-//!   and what it makes from then on as the states of a partial aggregation.
+//!   phase 1 spills packed partitions and phase 2 reads them back one at a time. If a
+//!   separate null-key map is needed, disk is disabled, or the partial tables suggest
+//!   that the final groups fit, the plan's final aggregation streams partial states instead.
 //! - A row with a null key column has a key with a bit for each column that is null, which
 //!   may take a word more. Such rows are aggregated as the others are, but apart, in a
 //!   table and in partitions of their own, so that the keys of the others stay as they are:
@@ -88,6 +89,8 @@ use crate::repartition::{REPARTITION_RANDOM_STATE, RepartitionExec};
 use crate::statistics::{StatisticsArgs, StatisticsContext};
 use crate::stream::RecordBatchStreamAdapter;
 use crate::{ExecutionPlan, ExecutionPlanProperties, SendableRecordBatchStream};
+
+mod spill;
 
 /// Whether phase 1 aggregates rows before it partitions them.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1367,9 +1370,9 @@ struct Shared {
     /// The memory of the arenas that the tasks hold: it cannot spill, as rows point to them.
     /// A task's arena, and its share of this, go with the rows it leaves.
     strings: MemoryReservation,
-    /// Whether the memory pool refused the rows of the partitions. From then on the tasks of
-    /// phase 1 send what they have and what they make as states to `receivers`, and the final
-    /// aggregation of the plan, which spills, aggregates them.
+    spill: Option<spill::Spill>,
+    spilling: AtomicBool,
+    /// Whether the tasks must send states to the original final aggregation.
     fallback: AtomicBool,
     stage: Arc<watch::Sender<Stage>>,
     /// Per output partition, where the states arrive after the fallback.
@@ -1403,22 +1406,32 @@ impl Shared {
         agg.group_counts.record_fused_left(agg, most_left);
     }
 
-    fn start_fallback(&self) {
-        self.fallback.store(true, Ordering::Release);
+    fn request_spill(&self) -> bool {
+        let mut started = false;
         self.stage.send_if_modified(|stage| {
-            let running = *stage == Stage::Running;
-            if running {
-                *stage = Stage::Fallback;
+            if *stage != Stage::Running {
+                return false;
             }
-            running
+            if let Some(spill) = &self.spill {
+                if self.spilling.load(Ordering::Acquire) {
+                    return false;
+                }
+                if !spill.prefers_streaming() {
+                    self.spilling.store(true, Ordering::Release);
+                    started = true;
+                    return false;
+                }
+            }
+            started = true;
+            self.fallback.store(true, Ordering::Release);
+            *stage = Stage::Fallback;
+            true
         });
+        started
     }
 }
 
-/// Lets the memory pool have a run fall back while phase 1 runs, when others need what it
-/// holds: the final aggregation of the plan, which spills, then takes over the rows, and they
-/// leave the run's reservation as it reads them. So the run may hold more than its query's
-/// share of what spills while no one else needs it.
+/// Requests a spill at the next batch boundary without doing I/O under a pool lock.
 #[derive(Debug)]
 struct Reclaimer(Weak<Shared>);
 
@@ -1430,7 +1443,9 @@ impl MemoryReclaimer for Reclaimer {
 
     fn reclaimable(&self) -> usize {
         self.0.upgrade().map_or(0, |shared| {
-            if *shared.stage.borrow() == Stage::Running {
+            if *shared.stage.borrow() == Stage::Running
+                && !shared.spilling.load(Ordering::Acquire)
+            {
                 shared.reservation.size()
             } else {
                 0
@@ -1443,18 +1458,9 @@ impl MemoryReclaimer for Reclaimer {
             return 0;
         };
         // Only while phase 1 runs: once it is done, phase 2 holds a partition at a time.
-        let started = shared.stage.send_if_modified(|stage| {
-            let running = *stage == Stage::Running;
-            if running {
-                *stage = Stage::Fallback;
-            }
-            running
-        });
-        if !started {
+        if !shared.request_spill() {
             return 0;
         }
-        // The tasks see it after their batch.
-        shared.fallback.store(true, Ordering::Release);
         shared.reservation.size()
     }
 }
@@ -1633,6 +1639,8 @@ impl Fused {
                 .register(context.memory_pool()),
             strings: MemoryConsumer::new("FusedAggregateStrings")
                 .register(context.memory_pool()),
+            spill: spill::Spill::new(plan, context, &agg.metrics),
+            spilling: AtomicBool::new(false),
             fallback: AtomicBool::new(false),
             stage: Arc::new(stage_sender),
             receivers: Mutex::new(receivers.into_iter().map(Some).collect()),
@@ -1846,6 +1854,22 @@ impl Fused {
                 // The strings of the groups carried from one part to the next.
                 let mut strings = vec![];
                 for part in first..first + subs {
+                    if let Some(spill) = &run.shared.spill
+                        && let Some(bucket) = spill.take(part)
+                    {
+                        let mut output = std::pin::pin!(spill.replay(
+                            bucket,
+                            Arc::clone(plan),
+                            batch_size,
+                            held.new_empty(),
+                            elapsed.clone()
+                        ));
+                        while let Some(batch) = output.next().await.transpose()? {
+                            baseline.record_output(batch.num_rows());
+                            emitter.emit(batch).await;
+                        }
+                        continue;
+                    }
                     let bufs = std::mem::take(&mut *run.shared.parts[part].lock());
                     let raws = std::mem::take(&mut *run.shared.raw_parts[part].lock());
                     if bufs.is_empty() && raws.is_empty() {
@@ -1861,20 +1885,7 @@ impl Fused {
                     let timer = elapsed.timer();
                     let bytes: usize =
                         bufs.iter().chain(&raws).map(|buf| buf.bytes).sum();
-                    match plan.k {
-                        1 => {
-                            phase2.partition::<1>(bufs, raws, batch_size, &mut batches)?
-                        }
-                        2 => {
-                            phase2.partition::<2>(bufs, raws, batch_size, &mut batches)?
-                        }
-                        3 => {
-                            phase2.partition::<3>(bufs, raws, batch_size, &mut batches)?
-                        }
-                        _ => {
-                            phase2.partition::<4>(bufs, raws, batch_size, &mut batches)?
-                        }
-                    }
+                    phase2.reduce(bufs, raws, batch_size, &mut batches)?;
                     run.shared.reservation.shrink(bytes);
                     held.resize(phase2.bytes());
                     timer.done();
@@ -2583,6 +2594,7 @@ struct Phase1<const K: usize> {
     over: bool,
     /// Whether this task sends its rows on as states rather than keeping them for phase 2.
     fallback: bool,
+    spilling: bool,
     /// The bytes of the blocks of the partitions, and of the table.
     held: usize,
     /// The bytes reserved for the groups of `side`.
@@ -2604,6 +2616,7 @@ impl<const K: usize> Phase1<K> {
             subs: plan.subs(),
             over: false,
             fallback: false,
+            spilling: false,
             held: 0,
             side_bytes: 0,
             table_bytes,
@@ -2670,14 +2683,15 @@ impl<const K: usize> Phase1<K> {
         };
         let most = (BLOCK_BYTES / (stride * 8)).max(16);
         let rows = if buf.cur.capacity() == 0 {
-            16.min(most)
+            (self.shared.fallback_bytes / self.plan.partitions() / (stride * 8))
+                .clamp(1, 16)
         } else {
             (buf.cur.capacity() / stride * 2).min(most)
         };
         let bytes = rows * stride * 8;
         // After the fallback a task holds no more than `FALLBACK_BYTES`, and takes them
         // without asking: a pool that has nothing left may make the one who asks wait.
-        if self.over || self.fallback {
+        if self.over || self.fallback || self.spilling {
             self.shared.reservation.grow(bytes);
         } else if self.shared.reservation.try_grow(bytes).is_err() {
             self.shared.reservation.grow(bytes);
@@ -2942,6 +2956,9 @@ impl<const K: usize> Phase1<K> {
         let Some(states) = own.table.take_state_batch()? else {
             return Ok(());
         };
+        if let Some(spill) = &self.shared.spill {
+            spill.observe_partial(own.rows, &states);
+        }
         own.reservation.resize(states.get_array_memory_size());
         let plan = Arc::clone(&self.plan);
         let keys = plan.group_exprs.len();
@@ -3342,7 +3359,7 @@ impl<const K: usize> Phase1<K> {
     #[cold]
     fn reserve_arena(&mut self) {
         let bytes = self.arena.bytes - self.arena_reserved;
-        if self.over || self.fallback {
+        if self.over || self.fallback || self.spilling {
             self.shared.strings.grow(bytes);
         } else if self.shared.strings.try_grow(bytes).is_err() {
             self.shared.strings.grow(bytes);
@@ -3639,16 +3656,18 @@ impl<const K: usize> Phase1<K> {
         if let Some(nulls) = &mut self.nulls {
             nulls.turn();
         }
+        let was_spilling = self.spilling;
         self.turn();
-        let mut held = self.held + self.side_bytes;
+        let mut held = self.held + self.side_bytes + self.arena_reserved;
         if let Some(nulls) = &mut self.nulls {
-            if self.fallback {
+            if self.fallback || self.spilling {
                 // Whichever of the two was refused, both send their rows on.
                 nulls.turn();
             }
             held += nulls.held();
         }
-        self.fallback && held >= self.shared.fallback_bytes
+        (self.spilling && !was_spilling)
+            || ((self.fallback || self.spilling) && held >= self.shared.fallback_bytes)
     }
 
     /// Sees, after a batch, whether the memory pool refused this task or another, and from
@@ -3659,9 +3678,10 @@ impl<const K: usize> Phase1<K> {
             self.over = true;
         }
         if self.over {
-            self.shared.start_fallback();
+            self.shared.request_spill();
         }
-        self.fallback = was || self.over || self.shared.fallback.load(Ordering::Acquire);
+        self.spilling |= self.shared.spilling.load(Ordering::Acquire);
+        self.fallback = was || self.shared.fallback.load(Ordering::Acquire);
         self.over = false;
         if self.fallback && !was {
             // The final aggregations take the rows held as they are, when they ask for
@@ -3830,9 +3850,9 @@ impl<const K: usize> Phase1<K> {
         }
     }
 
-    fn finish(mut self, shared: &Shared) {
+    fn finish(mut self, shared: &Shared) -> bool {
         if let Some(nulls) = self.nulls.take() {
-            nulls.finish(shared);
+            self.over |= nulls.finish(shared);
         }
         self.hand_over();
         shared.reservation.shrink(self.table_bytes);
@@ -3857,6 +3877,7 @@ impl<const K: usize> Phase1<K> {
                 }
             }
         }
+        self.over
     }
 }
 
@@ -3898,7 +3919,8 @@ trait NullRows: Send {
     fn reset(&mut self);
     fn drain(&mut self, output: usize, batch_size: usize) -> Result<Vec<RecordBatch>>;
     fn sent(&mut self);
-    fn finish(self: Box<Self>, shared: &Shared);
+    fn hand_over(&mut self);
+    fn finish(self: Box<Self>, shared: &Shared) -> bool;
 }
 
 impl<const K: usize> NullRows for Phase1<K> {
@@ -3933,7 +3955,7 @@ impl<const K: usize> NullRows for Phase1<K> {
     }
 
     fn held(&self) -> usize {
-        self.held
+        self.held + self.arena_reserved
     }
 
     fn flush(&mut self) {
@@ -3952,7 +3974,11 @@ impl<const K: usize> NullRows for Phase1<K> {
         Phase1::sent(self)
     }
 
-    fn finish(self: Box<Self>, shared: &Shared) {
+    fn hand_over(&mut self) {
+        Phase1::hand_over(self)
+    }
+
+    fn finish(self: Box<Self>, shared: &Shared) -> bool {
         Phase1::finish(*self, shared)
     }
 }
@@ -4004,7 +4030,7 @@ async fn phase1<const K: usize>(
     metrics: Phase1Metrics,
 ) -> Result<()> {
     let time = metrics.time.clone();
-    let mut phase = Phase1::<K>::new(plan, Arc::clone(&shared), metrics);
+    let mut phase = Phase1::<K>::new(Arc::clone(&plan), Arc::clone(&shared), metrics);
     phase.began_own = own.is_some();
     phase.own = own;
     while let Some(batch) = input.next().await.transpose()? {
@@ -4014,21 +4040,42 @@ async fn phase1<const K: usize>(
             phase.sends()
         };
         drop(batch);
-        if sends {
+        if sends && phase.spilling {
+            let timer = time.timer();
+            phase.leave_own()?;
+            phase.flush_all();
+            phase.hand_over();
+            if let Some(nulls) = &mut phase.nulls {
+                nulls.hand_over();
+            }
+            timer.done();
+            spill::drain(&shared, &plan).await?;
+        } else if sends {
             send_states(&mut phase, senders, batch_size, &time).await?;
         }
     }
     let sends = {
         let _timer = time.timer();
         phase.end()?;
-        phase.sends();
+        if shared.spill.is_none() {
+            phase.sends();
+        }
         phase.flush_all();
         phase.fallback
     };
     if sends {
         send_states(&mut phase, senders, batch_size, &time).await?;
     }
-    phase.finish(&shared);
+    let refused_during_flush = phase.finish(&shared);
+    if refused_during_flush
+        && shared.spill.is_some()
+        && shared.reservation.try_grow_optional(0).is_err()
+    {
+        shared.request_spill();
+    }
+    if shared.spilling.load(Ordering::Acquire) {
+        spill::drain(&shared, &plan).await?;
+    }
     Ok::<(), DataFusionError>(())
 }
 
@@ -4476,6 +4523,21 @@ struct Phase2 {
 }
 
 impl Phase2 {
+    fn reduce(
+        &mut self,
+        bufs: Vec<PartBuf>,
+        raws: Vec<PartBuf>,
+        batch_size: usize,
+        batches: &mut Vec<RecordBatch>,
+    ) -> Result<()> {
+        match self.plan.k {
+            1 => self.partition::<1>(bufs, raws, batch_size, batches),
+            2 => self.partition::<2>(bufs, raws, batch_size, batches),
+            3 => self.partition::<3>(bufs, raws, batch_size, batches),
+            _ => self.partition::<4>(bufs, raws, batch_size, batches),
+        }
+    }
+
     /// The bytes of its table and its buffers.
     fn bytes(&self) -> usize {
         let words = self.slots.capacity()

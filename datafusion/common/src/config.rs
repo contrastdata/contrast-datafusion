@@ -1172,10 +1172,11 @@ config_namespace! {
         /// aggregation, and leaves it when that would stop aggregating or its
         /// table outgrows a core's cache: then it aggregates in a small table
         /// that stays in the cache, passes on rows as they are when the table
-        /// does not reduce them, and builds each output partition's hash table
-        /// once. It hands over to the partial and final
-        /// aggregations' own code, which spills, when memory runs out. Other
-        /// aggregations run as before
+        /// does not reduce them, and aggregates each output partition in turn.
+        /// Under memory pressure it spills packed partitions to disk, unless
+        /// disk is disabled, null keys require a separate map, or the partial
+        /// aggregation suggests the final groups fit in memory. In those cases
+        /// it streams states to the conventional final aggregation instead.
         pub fused_aggregation: bool, default = true
 
         /// Should DataFusion use row number estimates at the input to decide

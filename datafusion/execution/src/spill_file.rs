@@ -38,6 +38,15 @@ pub trait SpillFile: Send + Sync {
     /// Opens a writer for appending data to this file.
     fn open_writer(&self) -> Result<Box<dyn SpillWriter>>;
 
+    /// Opens an append writer with a preferred buffer size for operators writing
+    /// many partitions concurrently. Backends may ignore the hint.
+    fn open_writer_with_capacity(
+        &self,
+        _capacity: usize,
+    ) -> Result<Box<dyn SpillWriter>> {
+        self.open_writer()
+    }
+
     /// Opens an asynchronous writer for appending data to this file.
     ///
     /// The default implementation adapts [`Self::open_writer`] for backwards
