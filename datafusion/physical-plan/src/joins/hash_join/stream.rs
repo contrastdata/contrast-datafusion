@@ -20,6 +20,7 @@ use crate::joins::hash_join::not_in::NotInProbe;
 use crate::joins::hash_join::shared_bounds::{
     PartitionBounds, PartitionBuildData, SharedBuildAccumulator,
 };
+use crate::joins::hash_join::visited::AllMatched;
 use crate::joins::join_hash_map::ProbeOffset;
 use crate::joins::join_hash_map::ProbeOffset::AtRow;
 use crate::joins::probe_completion::{Completion, ProbeSideSummary};
@@ -49,7 +50,7 @@ use datafusion_physical_expr::PhysicalExprRef;
 
 use datafusion_common::hash_utils::RandomState;
 use datafusion_physical_expr_common::utils::evaluate_expressions_to_arrays;
-use futures::{Stream, StreamExt, ready};
+use futures::{FutureExt, Stream, StreamExt, ready};
 
 /// Represents build-side of hash join.
 pub(super) enum BuildSide {
@@ -430,6 +431,9 @@ pub(super) struct HashJoinStream {
     spilling_probe: Option<SpillingProbe>,
     /// The joins of the spilled groups, once the probe side is done, in the stream that runs them.
     spilled_groups: Option<SendableRecordBatchStream>,
+    /// Wakes even a partition waiting on probe I/O when a sibling matches
+    /// the last possible LeftSemi row.
+    all_matched: Option<AllMatched>,
     /// Whether this partition reported that it finished probing
     probe_reported: bool,
 }
@@ -624,6 +628,7 @@ impl HashJoinStream {
             group_join,
             spilling_probe: None,
             spilled_groups: None,
+            all_matched: None,
             probe_reported: false,
         }
     }
@@ -857,6 +862,18 @@ impl HashJoinStream {
         // not the build side (left). The probe-side NULL check happens during process_probe_batch.
         // The probe_side_has_null flag will be set there if any probe batch contains NULL.
 
+        // The in-memory table cannot tell us whether spilled groups
+        // still need probe rows. Those groups are joined separately.
+        if self.join_type == JoinType::LeftSemi
+            && left_data.spilled().is_none()
+            && left_data.has_matchable_build_rows()
+        {
+            self.all_matched = Some(
+                left_data
+                    .visited
+                    .all_matched(left_data.values(), self.null_equality),
+            );
+        }
         self.state = self.transition_after_build_collected(&left_data);
 
         self.build_side = BuildSide::Ready(BuildSideReadyState { left_data });
@@ -871,7 +888,17 @@ impl HashJoinStream {
         &mut self,
         cx: &mut std::task::Context<'_>,
     ) -> Poll<Result<StatefulStreamResult<Option<RecordBatch>>>> {
-        match ready!(self.right.poll_next_unpin(cx)) {
+        let next = if self
+            .all_matched
+            .as_mut()
+            .is_some_and(|done| done.poll_unpin(cx).is_ready())
+        {
+            // Follow normal EOF, including probe completion and final row sharing.
+            None
+        } else {
+            ready!(self.right.poll_next_unpin(cx))
+        };
+        match next {
             None => {
                 // Release the probe-side input pipeline's resources. The schema
                 // is preserved so callers that still query `self.right.schema()`
@@ -1072,12 +1099,33 @@ impl HashJoinStream {
             (left_indices, right_indices)
         };
 
-        // mark joined left-side indices as visited, if required by join type
+        // The index arrays must let go of the array map's scratch buffers
+        // before we take them back, whether this chunk produces rows or not.
+        let reclaim_buffers = |left_indices, right_indices| {
+            drop((left_indices, right_indices));
+            if let Some((build_buffer, probe_buffer)) = array_map_buffers {
+                self.build_indices_buffer = build_buffer.into();
+                self.probe_indices_buffer = probe_buffer.into();
+            }
+        };
+
         if need_produce_result_in_final(self.join_type) {
-            let mut bitmap = build_side.left_data.visited_indices_bitmap().lock();
-            left_indices.iter().flatten().for_each(|x| {
-                bitmap.set_bit(x as usize, true);
-            });
+            // Even an empty chunk can have more candidates. Check whether
+            // another partition has already finished before looking up more.
+            let done = (!left_indices.is_empty() || next_offset.is_some())
+                && build_side.left_data.visited.mark(&left_indices);
+            // A LeftSemi produces only final rows. Do not align indices
+            // and build an empty output batch for every lookup chunk.
+            if self.join_type == JoinType::LeftSemi {
+                reclaim_buffers(left_indices, right_indices);
+                timer.done();
+                if !done && let Some(offset) = next_offset {
+                    state.advance(offset, None);
+                } else {
+                    self.state = HashJoinStreamState::FetchProbeBatch;
+                }
+                return Ok(StatefulStreamResult::Continue);
+            }
         }
 
         // The goals of index alignment for different join types are:
@@ -1159,13 +1207,7 @@ impl HashJoinStream {
             mark_column.as_ref(),
         )?;
 
-        // Reclaim the array map scratch buffers now that no index array
-        // refers to them.
-        drop((left_indices, right_indices));
-        if let Some((build_buffer, probe_buffer)) = array_map_buffers {
-            self.build_indices_buffer = build_buffer.into();
-            self.probe_indices_buffer = probe_buffer.into();
-        }
+        reclaim_buffers(left_indices, right_indices);
 
         let push_status = self.output_buffer.push_batch(batch)?;
 
@@ -1261,8 +1303,7 @@ impl HashJoinStream {
                     self.state = HashJoinStreamState::Completed;
                 }
                 (Completion::Emit(summary), share) => {
-                    let visited =
-                        left_data.visited_indices_bitmap().lock().finish_cloned();
+                    let visited = left_data.visited.finish(left_data.values());
                     let (stage, share) =
                         final_rows.publish_final(visited, summary, share);
                     self.start_final_share(Some(stage), share);
@@ -1284,7 +1325,7 @@ impl HashJoinStream {
 
         // Every probe partition has finished, so the bitmap is final: snapshot
         // it once and release the lock for the whole emission phase.
-        let visited = left_data.visited_indices_bitmap().lock().finish_cloned();
+        let visited = left_data.visited.finish(left_data.values());
 
         // The final build rows count as one logical input batch; the rows are
         // added chunk by chunk in `emit_unmatched_build_rows`.
