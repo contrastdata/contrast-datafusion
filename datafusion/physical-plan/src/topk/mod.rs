@@ -21,10 +21,12 @@ use super::metrics::{
     BaselineMetrics, Count, ExecutionPlanMetricsSet, MetricBuilder, MetricCategory,
     RecordOutput,
 };
-use crate::{SendableRecordBatchStream, stream::RecordBatchStreamAdapter};
+use crate::{
+    SendableRecordBatchStream, spill::gc_view_arrays, stream::RecordBatchStreamAdapter,
+};
 
 use arrow::array::{ArrayRef, RecordBatch, UInt32Array, UInt64Array};
-use arrow::datatypes::{FieldRef, Schema, SchemaRef};
+use arrow::datatypes::{DataType, FieldRef, Schema, SchemaRef};
 use datafusion_common::utils::memory::RecordBatchMemoryTracker;
 use datafusion_common::{HashMap, Result, ScalarValue, internal_datafusion_err};
 use datafusion_execution::{
@@ -488,7 +490,15 @@ impl TopK {
             self.heap.maybe_compact()?;
 
             // update memory reservation
-            self.reservation.try_resize(self.size())?;
+            if let Err(error) = self.reservation.try_resize(self.size()) {
+                if !self.schema.fields().iter().any(|field| {
+                    matches!(field.data_type(), DataType::Utf8View | DataType::BinaryView)
+                }) {
+                    return Err(error);
+                }
+                self.heap.compact(true)?;
+                self.reservation.try_resize(self.size())?;
+            }
 
             // flag the topK as finished if we know that all
             // subsequent batches are guaranteed to be greater (by byte order, after row conversion) than the top K,
@@ -1088,6 +1098,11 @@ impl TopKHeap {
             return Ok(());
         }
 
+        self.compact(false)
+    }
+
+    fn compact(&mut self, compact_views: bool) -> Result<()> {
+        let num_rows = self.inner.len();
         // at first, compact the entire thing always into a new batch
         // (maybe we can get fancier in the future about ignoring
         // batches that have a high usage ratio already
@@ -1096,6 +1111,11 @@ impl TopKHeap {
         let (new_batch, mut topk_rows) = self.emit_with_state()?;
         let Some(new_batch) = new_batch else {
             return Ok(());
+        };
+        let new_batch = if compact_views {
+            gc_view_arrays(&new_batch)?
+        } else {
+            new_batch
         };
 
         // clear all old entries in store (this invalidates all
@@ -4261,6 +4281,56 @@ mod tests {
                 "descending: {descending}, nulls first: {nulls_first}"
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn topk_reclaims_sparse_view_buffers_under_pressure() -> Result<()> {
+        use arrow::array::StringViewBuilder;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("key", DataType::Int32, false),
+            Field::new("text", DataType::Utf8View, true),
+        ]));
+        let sort = PhysicalSortExpr {
+            expr: col("key", &schema)?,
+            options: SortOptions::default(),
+        };
+        let pool = Arc::new(GreedyMemoryPool::new(128 * 1024));
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(pool)
+            .build_arc()?;
+        let mut topk = TopK::try_new(
+            0,
+            Arc::clone(&schema),
+            vec![],
+            LexOrdering::from([sort]),
+            3,
+            64,
+            runtime,
+            &ExecutionPlanMetricsSet::new(),
+            Arc::new(RwLock::new(TopKDynamicFilters::new(Arc::new(
+                DynamicFilterPhysicalExpr::new(vec![], lit(true)),
+            )))),
+        )?;
+        for start in [4, 2, 0] {
+            let mut values = StringViewBuilder::new().with_fixed_block_size(512 * 1024);
+            values.append_value(format!("long retained text {start}"));
+            values.append_null();
+            values.append_value("x".repeat(256 * 1024));
+            topk.insert_batch(RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int32Array::from(vec![start, start + 1])),
+                    Arc::new(values.finish().slice(0, 2)),
+                ],
+            )?)?;
+        }
+        let results: Vec<_> = topk.emit()?.try_collect().await?;
+        let text = results[0].column(1).as_string_view();
+        assert_eq!(text.value(0), "long retained text 0");
+        assert!(text.is_null(1));
+        assert_eq!(text.value(2), "long retained text 2");
         Ok(())
     }
 
