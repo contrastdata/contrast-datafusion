@@ -40,6 +40,7 @@ use crate::joins::hash_join::shared_bounds::{
 use crate::joins::hash_join::stream::{
     BuildSide, BuildSideInitialState, HashJoinStream, HashJoinStreamState,
 };
+use crate::joins::hash_join::visited::Visited;
 use crate::joins::join_hash_map::{JoinHashMapU32, JoinHashMapU64};
 use crate::joins::key_range_bitmap::KeyRangeBitmap;
 use crate::joins::probe_completion::{Completion, ProbeCompletion};
@@ -47,7 +48,7 @@ use crate::joins::utils::{
     OnceAsync, OnceFut, asymmetric_join_output_partitioning, emits_unmatched_left_rows,
     is_existence_join, reorder_output_after_swap, swap_join_projection, update_hash,
 };
-use crate::joins::{JoinOn, JoinOnRef, PartitionMode, SharedBitmapBuilder};
+use crate::joins::{JoinOn, JoinOnRef, PartitionMode};
 use crate::metrics::{Count, MetricBuilder, MetricCategory, SpillMetrics, Time};
 use crate::projection::{
     EmbeddedProjection, JoinData, ProjectionExec, try_embed_projection,
@@ -74,8 +75,8 @@ use crate::{
 };
 
 use arrow::array::{
-    Array, ArrayRef, AsArray, BooleanBufferBuilder, GenericByteViewArray, UInt32Array,
-    UInt64Array, new_empty_array,
+    Array, ArrayRef, AsArray, GenericByteViewArray, UInt32Array, UInt64Array,
+    new_empty_array,
 };
 use arrow::compute::kernels::cmp::not_distinct;
 use arrow::compute::{concat, concat_batches, take};
@@ -1246,7 +1247,7 @@ pub(super) struct JoinLeftData {
     /// The `NOT IN` state of a null-aware join, see [`NotInBuild`].
     not_in: Option<NotInBuild>,
     /// Shared bitmap for visited left indices within this consuming join.
-    visited_indices_bitmap: SharedBitmapBuilder,
+    pub(super) visited: Visited,
     /// Tracks the final probe partition and what every partition observed.
     /// See [`ProbeCompletion`] for the completion invariant.
     probe_completion: ProbeCompletion,
@@ -1286,16 +1287,14 @@ impl JoinLeftData {
     ) -> Result<Self> {
         // Reserve additional memory for visited indices bitmap and create shared builder
         let num_rows = build.batch.num_rows();
-        let visited_indices_bitmap = if with_visited_indices_bitmap {
+        let visited = if with_visited_indices_bitmap {
             let bitmap_size = bit_util::ceil(num_rows, 8);
             reservation.try_grow(bitmap_size)?;
             metrics.build_mem_used.add(bitmap_size);
 
-            let mut bitmap_buffer = BooleanBufferBuilder::new(num_rows);
-            bitmap_buffer.append_n(num_rows, false);
-            bitmap_buffer
+            Visited::new(num_rows)
         } else {
-            BooleanBufferBuilder::new(0)
+            Visited::new(0)
         };
         // The `NOT IN` state is the execution's own: it is made again of the rows of the table,
         // with the keys as evaluated.
@@ -1322,7 +1321,7 @@ impl JoinLeftData {
         );
         Ok(Self {
             not_in,
-            visited_indices_bitmap: Mutex::new(visited_indices_bitmap),
+            visited,
             probe_completion: ProbeCompletion::new(probe_threads_count),
             final_rows,
             bounds: build.bounds_for(with_bounds, summary_shape, on_left)?,
@@ -1380,11 +1379,6 @@ impl JoinLeftData {
     /// The groups of the build side the join spilled, if it did.
     pub(super) fn spilled(&self) -> Option<&SpilledBuild> {
         self.spilled.as_ref().or(self.build.spilled.as_ref())
-    }
-
-    /// returns a reference to the visited indices bitmap
-    pub(super) fn visited_indices_bitmap(&self) -> &SharedBitmapBuilder {
-        &self.visited_indices_bitmap
     }
 
     /// returns a reference to the InList values for filter pushdown
@@ -5912,20 +5906,12 @@ fn build_in_memory(
     )?;
     metrics.build_mem_used.add(keys_size);
 
-    // Reserved above
-    let allocate_bitmap = || -> Result<BooleanBufferBuilder> {
+    // Reserved above.
+    let visited = if with_visited_indices_bitmap {
         metrics.build_mem_used.add(bitmap_size);
-
-        let mut bitmap = BooleanBufferBuilder::new(batch.num_rows());
-        bitmap.append_n(num_rows, false);
-        Ok(bitmap)
-    };
-
-    // Reserve additional memory for visited indices bitmap and create shared builder
-    let visited_indices_bitmap = if with_visited_indices_bitmap {
-        allocate_bitmap()?
+        Visited::new(num_rows)
     } else {
-        BooleanBufferBuilder::new(0)
+        Visited::new(0)
     };
 
     let not_in = not_in
@@ -6121,7 +6107,7 @@ fn build_in_memory(
             reservation,
         }),
         not_in,
-        visited_indices_bitmap: Mutex::new(visited_indices_bitmap),
+        visited,
         probe_completion: ProbeCompletion::new(probe_threads_count),
         final_rows,
         spilled: None,
@@ -9201,6 +9187,150 @@ mod tests {
 
         assert_eq!(join.properties().emission_type, EmissionType::Final);
 
+        Ok(())
+    }
+
+    /// Only the second batch satisfies the residual for the other build
+    /// row with key 7. The first batch matches the same row repeatedly.
+    #[apply(hash_join_exec_configs)]
+    #[tokio::test]
+    async fn left_semi_stops_after_the_last_filtered_match(
+        batch_size: usize,
+        use_perfect_hash_join_as_possible: bool,
+    ) -> Result<()> {
+        let left = build_table(
+            ("a1", &vec![1, 2, 3]),
+            ("b1", &vec![7, 7, 8]),
+            ("c1", &vec![3, 5, 2]),
+        );
+        let first = build_table_i32(
+            ("a2", &vec![1, 2, 3]),
+            ("b2", &vec![7, 7, 8]),
+            ("c2", &vec![4, 4, 1]),
+        );
+        let last = build_table_i32(("a2", &vec![4]), ("b2", &vec![7]), ("c2", &vec![2]));
+        let schema = first.schema();
+        let right = MockExec::new(
+            vec![
+                Ok(first),
+                Ok(last),
+                exec_err!("polled after all rows matched"),
+            ],
+            schema,
+        )
+        .with_use_task(false)
+        .with_unknown_statistics();
+        let join = join_with_filter(
+            left,
+            Arc::new(right),
+            vec![(
+                Arc::new(Column::new("b1", 1)),
+                Arc::new(Column::new("b2", 1)),
+            )],
+            prepare_join_filter(), // left.c > right.c
+            &JoinType::LeftSemi,
+            NullEquality::NullEqualsNothing,
+        )?;
+        let ctx = prepare_task_ctx(batch_size, use_perfect_hash_join_as_possible);
+        let batches = common::collect(join.execute(0, ctx)?).await?;
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);
+        assert_phj_used(&join.metrics().unwrap(), use_perfect_hash_join_as_possible);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn left_semi_stops_independently_in_each_hash_partition() -> Result<()> {
+        // The first eight rows fill one byte. The first partition gets
+        // the ninth row in its second batch, the second never does.
+        let keys = |start: i32, n: i32| {
+            let values = (start..start + n).collect();
+            build_table_i32(("a", &values), ("b", &values), ("c", &values))
+        };
+        let schema = keys(0, 0).schema();
+        let left = TestMemoryExec::try_new_exec(
+            &[vec![keys(0, 9)], vec![keys(10, 9)]],
+            Arc::clone(&schema),
+            None,
+        )?;
+        let right = TestMemoryExec::try_new_exec(
+            &[
+                vec![keys(0, 8), keys(8, 1), keys(0, 9)],
+                vec![keys(10, 8), keys(10, 8), keys(10, 8)],
+            ],
+            schema,
+            None,
+        )?;
+        let key: PhysicalExprRef = Arc::new(Column::new("a", 0));
+        let join = HashJoinExec::try_new(
+            left,
+            right,
+            vec![(Arc::clone(&key), key)],
+            None,
+            &JoinType::LeftSemi,
+            None,
+            PartitionMode::Partitioned,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?;
+        for (i, expected) in [9, 8].into_iter().enumerate() {
+            let batches =
+                common::collect(join.execute(i, prepare_task_ctx(4, true))?).await?;
+            assert_eq!(
+                batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+                expected
+            );
+        }
+        // Two and three probe batches plus one final batch per partition.
+        let metrics = join.metrics().unwrap();
+        assert_eq!(metrics.sum_by_name("input_batches").unwrap().as_usize(), 7);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn left_semi_counts_matchable_rows_across_keys() -> Result<()> {
+        let left = build_table_two_cols(
+            ("a", &vec![Some(1), Some(1), None, None]),
+            ("b", &vec![Some(2), None, Some(3), None]),
+        );
+        let schema = left.schema();
+        let batch = |a: Vec<Option<i32>>, b: Vec<Option<i32>>| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(Int32Array::from(a)), Arc::new(Int32Array::from(b))],
+            )
+        };
+        for (equality, expected) in [
+            (NullEquality::NullEqualsNothing, 1),
+            (NullEquality::NullEqualsNull, 4),
+        ] {
+            let mut probe = vec![Ok(batch(vec![Some(1)], vec![Some(2)])?)];
+            if equality == NullEquality::NullEqualsNull {
+                probe.push(Ok(batch(
+                    vec![Some(1), None, None],
+                    vec![None, Some(3), None],
+                )?));
+            }
+            probe.push(exec_err!("polled after all matchable rows matched"));
+            let right = MockExec::new(probe, Arc::clone(&schema))
+                .with_use_task(false)
+                .with_unknown_statistics();
+            let join = join(
+                Arc::clone(&left),
+                Arc::new(right),
+                vec![
+                    (Arc::new(Column::new("a", 0)), Arc::new(Column::new("a", 0))),
+                    (Arc::new(Column::new("b", 1)), Arc::new(Column::new("b", 1))),
+                ],
+                &JoinType::LeftSemi,
+                equality,
+            )?;
+            let batches =
+                common::collect(join.execute(0, prepare_task_ctx(1, false))?).await?;
+            assert_eq!(
+                batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+                expected
+            );
+        }
         Ok(())
     }
 

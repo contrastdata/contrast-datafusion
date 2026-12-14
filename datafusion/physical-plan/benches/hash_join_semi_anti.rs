@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-//! Criterion benchmarks for Hash Join with RightSemi/RightAnti joins with Int32 keys.
+//! Criterion benchmarks for semi and anti hash joins with Int32 keys.
 //!
 //! ## Key Benchmark Axes
 //!
@@ -377,6 +377,23 @@ fn bench_hash_join_semi_anti(c: &mut Criterion) {
     // unmatched and the final emission dominates.
     let large_build_rows = 1_000_000;
     let small_probe_rows = 100_000;
+
+    // Every probe hits. Vary build coverage independently: when one build
+    // key is absent even a long run of hits must not end the scan.
+    for (case, probe_keys) in [
+        ("left_semi_early", build_rows),
+        ("left_semi_one_missing", build_rows - 1),
+    ] {
+        let left_batches = build_batches(build_rows, build_rows, 0, &s);
+        let right_batches = build_batches(probe_rows, probe_keys, 0, &s);
+        group.bench_function(BenchmarkId::new(case, probe_rows), |b| {
+            b.iter(|| {
+                let left = make_exec(&left_batches, &s);
+                let right = make_exec(&right_batches, &s);
+                do_hash_join(left, right, JoinType::LeftSemi, &rt)
+            })
+        });
+    }
 
     // LeftSemi - 10% of build rows matched -> 100K output rows
     {

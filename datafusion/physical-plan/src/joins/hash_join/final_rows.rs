@@ -381,6 +381,39 @@ mod tests {
     ];
 
     #[tokio::test]
+    async fn left_semi_wakes_pending_partitions_to_share_final_rows() -> Result<()> {
+        // No probe partition can reach EOF. Each supplies a disjoint part
+        // of the build keys, then waits forever for another batch.
+        let partitions = (0..PROBE_PARTITIONS as i32)
+            .map(|part| {
+                let keys = (part..BUILD_ROWS).step_by(PROBE_PARTITIONS).collect();
+                Ok(vec![batch(&schema("probe"), keys)?])
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let probe = Arc::new(
+            BarrierExec::new(partitions, schema("probe"))
+                .with_finish_barrier()
+                .with_log(false),
+        );
+        let join = join(JoinType::LeftSemi, Arc::clone(&probe) as _)?;
+        let context = Arc::new(TaskContext::default());
+        let streams = (0..PROBE_PARTITIONS)
+            .map(|i| join.execute(i, Arc::clone(&context)))
+            .collect::<Result<Vec<_>>>()?;
+        let (outputs, ()) = tokio::time::timeout(Duration::from_secs(60), async {
+            tokio::join!(try_join_all(streams.into_iter().map(collect)), probe.wait())
+        })
+        .await
+        .expect("all probe streams stop without another batch");
+        let outputs = outputs?;
+        assert_eq!(
+            outputs.iter().map(|o| rows(o)).sum::<usize>(),
+            BUILD_ROWS as usize
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn partitions_run_together_share_the_final_rows() -> Result<()> {
         let shared =
             parallel_build::build_threads(BUILD_ROWS as usize, PROBE_PARTITIONS) > 1;
