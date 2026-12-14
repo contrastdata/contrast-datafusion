@@ -47,6 +47,35 @@ FROM ex_t1 GROUP BY e ORDER BY e;
 false 2
 true 2
 
+# Repeated grouping keys occupy one output field. A subquery in the first
+# aggregate used to take the next aggregate's name, or run past the schema
+# when it appeared in the last aggregate.
+query III
+SELECT id, MAX(CASE WHEN NOT EXISTS (SELECT 1 FROM ex_t2 WHERE ex_t2.id = ex_t1.id)
+                    THEN v ELSE 0 END), SUM(v)
+FROM ex_t1 GROUP BY id, id ORDER BY id;
+----
+1 0 10
+2 20 20
+3 0 NULL
+NULL 30 30
+
+query IB
+SELECT SUM(x), MAX(EXISTS (SELECT 1))
+FROM (VALUES (2), (2)) AS t(x) GROUP BY x, x;
+----
+4 true
+
+# A grouping expression after a repeated key also keeps its own name.
+query IBI
+SELECT id, id IN (SELECT id FROM ex_t2) AS matched, COUNT(*)
+FROM ex_t1 GROUP BY id, id, matched ORDER BY id;
+----
+1 true 1
+2 NULL 1
+3 true 1
+NULL NULL 1
+
 # Against an empty subquery IN is false, even for NULL; against one without
 # NULL, it is unknown only for NULL.
 query IBB

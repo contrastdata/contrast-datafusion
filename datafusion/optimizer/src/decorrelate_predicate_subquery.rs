@@ -28,7 +28,9 @@ use datafusion_expr::expr_rewriter::{
     create_col_from_scalar_expr, strip_outer_reference,
 };
 use datafusion_expr::logical_plan::{JoinType, Subquery};
-use datafusion_expr::utils::{conjunction, expr_to_columns, split_conjunction_owned};
+use datafusion_expr::utils::{
+    conjunction, expr_to_columns, grouping_set_to_exprlist, split_conjunction_owned,
+};
 use datafusion_expr::{
     Aggregate, BinaryExpr, Expr, ExprSchemable, Filter, LogicalPlan, LogicalPlanBuilder,
     Operator, exists, in_subquery, lit, not, not_exists, not_in_subquery, when,
@@ -481,11 +483,19 @@ fn rewrite_aggregate(
     let original = aggregate.clone();
     let Aggregate {
         input,
-        group_expr,
+        mut group_expr,
         aggr_expr,
         schema,
         ..
     } = aggregate;
+    // Aggregate::try_new gives repeated GROUP BY keys one field. Use the
+    // same order for later grouping keys and for the aggregate offset.
+    if group_expr.len() + aggr_expr.len() != schema.fields().len() {
+        group_expr = grouping_set_to_exprlist(&group_expr)?
+            .into_iter()
+            .cloned()
+            .collect();
+    }
     let groups = group_expr.len();
     let mut input = Arc::unwrap_or_clone(input);
     let mut rewrite = |exprs: Vec<Expr>, offset: usize| -> Result<Option<Vec<Expr>>> {
