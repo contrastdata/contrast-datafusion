@@ -44,6 +44,9 @@ impl PriorityMap {
         self.heap.set_batch(vals);
     }
 
+    // Most rows lose to the root of a full heap. Keep that check in the
+    // caller's row loop and leave the map updates in insert_eligible.
+    #[inline]
     pub fn insert(&mut self, row_idx: usize) -> Result<()> {
         debug_assert_eq!(self.null_count, 0);
 
