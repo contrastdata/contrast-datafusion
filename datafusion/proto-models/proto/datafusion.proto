@@ -1625,6 +1625,14 @@ message AggLimit {
   optional bool descending = 2;
 }
 
+message FusedTopK {
+  uint64 aggregate_index = 1;
+  uint64 fetch = 2;
+  bool descending = 3;
+  bool nulls_first = 4;
+  bool keep_ties = 5;
+}
+
 message AggregateExecNode {
   repeated PhysicalExprNode group_expr = 1;
   repeated PhysicalExprNode aggr_expr = 2;
@@ -1645,6 +1653,7 @@ message AggregateExecNode {
   datafusion_common.Schema schema = 14;
   // Whether a partial aggregation aggregates all its input, however few rows it reduces.
   bool keeps_aggregating = 15;
+  FusedTopK fused_topk = 16;
 }
 
 message GlobalLimitExecNode {

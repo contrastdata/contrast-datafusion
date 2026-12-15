@@ -322,6 +322,88 @@ async fn test_count_with_nulls_inexact_stat() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn fused_topk_respects_sort_and_projection_boundaries() -> Result<()> {
+    fn pruned(plan: &Arc<dyn ExecutionPlan>) -> Option<usize> {
+        plan.metrics()
+            .and_then(|metrics| metrics.sum_by_name("fused_topk_pruned"))
+            .map(|value| value.as_usize())
+            .or_else(|| plan.children().into_iter().find_map(pruned))
+    }
+
+    let batch = RecordBatch::try_from_iter([
+        (
+            "grp",
+            Arc::new(Int64Array::from_iter_values(
+                (0..8192).map(|row| row % 5000),
+            )) as _,
+        ),
+        (
+            "val",
+            Arc::new(Int64Array::from_iter(
+                (0..8192).map(|row| (row % 5 != 0).then_some(row - 2000)),
+            )) as _,
+        ),
+    ])?;
+    let table = Arc::new(MemTable::try_new(batch.schema(), vec![vec![batch]; 4])?);
+    for (query, eligible) in [
+        (
+            "SELECT count(*) AS n, grp AS k, sum(val) AS score FROM t GROUP BY grp ORDER BY score DESC NULLS LAST, k LIMIT 11 OFFSET 4",
+            true,
+        ),
+        (
+            "SELECT grp, count(val) AS n FROM t GROUP BY grp ORDER BY n, grp DESC LIMIT 7",
+            true,
+        ),
+        (
+            "SELECT 1 AS marker, grp, count(*) AS n FROM t GROUP BY grp ORDER BY n DESC, grp LIMIT 6",
+            true,
+        ),
+        (
+            "SELECT count(*) AS n FROM t GROUP BY grp ORDER BY n DESC LIMIT 4",
+            true,
+        ),
+        (
+            "SELECT grp, sum(val) AS score FROM t GROUP BY grp HAVING count(*) = 4 ORDER BY score DESC, grp LIMIT 11",
+            false,
+        ),
+        (
+            "SELECT grp, sum(val) AS score FROM t GROUP BY grp ORDER BY grp, score LIMIT 11",
+            false,
+        ),
+        (
+            "SELECT grp, sum(val) AS score FROM t GROUP BY grp ORDER BY score DESC, grp LIMIT 4096",
+            false,
+        ),
+    ] {
+        let mut reference = None;
+        for (fused, topk) in [(true, false), (false, true), (true, true)] {
+            let mut config = SessionConfig::new().with_target_partitions(4);
+            config.options_mut().optimizer.enable_topk_aggregation = topk;
+            config.options_mut().execution.fused_aggregation = fused;
+            let ctx = SessionContext::new_with_config(config);
+            ctx.register_table("t", table.clone())?;
+            let plan = ctx.sql(query).await?.create_physical_plan().await?;
+            let batches =
+                datafusion_physical_plan::collect(Arc::clone(&plan), ctx.task_ctx())
+                    .await?;
+            let rows = arrow::compute::concat_batches(&plan.schema(), &batches)?;
+            if let Some(expected) = &reference {
+                assert_eq!(&rows, expected, "{query}");
+            } else {
+                reference = Some(rows);
+            }
+            assert_eq!(
+                pruned(&plan).is_some_and(|count| count > 0),
+                eligible && fused && topk,
+                "{query}: {}",
+                displayable(plan.as_ref()).indent(true)
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Tests that TopK aggregation correctly handles UTF-8 (string) types in both grouping keys and aggregate values.
 ///
 /// The TopK optimization is designed to efficiently handle `GROUP BY ... ORDER BY aggregate LIMIT n` queries

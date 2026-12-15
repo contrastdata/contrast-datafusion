@@ -2425,6 +2425,19 @@ pub struct AggLimit {
     #[prost(bool, optional, tag = "2")]
     pub descending: ::core::option::Option<bool>,
 }
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct FusedTopK {
+    #[prost(uint64, tag = "1")]
+    pub aggregate_index: u64,
+    #[prost(uint64, tag = "2")]
+    pub fetch: u64,
+    #[prost(bool, tag = "3")]
+    pub descending: bool,
+    #[prost(bool, tag = "4")]
+    pub nulls_first: bool,
+    #[prost(bool, tag = "5")]
+    pub keep_ties: bool,
+}
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct AggregateExecNode {
     #[prost(message, repeated, tag = "1")]
@@ -2461,6 +2474,8 @@ pub struct AggregateExecNode {
     /// Whether a partial aggregation aggregates all its input, however few rows it reduces.
     #[prost(bool, tag = "15")]
     pub keeps_aggregating: bool,
+    #[prost(message, optional, tag = "16")]
+    pub fused_topk: ::core::option::Option<FusedTopK>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GlobalLimitExecNode {

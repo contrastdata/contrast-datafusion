@@ -163,6 +163,9 @@ impl serde::Serialize for AggregateExecNode {
         if self.keeps_aggregating {
             len += 1;
         }
+        if self.fused_topk.is_some() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("datafusion.AggregateExecNode", len)?;
         if !self.group_expr.is_empty() {
             struct_ser.serialize_field("groupExpr", &self.group_expr)?;
@@ -211,6 +214,9 @@ impl serde::Serialize for AggregateExecNode {
         if self.keeps_aggregating {
             struct_ser.serialize_field("keepsAggregating", &self.keeps_aggregating)?;
         }
+        if let Some(v) = self.fused_topk.as_ref() {
+            struct_ser.serialize_field("fusedTopk", v)?;
+        }
         struct_ser.end()
     }
 }
@@ -246,6 +252,8 @@ impl<'de> serde::Deserialize<'de> for AggregateExecNode {
             "schema",
             "keeps_aggregating",
             "keepsAggregating",
+            "fused_topk",
+            "fusedTopk",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -265,6 +273,7 @@ impl<'de> serde::Deserialize<'de> for AggregateExecNode {
             DynamicFilter,
             Schema,
             KeepsAggregating,
+            FusedTopk,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -301,6 +310,7 @@ impl<'de> serde::Deserialize<'de> for AggregateExecNode {
                             "dynamicFilter" | "dynamic_filter" => Ok(GeneratedField::DynamicFilter),
                             "schema" => Ok(GeneratedField::Schema),
                             "keepsAggregating" | "keeps_aggregating" => Ok(GeneratedField::KeepsAggregating),
+                            "fusedTopk" | "fused_topk" => Ok(GeneratedField::FusedTopk),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -335,6 +345,7 @@ impl<'de> serde::Deserialize<'de> for AggregateExecNode {
                 let mut dynamic_filter__ = None;
                 let mut schema__ = None;
                 let mut keeps_aggregating__ = None;
+                let mut fused_topk__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::GroupExpr => {
@@ -427,6 +438,12 @@ impl<'de> serde::Deserialize<'de> for AggregateExecNode {
                             }
                             keeps_aggregating__ = Some(map_.next_value()?);
                         }
+                        GeneratedField::FusedTopk => {
+                            if fused_topk__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("fusedTopk"));
+                            }
+                            fused_topk__ = map_.next_value()?;
+                        }
                     }
                 }
                 Ok(AggregateExecNode {
@@ -445,6 +462,7 @@ impl<'de> serde::Deserialize<'de> for AggregateExecNode {
                     dynamic_filter: dynamic_filter__,
                     schema: schema__,
                     keeps_aggregating: keeps_aggregating__.unwrap_or_default(),
+                    fused_topk: fused_topk__,
                 })
             }
         }
@@ -8677,6 +8695,176 @@ impl<'de> serde::Deserialize<'de> for FullTableReference {
             }
         }
         deserializer.deserialize_struct("datafusion.FullTableReference", FIELDS, GeneratedVisitor)
+    }
+}
+impl serde::Serialize for FusedTopK {
+    #[allow(deprecated)]
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut len = 0;
+        if self.aggregate_index != 0 {
+            len += 1;
+        }
+        if self.fetch != 0 {
+            len += 1;
+        }
+        if self.descending {
+            len += 1;
+        }
+        if self.nulls_first {
+            len += 1;
+        }
+        if self.keep_ties {
+            len += 1;
+        }
+        let mut struct_ser = serializer.serialize_struct("datafusion.FusedTopK", len)?;
+        if self.aggregate_index != 0 {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("aggregateIndex", ToString::to_string(&self.aggregate_index).as_str())?;
+        }
+        if self.fetch != 0 {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("fetch", ToString::to_string(&self.fetch).as_str())?;
+        }
+        if self.descending {
+            struct_ser.serialize_field("descending", &self.descending)?;
+        }
+        if self.nulls_first {
+            struct_ser.serialize_field("nullsFirst", &self.nulls_first)?;
+        }
+        if self.keep_ties {
+            struct_ser.serialize_field("keepTies", &self.keep_ties)?;
+        }
+        struct_ser.end()
+    }
+}
+impl<'de> serde::Deserialize<'de> for FusedTopK {
+    #[allow(deprecated)]
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        const FIELDS: &[&str] = &[
+            "aggregate_index",
+            "aggregateIndex",
+            "fetch",
+            "descending",
+            "nulls_first",
+            "nullsFirst",
+            "keep_ties",
+            "keepTies",
+        ];
+
+        #[allow(clippy::enum_variant_names)]
+        enum GeneratedField {
+            AggregateIndex,
+            Fetch,
+            Descending,
+            NullsFirst,
+            KeepTies,
+        }
+        impl<'de> serde::Deserialize<'de> for GeneratedField {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct GeneratedVisitor;
+
+                impl serde::de::Visitor<'_> for GeneratedVisitor {
+                    type Value = GeneratedField;
+
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(formatter, "expected one of: {:?}", &FIELDS)
+                    }
+
+                    #[allow(unused_variables)]
+                    fn visit_str<E>(self, value: &str) -> std::result::Result<GeneratedField, E>
+                    where
+                        E: serde::de::Error,
+                    {
+                        match value {
+                            "aggregateIndex" | "aggregate_index" => Ok(GeneratedField::AggregateIndex),
+                            "fetch" => Ok(GeneratedField::Fetch),
+                            "descending" => Ok(GeneratedField::Descending),
+                            "nullsFirst" | "nulls_first" => Ok(GeneratedField::NullsFirst),
+                            "keepTies" | "keep_ties" => Ok(GeneratedField::KeepTies),
+                            _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
+                        }
+                    }
+                }
+                deserializer.deserialize_identifier(GeneratedVisitor)
+            }
+        }
+        struct GeneratedVisitor;
+        impl<'de> serde::de::Visitor<'de> for GeneratedVisitor {
+            type Value = FusedTopK;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct datafusion.FusedTopK")
+            }
+
+            fn visit_map<V>(self, mut map_: V) -> std::result::Result<FusedTopK, V::Error>
+                where
+                    V: serde::de::MapAccess<'de>,
+            {
+                let mut aggregate_index__ = None;
+                let mut fetch__ = None;
+                let mut descending__ = None;
+                let mut nulls_first__ = None;
+                let mut keep_ties__ = None;
+                while let Some(k) = map_.next_key()? {
+                    match k {
+                        GeneratedField::AggregateIndex => {
+                            if aggregate_index__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("aggregateIndex"));
+                            }
+                            aggregate_index__ = 
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
+                        GeneratedField::Fetch => {
+                            if fetch__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("fetch"));
+                            }
+                            fetch__ = 
+                                Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
+                            ;
+                        }
+                        GeneratedField::Descending => {
+                            if descending__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("descending"));
+                            }
+                            descending__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::NullsFirst => {
+                            if nulls_first__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("nullsFirst"));
+                            }
+                            nulls_first__ = Some(map_.next_value()?);
+                        }
+                        GeneratedField::KeepTies => {
+                            if keep_ties__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("keepTies"));
+                            }
+                            keep_ties__ = Some(map_.next_value()?);
+                        }
+                    }
+                }
+                Ok(FusedTopK {
+                    aggregate_index: aggregate_index__.unwrap_or_default(),
+                    fetch: fetch__.unwrap_or_default(),
+                    descending: descending__.unwrap_or_default(),
+                    nulls_first: nulls_first__.unwrap_or_default(),
+                    keep_ties: keep_ties__.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_struct("datafusion.FusedTopK", FIELDS, GeneratedVisitor)
     }
 }
 impl serde::Serialize for GenerateSeriesArgsContainsNull {

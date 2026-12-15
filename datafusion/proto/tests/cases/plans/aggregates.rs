@@ -117,6 +117,73 @@ fn roundtrip_partial_aggregate_that_keeps_aggregating() -> Result<()> {
 }
 
 #[test]
+fn roundtrip_aggregate_with_fused_topk() -> Result<()> {
+    use datafusion::physical_plan::Partitioning;
+    use datafusion::physical_plan::repartition::RepartitionExec;
+    use protobuf::physical_plan_node::PhysicalPlanType;
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("key", DataType::Int64, false),
+        Field::new("value", DataType::Int64, true),
+    ]));
+    let group = col("key", &schema)?;
+    let groups = PhysicalGroupBy::new_single(vec![(Arc::clone(&group), "key".into())]);
+    let sum = AggregateExprBuilder::new(sum_udaf(), vec![col("value", &schema)?])
+        .schema(Arc::clone(&schema))
+        .alias("score")
+        .build()?;
+    let partial = AggregateExec::try_new(
+        AggregateMode::Partial,
+        groups,
+        vec![Arc::new(sum)],
+        vec![None],
+        Arc::new(EmptyExec::new(Arc::clone(&schema))),
+        Arc::clone(&schema),
+    )?;
+    let groups = partial.group_expr().as_final();
+    let aggregates = partial.aggr_expr().to_vec();
+    let input = RepartitionExec::try_new(
+        Arc::new(partial),
+        Partitioning::Hash(vec![Arc::clone(&group)], 4),
+    )?;
+    let aggregate = AggregateExec::try_new(
+        AggregateMode::FinalPartitioned,
+        groups,
+        aggregates,
+        vec![None],
+        Arc::new(input),
+        schema,
+    )?;
+    let order = LexOrdering::from([
+        PhysicalSortExpr::new(
+            col("score", &aggregate.schema())?,
+            SortOptions::new(true, true),
+        ),
+        PhysicalSortExpr::new_default(group),
+    ]);
+    let plan: Arc<dyn ExecutionPlan> = Arc::new(
+        aggregate
+            .clone()
+            .try_optimize_fused_topk(23, &order)
+            .unwrap(),
+    );
+    roundtrip_test(Arc::clone(&plan))?;
+    let ctx = SessionContext::new();
+    #[cfg(feature = "json")]
+    super::roundtrip_test_json_and_return(Arc::clone(&plan), &ctx)?;
+
+    let codec = DefaultPhysicalExtensionCodec {};
+    let mut node = PhysicalPlanNode::try_from_physical_plan(plan, &codec)?;
+    let Some(PhysicalPlanType::Aggregate(encoded)) = &mut node.physical_plan_type else {
+        panic!("expected AggregateExec");
+    };
+    encoded.fused_topk.as_mut().unwrap().fetch = u64::from(u32::MAX);
+    let decoded = node.try_into_physical_plan(&ctx.task_ctx(), &codec)?;
+    assert_eq!(format!("{decoded:?}"), format!("{aggregate:?}"));
+    Ok(())
+}
+
+#[test]
 fn roundtrip_aggregate_preserves_optimizer_schema_and_reversed_state() -> Result<()> {
     let input_schema =
         Arc::new(Schema::new(vec![Field::new("b", DataType::Int64, true)]));
