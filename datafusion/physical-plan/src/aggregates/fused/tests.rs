@@ -1757,6 +1757,61 @@ async fn fused_streams_reducing_partials_before_spilling() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn fused_topk_passes_tied_runs_and_resumes_pruning() {
+    use super::{BUILD_ROWS, TopKBound, TopKHint};
+    use datafusion_execution::memory_pool::MemoryConsumer;
+    use std::cell::Cell;
+
+    let new_bound = |keep_ties| TopKBound {
+        hint: TopKHint {
+            index: 0,
+            fetch: 2,
+            options: Default::default(),
+            keep_ties,
+        },
+        best: Default::default(),
+        probe_ties: false,
+        pruned: Default::default(),
+        _reservation: MemoryConsumer::new("test")
+            .register(TaskContext::default().memory_pool()),
+    };
+    // Use the rank itself as the head. Smaller ranks win.
+    let rank = |head: usize| head as u128;
+    let mut bound = new_bound(true);
+    let mut first = vec![10, 10];
+    bound.retain(&mut first, rank);
+
+    // Both a winner and a loser lie between probes. The whole run must
+    // reach the sort, including the winner absent from the heap.
+    let mut tied = vec![10; BUILD_ROWS];
+    tied[1] = 1;
+    tied[2] = 20;
+    let calls = Cell::new(0);
+    bound.retain(&mut tied, |head| {
+        calls.set(calls.get() + 1);
+        rank(head)
+    });
+    assert!(calls.get() < BUILD_ROWS);
+    assert_eq!(tied.len(), BUILD_ROWS);
+    assert_eq!(&tied[1..3], &[1, 20]);
+    assert_eq!(bound.pruned.value(), 0);
+
+    let mut next = vec![11; BUILD_ROWS];
+    next[1] = 3;
+    bound.retain(&mut next, rank);
+    assert_eq!(next, [3]);
+    assert_eq!(bound.pruned.value(), BUILD_ROWS - 1);
+    assert!(!bound.probe_ties);
+
+    // Without secondary keys an equal rank can be discarded.
+    let mut bound = new_bound(false);
+    bound.retain(&mut first, rank);
+    let mut equal = vec![10; BUILD_ROWS];
+    bound.retain(&mut equal, rank);
+    assert!(equal.is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fused_topk_prunes_only_completed_groups() -> Result<()> {
     use arrow::compute::{

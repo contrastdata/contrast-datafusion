@@ -4705,6 +4705,7 @@ const ADDRESS_BITS: u32 = 48;
 struct TopKBound {
     hint: TopKHint,
     best: BinaryHeap<u128>,
+    probe_ties: bool,
     pruned: Count,
     _reservation: MemoryReservation,
 }
@@ -4719,23 +4720,14 @@ impl TopKBound {
         Some(Self {
             hint: *hint,
             best: BinaryHeap::with_capacity(hint.fetch),
+            probe_ties: false,
             pruned: pruned.clone(),
             _reservation: reservation,
         })
     }
 
     #[inline]
-    fn keep(&mut self, value: u64, valid: bool, signed: bool) -> bool {
-        let options = self.hint.options;
-        let rank = if valid {
-            let bits = if signed { value ^ (1 << 63) } else { value };
-            let bits = if options.descending { !bits } else { bits };
-            u128::from(bits) + 1
-        } else if options.nulls_first {
-            0
-        } else {
-            u128::MAX
-        };
+    fn keep(&mut self, rank: u128) -> bool {
         if self.best.len() < self.hint.fetch {
             self.best.push(rank);
             return true;
@@ -4746,6 +4738,35 @@ impl TopKBound {
         }
         *self.best.peek_mut().unwrap() = rank;
         true
+    }
+
+    /// When later sort keys decide ties, reading every score can be pure
+    /// overhead, e.g. COUNT(*) over unique keys. If the previous run
+    /// rejected nothing, probe this one. If all probes tie, pass the entire run
+    /// to the sort. A missed winner still reaches the sort, and the heap
+    /// still proves every subsequent rejection with K real groups.
+    fn retain(&mut self, heads: &mut Vec<usize>, rank: impl Fn(usize) -> u128) {
+        const PROBES: usize = 32;
+        if heads.is_empty() {
+            return;
+        }
+        if self.probe_ties && heads.len() >= BUILD_ROWS {
+            let cutoff = *self.best.peek().unwrap();
+            if heads
+                .chunks(heads.len().div_ceil(PROBES))
+                .all(|chunk| rank(chunk[0]) == cutoff)
+            {
+                return;
+            }
+        }
+        let before = heads.len();
+        heads.retain(|&head| self.keep(rank(head)));
+        let skipped = before - heads.len();
+        self.probe_ties =
+            skipped == 0 && self.hint.keep_ties && self.best.len() == self.hint.fetch;
+        if skipped != 0 {
+            self.pruned.add(skipped);
+        }
     }
 
     /// # Safety
@@ -4761,31 +4782,41 @@ impl TopKBound {
         let index = self.hint.index;
         let aggregate = &plan.aggs[index];
         let signed = aggregate.out.is_signed_integer();
-        let before = heads.len();
+        let options = self.hint.options;
+        let rank = |value: u64, valid: bool| {
+            if valid {
+                let bits = if signed { value ^ (1 << 63) } else { value };
+                let bits = if options.descending { !bits } else { bits };
+                u128::from(bits) + 1
+            } else if options.nulls_first {
+                0
+            } else {
+                u128::MAX
+            }
+        };
         if let Some(raw) = raw {
             if let Some(arg) = &raw.args[index] {
-                heads.retain(|head| unsafe {
-                    let words = (*head as *const u64).add(plan.k);
+                self.retain(heads, |head| unsafe {
+                    let words = (head as *const u64).add(plan.k);
                     let valid = (*words.add(arg.valid_word) >> arg.valid_shift) & 1 != 0;
                     if aggregate.kind == Kind::Count {
-                        self.keep(u64::from(valid), true, signed)
+                        rank(u64::from(valid), true)
                     } else {
-                        self.keep(arg.value(words), valid, signed)
+                        rank(arg.value(words), valid)
                     }
                 });
             } else {
-                heads.retain(|_| self.keep(1, true, signed));
+                self.retain(heads, |_| rank(1, true));
             }
         } else {
             let offset = plan.kw() + aggregate.off;
             let flags = plan.kw() + plan.flags_off.unwrap_or_default();
-            heads.retain(|head| unsafe {
-                let row = *head as *const u64;
+            self.retain(heads, |head| unsafe {
+                let row = head as *const u64;
                 let valid = aggregate.flag == 0 || *row.add(flags) & aggregate.flag != 0;
-                self.keep(*row.add(offset), valid, signed)
+                rank(*row.add(offset), valid)
             });
         }
-        self.pruned.add(before - heads.len());
     }
 }
 
