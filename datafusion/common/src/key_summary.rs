@@ -1064,6 +1064,41 @@ impl KeySummary {
         held / range
     }
 
+    /// Distinct non-null integer-backed keys in ascending order, without expanding
+    /// more than `limit` values. Returns `None` unless the entire set can be
+    /// recovered. Dates and times use their physical units, decimals their unscaled
+    /// values. Byte ordinals truncate suffixes. The end points of the decimal
+    /// domain may represent saturated Decimal256 values.
+    pub fn exact_integer_keys(
+        &self,
+        limit: usize,
+    ) -> Option<impl Iterator<Item = i128> + '_> {
+        if !self.exact
+            || self.intervals.len() > limit
+            || matches!(self.kind, KeyKind::Bytes(_))
+            || (matches!(self.kind, KeyKind::Decimal(_))
+                && (self.intervals.first().is_some_and(|i| i.0 == 0)
+                    || self.intervals.last().is_some_and(|i| i.1 == u128::MAX)))
+        {
+            return None;
+        }
+        // Check closed intervals before yielding any key. Even the full u128
+        // domain must fail the budget check without overflowing its length.
+        let mut left = limit;
+        for &(lo, hi) in &self.intervals {
+            if hi - lo >= left as u128 {
+                return None;
+            }
+            left -= (hi - lo) as usize + 1;
+        }
+        Some(
+            self.intervals
+                .iter()
+                .flat_map(|&(lo, hi)| lo..=hi)
+                .map(|ordinal| (ordinal ^ (1 << 127)) as i128),
+        )
+    }
+
     /// The number of keys, if the summary is exact.
     pub fn num_keys(&self) -> Option<u128> {
         self.exact.then(|| {
