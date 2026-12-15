@@ -1,0 +1,12 @@
+name Q24
+group nlj
+
+expect_plan NestedLoopJoinExec
+expect_plan join_type=LeftSemi
+
+run
+-- A full cycle of 256 probe values covers every build row.
+SELECT count(*)
+FROM range(256) AS l
+LEFT SEMI JOIN range(65536) AS r
+ON (l.value + r.value) % 256 < 1;

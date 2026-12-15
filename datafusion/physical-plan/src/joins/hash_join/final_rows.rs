@@ -380,8 +380,12 @@ mod tests {
         JoinType::LeftMark,
     ];
 
+    #[rstest::rstest]
     #[tokio::test]
-    async fn left_semi_wakes_pending_partitions_to_share_final_rows() -> Result<()> {
+    async fn left_existence_wakes_pending_partitions_to_share_final_rows(
+        #[values(JoinType::LeftSemi, JoinType::LeftAnti, JoinType::LeftMark)]
+        join_type: JoinType,
+    ) -> Result<()> {
         // No probe partition can reach EOF. Each supplies a disjoint part
         // of the build keys, then waits forever for another batch.
         let partitions = (0..PROBE_PARTITIONS as i32)
@@ -395,7 +399,7 @@ mod tests {
                 .with_finish_barrier()
                 .with_log(false),
         );
-        let join = join(JoinType::LeftSemi, Arc::clone(&probe) as _)?;
+        let join = join(join_type, Arc::clone(&probe) as _)?;
         let context = Arc::new(TaskContext::default());
         let streams = (0..PROBE_PARTITIONS)
             .map(|i| join.execute(i, Arc::clone(&context)))
@@ -408,7 +412,11 @@ mod tests {
         let outputs = outputs?;
         assert_eq!(
             outputs.iter().map(|o| rows(o)).sum::<usize>(),
-            BUILD_ROWS as usize
+            if join_type == JoinType::LeftAnti {
+                0
+            } else {
+                BUILD_ROWS as usize
+            }
         );
         Ok(())
     }
