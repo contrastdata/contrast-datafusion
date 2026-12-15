@@ -1580,7 +1580,10 @@ pub(crate) fn apply_join_filter_to_indices(
 
 /// Creates a [RecordBatch] with zero columns but the given row count.
 /// Used when a join has an empty projection (e.g. `SELECT count(1) ...`).
-fn new_empty_schema_batch(schema: &SchemaRef, row_count: usize) -> Result<RecordBatch> {
+pub(super) fn new_empty_schema_batch(
+    schema: &SchemaRef,
+    row_count: usize,
+) -> Result<RecordBatch> {
     let options = RecordBatchOptions::new().with_row_count(Some(row_count));
     Ok(RecordBatch::try_new_with_options(
         Arc::clone(schema),
@@ -2679,6 +2682,19 @@ fn equal_rows_single_col(
         ($T:ty) => {{
             let l = left.as_any().downcast_ref::<$T>()?;
             let r = right.as_any().downcast_ref::<$T>()?;
+
+            // Non-null keys with the same hash usually compare equal.
+            // Check that first, then reuse both index buffers in place.
+            if l.null_count() == 0
+                && r.null_count() == 0
+                && indices_left
+                    .values()
+                    .iter()
+                    .zip(indices_right.values())
+                    .all(|(&i, &j)| l.value(i as usize) == r.value(j as usize))
+            {
+                return Some((indices_left.clone(), indices_right.clone()));
+            }
 
             let mut left_filtered = Vec::with_capacity(indices_left.len());
             let mut right_filtered = Vec::with_capacity(indices_right.len());
@@ -5647,6 +5663,31 @@ mod tests {
         ] {
             assert!(cmp.is_equal(0, 0));
         }
+    }
+
+    #[test]
+    fn single_key_matches_reuse_indices_until_a_collision() -> Result<()> {
+        let a = UInt64Array::from(vec![2, 0, 1, 2]);
+        let b = UInt32Array::from(vec![0, 1, 2, 3]);
+        let left: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 3]));
+        let check = |values: Vec<i32>| {
+            equal_rows_arr(
+                &a,
+                &b,
+                std::slice::from_ref(&left),
+                &[Arc::new(Int32Array::from(values))],
+                NullEquality::NullEqualsNothing,
+                &mut None,
+            )
+        };
+        let (i, j) = check(vec![3, 1, 2, 3])?;
+        assert!(i.values().ptr_eq(a.values()));
+        assert!(j.values().ptr_eq(b.values()));
+
+        let (i, j) = check(vec![3, 1, 7, 3])?;
+        assert_eq!(i, UInt64Array::from(vec![2, 0, 2]));
+        assert_eq!(j, UInt32Array::from(vec![0, 1, 3]));
+        Ok(())
     }
 
     #[test]
