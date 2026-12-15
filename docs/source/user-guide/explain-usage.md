@@ -392,6 +392,14 @@ For this query, let's again read the plan from the bottom to the top:
   - `skip=0`: Does not skip any rows
   - `fetch=10`: Returns only the first 10 rows, denoted by `LIMIT 10` in the query.
 
+For a fused hash aggregation, `EXPLAIN ANALYZE` can also show
+`fused_topk_pruned` on the final `AggregateExec`. This counts completed
+groups skipped before building output batches. In this example, once a
+partition has seen ten groups with larger counts, a group with a smaller
+count cannot reach the global top ten. Partial counts never qualify as
+evidence. If there are further sort keys, groups tied at the cutoff still
+go to `SortExec`, which applies the full ordering and limit.
+
 [partial aggregation]: https://docs.rs/datafusion/latest/datafusion/physical_plan/aggregates/enum.AggregateMode.html#variant.Partial
 [physical plan]: https://docs.rs/datafusion/latest/datafusion/physical_plan/aggregates/struct.PhysicalGroupBy.html
 [partitioning]: https://docs.rs/datafusion/latest/datafusion/physical_plan/repartition/struct.RepartitionExec.html

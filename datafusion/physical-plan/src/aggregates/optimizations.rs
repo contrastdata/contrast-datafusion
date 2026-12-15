@@ -12,10 +12,12 @@ use arrow_schema::FieldRef;
 use datafusion_common::Result;
 use datafusion_common::tree_node::Transformed;
 use datafusion_physical_expr::aggregate::AggregateFunctionExpr;
+use datafusion_physical_expr::expressions::Column;
 use datafusion_physical_expr::physical_exprs_equal;
-use datafusion_physical_expr_common::sort_expr::OrderingRequirements;
+use datafusion_physical_expr_common::sort_expr::{LexOrdering, OrderingRequirements};
 use itertools::Itertools;
 
+use super::fused::TopKHint;
 use super::topk::hash_table::is_supported_hash_key_type;
 use super::topk::heap::is_supported_heap_type;
 use super::{
@@ -24,10 +26,50 @@ use super::{
 };
 use crate::execution_plan::EmissionType;
 use crate::metrics::ExecutionPlanMetricsSet;
+use crate::repartition::RepartitionExec;
 use crate::{ChildSatisfactionOptions, ExecutionPlan, ExecutionPlanProperties};
 
 // Hooks are grouped by the optimizer rules that use them.
 impl AggregateExec {
+    #[doc(hidden)]
+    pub fn try_optimize_fused_topk(
+        mut self,
+        fetch: usize,
+        order: &LexOrdering,
+    ) -> Option<Self> {
+        if !order.iter().all(|sort| sort.expr.is::<Column>()) {
+            return None;
+        }
+        let first = order.first();
+        let column = first.expr.downcast_ref::<Column>()?.index();
+        let index = column.checked_sub(self.group_by().num_group_exprs())?;
+        self.set_fused_topk(TopKHint {
+            index,
+            fetch,
+            options: first.options,
+            keep_ties: order.len() > 1,
+        });
+        self.fused_topk.map(|_| self)
+    }
+
+    pub(super) fn set_fused_topk(&mut self, hint: TopKHint) {
+        self.fused_topk = Some(hint).filter(|hint| {
+            (1..=1024).contains(&hint.fetch)
+                && self.mode == AggregateMode::FinalPartitioned
+                && self.input.is::<RepartitionExec>()
+                && self.limit_options().is_none()
+                && !self.group_by().has_grouping_set()
+                && self.group_clustering_mode == GroupClusteringMode::None
+                && self.aggr_expr().get(hint.index).is_some_and(|aggregate| {
+                    aggregate.field().data_type().is_integer()
+                        && matches!(
+                            aggregate.fun().name(),
+                            "count" | "sum" | "min" | "max"
+                        )
+                })
+        });
+    }
+
     // ========================================================================
     // LimitedDistinctAggregation
     // ========================================================================

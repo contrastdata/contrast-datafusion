@@ -1757,6 +1757,145 @@ async fn fused_streams_reducing_partials_before_spilling() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn fused_topk_passes_tied_runs_and_resumes_pruning() {
+    use super::{BUILD_ROWS, TopKBound, TopKHint};
+    use datafusion_execution::memory_pool::MemoryConsumer;
+    use std::cell::Cell;
+
+    let new_bound = |keep_ties| TopKBound {
+        hint: TopKHint {
+            index: 0,
+            fetch: 2,
+            options: Default::default(),
+            keep_ties,
+        },
+        best: Default::default(),
+        probe_ties: false,
+        pruned: Default::default(),
+        _reservation: MemoryConsumer::new("test")
+            .register(TaskContext::default().memory_pool()),
+    };
+    // Use the rank itself as the head. Smaller ranks win.
+    let rank = |head: usize| head as u128;
+    let mut bound = new_bound(true);
+    let mut first = vec![10, 10];
+    bound.retain(&mut first, rank);
+
+    // Both a winner and a loser lie between probes. The whole run must
+    // reach the sort, including the winner absent from the heap.
+    let mut tied = vec![10; BUILD_ROWS];
+    tied[1] = 1;
+    tied[2] = 20;
+    let calls = Cell::new(0);
+    bound.retain(&mut tied, |head| {
+        calls.set(calls.get() + 1);
+        rank(head)
+    });
+    assert!(calls.get() < BUILD_ROWS);
+    assert_eq!(tied.len(), BUILD_ROWS);
+    assert_eq!(&tied[1..3], &[1, 20]);
+    assert_eq!(bound.pruned.value(), 0);
+
+    let mut next = vec![11; BUILD_ROWS];
+    next[1] = 3;
+    bound.retain(&mut next, rank);
+    assert_eq!(next, [3]);
+    assert_eq!(bound.pruned.value(), BUILD_ROWS - 1);
+    assert!(!bound.probe_ties);
+
+    // Without secondary keys an equal rank can be discarded.
+    let mut bound = new_bound(false);
+    bound.retain(&mut first, rank);
+    let mut equal = vec![10; BUILD_ROWS];
+    bound.retain(&mut equal, rank);
+    assert!(equal.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fused_topk_prunes_only_completed_groups() -> Result<()> {
+    use arrow::compute::{
+        SortOptions, concat_batches, lexsort_to_indices, take_record_batch,
+    };
+    use datafusion_physical_expr::{LexOrdering, PhysicalSortExpr};
+
+    for spill in [false, true] {
+        let mut case = if spill {
+            null_keys(&[DataType::Utf8View, DataType::Int64], 50_000, 400, 5)?
+        } else {
+            simple(32_000, 1 << 32)?
+        };
+        case.aggregates.remove(3);
+        case.tuning.own = false;
+        case.tuning.preagg = Preagg::Never;
+        case.tuning.partition_bits = 0;
+        let reference = case.plan()?;
+        let schema = reference.schema();
+        let expected = run(&reference, &context(session(8192, None))).await?;
+        let expected = concat_batches(&schema, expected.batches.iter().flatten())?;
+        let mut pruned = 0;
+        for (name, descending, nulls_first) in [
+            ("rows", true, false),
+            ("count", false, true),
+            ("sum", true, false),
+            ("sum", false, true),
+            ("max", true, true),
+        ] {
+            let fetch = 17;
+            let order = LexOrdering::from([
+                PhysicalSortExpr::new(
+                    col(name, &schema)?,
+                    SortOptions::new(descending, nulls_first),
+                ),
+                PhysicalSortExpr::new_default(col("k1", &schema)?),
+                PhysicalSortExpr::new_default(col("k0", &schema)?),
+            ]);
+            let winners = |batch: &RecordBatch| -> Result<RecordBatch> {
+                let keys = order
+                    .iter()
+                    .map(|sort| sort.evaluate_to_sort_column(batch))
+                    .collect::<Result<Vec<_>>>()?;
+                let indices = lexsort_to_indices(&keys, Some(fetch))?;
+                Ok(take_record_batch(batch, &indices)?)
+            };
+            let plan = Arc::new(
+                (*case.plan()?)
+                    .clone()
+                    .try_optimize_fused_topk(fetch, &order)
+                    .unwrap(),
+            );
+            let config = session(257, Some(&case.tuning));
+            let context = if spill {
+                limited(config, 1 << 20)?
+            } else {
+                context(config)
+            };
+            let ran = run(&plan, &context).await?;
+            assert!(ran.fused);
+            assert_eq!(ran.fallbacks, 0);
+            let actual = concat_batches(&schema, ran.batches.iter().flatten())?;
+            assert_eq!(
+                winners(&actual)?,
+                winners(&expected)?,
+                "{name}, spill={spill}"
+            );
+            let skipped = rows_of(&plan, "fused_topk_pruned");
+            assert_eq!(actual.num_rows() + skipped, expected.num_rows());
+            pruned += skipped;
+            if spill {
+                assert!(plan.metrics().unwrap().spilled_bytes().unwrap_or(0) > 0);
+                assert_eq!(context.runtime_env().disk_manager.used_disk_space(), 0);
+            } else {
+                assert!(rows_of(&plan, "fused_passed_rows") > 0);
+                assert!(super::try_plan(&plan, &context).unwrap().raw.is_some());
+            }
+            assert_eq!(context.memory_pool().reserved(), 0);
+        }
+        assert!(pruned > 0);
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fused_repartitions_large_spills() -> Result<()> {
     for (types, values) in [

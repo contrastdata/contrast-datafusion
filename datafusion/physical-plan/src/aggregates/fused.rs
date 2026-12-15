@@ -44,7 +44,7 @@
 //! Not done: a say for the memory pool in what phase 2 holds for a partition, which it
 //! reserves only once it holds it (no more than a partition's rows and their table).
 
-use std::collections::HashMap;
+use std::collections::{BinaryHeap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
@@ -54,7 +54,7 @@ use arrow::array::{
     UInt64Array,
 };
 use arrow::buffer::{Buffer, NullBuffer, OffsetBuffer};
-use arrow::compute::{FilterBuilder, can_cast_types, cast, not};
+use arrow::compute::{FilterBuilder, SortOptions, can_cast_types, cast, not};
 use arrow::datatypes::{DataType, Float64Type, Int64Type, Schema, SchemaRef, UInt64Type};
 use datafusion_common::hash_utils::create_hashes;
 use datafusion_common::instant::Instant;
@@ -284,6 +284,14 @@ impl RawPlan {
     }
 }
 
+#[derive(Clone, Copy, Debug, Hash)]
+pub(super) struct TopKHint {
+    pub(super) index: usize,
+    pub(super) fetch: usize,
+    pub(super) options: SortOptions,
+    pub(super) keep_ties: bool,
+}
+
 /// What the fused aggregation computes.
 #[derive(Debug, Clone)]
 pub(super) struct FusedPlan {
@@ -304,6 +312,7 @@ pub(super) struct FusedPlan {
     /// The group columns the exchange hashes.
     hash_cols: Vec<usize>,
     aggs: Vec<Agg>,
+    topk: Option<(TopKHint, Count)>,
     /// State words, the flags word included.
     w: usize,
     /// The state word of the flags, if any aggregate needs one.
@@ -697,6 +706,20 @@ pub(super) fn try_plan(agg: &AggregateExec, context: &TaskContext) -> Option<Fus
     let output_bits = outputs.next_power_of_two().trailing_zeros();
     let many_groups = begins_own && cfg.priors && many_groups(partial);
     let sub_bits = cfg.partition_bits.saturating_sub(output_bits).min(12);
+    let topk = agg
+        .fused_topk
+        .filter(|hint| {
+            session.options().optimizer.enable_topk_aggregation
+                && aggs
+                    .get(hint.index)
+                    .is_some_and(|aggregate| aggregate.out.is_integer())
+        })
+        .map(|hint| {
+            (
+                hint,
+                MetricBuilder::new(&agg.metrics).global_counter("fused_topk_pruned"),
+            )
+        });
     let mut plan = FusedPlan {
         input,
         partial: Arc::clone(exchange.input()),
@@ -709,6 +732,7 @@ pub(super) fn try_plan(agg: &AggregateExec, context: &TaskContext) -> Option<Fus
         extrema,
         hash_cols,
         aggs,
+        topk,
         w,
         flags_off,
         outputs,
@@ -1971,7 +1995,7 @@ impl Fused {
             let mut batches = vec![];
             // The rows without a null key column, then those with.
             for plan in std::iter::once(&plan).chain(&plan.nulls) {
-                let mut phase2 = Phase2::new(Arc::clone(plan));
+                let mut phase2 = Phase2::for_output(Arc::clone(plan), &held);
                 let first = plan.first_partition() + partition * subs;
                 // The strings of the groups carried from one part to the next.
                 let mut strings = vec![];
@@ -4675,6 +4699,127 @@ fn build_rows(
 /// The bits of a table slot that hold the address of a row; the rest hold bits of its hash.
 const ADDRESS_BITS: u32 = 48;
 
+/// A local bound over completed groups. Lower ranks sort first, so the root is
+/// the worst of the best K. Two extra ranks put nulls outside the full u64 range.
+/// Keep equal ranks when later sort keys could decide which group wins.
+struct TopKBound {
+    hint: TopKHint,
+    best: BinaryHeap<u128>,
+    probe_ties: bool,
+    pruned: Count,
+    _reservation: MemoryReservation,
+}
+
+impl TopKBound {
+    fn try_new(plan: &FusedPlan, held: &MemoryReservation) -> Option<Self> {
+        let (hint, pruned) = plan.topk.as_ref()?;
+        let reservation = held.new_empty();
+        reservation
+            .try_grow_optional(hint.fetch * size_of::<u128>())
+            .ok()?;
+        Some(Self {
+            hint: *hint,
+            best: BinaryHeap::with_capacity(hint.fetch),
+            probe_ties: false,
+            pruned: pruned.clone(),
+            _reservation: reservation,
+        })
+    }
+
+    #[inline]
+    fn keep(&mut self, rank: u128) -> bool {
+        if self.best.len() < self.hint.fetch {
+            self.best.push(rank);
+            return true;
+        }
+        let worst = *self.best.peek().unwrap();
+        if rank >= worst {
+            return self.hint.keep_ties && rank == worst;
+        }
+        *self.best.peek_mut().unwrap() = rank;
+        true
+    }
+
+    /// When later sort keys decide ties, reading every score can be pure
+    /// overhead, e.g. COUNT(*) over unique keys. If the previous run
+    /// rejected nothing, probe this one. If all probes tie, pass the entire run
+    /// to the sort. A missed winner still reaches the sort, and the heap
+    /// still proves every subsequent rejection with K real groups.
+    fn retain(&mut self, heads: &mut Vec<usize>, rank: impl Fn(usize) -> u128) {
+        const PROBES: usize = 32;
+        if heads.is_empty() {
+            return;
+        }
+        if self.probe_ties && heads.len() >= BUILD_ROWS {
+            let cutoff = *self.best.peek().unwrap();
+            if heads
+                .chunks(heads.len().div_ceil(PROBES))
+                .all(|chunk| rank(chunk[0]) == cutoff)
+            {
+                return;
+            }
+        }
+        let before = heads.len();
+        heads.retain(|&head| self.keep(rank(head)));
+        let skipped = before - heads.len();
+        self.probe_ties =
+            skipped == 0 && self.hint.keep_ties && self.best.len() == self.hint.fetch;
+        if skipped != 0 {
+            self.pruned.add(skipped);
+        }
+    }
+
+    /// # Safety
+    /// Each head addresses a live, completed group in the plan's state layout,
+    /// or its raw row layout when `raw` is set. No address survives this call
+    /// in the heap.
+    unsafe fn prune(
+        &mut self,
+        plan: &FusedPlan,
+        heads: &mut Vec<usize>,
+        raw: Option<&RawPlan>,
+    ) {
+        let index = self.hint.index;
+        let aggregate = &plan.aggs[index];
+        let signed = aggregate.out.is_signed_integer();
+        let options = self.hint.options;
+        let rank = |value: u64, valid: bool| {
+            if valid {
+                let bits = if signed { value ^ (1 << 63) } else { value };
+                let bits = if options.descending { !bits } else { bits };
+                u128::from(bits) + 1
+            } else if options.nulls_first {
+                0
+            } else {
+                u128::MAX
+            }
+        };
+        if let Some(raw) = raw {
+            if let Some(arg) = &raw.args[index] {
+                self.retain(heads, |head| unsafe {
+                    let words = (head as *const u64).add(plan.k);
+                    let valid = (*words.add(arg.valid_word) >> arg.valid_shift) & 1 != 0;
+                    if aggregate.kind == Kind::Count {
+                        rank(u64::from(valid), true)
+                    } else {
+                        rank(arg.value(words), valid)
+                    }
+                });
+            } else {
+                self.retain(heads, |_| rank(1, true));
+            }
+        } else {
+            let offset = plan.kw() + aggregate.off;
+            let flags = plan.kw() + plan.flags_off.unwrap_or_default();
+            self.retain(heads, |head| unsafe {
+                let row = head as *const u64;
+                let valid = aggregate.flag == 0 || *row.add(flags) & aggregate.flag != 0;
+                rank(*row.add(offset), valid)
+            });
+        }
+    }
+}
+
 /// Phase 2 of one output partition.
 ///
 /// The rows of a sub-partition stay where phase 1 wrote them. The table holds only the
@@ -4682,6 +4827,7 @@ const ADDRESS_BITS: u32 = 48;
 /// the rows of a group that come later are merged into its first.
 struct Phase2 {
     plan: Arc<FusedPlan>,
+    topk: Option<TopKBound>,
     buffers: Vec<Buffer>,
     /// Open addressing: bits of the hash above the address of a group's row; 0 if empty.
     slots: Vec<u64>,
@@ -4740,9 +4886,18 @@ impl Phase2 {
         words * 8
     }
 
+    fn for_output(plan: Arc<FusedPlan>, held: &MemoryReservation) -> Self {
+        let topk = TopKBound::try_new(&plan, held);
+        Self {
+            topk,
+            ..Self::new(plan)
+        }
+    }
+
     fn new(plan: Arc<FusedPlan>) -> Self {
         Self {
             plan,
+            topk: None,
             buffers: vec![],
             slots: vec![],
             heads: vec![],
@@ -5144,6 +5299,9 @@ impl Phase2 {
     /// batch.
     fn emit(&mut self, batch_size: usize, batches: &mut Vec<RecordBatch>) -> Result<()> {
         let plan = Arc::clone(&self.plan);
+        if let Some(topk) = &mut self.topk {
+            unsafe { topk.prune(&plan, &mut self.heads, None) };
+        }
         let stride = plan.stride();
         let whole = self.heads.len() / batch_size * batch_size;
         for chunk in self.heads[..whole].chunks(batch_size) {
@@ -5179,6 +5337,9 @@ impl Phase2 {
         // SAFETY: a raw head is the address of a raw row.
         if self.any_dead {
             self.raw_heads.retain(|head| unsafe { !raw.dead(*head, k) });
+        }
+        if let Some(topk) = &mut self.topk {
+            unsafe { topk.prune(&plan, &mut self.raw_heads, Some(raw)) };
         }
         let whole = self.raw_heads.len() / batch_size * batch_size;
         for chunk in self.raw_heads[..whole].chunks(batch_size) {
@@ -5411,7 +5572,8 @@ mod spill {
                             .await?;
                         } else {
                             let timer = elapsed.timer();
-                            let mut reducer = Phase2::new(Arc::clone(&plan));
+                            let mut reducer =
+                                Phase2::for_output(Arc::clone(&plan), &held);
                             reducer.buffers = window
                                 .strings
                                 .into_iter()

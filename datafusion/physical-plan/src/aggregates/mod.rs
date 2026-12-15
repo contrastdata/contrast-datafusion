@@ -927,6 +927,7 @@ pub struct AggregateExec {
     final_counterpart: PlanFinalCounterpart,
     /// The fused aggregation this final aggregation runs as, if it does: see [`fused`].
     fused: PlanFused,
+    fused_topk: Option<fused::TopKHint>,
     /// A partial aggregation over grouping sets that the grouping set cascade runs: the
     /// partial aggregation of its root set, built once for its partitions: see
     /// [`Self::grouping_set_cascade_root`].
@@ -1314,6 +1315,7 @@ impl AggregateExec {
             group_counts: Default::default(),
             final_counterpart: Default::default(),
             fused: Default::default(),
+            fused_topk: None,
             cascade_root: Default::default(),
             states_merged_again: false,
             keeps_aggregating: false,
@@ -2423,6 +2425,7 @@ impl ExecutionPlan for AggregateExec {
             group_counts: _,
             final_counterpart: _,
             fused: _,
+            fused_topk,
             cascade_root: _,
             // How many rows a partial aggregation reduces, not what they stand for.
             states_merged_again: _,
@@ -2457,7 +2460,12 @@ impl ExecutionPlan for AggregateExec {
                 aggr_expr,
                 filter_expr,
             } => {
-                state.write_u8(0);
+                if let Some(hint) = fused_topk {
+                    state.write_u8(4);
+                    state.write_hash(hint);
+                } else {
+                    state.write_u8(0);
+                }
                 write_group_by(state, group_by)?;
                 state.write_usize(aggr_expr.len());
                 for aggregate in aggr_expr.iter() {
@@ -2470,7 +2478,7 @@ impl ExecutionPlan for AggregateExec {
                         state.write_expr(filter)?;
                     }
                 }
-                false
+                fused_topk.is_some()
             }
             AggregateKind::DistinctLimit { group_by, limit } => {
                 state.write_u8(1);
@@ -2665,6 +2673,7 @@ impl ExecutionPlan for AggregateExec {
                     me = optimized.data;
                 }
                 me.dynamic_filter.clone_from(&self.dynamic_filter);
+                me.fused_topk = self.fused_topk;
                 me.keeps_aggregating = self.keeps_aggregating;
                 Ok(Arc::new(me))
             }
@@ -2912,6 +2921,7 @@ impl ExecutionPlan for AggregateExec {
             group_counts: _,
             final_counterpart: _,
             fused: _,
+            fused_topk,
             cascade_root: _,
             states_merged_again: _,
             keeps_aggregating,
@@ -2997,6 +3007,13 @@ impl ExecutionPlan for AggregateExec {
                         dynamic_filter,
                         schema: Some(self.schema.as_ref().try_into()?),
                         keeps_aggregating: *keeps_aggregating,
+                        fused_topk: fused_topk.map(|hint| protobuf::FusedTopK {
+                            aggregate_index: hint.index as u64,
+                            fetch: hint.fetch as u64,
+                            descending: hint.options.descending,
+                            nulls_first: hint.options.nulls_first,
+                            keep_ties: hint.keep_ties,
+                        }),
                     },
                 )),
             ),
@@ -3119,6 +3136,7 @@ impl AggregateExec {
             dynamic_filter,
             schema,
             keeps_aggregating,
+            fused_topk,
         } = hash_agg.as_ref();
 
         let input =
@@ -3299,9 +3317,20 @@ impl AggregateExec {
             aggregate
         };
 
-        Ok(Arc::new(
-            aggregate.with_keeps_aggregating(*keeps_aggregating),
-        ))
+        let mut aggregate = aggregate.with_keeps_aggregating(*keeps_aggregating);
+        if let Some(hint) = fused_topk {
+            aggregate.set_fused_topk(fused::TopKHint {
+                index: usize_from_wire(
+                    hint.aggregate_index,
+                    "FusedTopK",
+                    "aggregate_index",
+                )?,
+                fetch: usize_from_wire(hint.fetch, "FusedTopK", "fetch")?,
+                options: SortOptions::new(hint.descending, hint.nulls_first),
+                keep_ties: hint.keep_ties,
+            });
+        }
+        Ok(Arc::new(aggregate))
     }
 }
 
