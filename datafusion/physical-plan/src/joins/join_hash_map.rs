@@ -146,6 +146,27 @@ pub trait JoinHashMapType: Send + Sync {
         match_indices: &mut Vec<u64>,
     ) -> Option<ProbeOffset>;
 
+    /// As above, but implementations may skip the rest of each hash chain.
+    /// The caller must retry with full chains if a candidate fails equality.
+    fn get_first_indices_with_limit_offset(
+        &self,
+        hash_values: &[u64],
+        valid_keys: Option<&NullBuffer>,
+        limit: usize,
+        offset: ProbeOffset,
+        input_indices: &mut Vec<u32>,
+        match_indices: &mut Vec<u64>,
+    ) -> Option<ProbeOffset> {
+        self.get_matched_indices_with_limit_offset(
+            hash_values,
+            valid_keys,
+            limit,
+            offset,
+            input_indices,
+            match_indices,
+        )
+    }
+
     /// Returns a BooleanArray indicating which of the provided hashes exist in the map.
     fn contain_hashes(&self, hash_values: &[u64]) -> BooleanArray;
 
@@ -238,7 +259,26 @@ impl JoinHashMapType for JoinHashMapU32 {
         input_indices: &mut Vec<u32>,
         match_indices: &mut Vec<u64>,
     ) -> Option<ProbeOffset> {
-        self.table.matched_indices_with_limit_offset(
+        self.table.matched_indices_with_limit_offset::<false>(
+            hash_values,
+            valid_keys,
+            limit,
+            offset,
+            input_indices,
+            match_indices,
+        )
+    }
+
+    fn get_first_indices_with_limit_offset(
+        &self,
+        hash_values: &[u64],
+        valid_keys: Option<&NullBuffer>,
+        limit: usize,
+        offset: ProbeOffset,
+        input_indices: &mut Vec<u32>,
+        match_indices: &mut Vec<u64>,
+    ) -> Option<ProbeOffset> {
+        self.table.matched_indices_with_limit_offset::<true>(
             hash_values,
             valid_keys,
             limit,
@@ -331,7 +371,26 @@ impl JoinHashMapType for JoinHashMapU64 {
         input_indices: &mut Vec<u32>,
         match_indices: &mut Vec<u64>,
     ) -> Option<ProbeOffset> {
-        self.table.matched_indices_with_limit_offset(
+        self.table.matched_indices_with_limit_offset::<false>(
+            hash_values,
+            valid_keys,
+            limit,
+            offset,
+            input_indices,
+            match_indices,
+        )
+    }
+
+    fn get_first_indices_with_limit_offset(
+        &self,
+        hash_values: &[u64],
+        valid_keys: Option<&NullBuffer>,
+        limit: usize,
+        offset: ProbeOffset,
+        input_indices: &mut Vec<u32>,
+        match_indices: &mut Vec<u64>,
+    ) -> Option<ProbeOffset> {
+        self.table.matched_indices_with_limit_offset::<true>(
             hash_values,
             valid_keys,
             limit,

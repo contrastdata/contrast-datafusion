@@ -10,8 +10,9 @@ use std::sync::Arc;
 use std::task::Poll;
 
 use super::utils::{
-    asymmetric_join_output_partitioning, need_produce_result_in_final,
-    reorder_output_after_swap, swap_join_projection,
+    asymmetric_join_output_partitioning, is_existence_join, is_left_existence_join,
+    is_right_existence_join, need_produce_result_in_final, reorder_output_after_swap,
+    swap_join_projection,
 };
 use crate::common::can_project;
 use crate::execution_plan::{EmissionType, boundedness_from_children};
@@ -26,6 +27,7 @@ use crate::joins::utils::{
     boolean_mask_from_filter, build_join_schema, check_join_is_valid,
     estimate_join_statistics, need_produce_right_in_final,
 };
+use crate::joins::visited::{AllMatched, Visited};
 use crate::metrics::{
     Count, ExecutionPlanMetricsSet, MetricBuilder, MetricType, MetricsSet, RatioMetrics,
     Time,
@@ -35,6 +37,7 @@ use crate::projection::{
     try_pushdown_through_join_with_column_indices,
 };
 use crate::statistics::{ChildStats, StatisticsArgs};
+use crate::stream::EmptyRecordBatchStream;
 use crate::{
     ChildrenPropertiesMode, DisplayAs, DisplayFormatType, Distribution, ExecutionPlan,
     ExecutionPlanProperties, PlanProperties, RecordBatchStream, ReplaceChildrenOptions,
@@ -1236,7 +1239,7 @@ pub(crate) struct JoinLeftData {
     /// and why it is used.
     batch: LogicalBatch,
     /// Shared bitmap builder for visited left indices
-    bitmap: SharedBitmapBuilder,
+    visited: Visited,
     /// Memory reservation for tracking batch and bitmap
     /// Cleared on `JoinLeftData` drop
     /// reservation is cleared on Drop
@@ -1247,22 +1250,18 @@ pub(crate) struct JoinLeftData {
 impl JoinLeftData {
     pub(crate) fn new(
         batch: LogicalBatch,
-        bitmap: SharedBitmapBuilder,
+        visited: Visited,
         reservation: MemoryReservation,
     ) -> Self {
         Self {
             batch,
-            bitmap,
+            visited,
             reservation,
         }
     }
 
     pub(crate) fn batch(&self) -> &LogicalBatch {
         &self.batch
-    }
-
-    pub(crate) fn bitmap(&self) -> &SharedBitmapBuilder {
-        &self.bitmap
     }
 }
 
@@ -1363,17 +1362,15 @@ async fn collect_left_input(
         }
         metrics.build_mem_used.add(buffer_size);
 
-        let mut buffer = BooleanBufferBuilder::new(n_rows);
-        buffer.append_n(n_rows, false);
-        buffer
+        Visited::new(n_rows)
     } else {
-        BooleanBufferBuilder::new(0)
+        Visited::new(0)
     };
 
     Ok(LeftLoad::InMemory {
         left_data: Arc::new(JoinLeftData::new(
             buffered_build_batch,
-            Mutex::new(visited_left_side),
+            visited_left_side,
             reservation,
         )),
         probe_completion: Arc::new(ProbeCompletion::new(probe_threads_count)),
@@ -1405,7 +1402,7 @@ fn left_load_from_spill(
         None => LeftLoad::InMemory {
             left_data: Arc::new(JoinLeftData::new(
                 LogicalBatch::new_empty(schema),
-                Mutex::new(BooleanBufferBuilder::new(0)),
+                Visited::new(0),
                 reservation,
             )),
             probe_completion: Arc::new(ProbeCompletion::new(probe_threads_count)),
@@ -2022,7 +2019,7 @@ impl SpillStateActive {
     }
 }
 
-/// Probe state for RightSemi/RightAnti within one buffered left chunk.
+/// Probe state for right semi, anti and mark joins within one buffered left chunk.
 /// The original right batch stays in the stream for output and spill replay.
 struct RightExistenceProbe {
     /// Only the right columns referenced by the filter, cached across probes.
@@ -2256,6 +2253,9 @@ pub(crate) struct NestedLoopJoinStream {
     /// all of them. `None` on the spill path, which reports on
     /// [`LeftSpillData`] instead.
     in_memory_probe_completion: Option<Arc<ProbeCompletion>>,
+    /// For in-memory left semi, anti and mark joins, a sibling can finish
+    /// matching the build while this partition is waiting for input.
+    all_matched: Option<AllMatched>,
     /// Index into the left buffered batch. Used in `ProbeRight` state
     left_probe_idx: usize,
     /// Index into the left buffered batch. Used in `EmitLeftUnmatched` state
@@ -2664,6 +2664,7 @@ impl NestedLoopJoinStream {
             left_data,
             metrics,
             in_memory_probe_completion: None,
+            all_matched: None,
             buffered_left_data: None,
             output_buffer: Box::new(BatchCoalescer::new(schema, batch_size)),
             batch_size,
@@ -2786,6 +2787,12 @@ impl NestedLoopJoinStream {
                     } => {
                         self.in_memory_probe_completion =
                             Some(Arc::clone(probe_completion));
+                        // A spilled chunk cannot decide later chunks, which
+                        // must replay the entire right side.
+                        if is_left_existence_join(self.join_type) {
+                            self.all_matched =
+                                Some(left_data.visited.all_matched(|| None));
+                        }
                         self.buffered_left_data = Some(Arc::clone(left_data));
                         self.left_exhausted = true;
                         self.state = NLJState::FetchingRight;
@@ -2866,11 +2873,9 @@ impl NestedLoopJoinStream {
         let visited_left_side = if need_produce_result_in_final(self.join_type) {
             // Use infallible `grow` for the bitmap -- it's small
             active.chunk_reservation.grow(n_rows.div_ceil(8));
-            let mut buffer = BooleanBufferBuilder::new(n_rows);
-            buffer.append_n(n_rows, false);
-            buffer
+            Visited::new(n_rows)
         } else {
-            BooleanBufferBuilder::new(0)
+            Visited::new(0)
         };
 
         // This `JoinLeftData` is private to the partition: it shares the
@@ -2878,7 +2883,7 @@ impl NestedLoopJoinStream {
         // once for the whole left side, on `LeftSpillData`.
         self.buffered_left_data = Some(Arc::new(JoinLeftData::new(
             batch,
-            Mutex::new(visited_left_side),
+            visited_left_side,
             active.chunk_reservation.take(),
         )));
         active.current_chunk = Some(chunk);
@@ -2914,9 +2919,11 @@ impl NestedLoopJoinStream {
         };
 
         if need_produce_result_in_final(self.join_type) {
-            active
-                .left_spill
-                .merge_visited(active.chunk_row_offset, &left_data.bitmap().lock());
+            left_data.visited.with_bitmap(|bitmap| {
+                active
+                    .left_spill
+                    .merge_visited(active.chunk_row_offset, bitmap)
+            });
         }
         active.chunk_row_offset += left_data.batch().num_rows();
         // Let go of the chunk before reporting, so that its memory is free by
@@ -2958,12 +2965,21 @@ impl NestedLoopJoinStream {
         &mut self,
         cx: &mut std::task::Context<'_>,
     ) -> ControlFlow<Poll<Option<Result<RecordBatch>>>> {
-        let result = match self
+        let right = self
             .right_data
             .as_mut()
-            .expect("right_data must be present while fetching right")
-            .poll_next_unpin(cx)
+            .expect("right_data must be present while fetching right");
+        if self
+            .all_matched
+            .as_mut()
+            .is_some_and(|done| done.poll_unpin(cx).is_ready())
         {
+            // Final output still needs the schema and the normal probe barrier.
+            *right = Box::pin(EmptyRecordBatchStream::new(right.schema()));
+            self.state = NLJState::ProbeEnd;
+            return ControlFlow::Continue(());
+        }
+        let result = match right.poll_next_unpin(cx) {
             Poll::Ready(result) => result,
             Poll::Pending => return ControlFlow::Break(Poll::Pending),
         };
@@ -2987,10 +3003,7 @@ impl NestedLoopJoinStream {
 
                 // Prepare right bitmap
                 if self.should_track_unmatched_right
-                    && !matches!(
-                        self.join_type,
-                        JoinType::RightSemi | JoinType::RightAnti
-                    )
+                    && !is_right_existence_join(self.join_type)
                 {
                     let zeroed_buf = BooleanBuffer::new_unset(right_batch_rows);
                     self.current_right_batch_matched =
@@ -3428,7 +3441,7 @@ impl NestedLoopJoinStream {
     /// next state (ProbeRight)
     fn process_probe_batch(&mut self) -> Result<bool> {
         let left_data = Arc::clone(self.get_left_data()?);
-        if matches!(self.join_type, JoinType::RightSemi | JoinType::RightAnti) {
+        if is_right_existence_join(self.join_type) {
             if self.right_existence_probe.is_none() {
                 let right = self.current_right_batch.as_ref().ok_or_else(|| {
                     internal_datafusion_err!("Right batch should be available")
@@ -3449,6 +3462,14 @@ impl NestedLoopJoinStream {
             self.left_probe_idx +=
                 probe.probe(left_data.batch(), self.left_probe_idx, self.batch_size)?;
             return Ok(true);
+        }
+        if self.all_matched.is_some() {
+            if self.join_filter.is_none() {
+                // Any nonempty probe batch matches the entire build.
+                left_data.visited.mark(0..left_data.batch().num_rows());
+                return Ok(false);
+            }
+            self.left_probe_idx = left_data.visited.next_unvisited(self.left_probe_idx);
         }
         let right_batch = self
             .current_right_batch
@@ -3580,50 +3601,23 @@ impl NestedLoopJoinStream {
         // Update the global left or right bitmap for matched indices
         // -----------------------------------------------------------
 
-        // None means we don't have to update left bitmap for this join type
-        let mut left_bitmap = if need_produce_result_in_final(self.join_type) {
-            Some(left_data.bitmap().lock())
-        } else {
-            None
-        };
-
-        // 'local' meaning: we want to collect 'is_matched' flag for the current
-        // right batch, after it has joining all of the left buffer, here it's only
-        // the partial result for joining given left range
-        let mut local_right_bitmap = if self.should_track_unmatched_right {
-            let mut current_right_batch_bitmap = BooleanBufferBuilder::new(right_rows);
-            // Ensure builder has logical length so set_bit is in-bounds
-            current_right_batch_bitmap.append_n(right_rows, false);
-            Some(current_right_batch_bitmap)
-        } else {
-            None
-        };
-
-        // Set the matched bit for left and right side bitmap
-        for (i, is_matched) in bitmap_combined.iter().enumerate() {
-            let is_matched = is_matched.ok_or_else(|| {
-                internal_datafusion_err!("Must be Some after the previous combining step")
-            })?;
-
-            let l_index = l_start_index + i / right_rows;
-            let r_index = i % right_rows;
-
-            if let Some(bitmap) = left_bitmap.as_mut()
-                && is_matched
-            {
-                // Map local index back to absolute left index within the batch
-                bitmap.set_bit(l_index, true);
-            }
-
-            if let Some(bitmap) = local_right_bitmap.as_mut()
-                && is_matched
-            {
-                bitmap.set_bit(r_index, true);
-            }
+        // The filter has already converted NULL to false.
+        debug_assert_eq!(bitmap_combined.null_count(), 0);
+        let matches = bitmap_combined.values();
+        if need_produce_result_in_final(self.join_type) && bitmap_combined.has_true() {
+            left_data.visited.mark(
+                matches
+                    .set_indices()
+                    .map(|i| l_start_index + i / right_rows),
+            );
         }
 
-        // Apply the local right bitmap to the global bitmap
         if self.should_track_unmatched_right {
+            let mut local_right_bitmap = BooleanBufferBuilder::new(right_rows);
+            local_right_bitmap.append_n(right_rows, false);
+            for i in matches.set_indices() {
+                local_right_bitmap.set_bit(i % right_rows, true);
+            }
             // Remember to put it back after update
             let global_right_bitmap =
                 std::mem::take(&mut self.current_right_batch_matched).ok_or_else(
@@ -3632,13 +3626,7 @@ impl NestedLoopJoinStream {
             let (buf, nulls) = global_right_bitmap.into_parts();
             debug_assert!(nulls.is_none());
 
-            let current_right_bitmap = local_right_bitmap
-                .ok_or_else(|| {
-                    internal_datafusion_err!(
-                        "Should be Some if the current join type requires right bitmap"
-                    )
-                })?
-                .finish();
+            let current_right_bitmap = local_right_bitmap.finish();
             let updated_global_right_bitmap = buf.bitor(&current_right_bitmap);
 
             self.current_right_batch_matched =
@@ -3646,15 +3634,7 @@ impl NestedLoopJoinStream {
         }
 
         // For the following join types: only bitmaps are updated; do not emit rows now
-        if matches!(
-            self.join_type,
-            JoinType::LeftAnti
-                | JoinType::LeftSemi
-                | JoinType::LeftMark
-                | JoinType::RightAnti
-                | JoinType::RightMark
-                | JoinType::RightSemi
-        ) {
+        if is_existence_join(self.join_type) {
             return Ok(None);
         }
 
@@ -3713,15 +3693,7 @@ impl NestedLoopJoinStream {
 
         // For the following join types: here we only have to set the left/right
         // bitmap, and no need to output result
-        if matches!(
-            self.join_type,
-            JoinType::LeftAnti
-                | JoinType::LeftSemi
-                | JoinType::LeftMark
-                | JoinType::RightAnti
-                | JoinType::RightMark
-                | JoinType::RightSemi
-        ) {
+        if is_existence_join(self.join_type) {
             return Ok(None);
         }
 
@@ -3813,12 +3785,11 @@ impl NestedLoopJoinStream {
         let left_batch_sliced =
             left_data.batch().slice(start_idx, end_idx - start_idx)?;
 
-        let bitmap_sliced = {
-            let bitmap = left_data.bitmap().lock();
+        let bitmap_sliced = left_data.visited.with_bitmap(|bitmap| {
             BooleanBuffer::collect_bool(end_idx - start_idx, |i| {
                 bitmap.get_bit(start_idx + i)
             })
-        };
+        });
         let bitmap_sliced = BooleanArray::new(bitmap_sliced, None);
 
         let right_schema = self
@@ -3928,8 +3899,7 @@ impl NestedLoopJoinStream {
 
         // 1. Maybe update the left bitmap
         if need_produce_result_in_final(self.join_type) && r_matched_bitmap.has_true() {
-            let mut bitmap = left_data.bitmap().lock();
-            bitmap.set_bit(l_index, true);
+            left_data.visited.mark([l_index]);
         }
 
         // 2. Maybe update the right bitmap
@@ -4918,9 +4888,8 @@ pub(crate) mod tests {
             };
             (
                 OnceFut::new(async { internal_err!("unused left data was polled") }),
-                Box::pin(crate::EmptyRecordBatchStream::new(Arc::clone(
-                    &right_schema,
-                ))) as SendableRecordBatchStream,
+                Box::pin(EmptyRecordBatchStream::new(Arc::clone(&right_schema)))
+                    as SendableRecordBatchStream,
                 SpillState::Active(Box::new(active)),
             )
         } else {
@@ -5381,6 +5350,92 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    #[rstest]
+    #[tokio::test]
+    async fn left_existence_stops_after_last_match(
+        #[values(JoinType::LeftSemi, JoinType::LeftAnti, JoinType::LeftMark)]
+        join_type: JoinType,
+        #[values(1, 128)] batch_size: usize,
+        #[values(false, true)] with_filter: bool,
+    ) -> Result<()> {
+        use crate::test::exec::BarrierExec;
+        use arrow::array::record_batch;
+
+        // Exercise single-row and vectorized evaluation, including a gap
+        // between two matched runs and the partial final bitmap byte.
+        let build = record_batch!(("k", Int32, [1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 1]))?;
+        let schema = build.schema();
+        let left =
+            TestMemoryExec::try_new_exec(&[vec![build]], Arc::clone(&schema), None)?;
+        let mut input = vec![vec![record_batch!(("k", Int32, [1]))?]];
+        let filter = if with_filter {
+            input.push(vec![record_batch!(("k", Int32, [2]))?]);
+            Some(JoinFilter::new(
+                Arc::new(BinaryExpr::new(
+                    Arc::new(Column::new("l", 0)),
+                    Operator::Eq,
+                    Arc::new(Column::new("r", 1)),
+                )),
+                vec![
+                    ColumnIndex {
+                        index: 0,
+                        side: JoinSide::Left,
+                    },
+                    ColumnIndex {
+                        index: 0,
+                        side: JoinSide::Right,
+                    },
+                ],
+                Arc::new(Schema::new(vec![
+                    Field::new("l", DataType::Int32, true),
+                    Field::new("r", DataType::Int32, true),
+                ])),
+            ))
+        } else {
+            None
+        };
+        // No partition ever reaches EOF. The last match must also wake a
+        // partition that already polled for another batch.
+        let right = Arc::new(
+            BarrierExec::new(input, schema)
+                .with_finish_barrier()
+                .with_log(false),
+        );
+        let join = NestedLoopJoinExec::try_new(
+            left,
+            Arc::clone(&right) as _,
+            filter,
+            &join_type,
+            None,
+        )?;
+        let (output, ()) = tokio::time::timeout(Duration::from_secs(60), async {
+            tokio::join!(
+                crate::collect(Arc::new(join), new_task_ctx(batch_size)),
+                right.wait()
+            )
+        })
+        .await
+        .expect("all probe partitions must stop");
+        let output = output?;
+        assert_eq!(
+            output.iter().map(RecordBatch::num_rows).sum::<usize>(),
+            if join_type == JoinType::LeftAnti {
+                0
+            } else {
+                11
+            }
+        );
+        if join_type == JoinType::LeftMark {
+            for batch in output {
+                assert_eq!(
+                    as_boolean_array(batch.column(1))?.true_count(),
+                    batch.num_rows()
+                );
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn right_existence_compacts_zero_column_candidates() -> Result<()> {
         let right = create_record_batch_with_empty_schema(Arc::new(Schema::empty()), 5)?;
@@ -5431,6 +5486,7 @@ pub(crate) mod tests {
     #[rstest]
     #[case(JoinType::RightSemi)]
     #[case(JoinType::RightAnti)]
+    #[case(JoinType::RightMark)]
     #[tokio::test]
     async fn right_existence_stops_after_all_rows_match(
         #[case] join_type: JoinType,
@@ -5449,7 +5505,7 @@ pub(crate) mod tests {
         });
         let left_data = JoinLeftData::new(
             left.into(),
-            Mutex::new(BooleanBufferBuilder::new(0)),
+            Visited::new(0),
             MemoryConsumer::new("test").register(ctx.memory_pool()),
         );
         let mut stream = NestedLoopJoinStream::new(
@@ -5480,7 +5536,7 @@ pub(crate) mod tests {
         let rows = output.map_or(0, |batch| batch.num_rows());
         assert_eq!(
             rows,
-            if join_type == JoinType::RightSemi {
+            if join_type != JoinType::RightAnti {
                 65
             } else {
                 0

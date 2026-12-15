@@ -208,7 +208,7 @@ mod tests {
                 let mut offset = Some(AtRow { row: 0 });
                 while let Some(start) = offset {
                     let (mut a, mut b, mut c, mut d) = (vec![], vec![], vec![], vec![]);
-                    offset = src.matched_indices_with_limit_offset(
+                    offset = src.matched_indices_with_limit_offset::<false>(
                         &probe,
                         Some(&nulls),
                         limit,

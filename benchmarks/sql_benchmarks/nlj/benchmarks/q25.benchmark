@@ -1,0 +1,12 @@
+name Q25
+group nlj
+
+expect_plan NestedLoopJoinExec
+expect_plan join_type=LeftAnti
+
+run
+-- Same cycles as Q24, with one build row that requires reading to EOF.
+SELECT count(*)
+FROM range(256) AS l
+LEFT ANTI JOIN range(65536) AS r
+ON (l.value + r.value) % 256 < 1 AND l.value < 255;

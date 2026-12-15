@@ -21,13 +21,14 @@ use crate::joins::hash_join::not_in::NotInProbe;
 use crate::joins::hash_join::shared_bounds::{
     PartitionBounds, PartitionBuildData, SharedBuildAccumulator,
 };
-use crate::joins::hash_join::visited::AllMatched;
 use crate::joins::join_hash_map::ProbeOffset;
 use crate::joins::join_hash_map::ProbeOffset::AtRow;
 use crate::joins::probe_completion::{Completion, ProbeSideSummary};
 use crate::joins::utils::{
-    JoinKeyComparator, OnceFut, equal_rows_arr_with_normalized_left, matchable_join_keys,
+    JoinKeyComparator, OnceFut, equal_rows_arr_with_normalized_left,
+    is_left_existence_join, is_right_existence_join, matchable_join_keys,
 };
+use crate::joins::visited::AllMatched;
 use crate::stream::EmptyRecordBatchStream;
 use crate::{
     RecordBatchStream, SendableRecordBatchStream, handle_state,
@@ -191,6 +192,9 @@ pub(super) struct ProcessProbeBatchState {
     /// exist and cannot match (`NullEquality::NullEqualsNothing`); NULL rows
     /// are skipped during JoinHashMap lookups
     valid_keys: Option<NullBuffer>,
+    /// An unfiltered probe-side existence join starts by looking up one
+    /// candidate per hash. A collision disables this for the rest of the batch.
+    first_match_only: bool,
     /// Starting offset for JoinHashMap lookups
     offset: ProbeOffset,
     /// Max joined probe-side index from current batch
@@ -205,8 +209,8 @@ pub(super) struct ProcessProbeBatchState {
     key_comparator: Option<JoinKeyComparator>,
     /// How many equal probe keys an unprocessed row represents, after observing expansion.
     multiplicity: Option<Multiplicity>,
-    /// Matches seen before deciding whether to share LeftSemi lookups.
-    semi_matches: usize,
+    /// Matches seen before deciding whether to share build-side existence lookups.
+    existence_matches: usize,
 }
 
 impl ProcessProbeBatchState {
@@ -439,7 +443,7 @@ pub(super) struct HashJoinStream {
     /// The joins of the spilled groups, once the probe side is done, in the stream that runs them.
     spilled_groups: Option<SendableRecordBatchStream>,
     /// Wakes even a partition waiting on probe I/O when a sibling matches
-    /// the last possible LeftSemi row.
+    /// every matchable row in a left existence join.
     all_matched: Option<AllMatched>,
     /// Whether this partition reported that it finished probing
     probe_reported: bool,
@@ -520,34 +524,53 @@ pub(super) fn lookup_join_hashmap(
     valid_keys: Option<&NullBuffer>,
     limit: usize,
     offset: ProbeOffset,
+    first_match_only: &mut bool,
     probe_indices_buffer: &mut Vec<u32>,
     build_indices_buffer: &mut Vec<u64>,
     key_comparator: &mut Option<JoinKeyComparator>,
 ) -> Result<(UInt64Array, UInt32Array, Option<ProbeOffset>)> {
-    let next_offset = build_hashmap.get_matched_indices_with_limit_offset(
-        hashes_buffer,
-        valid_keys,
-        limit,
-        offset,
-        probe_indices_buffer,
-        build_indices_buffer,
-    );
+    loop {
+        let lookup = if *first_match_only {
+            JoinHashMapType::get_first_indices_with_limit_offset
+        } else {
+            JoinHashMapType::get_matched_indices_with_limit_offset
+        };
+        let next_offset = lookup(
+            build_hashmap,
+            hashes_buffer,
+            valid_keys,
+            limit,
+            offset,
+            probe_indices_buffer,
+            build_indices_buffer,
+        );
 
-    let build_indices_unfiltered: UInt64Array =
-        std::mem::take(build_indices_buffer).into();
-    let probe_indices_unfiltered: UInt32Array =
-        std::mem::take(probe_indices_buffer).into();
+        let build_indices_unfiltered: UInt64Array =
+            std::mem::take(build_indices_buffer).into();
+        let probe_indices_unfiltered: UInt32Array =
+            std::mem::take(probe_indices_buffer).into();
 
-    let (build_indices, probe_indices) = equal_rows_arr_with_normalized_left(
-        &build_indices_unfiltered,
-        &probe_indices_unfiltered,
-        build_side_values,
-        probe_side_values,
-        null_equality,
-        key_comparator,
-    )?;
+        let (build_indices, probe_indices) = equal_rows_arr_with_normalized_left(
+            &build_indices_unfiltered,
+            &probe_indices_unfiltered,
+            build_side_values,
+            probe_side_values,
+            null_equality,
+            key_comparator,
+        )?;
 
-    Ok((build_indices, probe_indices, next_offset))
+        // A hash hit alone cannot decide existence. If even one head was a
+        // collision, replay this chunk in order before publishing any matches.
+        if !*first_match_only || build_indices.len() == build_indices_unfiltered.len() {
+            return Ok((build_indices, probe_indices, next_offset));
+        }
+
+        // Only a retry needs the scratch buffers here. The caller reclaims
+        // successful lookups after it finishes using the returned indices.
+        *build_indices_buffer = build_indices_unfiltered.into_parts().1.into();
+        *probe_indices_buffer = probe_indices_unfiltered.into_parts().1.into();
+        *first_match_only = false;
+    }
 }
 
 /// Counts the number of distinct elements in the input array.
@@ -867,15 +890,15 @@ impl HashJoinStream {
 
         // The in-memory table cannot tell us whether spilled groups
         // still need probe rows. Those groups are joined separately.
-        if self.join_type == JoinType::LeftSemi
+        // A null-aware anti or mark may still learn UNKNOWN from a later row.
+        if is_left_existence_join(self.join_type)
             && left_data.spilled().is_none()
-            && left_data.has_matchable_build_rows()
+            && left_data.not_in().is_none()
+            && left_data.has_build_rows()
         {
-            self.all_matched = Some(
-                left_data
-                    .visited
-                    .all_matched(left_data.values(), self.null_equality),
-            );
+            self.all_matched = Some(left_data.visited.all_matched(|| {
+                matchable_join_keys(left_data.values(), self.null_equality)
+            }));
         }
         self.state = self.transition_after_build_collected(&left_data);
 
@@ -956,12 +979,14 @@ impl HashJoinStream {
                         batch,
                         values: keys_values,
                         valid_keys,
+                        first_match_only: self.filter.is_none()
+                            && is_right_existence_join(self.join_type),
                         offset: AtRow { row: 0 },
                         joined_probe_idx: None,
                         matched_probe_idx: None,
                         key_comparator: None,
                         multiplicity: None,
-                        semi_matches: 0,
+                        existence_matches: 0,
                     });
             }
             Some(Err(err)) => return Poll::Ready(Err(err)),
@@ -1043,24 +1068,18 @@ impl HashJoinStream {
                 state.valid_keys.as_ref(),
                 self.batch_size,
                 state.offset,
+                &mut state.first_match_only,
                 &mut self.probe_indices_buffer,
                 &mut self.build_indices_buffer,
                 &mut state.key_comparator,
             )?,
             Map::ArrayMap(array_map) => {
-                // A residual predicate may only pass for a later build row. Without
-                // one, these joins need only the first row for each probe key.
-                let existence_only = self.filter.is_none()
-                    && matches!(
-                        self.join_type,
-                        JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark
-                    );
-                at_most_one_match = existence_only || array_map.has_unique_keys();
+                at_most_one_match = state.first_match_only || array_map.has_unique_keys();
                 let next_offset = array_map.get_matched_indices_with_limit_offset(
                     &state.values,
                     self.batch_size,
                     state.offset,
-                    existence_only,
+                    state.first_match_only,
                     &mut self.probe_indices_buffer,
                     &mut self.build_indices_buffer,
                 )?;
@@ -1091,6 +1110,10 @@ impl HashJoinStream {
         self.join_metrics.avg_fanout.add_part(matches);
         self.join_metrics.avg_fanout.add_total(hits);
 
+        // This also excludes a repeat from the preceding chunk. Filtering
+        // can only remove rows, so distinct indices stay distinct.
+        let distinct_matches = matches == hits;
+
         // apply join filter if exists
         let (left_indices, right_indices) = if let Some(filter) = &self.filter {
             apply_join_filter_to_indices(
@@ -1117,37 +1140,43 @@ impl HashJoinStream {
 
         // Even an empty chunk can have more candidates. Check whether
         // another partition has already finished before looking up more.
-        let done = need_produce_result_in_final(self.join_type)
-            && (!left_indices.is_empty() || next_offset.is_some())
-            && build_side.left_data.visited.mark(&left_indices);
+        let done = if need_produce_result_in_final(self.join_type) {
+            debug_assert_eq!(left_indices.null_count(), 0);
+            (!left_indices.is_empty() || next_offset.is_some())
+                && build_side
+                    .left_data
+                    .visited
+                    .mark(left_indices.values().iter().map(|&i| i as usize))
+        } else {
+            false
+        };
 
-        // A build-side existence join only marks which rows matched.
-        // A join returning no columns needs the multiplicity, but no
-        // pairs. Without a residual, equal keys visit the same rows.
-        if !done
+        // Only the final bitmap contributes to a build-side existence join.
+        // Null-aware joins also need the UNKNOWN bookkeeping after alignment.
+        let left_existence = is_left_existence_join(self.join_type)
+            && build_side.left_data.not_in().is_none();
+        let count_only = matches!(self.join_type, JoinType::Inner | JoinType::Left)
+            && self.schema.fields().is_empty();
+
+        // Without a residual, equal keys visit the same rows. Counts also
+        // need the multiplicity of each key, but no individual pairs.
+        if (left_existence || count_only)
+            && !done
             && !at_most_one_match
             && let Some(offset) = next_offset
             && self.filter.is_none()
-            && build_side.left_data.not_in().is_none()
             && self.null_equality == NullEquality::NullEqualsNothing
         {
-            let observed = match self.join_type {
-                // A LeftSemi may stop as soon as it covers the build. Give
-                // it enough lookups to do so before scanning the suffix.
-                JoinType::LeftSemi => {
-                    let rows = build_side.left_data.batch().num_rows();
-                    let before = state.semi_matches;
-                    state.semi_matches = before.saturating_add(matches);
-                    (before < rows && state.semi_matches >= rows)
-                        .then_some(state.semi_matches)
-                }
-                JoinType::LeftAnti | JoinType::LeftMark => {
-                    state.is_first_chunk().then_some(matches)
-                }
-                JoinType::Inner | JoinType::Left if self.schema.fields().is_empty() => {
-                    state.is_first_chunk().then_some(matches)
-                }
-                _ => None,
+            let observed = if left_existence {
+                // Give semi, anti and mark joins enough lookups to cover the
+                // build and stop before paying to scan the remaining probes.
+                let rows = build_side.left_data.batch().num_rows();
+                let before = state.existence_matches;
+                state.existence_matches = before.saturating_add(matches);
+                (before < rows && state.existence_matches >= rows)
+                    .then_some(state.existence_matches)
+            } else {
+                state.is_first_chunk().then_some(matches)
             };
             if let Some(observed) = observed {
                 state.multiplicity = Multiplicity::try_fold(
@@ -1162,9 +1191,7 @@ impl HashJoinStream {
             }
         }
 
-        // A LeftSemi produces only final rows. Do not align indices
-        // and build an empty output batch for every lookup chunk.
-        if self.join_type == JoinType::LeftSemi {
+        if left_existence {
             reclaim_buffers(left_indices, right_indices);
             timer.done();
             if !done && let Some(offset) = next_offset {
@@ -1197,6 +1224,19 @@ impl HashJoinStream {
             n => Some(right_indices.value(n - 1) as usize),
         };
 
+        // A residual predicate may reject any number of candidates. Once a
+        // match survives both equality and the predicate, skip any remaining
+        // chunks for that probe row, even for a non-unique array map.
+        let next_offset = match next_offset {
+            Some(ProbeOffset::MidChain { row, .. })
+                if last_joined_right_idx == Some(row)
+                    && is_right_existence_join(self.join_type) =>
+            {
+                (row + 1 < state.batch.num_rows()).then_some(AtRow { row: row + 1 })
+            }
+            other => other,
+        };
+
         // Calculate range and perform alignment.
         // In case probe batch has been processed -- align all remaining rows.
         let index_alignment_range_start = state.joined_probe_idx.map_or(0, |v| v + 1);
@@ -1206,13 +1246,18 @@ impl HashJoinStream {
             last_joined_right_idx.map_or(0, |v| v + 1)
         };
 
-        let (left_indices, mut right_indices) = adjust_indices_by_join_type(
-            left_indices,
-            right_indices,
-            index_alignment_range_start..index_alignment_range_end,
-            self.join_type,
-            self.right_side_ordered,
-        )?;
+        let (left_indices, mut right_indices) =
+            if self.join_type == JoinType::RightSemi && distinct_matches {
+                (left_indices, right_indices)
+            } else {
+                adjust_indices_by_join_type(
+                    left_indices,
+                    right_indices,
+                    index_alignment_range_start..index_alignment_range_end,
+                    self.join_type,
+                    self.right_side_ordered,
+                )?
+            };
 
         let mut mark_column = None;
         if let Some(not_in) = build_side.left_data.not_in() {
@@ -1242,9 +1287,7 @@ impl HashJoinStream {
                 (build_side.left_data.batch(), &state.batch, JoinSide::Left)
             };
 
-        let batch = if state.multiplicity.is_some()
-            && matches!(self.join_type, JoinType::Inner | JoinType::Left)
-        {
+        let batch = if count_only && state.multiplicity.is_some() {
             let rows = matches.min(self.batch_size);
             self.pending_rows = matches - rows;
             new_empty_schema_batch(&self.schema, rows)?

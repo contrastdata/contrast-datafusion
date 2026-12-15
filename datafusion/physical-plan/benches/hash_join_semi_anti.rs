@@ -269,6 +269,21 @@ fn bench_hash_join_semi_anti(c: &mut Criterion) {
         });
     }
 
+    // Sparse integer keys force the general hash map. Every probe hits,
+    // with either a single candidate or a chain of 16 identical keys.
+    for fanout in [1, 16] {
+        let distinct = build_rows / fanout;
+        let left_batches = build_batches_sparse(build_rows, distinct, 0, 1000, &s);
+        let right_batches = build_batches_sparse(probe_rows, distinct, 0, 1000, &s);
+        group.bench_function(BenchmarkId::new("right_semi_hash_fanout", fanout), |b| {
+            b.iter(|| {
+                let left = make_exec(&left_batches, &s);
+                let right = make_exec(&right_batches, &s);
+                do_hash_join(left, right, JoinType::RightSemi, &rt)
+            })
+        });
+    }
+
     // RightSemi - 100% Density, ~1% hit rate, fanout ~100
     // Build keys are duplicated: 100K rows over 1K distinct keys. Matching
     // probe rows produce many duplicate probe indices before RightSemi
@@ -390,9 +405,11 @@ fn bench_hash_join_semi_anti(c: &mut Criterion) {
 
     // Every probe hits. Vary build coverage independently: when one build
     // key is absent even a long run of hits must not end the scan.
-    for (case, probe_keys) in [
-        ("left_semi_early", build_rows),
-        ("left_semi_one_missing", build_rows - 1),
+    for (case, join_type, probe_keys) in [
+        ("left_semi_early", JoinType::LeftSemi, build_rows),
+        ("left_semi_one_missing", JoinType::LeftSemi, build_rows - 1),
+        ("left_anti_early", JoinType::LeftAnti, build_rows),
+        ("left_anti_one_missing", JoinType::LeftAnti, build_rows - 1),
     ] {
         let left_batches = build_batches(build_rows, build_rows, 0, &s);
         let right_batches = build_batches(probe_rows, probe_keys, 0, &s);
@@ -400,7 +417,7 @@ fn bench_hash_join_semi_anti(c: &mut Criterion) {
             b.iter(|| {
                 let left = make_exec(&left_batches, &s);
                 let right = make_exec(&right_batches, &s);
-                do_hash_join(left, right, JoinType::LeftSemi, &rt)
+                do_hash_join(left, right, join_type, &rt)
             })
         });
     }

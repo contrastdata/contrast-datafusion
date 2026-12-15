@@ -34,4 +34,3 @@ mod partitioned_lookup;
 mod shared_bounds;
 mod spill;
 mod stream;
-mod visited;
