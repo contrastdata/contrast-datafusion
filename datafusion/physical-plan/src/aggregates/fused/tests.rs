@@ -1334,6 +1334,112 @@ async fn fused_first_runs_leave_at_the_cache_where_their_shape_left() -> Result<
 }
 
 #[test]
+fn partition_count_tracks_size_and_memory() {
+    use super::sub_partition_bits;
+    let bits = |bytes, window| sub_partition_bits(8, 5, bytes, window);
+    // Four sub-partitions per output for a small input, two more bits when
+    // the same input would otherwise overflow a smaller replay window.
+    assert_eq!(bits(24 << 20, 1 << 20), 2);
+    assert_eq!(bits(24 << 20, 256 << 10), 4);
+    assert_eq!(bits(usize::MAX, 64 << 20), 5);
+    assert_eq!(sub_partition_bits(3, 0, 1, 1 << 20), 0);
+    assert_eq!(sub_partition_bits(3, 6, 1, 1 << 20), 3);
+    assert_eq!(sub_partition_bits(1, 8, 0, 1 << 20), 5);
+}
+
+#[test]
+fn fused_sizing_keeps_both_key_layouts_aligned() -> Result<()> {
+    let mut case = simple(50_000, 1000)?;
+    let plan = case.plan()?;
+    let config = session(case.batch_size, Some(&case.tuning));
+    let large = super::try_plan(&plan, &context(config.clone())).unwrap();
+    let ctx = limited(config, 1 << 20)?;
+    let small = super::try_plan(&plan, &ctx).unwrap();
+    assert!(small.subs() > large.subs());
+    for fused in [large, small] {
+        let nulls = fused.nulls.as_ref().unwrap();
+        assert_eq!(nulls.subs(), fused.subs());
+        assert_eq!(nulls.first_partition(), fused.partitions());
+    }
+    case.tuning.priors = false;
+    let ctx = context(session(case.batch_size, Some(&case.tuning)));
+    let fixed = super::try_plan(&plan, &ctx).unwrap();
+    assert_eq!(fixed.partitions(), 1 << case.tuning.partition_bits);
+    Ok(())
+}
+
+/// Exercise both row formats across the split threshold, including table growth,
+/// null keys and a non-power-of-two exchange on a key subset.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fused_splits_preserve_groups_and_exchange_partitions() -> Result<()> {
+    for count in [0, 1, 4] {
+        let mut case = simple(24_673, 4500)?;
+        if count <= 1 {
+            // Dense, fixed keys go straight to their partitions.
+            case.keys = 1;
+        }
+        case.hashed = vec![0];
+        case.outputs = 3;
+        case.aggregates.truncate(count);
+        case.batch_size = 257;
+        let expected =
+            run(&case.plan()?, &context(session(case.batch_size, None))).await?;
+        let expected = batches_to_sort_string(&expected.batches.concat());
+        for split_rows in [0, 1024] {
+            let tuning = Tuning {
+                own: false,
+                preagg: Preagg::Never,
+                partition_bits: 0,
+                split_rows,
+                final_slots: 1024,
+                ..Default::default()
+            };
+            let ctx = context(session(case.batch_size, Some(&tuning)));
+            let plan = case.plan()?;
+            let ran = run(&plan, &ctx).await?;
+            assert!(ran.fused);
+            assert!(rows_of(&plan, "fused_passed_rows") > 0);
+            assert!(in_their_partitions(&case, &ran)?);
+            assert_eq!(batches_to_sort_string(&ran.batches.concat()), expected);
+            assert_eq!(ctx.memory_pool().reserved(), 0);
+        }
+    }
+    Ok(())
+}
+
+/// COUNT(*) and COUNT(v) can both use the run length until a batch has
+/// a null in v. The choice is per batch, even within one input partition.
+#[tokio::test]
+async fn count_runs_across_argument_validity_changes() -> Result<()> {
+    let mut case = simple(5000, 1)?;
+    case.keys = 1;
+    case.hashed = vec![0];
+    case.aggregates.truncate(2);
+    let index = case.schema.index_of("v_i32")?;
+    let first = &mut case.partitions[0][0];
+    let mut columns = first.columns().to_vec();
+    columns[index] = Arc::new(Int32Array::from_value(1, first.num_rows()));
+    *first = RecordBatch::try_new(first.schema(), columns)?;
+    assert!(case.partitions[0][1].column(index).null_count() > 0);
+    let expected = run(&case.plan()?, &context(session(case.batch_size, None))).await?;
+    let tuning = Tuning {
+        own: false,
+        raw: false,
+        preagg: Preagg::Never,
+        ..Default::default()
+    };
+    let plan = case.plan()?;
+    let ran = run(&plan, &context(session(case.batch_size, Some(&tuning)))).await?;
+    assert!(ran.fused);
+    assert_eq!(rows_of(&plan, "fused_passed_rows"), 5);
+    assert_eq!(
+        batches_to_sort_string(&ran.batches.concat()),
+        batches_to_sort_string(&expected.batches.concat())
+    );
+    Ok(())
+}
+
+#[test]
 fn statistics_put_groups_past_the_cache() -> Result<()> {
     use datafusion_common::stats::Precision;
     use datafusion_common::{ColumnStatistics, Statistics};
@@ -1380,7 +1486,9 @@ fn statistics_put_groups_past_the_cache() -> Result<()> {
             input,
             schema,
         )?;
-        Ok::<_, DataFusionError>(super::many_groups(&partial))
+        let (input_rows, many) = super::input_estimate(&partial).unwrap();
+        assert_eq!(input_rows, rows);
+        Ok::<_, DataFusionError>(many)
     };
     assert!(many(10_000_000, [Some(1_000_000), None], &["a"])?);
     // Their product: 400 by 400 values.
@@ -2123,6 +2231,39 @@ async fn fused_frees_its_memory() -> Result<()> {
     let ran = run(&plan, &context).await?;
     assert!(ran.fused);
     assert_eq!(context.memory_pool().reserved(), 0);
+    Ok(())
+}
+
+/// Each reader has taken its only partition from the shared state, but still
+/// holds most of the blocks while the consumer is paused on the first batch.
+#[tokio::test]
+async fn fused_cancellation_during_a_split_releases_pending_blocks() -> Result<()> {
+    use futures::StreamExt;
+
+    let mut case = simple(40_000, 1 << 40)?;
+    case.keys = 1;
+    case.hashed = vec![0];
+    case.aggregates.truncate(1);
+    let tuning = Tuning {
+        own: false,
+        preagg: Preagg::Never,
+        partition_bits: 0,
+        split_rows: 1024,
+        ..Default::default()
+    };
+    let ctx = context(session(257, Some(&tuning)));
+    let plan = case.plan()?;
+    let mut streams = (0..case.outputs)
+        .map(|partition| plan.execute(partition, Arc::clone(&ctx)))
+        .collect::<Result<Vec<_>>>()?;
+    for stream in &mut streams {
+        assert!(stream.next().await.transpose()?.is_some());
+    }
+    assert!(rows_of(&plan, "fused_passed_rows") > 0);
+    // At least half the two-word rows are still pending.
+    assert!(ctx.memory_pool().reserved() >= case.rows * 8);
+    drop(streams);
+    assert_eq!(ctx.memory_pool().reserved(), 0);
     Ok(())
 }
 
