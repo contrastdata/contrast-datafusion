@@ -2684,6 +2684,56 @@ fn slots_bytes(cap: usize, stride: usize) -> usize {
     (cap + WINDOW + 1) * (stride * 8 + 8)
 }
 
+/// A task's share of the common block reservation. Blocks are still
+/// allocated and trimmed at their actual size. Only requests to the pool
+/// are batched, across destinations and both raw and state rows.
+struct BlockCredit {
+    batch: usize,
+    unused: usize,
+}
+
+impl BlockCredit {
+    fn new(inputs: usize, fallback_bytes: usize) -> Self {
+        // Many inputs contend on one reservation. With few inputs keep exact
+        // accounting, especially for concurrent small queries. The main and
+        // null-key instances together can hold at most 1/8 of a task's
+        // fallback allowance in unused credit (1/16 of a finite pool per run).
+        let batch = if inputs > 16 {
+            (4 * BLOCK_BYTES).min(fallback_bytes / 16)
+        } else {
+            0
+        };
+        Self { batch, unused: 0 }
+    }
+
+    /// Return false only when the pool refused the exact deficit. Even then
+    /// the current input batch needs its block and the caller spills after it.
+    fn reserve(&mut self, pool: &MemoryReservation, bytes: usize, ask: bool) -> bool {
+        if bytes <= self.unused {
+            self.unused -= bytes;
+            return true;
+        }
+        let needed = bytes - std::mem::take(&mut self.unused);
+        if !ask {
+            pool.grow(needed);
+            return true;
+        }
+        if self.batch > needed {
+            if pool.try_grow_optional(self.batch).is_ok() {
+                self.unused = self.batch - needed;
+                return true;
+            }
+            // Don't repeatedly ask a busy pool for optional space.
+            self.batch = 0;
+        }
+        if pool.try_grow(needed).is_err() {
+            pool.grow(needed);
+            return false;
+        }
+        true
+    }
+}
+
 /// Phase 1 of one input partition.
 ///
 /// Its table is a cache of groups: a group lives in one of a few slots named by its hash.
@@ -2747,7 +2797,8 @@ struct Phase1<const K: usize> {
     /// Whether this task sends its rows on as states rather than keeping them for phase 2.
     fallback: bool,
     spilling: bool,
-    /// The bytes of the blocks of the partitions, and of the table.
+    block_credit: BlockCredit,
+    /// The bytes of the blocks of the partitions.
     held: usize,
     /// The bytes reserved for the groups of `side`.
     side_bytes: usize,
@@ -2763,7 +2814,9 @@ impl<const K: usize> Phase1<K> {
         let stride = plan.stride();
         let table_bytes = slots_bytes(cap, stride) + partitions * 144;
         shared.reservation.grow(table_bytes);
+        let inputs = plan.input.output_partitioning().partition_count();
         Self {
+            block_credit: BlockCredit::new(inputs, shared.fallback_bytes),
             shared,
             subs: plan.subs(),
             over: false,
@@ -2840,12 +2893,13 @@ impl<const K: usize> Phase1<K> {
             (buf.cur.capacity() / stride * 2).min(most)
         };
         let bytes = rows * stride * 8;
-        // After the fallback a task holds no more than `FALLBACK_BYTES`, and takes them
-        // without asking: a pool that has nothing left may make the one who asks wait.
-        if self.over || self.fallback || self.spilling {
-            self.shared.reservation.grow(bytes);
-        } else if self.shared.reservation.try_grow(bytes).is_err() {
-            self.shared.reservation.grow(bytes);
+        // After refusal, spill or fallback, finish the batch without
+        // asking: a pool with nothing left may make the caller wait.
+        let ask = !(self.over || self.fallback || self.spilling);
+        if !self
+            .block_credit
+            .reserve(&self.shared.reservation, bytes, ask)
+        {
             self.over = true;
         }
         buf.bytes += bytes;
@@ -3912,7 +3966,7 @@ impl<const K: usize> Phase1<K> {
         let width = self.plan.k + self.plan.raw.as_ref().map_or(0, |raw| raw.words);
         let first = self.plan.first_partition();
         let strings = self.hand_over_strings();
-        let mut unused = 0;
+        let mut unused = std::mem::take(&mut self.block_credit.unused);
         for part in 0..self.bufs.len() {
             self.sync(part, false);
             self.sync(part, true);

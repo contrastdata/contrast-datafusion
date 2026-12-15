@@ -6,6 +6,7 @@
 //! must give the same groups in the same output partitions, fused or not.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use arrow::array::{
     ArrayRef, Date32Array, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array,
@@ -1056,15 +1057,17 @@ async fn fused_unique_keys_give_back_their_memory() -> Result<()> {
     Ok(())
 }
 
-/// Keys with long strings: the arenas are reserved while the run holds them, and given back
-/// with the rest by the end.
-/// A pool that refuses nothing and, once it holds `at` bytes, asks the reclaimers of the
-/// consumers registered with it to give memory back, as one does when others need it.
-#[derive(Debug)]
+/// A pool that accepts all required growth and asks consumers to reclaim
+/// memory once it holds `at` bytes. It can decline optional batches.
+#[derive(Debug, Default)]
 struct ReclaimingPool {
     at: usize,
-    reserved: std::sync::atomic::AtomicUsize,
-    reclaimed: std::sync::atomic::AtomicUsize,
+    refuse_optional: bool,
+    block_requests: AtomicUsize,
+    optional: AtomicUsize,
+    largest_optional: AtomicUsize,
+    reserved: AtomicUsize,
+    reclaimed: AtomicUsize,
     reclaimers: parking_lot::Mutex<
         Vec<Arc<dyn datafusion_execution::memory_pool::MemoryReclaimer>>,
     >,
@@ -1092,7 +1095,6 @@ impl datafusion_execution::memory_pool::MemoryPool for ReclaimingPool {
         _reservation: &datafusion_execution::memory_pool::MemoryReservation,
         additional: usize,
     ) {
-        use std::sync::atomic::Ordering;
         let held = self.reserved.fetch_add(additional, Ordering::Relaxed) + additional;
         if held >= self.at {
             let reclaimers = self.reclaimers.lock().clone();
@@ -1110,8 +1112,7 @@ impl datafusion_execution::memory_pool::MemoryPool for ReclaimingPool {
         _reservation: &datafusion_execution::memory_pool::MemoryReservation,
         shrink: usize,
     ) {
-        self.reserved
-            .fetch_sub(shrink, std::sync::atomic::Ordering::Relaxed);
+        self.reserved.fetch_sub(shrink, Ordering::Relaxed);
     }
 
     fn try_grow(
@@ -1119,13 +1120,135 @@ impl datafusion_execution::memory_pool::MemoryPool for ReclaimingPool {
         reservation: &datafusion_execution::memory_pool::MemoryReservation,
         additional: usize,
     ) -> Result<()> {
+        if reservation.consumer().name() == "FusedAggregate" {
+            self.block_requests.fetch_add(1, Ordering::Relaxed);
+        }
         self.grow(reservation, additional);
         Ok(())
     }
 
-    fn reserved(&self) -> usize {
-        self.reserved.load(std::sync::atomic::Ordering::Relaxed)
+    fn try_grow_optional(
+        &self,
+        reservation: &datafusion_execution::memory_pool::MemoryReservation,
+        additional: usize,
+    ) -> Result<()> {
+        if reservation.consumer().name() == "FusedAggregate" && additional > 0 {
+            self.optional.fetch_add(1, Ordering::Relaxed);
+            self.largest_optional
+                .fetch_max(additional, Ordering::Relaxed);
+            if self.refuse_optional {
+                return Err(exec_datafusion_err!("no optional space"));
+            }
+        }
+        self.try_grow(reservation, additional)
     }
+
+    fn reserved(&self) -> usize {
+        self.reserved.load(Ordering::Relaxed)
+    }
+}
+
+#[test]
+fn block_credit_only_charges_the_deficit() {
+    use datafusion_execution::memory_pool::{
+        GreedyMemoryPool, MemoryConsumer, MemoryPool,
+    };
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1500));
+    let reservation = MemoryConsumer::new("blocks").register(&pool);
+    let mut credit = super::BlockCredit::new(48, 16 * 1024);
+    assert!(credit.reserve(&reservation, 800, true));
+    assert_eq!((pool.reserved(), credit.unused), (1024, 224));
+    // Another batch would exceed the limit. The required 476 bytes fit.
+    assert!(credit.reserve(&reservation, 700, true));
+    assert_eq!((pool.reserved(), credit.unused, credit.batch), (1500, 0, 0));
+    // The next required growth fails. Finish the batch without asking again.
+    assert!(!credit.reserve(&reservation, 8, true));
+    assert!(credit.reserve(&reservation, 16, false));
+    assert_eq!(pool.reserved(), 1524);
+    drop(reservation);
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// Spread the same batches over many inputs to exercise concurrent
+/// reservations, including a second phase-one table for rows with nulls.
+fn spread_inputs(case: &mut Case) {
+    case.partitions = std::mem::take(&mut case.partitions)
+        .into_iter()
+        .flatten()
+        .map(|batch| vec![batch])
+        .collect();
+    case.tuning.own = false;
+}
+
+/// Batching must reduce trips to the pool. Refusing optional space alone
+/// must neither spill nor change the result, and is tried only once per table.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fused_batches_block_reservations() -> Result<()> {
+    use datafusion_execution::memory_pool::MemoryPool as _;
+
+    let mut case = simple(48_000, 1 << 40)?;
+    case.tuning.own = false;
+    let expected = run(&case.plan()?, &context(session(8192, None))).await?;
+    let mut batched = 0;
+    for (spread, refuse_optional) in [(false, false), (true, false), (true, true)] {
+        if spread && !refuse_optional {
+            spread_inputs(&mut case);
+        }
+        let pool = Arc::new(ReclaimingPool {
+            at: usize::MAX,
+            refuse_optional,
+            ..Default::default()
+        });
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&pool) as _)
+            .build_arc()?;
+        let task = Arc::new(
+            TaskContext::default()
+                .with_session_config(session(8192, Some(&case.tuning)))
+                .with_runtime(runtime),
+        );
+        let plan = case.plan()?;
+        let ran = run(&plan, &task).await?;
+        assert!(ran.fused);
+        assert_eq!(ran.fallbacks, 0);
+        assert_eq!(plan.metrics().unwrap().spilled_bytes().unwrap_or(0), 0);
+        assert_eq!(ran.partitions, expected.partitions);
+        assert_eq!(pool.reserved(), 0);
+        let optional = pool.optional.load(Ordering::Relaxed);
+        let requests = pool.block_requests.load(Ordering::Relaxed);
+        println!(
+            "inputs={}, refused={refuse_optional}, grants={requests}, optional={optional}",
+            case.partitions.len()
+        );
+        assert_eq!(optional > 0, spread);
+        assert!(pool.largest_optional.load(Ordering::Relaxed) <= 64 << 10);
+        if refuse_optional {
+            assert!(optional <= 2 * case.partitions.len());
+            assert!(batched * 2 < requests, "{batched} vs {requests}");
+        } else if spread {
+            batched = requests;
+        }
+    }
+    Ok(())
+}
+
+/// A separate reservation per query, sharing the same finite pool.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fused_concurrent_queries_share_a_pool() -> Result<()> {
+    let mut case = simple(32_000, 1 << 40)?;
+    spread_inputs(&mut case);
+    let expected = run(&case.plan()?, &context(session(8192, None))).await?;
+    let task = limited(session(8192, Some(&case.tuning)), 64 << 20)?;
+    let left = case.plan()?;
+    let right = case.plan()?;
+    let (a, b) = tokio::try_join!(run(&left, &task), run(&right, &task))?;
+    for ran in [a, b] {
+        assert!(ran.fused);
+        assert_eq!(ran.partitions, expected.partitions);
+    }
+    assert_eq!(task.memory_pool().reserved(), 0);
+    Ok(())
 }
 
 /// Reclamation during phase one spills packed rows without switching operators.
@@ -1133,20 +1256,24 @@ impl datafusion_execution::memory_pool::MemoryPool for ReclaimingPool {
 async fn fused_spills_when_the_pool_reclaims() -> Result<()> {
     use datafusion_execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
     use datafusion_execution::memory_pool::MemoryPool as _;
-    for (types, at, disk) in [
-        (vec![DataType::Int64], 1 << 20, true),
-        (vec![DataType::Utf8View], 1 << 20, true),
-        (vec![DataType::Int64], usize::MAX, true),
-        (vec![DataType::Int64], 1 << 20, false),
+    for (types, at, disk, spread) in [
+        (vec![DataType::Int64], 1 << 20, true, false),
+        (vec![DataType::Utf8View], 1 << 20, true, false),
+        (vec![DataType::Int64], usize::MAX, true, false),
+        (vec![DataType::Int64], 1 << 20, false, false),
+        (vec![DataType::Int64], 4 << 20, true, true),
+        (vec![DataType::Int64], 4 << 20, false, true),
     ] {
-        let case = null_keys(&types, 200_000, 1 << 50, 50)?;
+        let mut case =
+            null_keys(&types, if spread { 64_000 } else { 200_000 }, 1 << 50, 50)?;
+        if spread {
+            spread_inputs(&mut case);
+        }
         let expected = one_row_at_a_time(&case)?;
         let plan = case.plan()?;
         let pool = Arc::new(ReclaimingPool {
             at,
-            reserved: Default::default(),
-            reclaimed: Default::default(),
-            reclaimers: Default::default(),
+            ..Default::default()
         });
         let mut builder = RuntimeEnvBuilder::new();
         if !disk {
@@ -1164,7 +1291,7 @@ async fn fused_spills_when_the_pool_reclaims() -> Result<()> {
         );
         let ran = run(&plan, &context).await?;
         assert!(ran.fused);
-        let reclaimed = pool.reclaimed.load(std::sync::atomic::Ordering::Relaxed);
+        let reclaimed = pool.reclaimed.load(Ordering::Relaxed);
         assert_eq!(ran.fallbacks > 0, !disk && reclaimed > 0);
         assert_eq!(
             plan.metrics().unwrap().spilled_bytes().unwrap_or(0) > 0,
@@ -1172,6 +1299,7 @@ async fn fused_spills_when_the_pool_reclaims() -> Result<()> {
             "{types:?} at {at}"
         );
         assert_eq!(reclaimed > 0, at < usize::MAX, "{types:?} at {at}");
+        assert_eq!(pool.optional.load(Ordering::Relaxed) > 0, spread);
         assert_eq!(batches_to_sort_string(&ran.batches.concat()), expected);
         assert_eq!(pool.reserved(), 0);
     }
@@ -1928,9 +2056,28 @@ async fn fused_spill_handles_oversized_strings() -> Result<()> {
 async fn fused_spill_releases_resources_on_error_or_cancellation() -> Result<()> {
     use futures::StreamExt;
 
-    let case = simple(40_000, 1 << 40)?;
-    for cancel in [false, true] {
-        let context = limited(session(257, Some(&case.tuning)), 1 << 20)?;
+    let mut case = simple(40_000, 1 << 40)?;
+    for (cancel, spread) in [(false, false), (true, false), (false, true), (true, true)] {
+        if spread && !cancel {
+            spread_inputs(&mut case);
+        }
+        let config = session(257, Some(&case.tuning));
+        let pool = Arc::new(ReclaimingPool {
+            at: 2 << 20,
+            ..Default::default()
+        });
+        let context = if spread {
+            let runtime = RuntimeEnvBuilder::new()
+                .with_memory_pool(Arc::clone(&pool) as _)
+                .build_arc()?;
+            Arc::new(
+                TaskContext::default()
+                    .with_session_config(config)
+                    .with_runtime(runtime),
+            )
+        } else {
+            limited(config, 1 << 20)?
+        };
         let disk = &context.runtime_env().disk_manager;
         let plan = case.plan()?;
         if cancel {
@@ -1957,6 +2104,7 @@ async fn fused_spill_releases_resources_on_error_or_cancellation() -> Result<()>
         })
         .await
         .expect("release spill files and reservations with the plan still alive");
+        assert_eq!(pool.optional.load(Ordering::Relaxed) > 0, spread);
     }
     Ok(())
 }
