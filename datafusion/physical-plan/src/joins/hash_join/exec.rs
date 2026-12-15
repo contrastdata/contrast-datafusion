@@ -40,7 +40,6 @@ use crate::joins::hash_join::shared_bounds::{
 use crate::joins::hash_join::stream::{
     BuildSide, BuildSideInitialState, HashJoinStream, HashJoinStreamState,
 };
-use crate::joins::hash_join::visited::Visited;
 use crate::joins::join_hash_map::{JoinHashMapU32, JoinHashMapU64};
 use crate::joins::key_range_bitmap::KeyRangeBitmap;
 use crate::joins::probe_completion::{Completion, ProbeCompletion};
@@ -48,6 +47,7 @@ use crate::joins::utils::{
     OnceAsync, OnceFut, asymmetric_join_output_partitioning, emits_unmatched_left_rows,
     is_existence_join, reorder_output_after_swap, swap_join_projection, update_hash,
 };
+use crate::joins::visited::Visited;
 use crate::joins::{JoinOn, JoinOnRef, PartitionMode};
 use crate::metrics::{Count, MetricBuilder, MetricCategory, SpillMetrics, Time};
 use crate::projection::{
@@ -6486,6 +6486,7 @@ mod tests {
                 None,
                 8192,
                 from,
+                &mut false,
                 &mut probe_indices,
                 &mut build_indices,
                 &mut key_comparator,
@@ -8396,6 +8397,81 @@ mod tests {
         Ok(())
     }
 
+    #[rstest]
+    #[tokio::test]
+    async fn right_existence_stops_only_after_a_verified_match(
+        #[values(JoinType::RightSemi, JoinType::RightAnti, JoinType::RightMark)]
+        join_type: JoinType,
+        #[values(false, true)] perfect: bool,
+        #[values(false, true)] filtered: bool,
+        #[values(1, 8192)] batch_size: usize,
+    ) -> Result<()> {
+        // With the filter (left.c > right.c), the first probe matches
+        // immediately, the second only in the middle, the last never.
+        let left = build_table(
+            ("a1", &vec![1, 2, 3]),
+            ("b1", &vec![7, 7, 7]),
+            ("c1", &vec![1, 4, 1]),
+        );
+        let right = build_table(
+            ("a2", &vec![10, 20, 30]),
+            ("b2", &vec![7, 7, 7]),
+            ("c2", &vec![0, 2, 5]),
+        );
+        let join = HashJoinExec::try_new(
+            left,
+            right,
+            vec![(
+                Arc::new(Column::new("b1", 1)),
+                Arc::new(Column::new("b2", 1)),
+            )],
+            filtered.then(prepare_join_filter),
+            &join_type,
+            None,
+            PartitionMode::CollectLeft,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?;
+        let batches =
+            common::collect(join.execute(0, prepare_task_ctx(batch_size, perfect))?)
+                .await?;
+        let ids: Vec<_> = batches
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_primitive::<Int32Type>()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        match join_type {
+            JoinType::RightSemi if filtered => assert_eq!(ids, [10, 20]),
+            JoinType::RightAnti if filtered => assert_eq!(ids, [30]),
+            JoinType::RightAnti => assert!(ids.is_empty()),
+            JoinType::RightMark => {
+                assert_eq!(ids, [10, 20, 30]);
+                let marks: Vec<_> = batches
+                    .iter()
+                    .flat_map(|b| b.column(3).as_boolean().iter())
+                    .collect();
+                assert_eq!(marks, [Some(true), Some(true), Some(!filtered)]);
+            }
+            _ => assert_eq!(ids, [10, 20, 30]),
+        }
+        let metrics = join.metrics().unwrap();
+        assert_phj_used(&metrics, perfect);
+        // Head-only lookups work even if all nine pairs would fit in
+        // one chunk. With a predicate, stop at the first matching chunk.
+        let candidates = match (filtered, batch_size) {
+            (false, _) => 3,
+            (true, 1) => 6,
+            (true, _) => 9,
+        };
+        assert_ratio_metric(&metrics, "avg_fanout", candidates, 3);
+        Ok(())
+    }
+
     /// Complements `join_probe_metrics_count_each_probe_row_once`: with unique
     /// build keys each probe row has at most one match, so chunks always split
     /// between probe rows. A probe row that starts a new chunk must still be
@@ -8974,22 +9050,21 @@ mod tests {
             )
             .await?;
 
-            // For join types whose output requires a build-side match, an
-            // empty map guarantees an empty result, so `state_after_build_ready`
-            // completes the stream without ever fetching a probe batch (probe
-            // `input_rows` stays 0). All other join types must still scan the
-            // probe side. `input_rows` is summed across every partition.
-            let probe_rows = metrics
+            // `input_rows` includes the rows emitted from the final bitmap.
+            // For left anti and mark, only the two build rows are needed.
+            let input_rows = metrics
                 .sum_by_name("input_rows")
                 .map(|v| v.as_usize())
                 .unwrap_or(0);
             if join_type.empty_map_produces_empty_result() {
                 assert_eq!(
-                    probe_rows, 0,
+                    input_rows, 0,
                     "{join_type} should skip the probe side for an all-NULL build"
                 );
+            } else if matches!(join_type, JoinType::LeftAnti | JoinType::LeftMark) {
+                assert_eq!(input_rows, 2, "{join_type} should skip the probe side");
             } else {
-                assert!(probe_rows > 0, "{join_type} must scan the probe side");
+                assert!(input_rows >= 3, "{join_type} must scan the probe side");
             }
 
             match join_type {
@@ -9194,7 +9269,9 @@ mod tests {
     /// row with key 7. The first batch matches the same row repeatedly.
     #[apply(hash_join_exec_configs)]
     #[tokio::test]
-    async fn left_semi_stops_after_the_last_filtered_match(
+    async fn left_existence_stops_after_the_last_filtered_match(
+        #[values(JoinType::LeftSemi, JoinType::LeftAnti, JoinType::LeftMark)]
+        join_type: JoinType,
         batch_size: usize,
         use_perfect_hash_join_as_possible: bool,
     ) -> Result<()> {
@@ -9228,12 +9305,27 @@ mod tests {
                 Arc::new(Column::new("b2", 1)),
             )],
             prepare_join_filter(), // left.c > right.c
-            &JoinType::LeftSemi,
+            &join_type,
             NullEquality::NullEqualsNothing,
         )?;
         let ctx = prepare_task_ctx(batch_size, use_perfect_hash_join_as_possible);
         let batches = common::collect(join.execute(0, ctx)?).await?;
-        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);
+        let expected = if join_type == JoinType::LeftAnti {
+            0
+        } else {
+            3
+        };
+        assert_eq!(
+            batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+            expected
+        );
+        if join_type == JoinType::LeftMark {
+            assert!(
+                batches
+                    .iter()
+                    .all(|b| b.column(3).as_boolean().true_count() == b.num_rows())
+            );
+        }
         assert_phj_used(&join.metrics().unwrap(), use_perfect_hash_join_as_possible);
         Ok(())
     }
@@ -9286,8 +9378,12 @@ mod tests {
         Ok(())
     }
 
+    #[rstest]
     #[tokio::test]
-    async fn left_semi_counts_matchable_rows_across_keys() -> Result<()> {
+    async fn left_existence_counts_matchable_rows_across_keys(
+        #[values(JoinType::LeftSemi, JoinType::LeftAnti, JoinType::LeftMark)]
+        join_type: JoinType,
+    ) -> Result<()> {
         let left = build_table_two_cols(
             ("a", &vec![Some(1), Some(1), None, None]),
             ("b", &vec![Some(2), None, Some(3), None]),
@@ -9299,7 +9395,7 @@ mod tests {
                 vec![Arc::new(Int32Array::from(a)), Arc::new(Int32Array::from(b))],
             )
         };
-        for (equality, expected) in [
+        for (equality, matched) in [
             (NullEquality::NullEqualsNothing, 1),
             (NullEquality::NullEqualsNull, 4),
         ] {
@@ -9321,11 +9417,27 @@ mod tests {
                     (Arc::new(Column::new("a", 0)), Arc::new(Column::new("a", 0))),
                     (Arc::new(Column::new("b", 1)), Arc::new(Column::new("b", 1))),
                 ],
-                &JoinType::LeftSemi,
+                &join_type,
                 equality,
             )?;
             let batches =
                 common::collect(join.execute(0, prepare_task_ctx(1, false))?).await?;
+            let expected = match join_type {
+                JoinType::LeftSemi => matched,
+                JoinType::LeftAnti => 4 - matched,
+                JoinType::LeftMark => {
+                    let marks = batches
+                        .iter()
+                        .flat_map(|b| b.column(2).as_boolean().iter())
+                        .collect::<Vec<_>>();
+                    assert_eq!(
+                        marks,
+                        (0..4).map(|i| Some(i < matched)).collect::<Vec<_>>()
+                    );
+                    4
+                }
+                _ => unreachable!(),
+            };
             assert_eq!(
                 batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
                 expected
@@ -10342,8 +10454,10 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn join_with_hash_collisions_64() -> Result<()> {
+    #[rstest]
+    fn join_with_hash_collisions_64(
+        #[values(false, true)] mut first_match_only: bool,
+    ) -> Result<()> {
         let left = build_table_i32(
             ("a", &vec![10, 20]),
             ("x", &vec![100, 200]),
@@ -10382,10 +10496,12 @@ mod tests {
             None,
             8192,
             AtRow { row: 0 },
+            &mut first_match_only,
             &mut probe_indices_buffer,
             &mut build_indices_buffer,
             &mut None,
         )?;
+        assert!(!first_match_only, "retry full chains on a hash collision");
 
         let left_ids: UInt64Array = vec![0, 1].into();
 
@@ -10398,8 +10514,10 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn join_with_hash_collisions_u32() -> Result<()> {
+    #[rstest]
+    fn join_with_hash_collisions_u32(
+        #[values(false, true)] mut first_match_only: bool,
+    ) -> Result<()> {
         let left = build_table_i32(
             ("a", &vec![10, 20]),
             ("x", &vec![100, 200]),
@@ -10437,10 +10555,12 @@ mod tests {
             None,
             8192,
             AtRow { row: 0 },
+            &mut first_match_only,
             &mut probe_indices_buffer,
             &mut build_indices_buffer,
             &mut None,
         )?;
+        assert!(!first_match_only, "retry full chains on a hash collision");
 
         // We still expect to match rows 0 and 1 on both sides
         let left_ids: UInt64Array = vec![0, 1].into();

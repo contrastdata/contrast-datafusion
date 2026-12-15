@@ -727,7 +727,9 @@ where
     /// a probe row of `hash_values` and a build row with its hash, starting at
     /// `offset`, and returns where to continue if pairs remain. Probe rows
     /// that `valid_keys` marks NULL match nothing.
-    pub(crate) fn matched_indices_with_limit_offset(
+    /// With `HEADS_ONLY` the caller will verify that the first row per hash
+    /// suffices, and retry the lookup on any hash collision.
+    pub(crate) fn matched_indices_with_limit_offset<const HEADS_ONLY: bool>(
         &self,
         hash_values: &[u64],
         valid_keys: Option<&NullBuffer>,
@@ -769,7 +771,7 @@ where
                     continue;
                 };
                 let is_last = row + 1 == rows;
-                if slot.chained {
+                if !HEADS_ONLY && slot.chained {
                     if let Some(offset) = traverse_chain(
                         &self.next,
                         row,
@@ -801,7 +803,7 @@ where
             let mut found_len = 0;
             for &row in &reading[..reading_len] {
                 if let Some(slot) = self.find(hash_values[row as usize]) {
-                    if slot.chained {
+                    if !HEADS_ONLY && slot.chained {
                         prefetch(&self.next[(slot.first - one).as_usize()]);
                     }
                     found[found_len] = (row, slot.first, slot.chained);
@@ -811,7 +813,7 @@ where
             for &(row, first, chained) in &found[..found_len] {
                 let row = row as usize;
                 let is_last = row + 1 == rows;
-                if chained {
+                if !HEADS_ONLY && chained {
                     if let Some(offset) = traverse_chain(
                         &self.next,
                         row,
@@ -1031,7 +1033,7 @@ mod tests {
         let mut pairs = vec![];
         let mut offset = Some(AtRow { row: 0 });
         while let Some(from) = offset {
-            offset = table.matched_indices_with_limit_offset(
+            offset = table.matched_indices_with_limit_offset::<false>(
                 probe,
                 valid_keys,
                 limit,

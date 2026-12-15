@@ -44,6 +44,7 @@ mod sort_merge_join;
 mod stream_join_utils;
 mod symmetric_hash_join;
 pub mod utils;
+mod visited;
 
 mod array_map;
 mod join_filter;

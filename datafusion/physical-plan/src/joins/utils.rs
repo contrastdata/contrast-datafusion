@@ -1490,19 +1490,25 @@ pub(crate) fn emits_unmatched_left_rows(join_type: JoinType) -> bool {
     )
 }
 
-/// Whether the join only tests for the existence of a match (semi, anti and
-/// mark joins). Such joins output the columns of a single input, plus the
-/// mark column for mark joins.
-pub(crate) fn is_existence_join(join_type: JoinType) -> bool {
+/// Only the left rows and their match status contribute to the result.
+pub(crate) fn is_left_existence_join(join_type: JoinType) -> bool {
     matches!(
         join_type,
-        JoinType::LeftSemi
-            | JoinType::RightSemi
-            | JoinType::LeftAnti
-            | JoinType::RightAnti
-            | JoinType::LeftMark
-            | JoinType::RightMark
+        JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftMark
     )
+}
+
+/// Each right row is decided as soon as one build row matches it.
+pub(crate) fn is_right_existence_join(join_type: JoinType) -> bool {
+    matches!(
+        join_type,
+        JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark
+    )
+}
+
+/// Whether the join only tests for the existence of a match.
+pub(crate) fn is_existence_join(join_type: JoinType) -> bool {
+    is_left_existence_join(join_type) || is_right_existence_join(join_type)
 }
 
 #[expect(clippy::too_many_arguments)]

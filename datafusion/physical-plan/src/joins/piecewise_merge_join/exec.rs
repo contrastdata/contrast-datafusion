@@ -36,8 +36,7 @@ use crate::joins::piecewise_merge_join::existence_join::{
     ExistencePWMJStream, extreme_key,
 };
 use crate::joins::piecewise_merge_join::right_existence_join::RightExistencePWMJStream;
-use crate::joins::piecewise_merge_join::utils::is_right_existence_join;
-use crate::joins::utils::asymmetric_join_output_partitioning;
+use crate::joins::utils::{asymmetric_join_output_partitioning, is_right_existence_join};
 use crate::metrics::MetricsSet;
 use crate::{
     ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlanProperties,
