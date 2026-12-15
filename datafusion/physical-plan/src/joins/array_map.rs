@@ -399,6 +399,11 @@ impl ArrayMap {
         self.num_of_distinct_key
     }
 
+    /// Without links to follow, each matching probe has exactly one hit.
+    pub(super) fn has_unique_keys(&self) -> bool {
+        self.next.is_empty()
+    }
+
     /// One build row of each distinct key.
     pub fn first_rows(&self) -> Vec<u64> {
         self.data
@@ -473,7 +478,7 @@ impl ArrayMap {
 
         let have_null = arr.null_count() > 0;
 
-        if existence_only || self.next.is_empty() {
+        if existence_only || self.has_unique_keys() {
             debug_assert!(
                 matches!(current_offset, AtRow { .. }),
                 "without chains to follow, mid-chain is not possible"
@@ -482,6 +487,20 @@ impl ArrayMap {
                 AtRow { row } => row,
                 MidChain { row, .. } => row,
             };
+            // At most one match per input. If the whole suffix fits and
+            // has no nulls, neither check belongs in the lookup loop.
+            if !have_null
+                && let Some(remaining) = arr.values().get(rows..)
+                && remaining.len() <= limit
+            {
+                for (i, &value) in remaining.iter().enumerate() {
+                    if let Some(build_value) = self.get_value(value.as_()) {
+                        build_indices.push(u64::from(build_value - 1));
+                        probe_indices.push((rows + i) as u32);
+                    }
+                }
+                return Ok(None);
+            }
             for prob_idx in rows..arr.len() {
                 if build_indices.len() == limit {
                     return Ok(Some(AtRow { row: prob_idx }));

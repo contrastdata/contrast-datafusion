@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-//! Criterion benchmarks for semi and anti hash joins with Int32 keys.
+//! Criterion benchmarks for hash joins with Int32 keys, including semi/anti joins.
 //!
 //! ## Key Benchmark Axes
 //!
@@ -100,6 +100,16 @@ fn do_hash_join(
     join_type: JoinType,
     rt: &Runtime,
 ) -> usize {
+    do_projected_hash_join(left, right, join_type, None, rt)
+}
+
+fn do_projected_hash_join(
+    left: Arc<dyn datafusion_physical_plan::ExecutionPlan>,
+    right: Arc<dyn datafusion_physical_plan::ExecutionPlan>,
+    join_type: JoinType,
+    projection: Option<Vec<usize>>,
+    rt: &Runtime,
+) -> usize {
     let on: JoinOn = vec![(
         col("key", &left.schema()).unwrap(),
         col("key", &right.schema()).unwrap(),
@@ -110,7 +120,7 @@ fn do_hash_join(
         on,
         None,
         &join_type,
-        None,
+        projection,
         PartitionMode::CollectLeft,
         NullEquality::NullEqualsNothing,
         false,
@@ -458,6 +468,51 @@ fn bench_hash_join_semi_anti(c: &mut Criterion) {
                 })
             },
         );
+    }
+
+    // Compare to left_semi/long_chains below. With one uncovered key
+    // the join cannot finish as soon as it has seen every probe key.
+    let build = build_batches(1024 * 64, 1024, 0, &s);
+    let probe = build_batches(32_768, 1023, 0, &s);
+    group.bench_function("left_semi/long_chains_one_missing", |b| {
+        b.iter(|| {
+            do_hash_join(
+                make_exec(&build, &s),
+                make_exec(&probe, &s),
+                JoinType::LeftSemi,
+                &rt,
+            )
+        })
+    });
+
+    // Both joins can avoid repeated probe work at high fanout. One
+    // returns actual build rows and the other only the matched row count.
+    // Hold the probe length and hit rate fixed. With 8192 keys, each
+    // probe batch visits every key just once despite the long chains.
+    for (case, keys, fanout) in [
+        ("unique", 65_536, 1),
+        ("short_chains", 1024, 8),
+        ("long_chains", 1024, 64),
+        ("long_chains_distinct_probe", 8192, 64),
+    ] {
+        let build = build_batches(keys * fanout, keys, 0, &s);
+        let probe = build_batches(32_768, keys, 0, &s);
+        for (name, kind) in [
+            ("left_semi", JoinType::LeftSemi),
+            ("count_inner", JoinType::Inner),
+        ] {
+            group.bench_function(BenchmarkId::new(name, case), |b| {
+                b.iter(|| {
+                    do_projected_hash_join(
+                        make_exec(&build, &s),
+                        make_exec(&probe, &s),
+                        kind,
+                        (kind == JoinType::Inner).then(Vec::new),
+                        &rt,
+                    )
+                })
+            });
+        }
     }
 
     group.finish();

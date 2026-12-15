@@ -26,6 +26,7 @@ mod build_lookup;
 mod exec;
 mod final_rows;
 mod inlist_builder;
+mod multiplicity;
 mod not_in;
 mod parallel_build;
 mod partitioned_hash_eval;

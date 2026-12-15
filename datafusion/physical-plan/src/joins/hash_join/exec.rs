@@ -3682,6 +3682,11 @@ impl ExecutionPlan for HashJoinExec {
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
         // TODO: currently if there is projection in HashJoinExec, we can't push down projection to left or right input. Maybe we can pushdown the mixed projection later.
         if self.contains_projection() {
+            // A join reorder may already have narrowed or permuted the output.
+            // An empty projection needs no column mapping through that projection.
+            if projection.expr().is_empty() {
+                return try_embed_projection(projection, self);
+            }
             return Ok(None);
         }
         if self.prepared_build.is_some() {
@@ -8330,6 +8335,215 @@ mod tests {
         }
         assert_phj_used(&metrics, use_perfect_hash_join_as_possible);
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn empty_projection_over_a_projected_join() -> Result<()> {
+        let (_, _, on) = build_schema_and_on()?;
+        let build =
+            build_table_two_cols(("a1", &vec![None; 2]), ("b1", &vec![Some(4); 2]));
+        let probe =
+            build_table_two_cols(("a2", &vec![None; 3]), ("b1", &vec![Some(4); 3]));
+        let join = join(
+            build,
+            probe,
+            on,
+            &JoinType::Inner,
+            NullEquality::NullEqualsNothing,
+        )?
+        .with_projection(Some(vec![3, 1]))?;
+        let project = ProjectionExec::try_new(
+            Vec::<crate::projection::ProjectionExpr>::new(),
+            Arc::new(join.builder().build()?),
+        )?;
+        let pushed = join.try_swapping_with_projection(&project)?.unwrap();
+        assert!(pushed.is::<HashJoinExec>());
+        assert_eq!(pushed.schema(), project.schema());
+        let batches =
+            common::collect(pushed.execute(0, prepare_task_ctx(8, true))?).await?;
+        assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 6);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn count_repeated_probe_keys_across_chunks() -> Result<()> {
+        // The first lookup ends exactly on a chain boundary at 64, in
+        // the middle at 63, and can span several keys at 129. The suffix
+        // has repeating misses, nulls and two different matching keys.
+        let mut keys = vec![Some(-1); 64];
+        keys.extend([None, Some(2), Some(2), Some(2)]);
+        let probe_keys = vec![
+            Some(-1),
+            Some(-1),
+            Some(-1),
+            None,
+            Some(3),
+            Some(2),
+            Some(3),
+            Some(-1),
+            Some(2),
+            None,
+            Some(-1),
+        ];
+        for array in [false, true] {
+            for size in [7, 32, 63, 64, 128, 129, 512] {
+                for fetch in [None, Some(159)] {
+                    let (_, _, on) = build_schema_and_on()?;
+                    let left = build_table_two_cols(
+                        ("a1", &vec![None; keys.len()]),
+                        ("b1", &keys),
+                    );
+                    let right = build_table_two_cols(
+                        ("a2", &vec![None; probe_keys.len()]),
+                        ("b1", &probe_keys),
+                    );
+                    let join = join(
+                        left,
+                        right,
+                        on,
+                        &JoinType::Inner,
+                        NullEquality::NullEqualsNothing,
+                    )?
+                    .builder()
+                    .with_fetch(fetch)
+                    .with_projection(Some(vec![]))
+                    .build()?;
+                    let batches =
+                        common::collect(join.execute(0, prepare_task_ctx(size, array))?)
+                            .await?;
+                    assert!(
+                        batches
+                            .iter()
+                            .all(|b| b.num_columns() == 0 && b.num_rows() <= size)
+                    );
+                    assert_eq!(
+                        batches.iter().map(|b| b.num_rows()).sum::<usize>(),
+                        fetch.unwrap_or(326)
+                    );
+                    if fetch.is_none() {
+                        let metrics = join.metrics().unwrap();
+                        assert_phj_used(&metrics, array);
+                        assert_ratio_metric(&metrics, "probe_hit_rate", 7, 11);
+                        assert_ratio_metric(&metrics, "avg_fanout", 326, 7);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn empty_projection_with_a_residual_keeps_evaluating_each_pair() -> Result<()> {
+        let left = build_table(
+            ("a1", &vec![0; 64]),
+            ("b1", &vec![1; 64]),
+            ("c1", &vec![1; 64]),
+        );
+        let right = build_table(
+            ("a2", &vec![0; 6]),
+            ("b1", &vec![1; 6]),
+            ("c2", &vec![0, 1, 0, 2, 0, 1]),
+        );
+        let (_, _, on) = build_schema_and_on()?;
+        let join = join_with_filter(
+            left,
+            right,
+            on,
+            prepare_join_filter(),
+            &JoinType::Inner,
+            NullEquality::NullEqualsNothing,
+        )?
+        .with_projection(Some(vec![]))?;
+        let batches =
+            common::collect(join.execute(0, prepare_task_ctx(32, true))?).await?;
+        assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 192);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn repeated_probes_mark_every_matching_build_row_once() -> Result<()> {
+        let ids: Vec<_> = (0..128).collect();
+        let keys: Vec<_> = ids.iter().map(|i| i / 64).collect();
+        for array in [false, true] {
+            for kind in [
+                JoinType::LeftSemi,
+                JoinType::LeftAnti,
+                JoinType::LeftMark,
+                JoinType::Left,
+            ] {
+                let (_, _, on) = build_schema_and_on()?;
+                let left = build_table(("a1", &ids), ("b1", &keys), ("c1", &ids));
+                let right =
+                    build_table(("a2", &ids), ("b1", &vec![0; 128]), ("c2", &ids));
+                let join = join(left, right, on, &kind, NullEquality::NullEqualsNothing)?;
+                let join = if kind == JoinType::Left {
+                    join.with_projection(Some(vec![]))?
+                } else {
+                    join
+                };
+                let batches =
+                    common::collect(join.execute(0, prepare_task_ctx(32, array))?)
+                        .await?;
+                if kind == JoinType::Left {
+                    assert_eq!(
+                        batches.iter().map(|b| b.num_rows()).sum::<usize>(),
+                        64 * 128 + 64
+                    );
+                } else {
+                    assert_eq!(
+                        build_rows_with_match_flag(&batches),
+                        expected_final_build_rows(kind, 128, &ids[..64])
+                    );
+                }
+                let metrics = join.metrics().unwrap();
+                assert_ratio_metric(&metrics, "probe_hit_rate", 128, 128);
+                assert_ratio_metric(&metrics, "avg_fanout", 8192, 128);
+            }
+        }
+        Ok(())
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn left_existence_stops_after_repeated_probes(
+        #[values(JoinType::LeftSemi, JoinType::LeftAnti, JoinType::LeftMark)]
+        kind: JoinType,
+        #[values(false, true)] perfect: bool,
+    ) -> Result<()> {
+        // The hot key expands across chunks without covering the build.
+        // The last probe covers the remaining rows after lookup sharing.
+        let ids: Vec<_> = (0..128).collect();
+        let keys: Vec<_> = ids.iter().map(|i| i / 64).collect();
+        let left = build_table(("a1", &ids), ("b1", &keys), ("c1", &ids));
+        let mut probes = vec![0; 128];
+        probes[127] = 1;
+        let batch = build_table_i32(("a2", &ids), ("b1", &probes), ("c2", &ids));
+        let schema = batch.schema();
+        let right = MockExec::new(
+            vec![Ok(batch), exec_err!("polled after all rows matched")],
+            schema,
+        )
+        .with_use_task(false)
+        .with_unknown_statistics();
+        let (_, _, on) = build_schema_and_on()?;
+        let join = join(
+            left,
+            Arc::new(right),
+            on,
+            &kind,
+            NullEquality::NullEqualsNothing,
+        )?;
+        let batches =
+            common::collect(join.execute(0, prepare_task_ctx(63, perfect))?).await?;
+        assert_eq!(
+            build_rows_with_match_flag(&batches),
+            expected_final_build_rows(kind, 128, &ids)
+        );
+        let metrics = join.metrics().unwrap();
+        assert_phj_used(&metrics, perfect);
+        assert_ratio_metric(&metrics, "probe_hit_rate", 128, 128);
+        assert_ratio_metric(&metrics, "avg_fanout", 8192, 128);
         Ok(())
     }
 
