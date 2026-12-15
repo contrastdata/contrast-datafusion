@@ -22,7 +22,7 @@
 //!   raw rows: the key and the arguments, packed, which is less to write than their states.
 //! - A group's partition is the output partition the exchange would send it to (so the output
 //!   is hash partitioned as the plan says), split again by bits of the hash of its key. The
-//!   partitions are few, because a row costs phase 1 more the more there are.
+//!   number of destinations depends on the estimated input size and memory pool.
 //! - Phase 2, one stream per output partition: each of its partitions, split by more bits of
 //!   the hash where it is large, is aggregated in a table that fits the cache, and its groups
 //!   are emitted. A group of one raw row is emitted from that row.
@@ -103,7 +103,7 @@ pub(crate) enum Preagg {
 /// others, as an extension of the session's configuration.
 #[derive(Debug, Clone)]
 pub(crate) struct Tuning {
-    /// log2 of all partitions (output partitions x sub-partitions).
+    /// Upper bound on log2 of all partitions, subject to the required outputs.
     pub(crate) partition_bits: u32,
     /// Bytes of a phase 1 table.
     pub(crate) local_bytes: usize,
@@ -333,7 +333,7 @@ pub(super) struct FusedPlan {
     /// [`Own`].
     begins_own: bool,
     /// Whether the statistics of the input put the groups of a task well past what the
-    /// partial aggregation holds in the cache: see [`many_groups`].
+    /// partial aggregation holds in the cache: see [`input_estimate`].
     many_groups: bool,
 }
 
@@ -703,9 +703,6 @@ pub(super) fn try_plan(agg: &AggregateExec, context: &TaskContext) -> Option<Fus
         return None;
     }
     let outputs = *outputs;
-    let output_bits = outputs.next_power_of_two().trailing_zeros();
-    let many_groups = begins_own && cfg.priors && many_groups(partial);
-    let sub_bits = cfg.partition_bits.saturating_sub(output_bits).min(12);
     let topk = agg
         .fused_topk
         .filter(|hint| {
@@ -720,6 +717,15 @@ pub(super) fn try_plan(agg: &AggregateExec, context: &TaskContext) -> Option<Fus
                 MetricBuilder::new(&agg.metrics).global_counter("fused_topk_pruned"),
             )
         });
+    let estimate = if begins_own && cfg.priors {
+        input_estimate(partial)
+    } else {
+        None
+    };
+    let sub_bits = cfg
+        .partition_bits
+        .saturating_sub(outputs.next_power_of_two().trailing_zeros())
+        .min(12);
     let mut plan = FusedPlan {
         input,
         partial: Arc::clone(exchange.input()),
@@ -743,8 +749,13 @@ pub(super) fn try_plan(agg: &AggregateExec, context: &TaskContext) -> Option<Fus
         nulls: None,
         of_nulls: false,
         begins_own,
-        many_groups,
+        many_groups: estimate.is_some_and(|(_, many)| many),
     };
+    if let Some((rows, _)) = estimate {
+        let bytes = rows.saturating_mul(plan.stride() * 8);
+        let (_, window) = spill::limits(context, outputs);
+        plan.sub_bits = sub_partition_bits(outputs, sub_bits, bytes, window);
+    }
     plan.local_slots = plan.table_slots();
     if let Some((keys, k)) = null_keys {
         let mut nulls = FusedPlan {
@@ -759,42 +770,49 @@ pub(super) fn try_plan(agg: &AggregateExec, context: &TaskContext) -> Option<Fus
     Some(plan)
 }
 
-/// Whether the statistics of the input of `partial` put the groups a task of phase 1
-/// reaches at more than twice as many as the partial aggregation holds in the cache, past
-/// which it would leave it anyway. Each key must be a column of the input with a count of
-/// distinct values: a task meets at most their product, and no more than its rows.
-fn many_groups(partial: &AggregateExec) -> bool {
-    let Some(columns) = partial
-        .group_expr()
-        .expr()
-        .iter()
-        .map(|(expr, _)| expr.downcast_ref::<Column>().map(Column::index))
-        .collect::<Option<Vec<_>>>()
-    else {
-        return false;
-    };
-    let input = partial.input();
-    let Ok(statistics) =
-        StatisticsContext::new().compute(input.as_ref(), &StatisticsArgs::new())
-    else {
-        return false;
-    };
-    let Some(&rows) = statistics.num_rows.get_value() else {
-        return false;
-    };
-    let tasks = input.output_partitioning().partition_count().max(1);
-    let mut groups = 1usize;
-    for column in columns {
-        let Some(&distinct) = statistics
-            .column_statistics
-            .get(column)
-            .and_then(|column| column.distinct_count.get_value())
-        else {
-            return false;
-        };
-        groups = groups.saturating_mul(distinct);
+/// Limit the number of concurrent writes in phase 1. Keep at least four
+/// sub-partitions per output and about 32 partitions in total where possible.
+/// Limit the average amount to split at once to 16 MiB of packed rows.
+/// With a smaller memory pool, aim for three quarters of a replay window,
+/// leaving space for skew and framing as in spill::Layout. Underestimates
+/// are fine, since reduction and spill replay can split large partitions.
+fn sub_partition_bits(outputs: usize, mut bits: u32, bytes: usize, window: usize) -> u32 {
+    let target = (window * 3 / 4).min(16 << 20);
+    while bits > 2
+        && outputs << bits > 32
+        && bytes.div_ceil(outputs << (bits - 1)) <= target
+    {
+        bits -= 1;
     }
-    groups.min(rows / tasks) > 2 * CACHED_GROUPS
+    bits
+}
+
+/// Estimate input rows and whether a task sees more than twice as many groups
+/// as the partial aggregation holds in cache. Missing distinct counts still
+/// allow sizing partitions from the row count.
+fn input_estimate(partial: &AggregateExec) -> Option<(usize, bool)> {
+    let input = partial.input();
+    let stats = StatisticsContext::new()
+        .compute(input.as_ref(), &StatisticsArgs::new())
+        .ok()?;
+    let rows = *stats.num_rows.get_value()?;
+    let tasks = input.output_partitioning().partition_count().max(1);
+    let groups =
+        partial
+            .group_expr()
+            .expr()
+            .iter()
+            .try_fold(1usize, |groups, (expr, _)| {
+                let column = expr.downcast_ref::<Column>()?.index();
+                let distinct = stats
+                    .column_statistics
+                    .get(column)?
+                    .distinct_count
+                    .get_value()?;
+                Some(groups.saturating_mul(*distinct))
+            });
+    let many = groups.is_some_and(|groups| groups.min(rows / tasks) > 2 * CACHED_GROUPS);
+    Some((rows, many))
 }
 
 /// The layout of the raw rows of `aggs`.
@@ -1229,6 +1247,20 @@ struct HandedStrings {
 }
 
 impl PartBuf {
+    /// Get a block for a part of a split partition.
+    fn start_block(&mut self, spare: &mut Vec<Vec<u64>>, words: usize, most: usize) {
+        let next = spare.pop().unwrap_or_else(|| {
+            let rows = (BLOCK_BYTES / 8 / words).clamp(1, most);
+            Vec::with_capacity(rows * words)
+        });
+        assert!(next.is_empty() && next.capacity() >= words);
+        self.bytes += next.capacity() * 8;
+        let full = std::mem::replace(&mut self.cur, next);
+        if !full.is_empty() {
+            self.full.push(full);
+        }
+    }
+
     /// Gives back what the current block holds beyond its rows, once no more come: the
     /// rows then wait for phase 2 at their size. Returns the bytes given back.
     fn trim(&mut self) -> usize {
@@ -2045,19 +2077,28 @@ impl Fused {
                         }
                     }
                     let timer = elapsed.timer();
-                    let bytes: usize =
-                        bufs.iter().chain(&raws).map(|buf| buf.bytes).sum();
-                    phase2.reduce(bufs, raws, batch_size, &mut batches)?;
-                    run.shared.reservation.shrink(bytes);
-                    held.resize(phase2.bytes());
+                    let input = Partition { states: bufs, raws };
+                    // The stream now owns these blocks. Keep them charged while
+                    // earlier parts are emitted, even if the consumer pauses.
+                    let pending = run.shared.reservation.split(input.bytes());
+                    let parts = phase2.partition(input);
+                    pending.resize(parts.iter().map(Partition::bytes).sum());
                     timer.done();
-                    let any = !batches.is_empty();
-                    for batch in batches.drain(..) {
-                        baseline.record_output(batch.num_rows());
-                        emitter.emit(batch).await;
-                    }
-                    if any {
-                        tokio::task::yield_now().await;
+                    for part in parts {
+                        let timer = elapsed.timer();
+                        let bytes = part.bytes();
+                        phase2.reduce(part, batch_size, &mut batches)?;
+                        pending.shrink(bytes);
+                        held.resize(phase2.bytes());
+                        timer.done();
+                        let any = !batches.is_empty();
+                        for batch in batches.drain(..) {
+                            baseline.record_output(batch.num_rows());
+                            emitter.emit(batch).await;
+                        }
+                        if any {
+                            tokio::task::yield_now().await;
+                        }
                     }
                 }
                 phase2.flush(batch_size, &mut batches)?;
@@ -2961,25 +3002,40 @@ impl<const K: usize> Phase1<K> {
         }
     }
 
+    /// Reserves one state row in `part`.
+    ///
+    /// # Safety
+    /// `part` is a partition. The caller must initialize all `stride` words of the row
+    /// before the next append, using the same stride for the whole partition.
+    #[inline(always)]
+    unsafe fn next_row(&mut self, part: usize, stride: usize) -> *mut u64 {
+        debug_assert_eq!(stride, self.plan.stride());
+        // SAFETY: by the contract of this function, the cursor is within its block.
+        unsafe {
+            let cursor = self.cursors.get_unchecked(part);
+            if cursor[0] == cursor[1] {
+                self.next_block(part, stride, false);
+            }
+            let cursor = self.cursors.get_unchecked_mut(part);
+            let output = cursor[0] as *mut u64;
+            cursor[0] += stride * 8;
+            output
+        }
+    }
+
     /// Appends the row at `row` to partition `part`.
     ///
     /// # Safety
     /// `row` is the address of `stride` words, and `part` is a partition.
     #[inline(always)]
     unsafe fn push(&mut self, part: usize, row: *const u64, stride: usize) {
-        // SAFETY: by the contract of this function; the cursor is within its block.
+        // SAFETY: by the contract of this function.
         unsafe {
-            if self.cursors.get_unchecked(part)[0] == self.cursors.get_unchecked(part)[1]
-            {
-                self.next_block(part, stride, false);
-            }
-            let cursor = self.cursors.get_unchecked_mut(part);
-            let output = cursor[0] as *mut u64;
+            let output = self.next_row(part, stride);
             copy_row(row, output, stride);
             for off in &self.plan.extrema {
                 self.arena.own_string(output.add(self.plan.kw() + off));
             }
-            cursor[0] += stride * 8;
         }
     }
 
@@ -3312,6 +3368,14 @@ impl<const K: usize> Phase1<K> {
                 .map(|(agg, array)| Op::new(agg, array.as_ref()))
                 .collect::<Vec<_>>()
         };
+        // With only counts of non-null values (including no aggregates), the key
+        // and run length are the entire row. There is no need to stage it in scratch.
+        let counts_only = !SKIPS
+            && !states
+            && !string
+            && ops.iter().all(|op| {
+                op.kind == Kind::CountStar || op.kind == Kind::Count && op.nulls.is_none()
+            });
         let foff = plan.flags_off.unwrap_or(0);
         let stride = plan.stride();
         let kw = plan.kw();
@@ -3414,6 +3478,30 @@ impl<const K: usize> Phase1<K> {
                 };
                 output as u32 * subs + sub
             };
+            if bypass && counts_only && last.is_none() {
+                while i < n {
+                    let key = self.keys[i];
+                    let mut end = i + 1;
+                    while end < n && self.keys[end] == key {
+                        end += 1;
+                    }
+                    let part = part_of(i, hash_key(&key)) as usize;
+                    // SAFETY: i < n, so part_of gives a partition. The row is
+                    // exactly K key words followed by one word per count.
+                    unsafe {
+                        let row = self.next_row(part, stride);
+                        row.cast::<[u64; K]>().write(key);
+                        for word in K..stride {
+                            row.add(word).write((end - i) as u64);
+                        }
+                    }
+                    passed += 1;
+                    i = end;
+                }
+                self.bypassed(n, passed);
+                lo += n;
+                continue;
+            }
             while i < n {
                 // SAFETY: the keys and the strings have `n` elements, the exchange's hashes
                 // one for each row of the batch, and the scratch and its partitions CHUNK
@@ -3545,20 +3633,12 @@ impl<const K: usize> Phase1<K> {
                 }
                 last = None;
             }
-            self.metrics.partitioned.add(passed + evicted);
             if states {
-                lo += n;
-                continue;
-            }
-            self.metrics.passed.add(passed);
-
-            if bypass {
-                self.bypass_left = self.bypass_left.saturating_sub(n);
-                if self.bypass_left == 0 {
-                    self.window_rows = 0;
-                    self.window_hits = 0;
-                }
+                self.metrics.partitioned.add(passed);
+            } else if bypass {
+                self.bypassed(n, passed);
             } else {
+                self.metrics.partitioned.add(evicted);
                 self.window_rows += n - skipped;
                 self.window_hits += hits;
                 let window = match &self.own {
@@ -3614,6 +3694,18 @@ impl<const K: usize> Phase1<K> {
             &mut self.exchange_hashes,
         )?;
         Ok(())
+    }
+
+    /// Accounts for a chunk sent straight to its partitions. Skips and runs of
+    /// equal keys can make the number of rows written smaller than the input.
+    fn bypassed(&mut self, n: usize, passed: usize) {
+        self.metrics.partitioned.add(passed);
+        self.metrics.passed.add(passed);
+        self.bypass_left = self.bypass_left.saturating_sub(n);
+        if self.bypass_left == 0 {
+            self.window_rows = 0;
+            self.window_hits = 0;
+        }
     }
 
     /// Empties the table, whose groups are flushed.
@@ -3753,13 +3845,7 @@ impl<const K: usize> Phase1<K> {
                     self.push_raw(part, scratch.add(i * width), width);
                 }
             }
-            self.metrics.partitioned.add(n - skipped);
-            self.metrics.passed.add(n - skipped);
-            self.bypass_left = self.bypass_left.saturating_sub(n);
-            if self.bypass_left == 0 {
-                self.window_rows = 0;
-                self.window_hits = 0;
-            }
+            self.bypassed(n, n - skipped);
             lo += n;
         }
     }
@@ -4874,6 +4960,22 @@ impl TopKBound {
     }
 }
 
+/// Blocks of states and packed arguments that must be reduced together.
+struct Partition {
+    states: Vec<PartBuf>,
+    raws: Vec<PartBuf>,
+}
+
+impl Partition {
+    fn bytes(&self) -> usize {
+        self.states
+            .iter()
+            .chain(&self.raws)
+            .map(|buf| buf.bytes)
+            .sum()
+    }
+}
+
 /// Phase 2 of one output partition.
 ///
 /// The rows of a sub-partition stay where phase 1 wrote them. The table holds only the
@@ -4900,24 +5002,38 @@ struct Phase2 {
     made: Vec<u64>,
     /// Raw rows that are groups, of sub-partitions too small to make a batch.
     raw_carry: Vec<u64>,
-    /// The rows and the raw rows of the parts a large partition is split into.
-    parts: Vec<[Vec<u64>; 2]>,
 }
 
 impl Phase2 {
     fn reduce(
         &mut self,
-        bufs: Vec<PartBuf>,
+        mut part: Partition,
+        batch_size: usize,
+        batches: &mut Vec<RecordBatch>,
+    ) -> Result<()> {
+        let (states, raws) = (&mut part.states, &mut part.raws);
+        match self.plan.k {
+            1 => self.aggregate::<1>(states, raws)?,
+            2 => self.aggregate::<2>(states, raws)?,
+            3 => self.aggregate::<3>(states, raws)?,
+            _ => self.aggregate::<4>(states, raws)?,
+        }
+        // Group addresses are valid until part drops.
+        self.emit(batch_size, batches)
+    }
+
+    /// Spill windows are consumed synchronously, including during compaction.
+    fn reduce_window(
+        &mut self,
+        states: Vec<PartBuf>,
         raws: Vec<PartBuf>,
         batch_size: usize,
         batches: &mut Vec<RecordBatch>,
     ) -> Result<()> {
-        match self.plan.k {
-            1 => self.partition::<1>(bufs, raws, batch_size, batches),
-            2 => self.partition::<2>(bufs, raws, batch_size, batches),
-            3 => self.partition::<3>(bufs, raws, batch_size, batches),
-            _ => self.partition::<4>(bufs, raws, batch_size, batches),
+        for part in self.partition(Partition { states, raws }) {
+            self.reduce(part, batch_size, batches)?;
         }
+        Ok(())
     }
 
     /// The bytes of its table and its buffers.
@@ -4930,13 +5046,7 @@ impl Phase2 {
             + self.carry.capacity()
             + self.raw_heads.capacity()
             + self.made.capacity()
-            + self.raw_carry.capacity()
-            + self
-                .parts
-                .iter()
-                .flatten()
-                .map(Vec::capacity)
-                .sum::<usize>();
+            + self.raw_carry.capacity();
         words * 8
     }
 
@@ -4963,7 +5073,6 @@ impl Phase2 {
             any_dead: false,
             made: vec![],
             raw_carry: vec![],
-            parts: vec![],
         }
     }
 
@@ -5013,95 +5122,79 @@ impl Phase2 {
         }
     }
 
-    /// Aggregates one partition of phase 1 and moves its groups to `batches`.
-    ///
-    /// Phase 1 keeps its partitions few, because a row costs it more the more there are.
-    /// Where a partition holds more rows than a table over them can keep in the cache, its
-    /// rows are first copied into parts by more bits of their hash: they are read in order
-    /// and the parts are few, so this costs little, and each part is then in the cache while
-    /// it is aggregated.
-    fn partition<const K: usize>(
-        &mut self,
-        mut bufs: Vec<PartBuf>,
-        mut raws: Vec<PartBuf>,
-        batch_size: usize,
-        batches: &mut Vec<RecordBatch>,
-    ) -> Result<()> {
-        let rows: usize = bufs.iter().chain(&raws).map(|buf| buf.rows).sum();
-        let most = match self.plan.tuning.split_rows {
-            0 => usize::MAX,
-            most => most,
-        };
-        if rows <= most.saturating_add(most / 2) {
-            self.aggregate::<K>(&mut bufs, &mut raws)?;
-            return self.emit(batch_size, batches);
+    /// Split large partitions by additional hash bits to keep the final
+    /// tables in cache. The caller holds the strings across all parts.
+    fn partition(&self, input: Partition) -> Vec<Partition> {
+        let rows: usize = input
+            .states
+            .iter()
+            .chain(&input.raws)
+            .map(|buf| buf.rows)
+            .sum();
+        let most = self.plan.tuning.split_rows;
+        if most == 0 || rows <= most.saturating_add(most / 2) {
+            return vec![input];
         }
-        let plan = Arc::clone(&self.plan);
         let ways = rows.div_ceil(most).next_power_of_two().clamp(2, 256);
+        match self.plan.k {
+            1 => self.split::<1>(input, ways),
+            2 => self.split::<2>(input, ways),
+            3 => self.split::<3>(input, ways),
+            _ => self.split::<4>(input, ways),
+        }
+    }
+
+    fn split<const K: usize>(&self, input: Partition, ways: usize) -> Vec<Partition> {
+        let plan = &self.plan;
+        let most = plan.tuning.split_rows;
         let shift = 64 - ways.trailing_zeros();
         let stride = plan.stride();
         let width = K + plan.raw.as_ref().map_or(0, |raw| raw.words);
-        if self.parts.len() < ways {
-            self.parts.resize_with(ways, Default::default);
-        }
-        // The hash spreads the rows evenly over the parts: each takes its share and an
-        // eighth more, rather than doubling past it.
-        let shares = [
-            bufs.iter().map(|buf| buf.rows).sum::<usize>(),
-            raws.iter().map(|buf| buf.rows).sum::<usize>(),
-        ]
-        .map(|rows| {
-            if rows == 0 {
-                0
-            } else {
-                rows / ways + rows / ways / 8 + 16
-            }
-        });
-        for part in &mut self.parts[..ways] {
-            for (form, words) in [stride, width].into_iter().enumerate() {
-                let want = shares[form] * words;
-                if part[form].capacity() < want {
-                    part[form].reserve_exact(want - part[form].len());
-                }
-            }
-        }
-        for (form, (source, words)) in
-            [(&bufs, stride), (&raws, width)].into_iter().enumerate()
-        {
+        // Reuse each block after reading it. Only the open blocks need
+        // extra space, even under skew. Keep the two row formats separate
+        // so that a spare block always fits at least one row.
+        let split = |source: Vec<PartBuf>, words: usize| {
+            let mut parts = Vec::<PartBuf>::with_capacity(ways);
+            parts.resize_with(ways, PartBuf::default);
+            let mut spare = Vec::new();
             for buf in source {
-                for block in buf.full.iter().chain(std::iter::once(&buf.cur)) {
+                for mut block in buf.full.into_iter().chain(std::iter::once(buf.cur)) {
                     for row in block.chunks_exact(words) {
                         let mut key = [0u64; K];
                         key.copy_from_slice(&row[..K]);
                         // The bits after those that chose the partition.
                         let hash = hash_of(&key, plan.string_count != 0) << plan.sub_bits;
-                        self.parts[(hash >> shift) as usize][form].extend_from_slice(row);
+                        let dest = &mut parts[(hash >> shift) as usize];
+                        if dest.cur.capacity() - dest.cur.len() < words {
+                            dest.start_block(&mut spare, words, most);
+                        }
+                        let len = dest.cur.len();
+                        // SAFETY: the destination has room for another row and
+                        // never uses a source block until it has been read.
+                        unsafe {
+                            copy_row(row.as_ptr(), dest.cur.as_mut_ptr().add(len), words);
+                            dest.cur.set_len(len + words);
+                        }
+                        dest.rows += 1;
+                    }
+                    if !block.is_empty() {
+                        block.clear();
+                        spare.push(block);
                     }
                 }
             }
-        }
-        drop((bufs, raws));
-        for part in 0..ways {
-            let [rows, raw_rows] = std::mem::take(&mut self.parts[part]);
-            let mut bufs = [PartBuf {
-                rows: rows.len() / stride,
-                cur: rows,
-                ..Default::default()
-            }];
-            let mut raws = [PartBuf {
-                rows: raw_rows.len() / width,
-                cur: raw_rows,
-                ..Default::default()
-            }];
-            self.aggregate::<K>(&mut bufs, &mut raws)?;
-            self.emit(batch_size, batches)?;
-            // The memory of the parts serves the next partition.
-            let ([mut rows], [mut raw_rows]) = (bufs, raws);
-            rows.cur.clear();
-            raw_rows.cur.clear();
-            self.parts[part] = [rows.cur, raw_rows.cur];
-        }
-        Ok(())
+            parts
+        };
+        let states = split(input.states, stride);
+        let raws = split(input.raws, width);
+        states
+            .into_iter()
+            .zip(raws)
+            .map(|(state, raw)| Partition {
+                states: vec![state],
+                raws: vec![raw],
+            })
+            .collect()
     }
 
     /// Aggregates the rows of one sub-partition in place and leaves the addresses of its
@@ -5251,6 +5344,9 @@ impl Phase2 {
         })?;
         let made = self.made.as_mut_ptr();
         let mut groups = 0;
+        // Promoting a raw group adds it to heads but doesn't occupy another
+        // slot. Its original row stays in raw_heads until emit.
+        let prior = self.heads.len();
         const CHUNK: usize = 1024;
         let address_mask = (1u64 << ADDRESS_BITS) - 1;
         for buf in raws {
@@ -5260,8 +5356,7 @@ impl Phase2 {
                 let mut lo = 0;
                 while lo < block_rows {
                     let n = CHUNK.min(block_rows - lo);
-                    while (self.heads.len() + self.raw_heads.len() + n) * 16
-                        > self.slots.len() * 13
+                    while (prior + self.raw_heads.len() + n) * 16 > self.slots.len() * 13
                     {
                         self.grow::<K>();
                     }
@@ -5477,6 +5572,15 @@ mod spill {
     use crate::metrics::{ExecutionPlanMetricsSet, SpillMetrics, Time};
     use crate::statistics::{StatisticsArgs, StatisticsContext};
 
+    /// The pool limit and target size of one output's replay window, in bytes.
+    pub(super) fn limits(context: &TaskContext, outputs: usize) -> (usize, usize) {
+        let limit = match context.memory_pool().memory_limit() {
+            MemoryLimit::Finite(bytes) => bytes,
+            _ => usize::MAX,
+        };
+        (limit, (limit / 3 / outputs).clamp(128 << 10, 64 << 20))
+    }
+
     pub(super) struct Spill {
         layout: OnceLock<Layout>,
         storage: Arc<Storage>,
@@ -5533,10 +5637,7 @@ mod spill {
             {
                 return None;
             }
-            let limit = match context.memory_pool().memory_limit() {
-                MemoryLimit::Finite(bytes) => bytes,
-                _ => usize::MAX,
-            };
+            let (limit, target) = limits(context, plan.outputs);
             Some(Self {
                 layout: OnceLock::new(),
                 limit,
@@ -5544,7 +5645,7 @@ mod spill {
                 storage: Arc::new(Storage {
                     disk,
                     metrics: SpillMetrics::new(metrics, 0),
-                    target: (limit / 3 / plan.outputs).clamp(128 << 10, 64 << 20),
+                    target,
                     capacity: (limit / 8 / (2 * plan.partitions())).clamp(512, 64 << 10),
                 }),
             })
@@ -5637,7 +5738,7 @@ mod spill {
                                 .buffers
                                 .sort_unstable_by_key(arrow::buffer::Buffer::as_ptr);
                             let mut batches = vec![];
-                            reducer.reduce(
+                            reducer.reduce_window(
                                 window.states,
                                 window.raw,
                                 batch_size,
@@ -5989,7 +6090,12 @@ mod spill {
             self.started = true;
             let mut reducer = Phase2::new(Arc::clone(plan));
             let mut batches = vec![];
-            reducer.reduce(window.states, window.raw, window.rows + 1, &mut batches)?;
+            reducer.reduce_window(
+                window.states,
+                window.raw,
+                window.rows + 1,
+                &mut batches,
+            )?;
             assert!(batches.is_empty());
             held.resize(reducer.bytes());
             for (raw, words) in [(false, reducer.carry), (true, reducer.raw_carry)] {
