@@ -17,7 +17,7 @@ use datafusion_expr::{Accumulator, AggregateUDFImpl, GroupsAccumulator};
 use datafusion_functions_aggregate::count::Count;
 use datafusion_physical_expr::expressions::col;
 
-use criterion::{Criterion, criterion_group, criterion_main};
+use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 
 fn prepare_group_accumulator() -> Box<dyn GroupsAccumulator> {
     let schema = Arc::new(Schema::new(vec![Field::new("f", DataType::Int32, true)]));
@@ -84,6 +84,20 @@ fn convert_to_state_bench(
 
 fn count_benchmark(c: &mut Criterion) {
     let values = Arc::new(create_primitive_array::<Int32Type>(8192, 0.0)) as ArrayRef;
+    // Hash aggregation checks the retained bytes on each batch, even
+    // when only a few of the existing groups receive new rows.
+    for groups in [32, 1 << 20] {
+        let mut acc = prepare_group_accumulator();
+        let indices: Vec<_> = (0..values.len()).map(|i| i % groups).collect();
+        acc.update_batch(std::slice::from_ref(&values), &indices, None, groups)
+            .unwrap();
+        c.bench_with_input(
+            BenchmarkId::new("count grouped size", groups),
+            &acc,
+            |b, acc| b.iter(|| black_box(acc.as_ref()).size()),
+        );
+    }
+
     convert_to_state_bench(c, "count convert state no nulls, no filter", values, None);
 
     let values = Arc::new(create_primitive_array::<Int32Type>(8192, 0.3)) as ArrayRef;
