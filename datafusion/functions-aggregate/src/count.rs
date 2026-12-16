@@ -17,8 +17,8 @@ use arrow::{
 };
 use datafusion_common::float_semantics::normalize_floats_for_equality;
 use datafusion_common::hash_utils::RandomState;
-use datafusion_common::heap_size::{DFHeapSize, DFHeapSizeCtx};
 use datafusion_common::utils::memory::estimate_peak_capacity;
+use datafusion_common::utils::proxy::VecAllocExt;
 use datafusion_common::{
     HashMap, Result, ScalarValue, downcast_value, exec_err, internal_err, not_impl_err,
     stats::Precision, utils::expr::COUNT_STAR_EXPANSION,
@@ -871,9 +871,11 @@ impl GroupsAccumulator for CountGroupsAccumulator {
 
         Ok(vec![state_array])
     }
+
     fn size(&self) -> usize {
-        let mut ctx = DFHeapSizeCtx::default();
-        self.counts.heap_size(&mut ctx) + self.lanes.heap_size(&mut ctx)
+        // Both buffers contain only i64s. Walking the elements on every
+        // reservation can make building a high-cardinality table quadratic.
+        self.counts.allocated_size() + self.lanes.allocated_size()
     }
 
     fn size_for_groups(&self, total_num_groups: usize) -> usize {
@@ -1119,18 +1121,27 @@ mod tests {
     #[test]
     fn count_groups_size_includes_vec_capacity() -> Result<()> {
         let mut acc = CountGroupsAccumulator::new();
-        let empty_size = acc.size();
-        assert_eq!(empty_size, 0);
+        assert_eq!(acc.size(), 0);
         let values: ArrayRef = Arc::new(Int64Array::from(vec![1, 2, 3]));
         acc.update_batch(&[values], &[0, 1, 2], None, 3)?;
 
-        assert!(acc.counts.capacity() > 0);
-        let allocated_size = acc.counts.heap_size(&mut DFHeapSizeCtx::default());
-        assert_eq!(allocated_size, acc.counts.capacity() * size_of::<i64>());
-        // A batch over few groups also holds its lanes.
         let lanes = acc.lanes.capacity() * size_of::<i64>();
-        assert_eq!(acc.size(), allocated_size + lanes);
-        assert!(acc.size() > empty_size);
+        assert!(lanes > 0);
+        assert_eq!(acc.size(), acc.counts.capacity() * size_of::<i64>() + lanes);
+
+        // Growing past the lane threshold keeps the scratch allocation.
+        let groups = MAX_LANED_GROUPS + 1;
+        let partial: ArrayRef = Arc::new(Int64Array::from(vec![7]));
+        acc.merge_batch(&[partial], &[groups - 1], groups)?;
+        let grown = acc.counts.capacity() * size_of::<i64>() + lanes;
+        assert_eq!(acc.size(), grown);
+
+        // Emitting a small prefix keeps the capacity for reuse. Emitting
+        // all remaining groups transfers only the counts to the output.
+        acc.state(EmitTo::First(1))?;
+        assert_eq!(acc.size(), grown);
+        acc.evaluate(EmitTo::All)?;
+        assert_eq!(acc.size(), lanes);
 
         Ok(())
     }
