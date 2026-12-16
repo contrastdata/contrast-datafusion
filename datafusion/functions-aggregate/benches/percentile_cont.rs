@@ -21,7 +21,7 @@ const SLIDES_PER_ITER: usize = 32;
 const WINDOW_SIZES: [usize; 3] = [256, 4096, 16384];
 const ADAPTER_GROUPS: usize = 8192;
 
-fn prepare_accumulator() -> Box<dyn Accumulator> {
+fn with_percentile_args<T>(create: impl FnOnce(AccumulatorArgs<'_>) -> T) -> T {
     let schema = Arc::new(Schema::new(vec![Field::new("f", DataType::Float64, true)]));
     let value_expr = col("f", &schema).unwrap();
     let percentile_expr = lit(0.5_f64);
@@ -38,7 +38,11 @@ fn prepare_accumulator() -> Box<dyn Accumulator> {
         is_distinct: false,
         exprs: &[value_expr, percentile_expr],
     };
-    PercentileCont::new().accumulator(accumulator_args).unwrap()
+    create(accumulator_args)
+}
+
+fn prepare_accumulator() -> Box<dyn Accumulator> {
+    with_percentile_args(|args| PercentileCont::new().accumulator(args).unwrap())
 }
 
 fn prepare_approx_accumulator() -> Box<dyn Accumulator> {
@@ -112,6 +116,34 @@ fn sliding_window_bench(
     });
 }
 
+/// Exercise the cost of tracking allocations and reserving memory between batches.
+fn grouped_percentile_benchmark(c: &mut Criterion) {
+    const BATCH: usize = 8192;
+    let values = [stream_array(BATCH, None)];
+    for groups in [32, 131_072] {
+        let indices: Vec<_> = (0..32 * BATCH).map(|i| i % groups).collect();
+        c.bench_function(&format!("percentile_cont/grouped/{groups}"), |b| {
+            b.iter_batched(
+                || {
+                    with_percentile_args(|args| {
+                        PercentileCont::new()
+                            .create_groups_accumulator(args)
+                            .unwrap()
+                    })
+                },
+                |mut acc| {
+                    for (i, batch) in indices.as_chunks::<BATCH>().0.iter().enumerate() {
+                        let total = groups.min((i + 1) * BATCH);
+                        acc.update_batch(&values, batch, None, total).unwrap();
+                        black_box(acc.size());
+                    }
+                },
+                BatchSize::PerIteration,
+            );
+        });
+    }
+}
+
 fn grouped_adapter_benchmark(c: &mut Criterion) {
     let values = stream_array(ADAPTER_GROUPS, None);
     let group_indices: Vec<_> = (0..ADAPTER_GROUPS).collect();
@@ -167,6 +199,7 @@ fn percentile_cont_benchmark(c: &mut Criterion) {
 criterion_group!(
     benches,
     percentile_cont_benchmark,
-    grouped_adapter_benchmark
+    grouped_adapter_benchmark,
+    grouped_percentile_benchmark
 );
 criterion_main!(benches);

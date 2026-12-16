@@ -30,6 +30,7 @@ use datafusion_common::hash_utils::RandomState;
 use datafusion_common::internal_err;
 use datafusion_common::types::{NativeType, logical_float64};
 use datafusion_common::utils::memory::estimate_memory_size;
+use datafusion_common::utils::proxy::VecAllocExt;
 use datafusion_functions_aggregate_common::noop_accumulator::NoopAccumulator;
 
 use crate::min_max::{max_udaf, min_udaf};
@@ -600,6 +601,8 @@ struct PercentileContGroupsAccumulator<
     I: PercentileInterpolator<T>,
 > {
     group_values: Vec<Vec<T::Native>>,
+    /// Total allocation of the inner vectors, including spare capacity.
+    values_bytes: usize,
     percentile: PercentileParam,
     /// Per-group percentiles, only used when the percentile is given as a
     /// column reference: it then has to be constant within each group, but
@@ -615,12 +618,34 @@ impl<T: ArrowNumericType + Debug, I: PercentileInterpolator<T>>
     fn new(percentile: PercentileParam, data_type: DataType) -> Self {
         let group_percentiles = percentile.is_col_ref().then(Vec::new);
         Self {
+            values_bytes: 0,
             group_values: vec![],
             percentile,
             group_percentiles,
             data_type,
             _interpolator: PhantomData,
         }
+    }
+
+    fn resize_groups(&mut self, total: usize) {
+        if total < self.group_values.len() {
+            for group in &self.group_values[total..] {
+                self.values_bytes -= group.allocated_size();
+            }
+        }
+        self.group_values.resize(total, Vec::new());
+    }
+
+    fn take_groups(&mut self, emit_to: EmitTo) -> Vec<Vec<T::Native>> {
+        let groups = emit_to.take_needed(&mut self.group_values);
+        if self.group_values.is_empty() {
+            self.values_bytes = 0;
+        } else {
+            for group in &groups {
+                self.values_bytes -= group.allocated_size();
+            }
+        }
+        groups
     }
 
     /// Resolves the percentile of each group from the `percentiles` argument,
@@ -678,13 +703,19 @@ where
         let values = values[0].as_primitive::<T>();
 
         // Push the `not nulls + not filtered` row into its group
-        self.group_values.resize(total_num_groups, Vec::new());
+        self.resize_groups(total_num_groups);
         accumulate(
             group_indices,
             values,
             opt_filter,
             |group_index, new_value| {
-                self.group_values[group_index].push(new_value);
+                // Keep the common case as cheap as Vec::push. Only a full buffer can grow.
+                let buffer = &mut self.group_values[group_index];
+                if buffer.len() == buffer.capacity() {
+                    buffer.push_accounted(new_value, &mut self.values_bytes);
+                } else {
+                    buffer.push(new_value);
+                }
             },
         );
 
@@ -709,7 +740,7 @@ where
         let input_group_values = values[0].as_list::<i32>();
 
         // Ensure group values big enough
-        self.group_values.resize(total_num_groups, Vec::new());
+        self.resize_groups(total_num_groups);
 
         // Extend values to related groups
         group_indices
@@ -718,7 +749,10 @@ where
             .for_each(|(&group_index, values_opt)| {
                 if let Some(values) = values_opt {
                     let values = values.as_primitive::<T>();
-                    self.group_values[group_index].extend(values.values().iter());
+                    let group = &mut self.group_values[group_index];
+                    let before = group.allocated_size();
+                    group.extend(values.values().iter());
+                    self.values_bytes += group.allocated_size() - before;
                 }
             });
 
@@ -727,7 +761,7 @@ where
 
     fn state(&mut self, emit_to: EmitTo) -> Result<Vec<ArrayRef>> {
         // Emit values
-        let emit_group_values = emit_to.take_needed(&mut self.group_values);
+        let emit_group_values = self.take_groups(emit_to);
         let num_groups = emit_group_values.len();
 
         // Build offsets
@@ -773,7 +807,7 @@ where
 
     fn evaluate(&mut self, emit_to: EmitTo) -> Result<ArrayRef> {
         // Emit values
-        let mut emit_group_values = emit_to.take_needed(&mut self.group_values);
+        let mut emit_group_values = self.take_groups(emit_to);
 
         // Calculate percentile for each group
         let mut evaluate_result_builder =
@@ -880,16 +914,12 @@ where
         Ok(vec![Arc::new(converted_list_array), percentile_array])
     }
     fn size(&self) -> usize {
-        self.group_values
-            .iter()
-            .map(|values| values.capacity() * size_of::<T::Native>())
-            .sum::<usize>()
-            // account for size of self.group_values too
-            + self.group_values.capacity() * size_of::<Vec<T::Native>>()
+        self.values_bytes
+            + self.group_values.allocated_size()
             + self
                 .group_percentiles
                 .as_ref()
-                .map_or(0, |p| p.capacity() * size_of::<Option<f64>>())
+                .map_or(0, VecAllocExt::allocated_size)
     }
 }
 
@@ -1249,6 +1279,65 @@ mod tests {
             },
             DataType::Float64,
         )
+    }
+
+    #[test]
+    fn grouped_size_tracks_allocations_across_merge_and_emission() -> Result<()> {
+        type Groups = PercentileContGroupsAccumulator<Float64Type, FloatInterpolator>;
+        fn check(acc: &Groups) {
+            let buffers: usize = acc
+                .group_values
+                .iter()
+                .map(|v| v.capacity() * size_of::<f64>())
+                .sum();
+            let percentiles = acc
+                .group_percentiles
+                .as_ref()
+                .map_or(0, |p| p.capacity() * size_of::<Option<f64>>());
+            assert_eq!(
+                acc.size(),
+                buffers
+                    + acc.group_values.capacity() * size_of::<Vec<f64>>()
+                    + percentiles
+            );
+        }
+        for state in [
+            PercentileParamState::Resolved(0.5),
+            PercentileParamState::Pending,
+        ] {
+            let mut acc = Groups::new(
+                PercentileParam {
+                    aggregate_fn_name: "PERCENTILE_CONT".into(),
+                    state,
+                    is_desc: false,
+                },
+                DataType::Float64,
+            );
+            let values: ArrayRef =
+                Arc::new(Float64Array::from(vec![Some(1.), None, Some(3.), Some(4.)]));
+            let p: ArrayRef = Arc::new(Float64Array::from(vec![0.5; 4]));
+            let input = [values, p];
+            let filter =
+                BooleanArray::from(vec![Some(true), Some(true), Some(true), None]);
+            for _ in 0..9 {
+                acc.update_batch(&input, &[0, 1, 2, 3], Some(&filter), 4)?;
+                check(&acc);
+            }
+            let partial = acc.state(EmitTo::First(2))?;
+            check(&acc);
+            acc.merge_batch(&partial, &[0, 2], 3)?;
+            check(&acc);
+            let first = acc.evaluate(EmitTo::First(1))?;
+            assert_eq!(first.as_primitive::<Float64Type>().value(0), 2.);
+            check(&acc);
+            acc.state(EmitTo::All)?;
+            check(&acc);
+            acc.update_batch(&input, &[0, 0, 1, 1], None, 2)?;
+            check(&acc);
+            acc.evaluate(EmitTo::All)?;
+            check(&acc);
+        }
+        Ok(())
     }
 
     #[test]
