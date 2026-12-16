@@ -5,10 +5,69 @@
 //! Metric [`Registry`] and [`Snapshot`] implementations.
 
 use super::Metric;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
+
+/// The registry of an operator's metrics, which the streams of all its
+/// partitions register in, often at once, as each opens a file. A registration
+/// takes the registry when no other holds it; once one finds it held, all later
+/// registrations go to shards, each shared by a few threads, which readers fold
+/// into the registry. The registrations of a thread keep their order.
+#[derive(Debug, Default)]
+pub(super) struct Shared {
+    registry: Mutex<Registry>,
+    shards: OnceLock<Box<[Mutex<Vec<Arc<Metric>>>]>>,
+}
+
+/// How many shards a contended registry spreads registrations over.
+const SHARDS: usize = 64;
+
+/// The shard of the current thread.
+fn shard_index() -> usize {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        static SHARD: usize = NEXT.fetch_add(1, Ordering::Relaxed) % SHARDS;
+    }
+    SHARD.with(|shard| *shard)
+}
+
+impl Shared {
+    pub(super) fn new(registry: Registry) -> Self {
+        Self {
+            registry: Mutex::new(registry),
+            shards: OnceLock::new(),
+        }
+    }
+
+    /// The registry, with every registration made before this call.
+    pub(super) fn lock(&self) -> MutexGuard<'_, Registry> {
+        let mut registry = self.registry.lock();
+        if let Some(shards) = self.shards.get() {
+            for shard in shards.iter() {
+                let mut pending = shard.lock();
+                registry.metrics.append(&mut pending);
+            }
+        }
+        registry
+    }
+
+    /// Registers `metrics`, in their order.
+    pub(super) fn register(&self, metrics: impl IntoIterator<Item = Arc<Metric>>) {
+        if self.shards.get().is_none()
+            && let Some(mut registry) = self.registry.try_lock()
+        {
+            registry.extend(metrics);
+            return;
+        }
+        let shards = self
+            .shards
+            .get_or_init(|| (0..SHARDS).map(|_| Mutex::default()).collect());
+        shards[shard_index()].lock().extend(metrics);
+    }
+}
 
 #[derive(Debug, Default)]
 pub(super) struct Registry {
@@ -34,10 +93,6 @@ impl Registry {
             metrics,
             index: PartitionIndex::default(),
         }
-    }
-
-    pub(super) fn register(&mut self, metric: Arc<Metric>) {
-        self.metrics.push(metric);
     }
 
     pub(super) fn extend(&mut self, metrics: impl IntoIterator<Item = Arc<Metric>>) {
@@ -88,7 +143,7 @@ pub(super) enum Snapshot {
 }
 
 pub(super) struct AllMetrics {
-    registry: Arc<Mutex<Registry>>,
+    registry: Arc<Shared>,
     // Exclusive position in Registry::metrics, not a per-partition count.
     end: usize,
     // Lazily copies registry.metrics[..end] for full iteration. The vector keeps
@@ -118,7 +173,7 @@ impl AllMetrics {
 }
 
 impl Snapshot {
-    pub(super) fn new(registry: Arc<Mutex<Registry>>) -> Self {
+    pub(super) fn new(registry: Arc<Shared>) -> Self {
         let end = registry.lock().metrics.len();
         Self::All(Arc::new(AllMetrics {
             registry,
@@ -374,5 +429,46 @@ mod tests {
         assert_eq!(modified.for_partition(2).iter().count(), 0);
         assert_eq!(registry.clone_inner().for_partition(1).iter().count(), 0);
         assert_eq!(registry.clone_inner().for_partition(2).iter().count(), 1);
+    }
+
+    #[test]
+    fn registrations_from_many_threads_are_all_kept_in_each_threads_order() {
+        let registry = ExecutionPlanMetricsSet::new();
+        let threads = 32;
+        let per_thread = 500;
+        let registered = std::thread::scope(|scope| {
+            let handles = (0..threads)
+                .map(|thread| {
+                    let registry = registry.clone();
+                    scope.spawn(move || {
+                        (0..per_thread)
+                            .map(|_| {
+                                let metric = metric(Some(thread));
+                                registry.register(Arc::clone(&metric));
+                                // Snapshots taken meanwhile fold in what is pending.
+                                if thread == 0 {
+                                    let _ = registry.clone_inner().iter().count();
+                                }
+                                metric
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect::<Vec<_>>();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        let all = registry.clone_inner();
+        assert_eq!(all.iter().count(), threads * per_thread);
+        for (thread, metrics) in registered.iter().enumerate() {
+            let selected = all.for_partition(thread);
+            let selected = selected.iter().collect::<Vec<_>>();
+            assert_eq!(selected.len(), per_thread);
+            for (got, expected) in selected.into_iter().zip(metrics) {
+                assert!(Arc::ptr_eq(got, expected));
+            }
+        }
     }
 }
