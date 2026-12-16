@@ -9,9 +9,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use arrow::array::{
-    ArrayRef, Date32Array, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array,
-    Int64Array, RecordBatch, StringArray, StringViewArray, TimestampMicrosecondArray,
-    UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+    Array, ArrayRef, Date32Array, Decimal128Array, Float32Array, Float64Array, Int8Array,
+    Int16Array, Int32Array, Int64Array, RecordBatch, StringArray, StringViewArray,
+    TimestampMicrosecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use datafusion_common::hash_utils::create_hashes;
@@ -1614,9 +1614,9 @@ fn statistics_put_groups_past_the_cache() -> Result<()> {
             input,
             schema,
         )?;
-        let (input_rows, many) = super::input_estimate(&partial).unwrap();
-        assert_eq!(input_rows, rows);
-        Ok::<_, DataFusionError>(many)
+        let estimate = super::input_estimate(&partial).unwrap();
+        assert_eq!(estimate.rows, rows);
+        Ok::<_, DataFusionError>(estimate.many_groups)
     };
     assert!(many(10_000_000, [Some(1_000_000), None], &["a"])?);
     // Their product: 400 by 400 values.
@@ -1904,6 +1904,267 @@ async fn fused_spills_when_memory_runs_out() -> Result<()> {
         assert_eq!(context.runtime_env().disk_manager.used_disk_space(), 0);
         assert_eq!(ran.partitions, expected.partitions, "limit {limit}");
         assert_eq!(context.memory_pool().reserved(), 0, "limit {limit}");
+    }
+    Ok(())
+}
+
+/// Slice the arrays across input partitions, so a group may have several partials.
+fn decimal_case(keys: Int64Array, values: Decimal128Array) -> Result<Case> {
+    let rows = keys.len();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, true),
+        Field::new("v", values.data_type().clone(), true),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(keys), Arc::new(values)],
+    )?;
+    let mut partitions = vec![vec![]; 4];
+    let size = (rows / 4).clamp(1, 1023);
+    for (i, start) in (0..rows).step_by(size).enumerate() {
+        partitions[i % 4].push(batch.slice(start, size.min(rows - start)));
+    }
+    let aggregates = [avg_udaf(), sum_udaf(), count_udaf()]
+        .into_iter()
+        .map(|udaf| {
+            let name = udaf.name().to_owned();
+            AggregateExprBuilder::new(udaf, vec![col("v", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias(name)
+                .build()
+                .map(Arc::new)
+        })
+        .collect::<Result<_>>()?;
+    Ok(Case {
+        schema,
+        keys: 1,
+        partitions,
+        names: vec![],
+        aggregates,
+        hashed: vec![0],
+        outputs: 4,
+        batch_size: 8192,
+        tuning: Tuning::default(),
+        memory: None,
+        rows,
+    })
+}
+
+#[tokio::test]
+async fn fused_decimal_runs() -> Result<()> {
+    // Repeated keys crossing slices, including a batch with null values.
+    let keys = Int64Array::from_iter_values((0..8192).map(|i| i / 11));
+    let values = Decimal128Array::from_iter(
+        (0..8192).map(|i| (i != 2000).then_some((1_i128 << 65) - i)),
+    )
+    .with_precision_and_scale(21, 0)?;
+    let mut case = decimal_case(keys, values)?;
+    case.tuning.preagg = Preagg::Never;
+    let expected = run(&case.plan()?, &context(session(8192, None))).await?;
+    let ran = run(&case.plan()?, &context(session(8192, Some(&case.tuning)))).await?;
+    assert!(ran.fused);
+    assert_eq!(ran.partitions, expected.partitions);
+    Ok(())
+}
+
+/// Positive and negative fractions, carry across words, cancellation, null keys
+/// and an all-null group. AVG alone needs no flags word.
+#[tokio::test]
+async fn fused_decimal_states() -> Result<()> {
+    let wide = 10_i128.pow(24);
+    let keys = Int64Array::from_iter((0..128).map(|i| match i % 4 {
+        3 => None,
+        k => Some(k),
+    }));
+    let values = Decimal128Array::from_iter((0..128).map(|i| match i % 4 {
+        0 => Some(i128::from(i == 0)),
+        1 => Some(-i128::from(i == 1)),
+        2 => None,
+        _ => Some(if i < 64 { wide } else { -wide + 1 }),
+    }))
+    .with_precision_and_scale(25, 6)?;
+    let mut case = decimal_case(keys, values)?;
+    for n in [3, 1] {
+        case.aggregates.truncate(n);
+        let expected = run(&case.plan()?, &context(session(8192, None))).await?;
+        for (preagg, null_keys, fallback_after_rows) in [
+            (Preagg::Auto, true, usize::MAX),
+            (Preagg::Always, true, usize::MAX),
+            (Preagg::Never, false, usize::MAX),
+            (Preagg::Never, true, 16),
+        ] {
+            let tuning = Tuning {
+                preagg,
+                null_keys,
+                fallback_after_rows,
+                remembers: false,
+                priors: false,
+                ..Tuning::default()
+            };
+            let ran = run(&case.plan()?, &context(session(8192, Some(&tuning)))).await?;
+            assert!(ran.fused);
+            assert_eq!(ran.fallbacks > 0, fallback_after_rows != usize::MAX);
+            assert_eq!(ran.partitions, expected.partitions, "{tuning:?}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn fused_decimal_sum_wraps_and_wide_avg_declines() -> Result<()> {
+    // Two such values overflow i128. A third cancels the carry. The
+    // ordinary SUM wraps in both the update and the merge.
+    let max = 10_i128.pow(38) - 1;
+    let mut case = decimal_case(
+        Int64Array::from(vec![0, 0, 0, 1, 1, 1]),
+        Decimal128Array::from(vec![max, max, -max, -max, -max, max])
+            .with_precision_and_scale(38, 0)?,
+    )?;
+    case.tuning.priors = false;
+    case.aggregates.remove(0);
+    let expected = run(&case.plan()?, &context(session(8192, None))).await?;
+    let ran = run(&case.plan()?, &context(session(8192, Some(&case.tuning)))).await?;
+    assert!(ran.fused);
+    assert_eq!(ran.partitions, expected.partitions);
+
+    // Decimal128 result, but a Decimal256 sum in the partial state.
+    let case = decimal_case(
+        Int64Array::from(vec![0, 0]),
+        Decimal128Array::from(vec![1, -2]).with_precision_and_scale(26, 2)?,
+    )?;
+    let ran = run(&case.plan()?, &context(session(8192, Some(&case.tuning)))).await?;
+    assert!(!ran.fused);
+    Ok(())
+}
+
+#[test]
+fn fused_decimal_sizes_the_packed_output() {
+    // 32 bytes per group, two outputs, one MiB per output.
+    let fits = |groups| {
+        super::InputEstimate {
+            rows: 1_000_000,
+            groups,
+            many_groups: false,
+        }
+        .fuse_decimal(2, 32, 1 << 20)
+    };
+    assert!(fits(None));
+    assert!(!fits(Some(super::CACHED_GROUPS)));
+    assert!(fits(Some(65_536)));
+    assert!(!fits(Some(65_537)));
+    assert!(!fits(Some(usize::MAX)));
+}
+
+#[tokio::test]
+async fn fused_decimal_remembers_a_reducing_partial_table() -> Result<()> {
+    // Disable estimates so only observed group counts affect the choice.
+    let mut case = decimal_groups(20_000, 97)?;
+    case.tuning.priors = false;
+    let ctx = context(session(8192, Some(&case.tuning)));
+    let first = run(&case.plan()?, &ctx).await?;
+    let second = run(&case.plan()?, &ctx).await?;
+    assert!(first.fused);
+    assert!(!second.fused);
+    assert_eq!(first.partitions, second.partitions);
+    Ok(())
+}
+
+#[test]
+fn fused_decimal_keeps_wide_string_keys_in_the_partial_table() -> Result<()> {
+    let tuning = Tuning {
+        priors: false,
+        ..Tuning::default()
+    };
+    let ctx = context(session(8192, Some(&tuning)));
+    for keys in [1, 2] {
+        let mut fields = (0..keys)
+            .map(|i| Field::new(format!("k{i}"), DataType::Utf8View, true))
+            .collect::<Vec<_>>();
+        fields.push(Field::new("v", DataType::Decimal128(15, 2), true));
+        let schema = Arc::new(Schema::new(fields));
+        let input =
+            TestMemoryExec::try_new_exec(&[vec![], vec![]], Arc::clone(&schema), None)?;
+        let sum = AggregateExprBuilder::new(sum_udaf(), vec![col("v", &schema)?])
+            .schema(schema)
+            .alias("total")
+            .build()?;
+        let hash = (0..keys).collect::<Vec<_>>();
+        let plan = plan_over(input, keys, &[Arc::new(sum)], &hash, 2)?;
+        assert_eq!(super::try_plan(&plan, &ctx).is_some(), keys == 1);
+    }
+    Ok(())
+}
+
+/// A name and matching state type do not authorize wrapping addition.
+#[test]
+fn fused_decimal_requires_sum_contract() -> Result<()> {
+    use datafusion_expr::{Volatility, create_udaf};
+
+    let mut case = decimal_groups(100, 10)?;
+    let result = DataType::Decimal128(17, 2);
+    let custom = create_udaf(
+        "sum",
+        vec![DataType::Decimal128(7, 2)],
+        Arc::new(result.clone()),
+        Volatility::Immutable,
+        Arc::new(|_| unreachable!("planning only")),
+        Arc::new(vec![result]),
+    );
+    let expr = AggregateExprBuilder::new(Arc::new(custom), vec![col("v", &case.schema)?])
+        .schema(Arc::clone(&case.schema))
+        .alias("custom")
+        .build()?;
+    case.tuning.priors = false;
+    let ctx = context(session(8192, Some(&case.tuning)));
+    case.aggregates = vec![Arc::clone(&case.aggregates[1])];
+    assert!(super::try_plan(case.plan()?.as_ref(), &ctx).is_some());
+    case.aggregates = vec![Arc::new(expr)];
+    assert!(super::try_plan(case.plan()?.as_ref(), &ctx).is_none());
+    Ok(())
+}
+
+fn decimal_groups(rows: usize, groups: i64) -> Result<Case> {
+    let mut rng = StdRng::seed_from_u64(371);
+    let keys =
+        Int64Array::from_iter_values((0..rows).map(|_| rng.random_range(0..groups)));
+    let values = Decimal128Array::from_iter(
+        (0..rows).map(|i| (i % 19 != 0).then(|| rng.random_range(-999_999..=999_999))),
+    )
+    .with_precision_and_scale(7, 2)?;
+    decimal_case(keys, values)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fused_decimal_spill() -> Result<()> {
+    let mut case = decimal_groups(100_000, 1 << 40)?;
+    case.tuning.remembers = false;
+    case.tuning.priors = false;
+    let expected = run(&case.plan()?, &context(session(8192, None))).await?;
+    let plan = case.plan()?;
+    let ctx = limited(session(8192, Some(&case.tuning)), 1 << 20)?;
+    let ran = run(&plan, &ctx).await?;
+    assert!(ran.fused);
+    assert_eq!(ran.fallbacks, 0);
+    assert!(plan.metrics().unwrap().spilled_bytes().unwrap_or(0) > 0);
+    assert_eq!(ran.partitions, expected.partitions);
+    assert_eq!(ctx.memory_pool().reserved(), 0);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "a measurement"]
+async fn time_decimal_groups() -> Result<()> {
+    let runs = setting("FUSED_RUNS", 5);
+    for values in [300, 100_000, 1 << 40] {
+        let case = decimal_groups(setting("FUSED_ROWS", 4_000_000), values)?;
+        let (own, groups) = seconds(&case, None, runs).await?;
+        let (fused, fused_groups) = seconds(&case, Some(&case.tuning), runs).await?;
+        assert_eq!(groups, fused_groups);
+        println!(
+            "{groups} groups: own {:.1} ms, fused {:.1} ms",
+            own * 1e3,
+            fused * 1e3
+        );
     }
     Ok(())
 }

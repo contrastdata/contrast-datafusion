@@ -30,6 +30,7 @@ use datafusion_expr::{
     GroupsAccumulator, ReversedUDAF, Signature, TypeSignature, TypeSignatureClass,
     Volatility,
 };
+use datafusion_functions_aggregate_common::accumulator::DecimalSumState;
 use datafusion_functions_aggregate_common::aggregate::avg_distinct::{
     DecimalDistinctAvgAccumulator, Float64DistinctAvgAccumulator,
 };
@@ -378,7 +379,8 @@ impl AggregateUDFImpl for Avg {
                     DataType::UInt64,
                     true,
                 ),
-                Field::new(format_state_name(args.name, "sum"), sum_data_type, true),
+                DecimalSumState::Average
+                    .field(format_state_name(args.name, "sum"), sum_data_type),
             ]
             .into_iter()
             .map(Arc::new)
