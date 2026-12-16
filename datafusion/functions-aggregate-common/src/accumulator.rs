@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use arrow::datatypes::{DataType, FieldRef, Schema};
+use arrow::datatypes::{DataType, Field, FieldRef, Schema};
 use datafusion_common::Result;
 use datafusion_expr_common::accumulator::Accumulator;
 use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
@@ -94,5 +94,46 @@ impl StateFieldsArgs<'_> {
     /// The return type of the aggregate function.
     pub fn return_type(&self) -> &DataType {
         self.return_field.data_type()
+    }
+}
+
+/// Contract for a nullable Decimal128 partial sum. Only the intermediate
+/// field carries this marker. A UDAF with the same name and Arrow types
+/// may use a different update rule, e.g. checked addition.
+///
+/// The state adds unscaled non-null inputs with wrapping i128 arithmetic,
+/// at the input scale. A group with no such inputs has a null sum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecimalSumState {
+    /// The sum itself is the result.
+    Sum,
+    /// A nullable UInt64 non-null count precedes the sum. Both are null
+    /// together. The aggregate still owns final scaling and rounding.
+    Average,
+}
+
+impl DecimalSumState {
+    const KEY: &'static str = "datafusion:decimal128_sum";
+
+    /// Build the partial sum field, opting in only for Decimal128 states.
+    pub fn field(self, name: String, data_type: DataType) -> Field {
+        let mut field = Field::new(name, data_type, true);
+        if matches!(field.data_type(), DataType::Decimal128(..)) {
+            let value = match self {
+                Self::Sum => "sum",
+                Self::Average => "average",
+            };
+            field.metadata_mut().insert(Self::KEY, value);
+        }
+        field
+    }
+
+    /// Which update rule, if any, the aggregate advertised.
+    pub fn from_field(field: &Field) -> Option<Self> {
+        match field.metadata().get(Self::KEY)?.as_str() {
+            "sum" => Some(Self::Sum),
+            "average" => Some(Self::Average),
+            _ => None,
+        }
     }
 }

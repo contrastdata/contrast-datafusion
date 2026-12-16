@@ -49,13 +49,15 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
 use arrow::array::{
-    Array, ArrayRef, AsArray, BooleanArray, Float64Array, Int8Array, Int16Array,
-    Int32Array, Int64Array, RecordBatch, UInt8Array, UInt16Array, UInt32Array,
-    UInt64Array,
+    Array, ArrayRef, AsArray, BooleanArray, Decimal128Array, Float64Array, Int8Array,
+    Int16Array, Int32Array, Int64Array, RecordBatch, UInt8Array, UInt16Array,
+    UInt32Array, UInt64Array,
 };
 use arrow::buffer::{Buffer, NullBuffer, OffsetBuffer};
 use arrow::compute::{FilterBuilder, SortOptions, can_cast_types, cast, not};
-use arrow::datatypes::{DataType, Float64Type, Int64Type, Schema, SchemaRef, UInt64Type};
+use arrow::datatypes::{
+    DataType, Decimal128Type, Float64Type, Int64Type, Schema, SchemaRef, UInt64Type,
+};
 use datafusion_common::hash_utils::create_hashes;
 use datafusion_common::instant::Instant;
 use datafusion_common::{DataFusionError, Result, exec_datafusion_err, exec_err};
@@ -64,6 +66,9 @@ use datafusion_execution::memory_pool::{
     MemoryConsumer, MemoryLimit, MemoryReclaimer, MemoryReservation,
 };
 use datafusion_execution::{TaskContext, async_try_stream};
+use datafusion_expr::EmitTo;
+use datafusion_functions_aggregate_common::accumulator::DecimalSumState;
+use datafusion_physical_expr::aggregate::AggregateFunctionExpr;
 use datafusion_physical_expr::expressions::{CastExpr, Column, Literal};
 use datafusion_physical_expr::{Partitioning, PhysicalExpr};
 use futures::StreamExt;
@@ -192,6 +197,15 @@ enum Kind {
     MaxU64,
     MinStr,
     MaxStr,
+    /// Two words of unscaled sum, preceded for AVG by its non-null count.
+    SumDecimal,
+    AvgDecimal,
+}
+
+impl Kind {
+    fn is_avg(self) -> bool {
+        matches!(self, Self::Avg | Self::AvgDecimal)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -207,6 +221,30 @@ struct Agg {
     flag: u64,
     /// The type of the result.
     out: DataType,
+    /// Only decimal AVG has a sum type different from its output and
+    /// needs the registered aggregate to turn a state into a result.
+    decimal_avg: Option<Box<DecimalAvg>>,
+}
+
+#[derive(Debug, Clone)]
+struct DecimalAvg {
+    sum_type: DataType,
+    expr: Arc<AggregateFunctionExpr>,
+}
+
+impl DecimalAvg {
+    fn evaluate(
+        &self,
+        counts: ArrayRef,
+        sums: ArrayRef,
+        groups: &[usize],
+    ) -> Result<ArrayRef> {
+        // One partial per group. Engines differ in rounding, scale-up
+        // and overflow policy, even for identical input and output types.
+        let mut avg = self.expr.create_groups_accumulator()?;
+        avg.merge_batch(&[counts, sums], groups, groups.len())?;
+        avg.evaluate(EmitTo::All)
+    }
 }
 
 /// How a raw row keeps the argument of an aggregate: a row that went straight to its
@@ -544,7 +582,12 @@ pub(super) fn try_plan(agg: &AggregateExec, context: &TaskContext) -> Option<Fus
         return None;
     }
 
+    let state_schema = partial.schema();
+    // Match the partial states consumed by the ordinary final operator
+    // on fallback, in lockstep with their expressions.
+    let mut states = state_schema.fields().iter().skip(group_exprs.len());
     let mut aggs = vec![];
+    let mut has_decimal = false;
     let mut w = 0usize;
     let mut flags = 0u32;
     for (i, aggr) in partial.aggr_expr().iter().enumerate() {
@@ -574,12 +617,18 @@ pub(super) fn try_plan(agg: &AggregateExec, context: &TaskContext) -> Option<Fus
                 }
             }
             "sum" => match (&arg_type, &out) {
+                (DataType::Decimal128(..), DataType::Decimal128(..)) => {
+                    (Kind::SumDecimal, 2, true)
+                }
                 (DataType::Int64, DataType::Int64) => (Kind::SumI64, 1, true),
                 (DataType::UInt64, DataType::UInt64) => (Kind::SumU64, 1, true),
                 (DataType::Float64, DataType::Float64) => (Kind::SumF64, 1, true),
                 _ => return None,
             },
             "avg" => match (&arg_type, &out) {
+                (DataType::Decimal128(..), DataType::Decimal128(..)) => {
+                    (Kind::AvgDecimal, 3, false)
+                }
                 (DataType::Float64, DataType::Float64) => (Kind::Avg, 2, false),
                 _ => return None,
             },
@@ -631,6 +680,55 @@ pub(super) fn try_plan(agg: &AggregateExec, context: &TaskContext) -> Option<Fus
             }
             _ => return None,
         };
+        if kind.is_avg() {
+            let count = states.next()?;
+            if count.data_type() != &DataType::UInt64
+                || (kind == Kind::AvgDecimal && !count.is_nullable())
+            {
+                return None;
+            }
+        }
+        let state = states.next()?;
+        if kind != Kind::AvgDecimal && state.data_type() != &out {
+            return None;
+        }
+        let mut decimal_avg = None;
+        if matches!(kind, Kind::SumDecimal | Kind::AvgDecimal) {
+            has_decimal = true;
+            // Keep reducing wide string keys in the ordinary partial table.
+            // Each string adds two words and can require an arena copy for
+            // every row that bypasses the small phase-one table.
+            if strings > 1 {
+                return None;
+            }
+            let final_expr = &agg.aggr_expr()[i];
+            // AVG can require a Decimal256 sum even with a Decimal128 result.
+            let (
+                DataType::Decimal128(_, input_scale),
+                DataType::Decimal128(_, sum_scale),
+            ) = (&arg_type, state.data_type())
+            else {
+                return None;
+            };
+            if input_scale != sum_scale
+                || !state.is_nullable()
+                || final_expr.fun() != aggr.fun()
+            {
+                return None;
+            }
+            match (kind, DecimalSumState::from_field(state)?) {
+                (Kind::SumDecimal, DecimalSumState::Sum) => {}
+                (Kind::AvgDecimal, DecimalSumState::Average)
+                    if final_expr.groups_accumulator_supported() =>
+                {
+                    decimal_avg = Some(Box::new(DecimalAvg {
+                        sum_type: state.data_type().clone(),
+                        expr: Arc::clone(final_expr),
+                    }));
+                }
+                _ => return None,
+            }
+        }
         let flag = if flagged {
             if flags >= 64 {
                 return None;
@@ -647,6 +745,7 @@ pub(super) fn try_plan(agg: &AggregateExec, context: &TaskContext) -> Option<Fus
             off: w,
             flag,
             out,
+            decimal_avg,
         });
         w += words;
     }
@@ -655,24 +754,7 @@ pub(super) fn try_plan(agg: &AggregateExec, context: &TaskContext) -> Option<Fus
         w += 1;
     }
 
-    // The states as the partial aggregation would give them, which the final aggregation of
-    // the plan takes over if memory runs out.
-    let state_schema = partial.schema();
-    let mut state_types = vec![];
-    for agg in &aggs {
-        match agg.kind {
-            Kind::CountStar | Kind::Count => state_types.push(DataType::Int64),
-            Kind::Avg => {
-                state_types.push(DataType::UInt64);
-                state_types.push(DataType::Float64);
-            }
-            _ => state_types.push(agg.out.clone()),
-        }
-    }
-    if state_schema.fields().len() != group_exprs.len() + state_types.len()
-        || state_types.iter().enumerate().any(|(i, data_type)| {
-            state_schema.field(group_exprs.len() + i).data_type() != data_type
-        })
+    if states.next().is_some()
         || (0..group_exprs.len())
             .any(|i| state_schema.field(i).data_type() != schema.field(i).data_type())
     {
@@ -694,9 +776,11 @@ pub(super) fn try_plan(agg: &AggregateExec, context: &TaskContext) -> Option<Fus
 
     // The states of groups with a null key column go to partitions of their own.
     let begins_own = cfg.own && cfg.preagg == Preagg::Auto && null_keys.is_some();
+    // When the ordinary table kept the groups last time, routing wide
+    // states through phase two again saves little work.
     if begins_own
         && cfg.remembers
-        && strings > 1
+        && (strings > 1 || has_decimal)
         && extrema.is_empty()
         && partial.group_counts.fused_left(partial) == Some(false)
     {
@@ -706,7 +790,9 @@ pub(super) fn try_plan(agg: &AggregateExec, context: &TaskContext) -> Option<Fus
     let topk = agg
         .fused_topk
         .filter(|hint| {
-            session.options().optimizer.enable_topk_aggregation
+            // A decimal finalizer can report overflow even in a pruned group.
+            !aggs.iter().any(|a| a.kind == Kind::AvgDecimal)
+                && session.options().optimizer.enable_topk_aggregation
                 && aggs
                     .get(hint.index)
                     .is_some_and(|aggregate| aggregate.out.is_integer())
@@ -749,11 +835,15 @@ pub(super) fn try_plan(agg: &AggregateExec, context: &TaskContext) -> Option<Fus
         nulls: None,
         of_nulls: false,
         begins_own,
-        many_groups: estimate.is_some_and(|(_, many)| many),
+        many_groups: estimate.as_ref().is_some_and(|e| e.many_groups),
     };
-    if let Some((rows, _)) = estimate {
-        let bytes = rows.saturating_mul(plan.stride() * 8);
+    if let Some(estimate) = estimate {
+        let row_bytes = plan.stride() * 8;
+        let bytes = estimate.rows.saturating_mul(row_bytes);
         let (_, window) = spill::limits(context, outputs);
+        if has_decimal && !estimate.fuse_decimal(outputs, row_bytes, window) {
+            return None;
+        }
         plan.sub_bits = sub_partition_bits(outputs, sub_bits, bytes, window);
     }
     plan.local_slots = plan.table_slots();
@@ -787,10 +877,31 @@ fn sub_partition_bits(outputs: usize, mut bits: u32, bytes: usize, window: usize
     bits
 }
 
+struct InputEstimate {
+    rows: usize,
+    /// Distinct group keys across all tasks, when column statistics allow it.
+    groups: Option<usize>,
+    many_groups: bool,
+}
+
+impl InputEstimate {
+    /// A small group set stays in the ordinary partial table. At the other
+    /// extreme, if even one packed state per group would exceed a replay
+    /// window per output, prefer a streaming merge to holding back all the
+    /// decimal states until phase two. Unknown cardinality leaves the choice
+    /// to the runtime probes. Estimates never determine arithmetic width.
+    fn fuse_decimal(&self, outputs: usize, row_bytes: usize, window: usize) -> bool {
+        self.groups.is_none_or(|groups| {
+            groups > CACHED_GROUPS
+                && groups.div_ceil(outputs).saturating_mul(row_bytes) <= window
+        })
+    }
+}
+
 /// Estimate input rows and whether a task sees more than twice as many groups
 /// as the partial aggregation holds in cache. Missing distinct counts still
 /// allow sizing partitions from the row count.
-fn input_estimate(partial: &AggregateExec) -> Option<(usize, bool)> {
+fn input_estimate(partial: &AggregateExec) -> Option<InputEstimate> {
     let input = partial.input();
     let stats = StatisticsContext::new()
         .compute(input.as_ref(), &StatisticsArgs::new())
@@ -812,7 +923,11 @@ fn input_estimate(partial: &AggregateExec) -> Option<(usize, bool)> {
                 Some(groups.saturating_mul(*distinct))
             });
     let many = groups.is_some_and(|groups| groups.min(rows / tasks) > 2 * CACHED_GROUPS);
-    Some((rows, many))
+    Some(InputEstimate {
+        rows,
+        groups: groups.map(|n| n.min(rows)),
+        many_groups: many,
+    })
 }
 
 /// The layout of the raw rows of `aggs`.
@@ -1301,6 +1416,31 @@ unsafe fn copy_row(from: *const u64, to: *mut u64, stride: usize) {
     }
 }
 
+/// Read an unscaled Decimal128 from Arrow or a packed row. Only the
+/// former guarantees i128 alignment. Fused plans require little endian.
+///
+/// # Safety
+/// `words` points to two initialized words.
+#[inline(always)]
+unsafe fn decimal(words: *const u64) -> i128 {
+    // SAFETY: the caller provides both words.
+    unsafe { i128::from(*words) | (i128::from(*words.add(1)) << 64) }
+}
+
+/// Add an unscaled decimal as the grouped SUM and AVG accumulators do.
+///
+/// # Safety
+/// `sum` points to two initialized, writable words.
+#[inline(always)]
+unsafe fn add_decimal(sum: *mut u64, value: i128) {
+    // SAFETY: the caller provides both words.
+    unsafe {
+        let value = decimal(sum).wrapping_add(value);
+        *sum = value as u64;
+        *sum.add(1) = (value >> 64) as u64;
+    }
+}
+
 /// Adds the values of rows `lo..lo + states.len()` of `array` to the states at `states`.
 ///
 /// # Safety
@@ -1394,6 +1534,21 @@ unsafe fn update(
                     *flags |= flag;
                 });
             }
+            Kind::SumDecimal | Kind::AvgDecimal => {
+                let array = array
+                    .expect("decimal argument")
+                    .as_primitive::<Decimal128Type>();
+                let values = &array.values()[lo..lo + states.len()];
+                each!(array, |state, flags, i| {
+                    if agg.kind == Kind::AvgDecimal {
+                        *state += 1;
+                        add_decimal(state.add(1), values[i]);
+                    } else {
+                        add_decimal(state, values[i]);
+                        *flags |= flag;
+                    }
+                });
+            }
             Kind::Avg => {
                 let array = array
                     .expect("avg has an argument")
@@ -1462,6 +1617,18 @@ unsafe fn combine(plan: &FusedPlan, into: &[usize], from: &[usize]) {
                         let d = (*d as *mut u64).add(off);
                         let s = *(*s as *const u64).add(off);
                         *d = (f64::from_bits(*d) + f64::from_bits(s)).to_bits();
+                    }
+                }
+                Kind::SumDecimal | Kind::AvgDecimal => {
+                    let avg = agg.kind == Kind::AvgDecimal;
+                    for (d, s) in into.iter().zip(from) {
+                        let d = (*d as *mut u64).add(off);
+                        let s = (*s as *const u64).add(off);
+                        if avg {
+                            *d += *s;
+                        }
+                        let sum = decimal(s.add(usize::from(avg)));
+                        add_decimal(d.add(usize::from(avg)), sum);
                     }
                 }
                 Kind::Avg => {
@@ -2292,7 +2459,7 @@ struct Op<'a> {
     kind: Kind,
     off: usize,
     flag: u64,
-    /// The values, 8 bytes each, of the kinds that read them.
+    /// The values, 16 bytes each for Decimal128, 8 for other numeric types.
     values: *const u64,
     strings: Option<Strings<'a>>,
     /// The validity of the argument, where some of it is null.
@@ -2322,6 +2489,10 @@ impl<'a> Op<'a> {
                 let array = array.as_primitive::<UInt64Type>();
                 (array.values().as_ptr(), some(array.nulls()))
             }
+            (Kind::SumDecimal | Kind::AvgDecimal, Some(array)) => {
+                let array = array.as_primitive::<Decimal128Type>();
+                (array.values().as_ptr().cast::<u64>(), some(array.nulls()))
+            }
             (Kind::SumF64 | Kind::Avg, Some(array)) => {
                 let array = array.as_primitive::<Float64Type>();
                 (array.values().as_ptr().cast::<u64>(), some(array.nulls()))
@@ -2334,6 +2505,36 @@ impl<'a> Op<'a> {
             values,
             strings,
             nulls,
+        }
+    }
+}
+
+/// Fold a run of non-null decimals before touching the group's state.
+/// Wrapping addition is associative, including across word boundaries.
+///
+/// # Safety
+/// As for [`apply_run`], with `n` positive and the input a Decimal128.
+#[inline(always)]
+unsafe fn apply_decimals(
+    op: &Op<'_>,
+    foff: usize,
+    state: *mut u64,
+    row: usize,
+    n: usize,
+) {
+    // SAFETY: each value has two words and every row is in the batch.
+    unsafe {
+        let mut sum = 0i128;
+        for i in row..row + n {
+            sum = sum.wrapping_add(decimal(op.values.add(2 * i)));
+        }
+        let s = state.add(op.off);
+        if op.kind == Kind::AvgDecimal {
+            *s += n as u64;
+            add_decimal(s.add(1), sum);
+        } else {
+            add_decimal(s, sum);
+            *state.add(foff) |= op.flag;
         }
     }
 }
@@ -2365,6 +2566,9 @@ unsafe fn apply_one(op: &Op<'_>, foff: usize, state: *mut u64, row: usize) {
             Kind::SumI64 | Kind::SumU64 => {
                 *s = (*s).wrapping_add(*op.values.add(row));
                 *state.add(foff) |= op.flag;
+            }
+            Kind::SumDecimal | Kind::AvgDecimal => {
+                apply_decimals(op, foff, state, row, 1);
             }
             Kind::SumF64 => {
                 let value = f64::from_bits(*op.values.add(row));
@@ -2417,6 +2621,9 @@ unsafe fn apply_run(ops: &[Op<'_>], foff: usize, state: *mut u64, row: usize, n:
                 (Kind::CountStar, _) | (Kind::Count, None) => {
                     *state.add(op.off) += n as u64
                 }
+                (Kind::SumDecimal | Kind::AvgDecimal, None) => {
+                    apply_decimals(op, foff, state, row, n);
+                }
                 _ => {
                     for row in row..row + n {
                         apply_one(op, foff, state, row);
@@ -2437,7 +2644,9 @@ unsafe fn apply_value(agg: &Agg, foff: usize, state: *mut u64, value: u64) {
     unsafe {
         let s = state.add(agg.off);
         match agg.kind {
-            Kind::MinStr | Kind::MaxStr => unreachable!("no raw string states"),
+            Kind::MinStr | Kind::MaxStr | Kind::SumDecimal | Kind::AvgDecimal => {
+                unreachable!("raw arguments fit in one word")
+            }
             Kind::CountStar | Kind::Count => *s += 1,
             Kind::SumI64 | Kind::SumU64 => {
                 *s = (*s).wrapping_add(value);
@@ -2553,18 +2762,19 @@ fn state_ops<'a>(plan: &FusedPlan, states: &'a [Option<ArrayRef>]) -> Vec<Op<'a>
                 let counts = next().as_primitive::<Int64Type>();
                 ops.push(count(counts.values().as_ptr().cast::<u64>(), agg.off));
             }
-            Kind::Avg => {
+            Kind::Avg | Kind::AvgDecimal => {
                 let counts = next().as_primitive::<UInt64Type>();
-                ops.push(count(counts.values().as_ptr(), agg.off));
-                let sums = next().as_primitive::<Float64Type>();
-                ops.push(Op {
-                    kind: Kind::SumF64,
-                    off: agg.off + 1,
-                    flag: 0,
-                    values: sums.values().as_ptr().cast::<u64>(),
-                    strings: None,
-                    nulls: sums.nulls().filter(|n| n.null_count() > 0).cloned(),
-                });
+                let mut count_op = count(counts.values().as_ptr(), agg.off);
+                count_op.nulls = counts.nulls().filter(|n| n.null_count() > 0).cloned();
+                ops.push(count_op);
+                let mut sum = Op::new(agg, Some(next()));
+                sum.kind = if agg.kind == Kind::AvgDecimal {
+                    Kind::SumDecimal
+                } else {
+                    Kind::SumF64
+                };
+                sum.off += 1;
+                ops.push(sum);
             }
             _ => ops.push(Op::new(agg, Some(next()))),
         }
@@ -3271,7 +3481,7 @@ impl<const K: usize> Phase1<K> {
         let mut columns = states.columns()[keys..].iter();
         let mut args = vec![];
         for agg in &plan.aggs {
-            for _ in 0..=(agg.kind == Kind::Avg) as usize {
+            for _ in 0..=usize::from(agg.kind.is_avg()) {
                 let state = columns.next().expect("a column for each state");
                 // The least and the greatest are states as wide as the arguments.
                 args.push(Some(match &agg.cast_to {
@@ -4448,6 +4658,7 @@ enum Values {
     I16(Vec<i16>),
     I32(Vec<i32>),
     I64(Vec<i64>),
+    Decimal(Vec<i128>),
     Strings(usize),
     U8(Vec<u8>),
     U16(Vec<u16>),
@@ -4612,6 +4823,7 @@ unsafe fn build(
             Kind::SumU64 | Kind::MinU64 | Kind::MaxU64 => {
                 Values::U64(Vec::with_capacity(n))
             }
+            Kind::SumDecimal | Kind::AvgDecimal => Values::Decimal(Vec::with_capacity(n)),
             Kind::SumF64 | Kind::Avg => Values::F64(Vec::with_capacity(n)),
             Kind::MinStr | Kind::MaxStr => Values::Strings(kw + agg.off),
         })
@@ -4621,15 +4833,17 @@ unsafe fn build(
         .aggs
         .iter()
         .map(|agg| {
-            (agg.flag != 0 || agg.kind == Kind::Avg)
-                .then(|| Vec::<bool>::with_capacity(n))
+            (agg.flag != 0 || agg.kind.is_avg()).then(|| Vec::<bool>::with_capacity(n))
         })
         .collect::<Vec<_>>();
     // The counts of the averages, which with their sums are their states.
     let mut avg_counts = plan
         .aggs
         .iter()
-        .map(|agg| (state && agg.kind == Kind::Avg).then(|| Vec::<u64>::with_capacity(n)))
+        .map(|agg| {
+            (agg.kind == Kind::AvgDecimal || state && agg.kind == Kind::Avg)
+                .then(|| Vec::<u64>::with_capacity(n))
+        })
         .collect::<Vec<_>>();
     for block in rows.chunks(BUILD_ROWS) {
         // SAFETY: by the contract of this function, for each read below.
@@ -4654,7 +4868,7 @@ unsafe fn build(
                 Values::U32(values) => column!(values, u32, u32),
                 Values::U64(values) => column!(values, u64, u64),
                 Values::Strings(_) => {}
-                Values::F64(_) => unreachable!("no key is a float"),
+                Values::F64(_) | Values::Decimal(_) => unreachable!("unsupported key"),
             }
         }
         for (i, (((agg, values), valid), counts)) in plan
@@ -4701,11 +4915,21 @@ unsafe fn build(
                 continue;
             }
             let off = kw + agg.off;
+            if let Some(counts) = counts {
+                counts.extend(block.iter().map(|row| word(row, off)));
+            }
             match values {
                 Values::Strings(_) => {}
+                Values::Decimal(values) => {
+                    let sum = off + usize::from(agg.kind.is_avg());
+                    // SAFETY: both sum words belong to this row, with u64 alignment.
+                    values.extend(
+                        block
+                            .iter()
+                            .map(|row| unsafe { decimal((*row as *const u64).add(sum)) }),
+                    );
+                }
                 Values::F64(values) if counts.is_some() => {
-                    let counts = counts.as_mut().expect("checked");
-                    counts.extend(block.iter().map(|row| word(row, off)));
                     values.extend(
                         block.iter().map(|row| f64::from_bits(word(row, off + 1))),
                     );
@@ -4727,7 +4951,7 @@ unsafe fn build(
                 _ => unreachable!("no aggregate is of a narrow type"),
             }
             if let Some(valid) = valid {
-                if agg.kind == Kind::Avg {
+                if agg.kind.is_avg() {
                     valid.extend(block.iter().map(|row| word(row, off) != 0));
                 } else {
                     valid.extend(block.iter().map(|row| word(row, foff) & agg.flag != 0));
@@ -4745,6 +4969,10 @@ unsafe fn build(
             Values::I16(values) => Arc::new(Int16Array::new(values.into(), nulls)),
             Values::I32(values) => Arc::new(Int32Array::new(values.into(), nulls)),
             Values::I64(values) => Arc::new(Int64Array::new(values.into(), nulls)),
+            Values::Decimal(values) => Arc::new(
+                Decimal128Array::new(values.into(), nulls)
+                    .with_data_type(data_type.clone()),
+            ),
             Values::Strings(offset) => {
                 return unsafe { build_strings(data_type, rows, offset, nulls, buffers) };
             }
@@ -4780,6 +5008,7 @@ unsafe fn build(
             cast(&array, &col.data_type)?
         });
     }
+    let mut group_indices = None;
     for (((agg, values), valid), counts) in plan
         .aggs
         .iter()
@@ -4792,8 +5021,21 @@ unsafe fn build(
             .map(NullBuffer::from);
         if let Some(counts) = counts {
             // As the partial aggregation gives them: both null for a group without a value.
-            columns.push(Arc::new(UInt64Array::new(counts.into(), nulls.clone())));
-            columns.push(array(values, nulls, &agg.out)?);
+            let counts: ArrayRef =
+                Arc::new(UInt64Array::new(counts.into(), nulls.clone()));
+            let sum_type = agg
+                .decimal_avg
+                .as_ref()
+                .map_or(&agg.out, |avg| &avg.sum_type);
+            let sums = array(values, nulls, sum_type)?;
+            if state {
+                columns.extend([counts, sums]);
+            } else {
+                let avg = agg.decimal_avg.as_ref().expect("decimal average");
+                let groups =
+                    group_indices.get_or_insert_with(|| (0..n).collect::<Vec<_>>());
+                columns.push(avg.evaluate(counts, sums, groups)?);
+            }
             continue;
         }
         let array = array(values, nulls, &agg.out)?;

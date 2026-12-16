@@ -31,6 +31,7 @@ use datafusion_expr::{
     Operator, ReversedUDAF, SetMonotonicity, Signature, StatisticsArgs, TypeSignature,
     TypeSignatureClass, Volatility,
 };
+use datafusion_functions_aggregate_common::accumulator::DecimalSumState;
 use datafusion_functions_aggregate_common::aggregate::groups_accumulator::prim_op::PrimitiveGroupsAccumulator;
 use datafusion_functions_aggregate_common::aggregate::sum_distinct::DistinctSumAccumulator;
 use datafusion_macros::user_doc;
@@ -275,12 +276,12 @@ impl AggregateUDFImpl for Sum {
             ])
         } else {
             Ok(vec![
-                Field::new(
-                    format_state_name(args.name, "sum"),
-                    args.return_type().clone(),
-                    true,
-                )
-                .into(),
+                DecimalSumState::Sum
+                    .field(
+                        format_state_name(args.name, "sum"),
+                        args.return_type().clone(),
+                    )
+                    .into(),
             ])
         }
     }
