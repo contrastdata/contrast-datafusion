@@ -37,7 +37,12 @@ type DerivedCaches = Arc<Mutex<Vec<Weak<RwLock<Option<(u64, Arc<dyn PhysicalExpr
 fn new_cache(caches: &DerivedCaches) -> CurrentExprCache {
     let cache: CurrentExprCache = Arc::new(RwLock::new(None));
     let mut caches = caches.lock();
-    caches.retain(|cache| cache.strong_count() > 0);
+    // Forget dropped caches only when the list would grow: the partitions of a
+    // scan derive a filter for each file they open, at once, and each would
+    // otherwise walk every cache derived before it while holding the lock.
+    if caches.len() == caches.capacity() {
+        caches.retain(|cache| cache.strong_count() > 0);
+    }
     caches.push(Arc::downgrade(&cache));
     cache
 }
