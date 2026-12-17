@@ -37,7 +37,12 @@ type DerivedCaches = Arc<Mutex<Vec<Weak<RwLock<Option<(u64, Arc<dyn PhysicalExpr
 fn new_cache(caches: &DerivedCaches) -> CurrentExprCache {
     let cache: CurrentExprCache = Arc::new(RwLock::new(None));
     let mut caches = caches.lock();
-    caches.retain(|cache| cache.strong_count() > 0);
+    // Forget dropped caches only when the list would grow: the partitions of a
+    // scan derive a filter for each file they open, at once, and each would
+    // otherwise walk every cache derived before it while holding the lock.
+    if caches.len() == caches.capacity() {
+        caches.retain(|cache| cache.strong_count() > 0);
+    }
     caches.push(Arc::downgrade(&cache));
     cache
 }
@@ -92,6 +97,10 @@ pub struct DynamicFilterPhysicalExpr {
     caches: DerivedCaches,
     /// The source of dynamic filters.
     inner: Arc<RwLock<Inner>>,
+    /// The generation of `inner`, written with it, which every scan's batch
+    /// reads to tell whether the filter changed: reading it through the lock
+    /// had the partitions of a scan contend for the lock's cache line.
+    generation: Arc<AtomicU64>,
     /// Broadcasts filter state (updates and completion) to all waiters.
     state_watch: watch::Sender<FilterState>,
     /// For testing purposes track the data type and nullability to make sure they don't change.
@@ -244,6 +253,7 @@ impl DynamicFilterPhysicalExpr {
             children,
             remapped_children: None, // Initially no remapped children
             inner: Arc::new(RwLock::new(Inner::new(inner))),
+            generation: Arc::new(AtomicU64::new(1)),
             current_cache: new_cache(&caches),
             caches,
             state_watch,
@@ -283,7 +293,7 @@ impl DynamicFilterPhysicalExpr {
 
     /// Get the current generation of the expression.
     fn current_generation(&self) -> u64 {
-        self.inner.read().generation
+        self.generation.load(Ordering::Acquire)
     }
 
     /// Get the current expression.
@@ -298,16 +308,17 @@ impl DynamicFilterPhysicalExpr {
     /// [`Self::update_from`] fires, so we cache the remapped expression per
     /// generation and return it directly on subsequent per-batch calls.
     pub fn current(&self) -> Result<Arc<dyn PhysicalExpr>> {
-        // Fast path: cache hit for the current generation.
+        // Fast path: cache hit for the current generation, without the lock
+        // of the expression that every instance of the filter shares.
+        if let Some((cached_gen, cached_expr)) = self.current_cache.read().as_ref()
+            && *cached_gen == self.current_generation()
+        {
+            return Ok(Arc::clone(cached_expr));
+        }
         let (expr, generation) = {
             let inner = self.inner.read();
             (Arc::clone(inner.expr()), inner.generation)
         };
-        if let Some((cached_gen, cached_expr)) = self.current_cache.read().as_ref()
-            && *cached_gen == generation
-        {
-            return Ok(Arc::clone(cached_expr));
-        }
         // Slow path: (re)compute the remap and store it under a write lock.
         let remapped =
             Self::remap_children(&self.children, self.remapped_children.as_ref(), expr)?;
@@ -383,6 +394,7 @@ impl DynamicFilterPhysicalExpr {
         current.generation += 1;
         current.expr = new_expr;
         let generation = current.generation;
+        self.generation.store(generation, Ordering::Release);
 
         // Publish while holding the lock so concurrent updates and completion
         // cannot reorder notifications. Retain the state for future subscribers.
@@ -438,6 +450,7 @@ impl DynamicFilterPhysicalExpr {
         current.expr = source_state.expr;
         current.is_complete = source_state.is_complete;
         let generation = current.generation;
+        self.generation.store(generation, Ordering::Release);
         self.state_watch.send_replace(current.state());
         drop(current);
         self.clear_caches_before(generation);
@@ -452,6 +465,7 @@ impl DynamicFilterPhysicalExpr {
         current.expr = lit(true);
         current.is_complete = false;
         let generation = current.generation;
+        self.generation.store(generation, Ordering::Release);
         self.state_watch.send_replace(current.state());
         drop(current);
         self.clear_caches_before(generation);
@@ -619,6 +633,7 @@ impl DynamicFilterPhysicalExpr {
         Self {
             children,
             remapped_children,
+            generation: Arc::new(AtomicU64::new(inner.generation)),
             inner: Arc::new(RwLock::new(inner)),
             current_cache: new_cache(&caches),
             caches,
@@ -652,6 +667,7 @@ impl PhysicalExpr for DynamicFilterPhysicalExpr {
             remapped_children: Some(children),
             // Note: expression_id is preserved
             inner: Arc::clone(&self.inner),
+            generation: Arc::clone(&self.generation),
             // Fresh cache per derived filter — remap depends on this
             // instance's `remapped_children`, which just changed.
             current_cache: new_cache(&self.caches),
@@ -733,7 +749,7 @@ impl PhysicalExpr for DynamicFilterPhysicalExpr {
 
     fn snapshot_generation(&self) -> u64 {
         // Return the current generation of the expression.
-        self.inner.read().generation
+        self.current_generation()
     }
 
     fn expression_id(&self) -> Option<u64> {
@@ -753,6 +769,7 @@ impl PhysicalExpr for DynamicFilterPhysicalExpr {
             current_cache: _, // Runtime cache, repopulated by current().
             caches: _,        // Runtime registry of the caches derived from this filter.
             inner,
+            generation: _,  // Mirrors inner's.
             state_watch: _, // Runtime channel, recreated from inner state by from_parts().
             data_type: _,   // Cached test invariant, recomputed from the expression.
             nullable: _,    // Cached test invariant, recomputed from the expression.
@@ -994,6 +1011,7 @@ impl DynamicFilterPhysicalExpr {
             children: self.children.clone(),
             remapped_children: self.remapped_children.clone(),
             inner: Arc::clone(&self.inner),
+            generation: Arc::clone(&self.generation),
             current_cache: new_cache(&self.caches),
             caches: Arc::clone(&self.caches),
             state_watch: self.state_watch.clone(),

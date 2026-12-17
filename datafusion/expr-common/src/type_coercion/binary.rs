@@ -286,6 +286,14 @@ impl<'a> BinaryTypeCoercer<'a> {
             };
             return Ok(Signature { lhs, rhs, ret });
         }
+        Plus | Minus | Multiply | Divide | Modulo
+            if let Some(numeric) = plain_numeric_coercion(lhs, rhs) =>
+        {
+            // Integers and floats need neither the temporal nor the decimal
+            // rules, and the Arrow probe below only accepts equal types, which
+            // the common type covers.
+            Ok(Signature::uniform(numeric))
+        }
         Plus | Minus | Multiply | Divide | Modulo  =>  {
             // Interpret the naive operand in the session timezone when set,
             // or in the aware operand's timezone otherwise. Coerce before the
@@ -1645,6 +1653,16 @@ fn mathematics_numerical_coercion(
         }
         _ => numerical_coercion(lhs_type, rhs_type),
     }
+}
+
+/// Returns the common type of two integer or floating point operands, which
+/// is also the type an arithmetic operation on them returns.
+fn plain_numeric_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
+    let plain = |t: &DataType| t.is_integer() || t.is_floating();
+    if !plain(lhs_type) || !plain(rhs_type) {
+        return None;
+    }
+    numerical_coercion(lhs_type, rhs_type)
 }
 
 /// A common set of numerical coercions that are applied for mathematical and binary ops
