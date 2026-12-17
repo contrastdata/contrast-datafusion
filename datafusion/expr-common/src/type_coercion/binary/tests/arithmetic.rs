@@ -556,3 +556,53 @@ fn test_timestamp_minus_mixed_timezone_awareness() -> Result<()> {
 
     Ok(())
 }
+
+/// Integer and float arithmetic skips the Arrow probe, so check it agrees
+/// with what the probe and the numeric fallback return.
+#[test]
+fn plain_numeric_arithmetic_matches_the_arrow_probe() -> Result<()> {
+    let types = [
+        DataType::Int8,
+        DataType::Int16,
+        DataType::Int32,
+        DataType::Int64,
+        DataType::UInt8,
+        DataType::UInt16,
+        DataType::UInt32,
+        DataType::UInt64,
+        DataType::Float16,
+        DataType::Float32,
+        DataType::Float64,
+    ];
+    let ops = [
+        Operator::Plus,
+        Operator::Minus,
+        Operator::Multiply,
+        Operator::Divide,
+        Operator::Modulo,
+    ];
+    for op in &ops {
+        for lhs in &types {
+            for rhs in &types {
+                let coercer = BinaryTypeCoercer::new(lhs, op, rhs);
+                let expected = match coercer.get_result(lhs, rhs) {
+                    Ok(ret) => Signature {
+                        lhs: lhs.clone(),
+                        rhs: rhs.clone(),
+                        ret,
+                    },
+                    Err(_) => Signature::uniform(
+                        mathematics_numerical_coercion(lhs, rhs).unwrap(),
+                    ),
+                };
+                let actual = coercer.signature()?;
+                assert_eq!(
+                    (actual.lhs, actual.rhs, actual.ret),
+                    (expected.lhs, expected.rhs, expected.ret),
+                    "{lhs} {op} {rhs}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
