@@ -2807,7 +2807,19 @@ impl RowGroupsPrunedParquetOpen {
         stream.start_first_fetch()?;
         let mut stream = stream.into_stream();
         if after_decoding.is_some() || !dynamic_after_decoding.is_empty() {
-            stream = coalesce_batches(stream, prepared.batch_size, prepared.limit);
+            // While recording a TopK, let each nonempty batch tighten the
+            // bound before decoding the next one. Waiting for a full batch
+            // can leave an entire file in the cache as possible matches.
+            // A scan with a limit still needs the coalescer to enforce it.
+            stream = if prepared.limit.is_none()
+                && recorder.as_ref().is_some_and(|r| r.observes_output())
+            {
+                stream
+                    .try_filter(|batch| std::future::ready(batch.num_rows() > 0))
+                    .boxed()
+            } else {
+                coalesce_batches(stream, prepared.batch_size, prepared.limit)
+            };
         }
         // Wrap the stream so a dynamic filter can stop the file scan early, but
         // only when the pruner is still watching a filter that can change
@@ -4609,6 +4621,56 @@ mod test {
         ));
         filter.set_condition_salt(salt);
         filter
+    }
+
+    #[tokio::test]
+    async fn top_k_can_tighten_before_a_filtered_file_fills_a_batch() {
+        let (store, file, schema) = ten_granules().await;
+        let cache = Arc::new(ConditionCache::new(1 << 20));
+        // One row survives in every granule. Waiting for a full output batch
+        // would read the whole file before the TopK could set its first bound.
+        let fixed =
+            logical2physical(&(col("b") % lit(GRANULE_ROWS as i32)).eq(lit(0)), &schema);
+        let start = || logical2physical(&lit(true), &schema);
+        let filter = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![logical2physical(&col("a"), &schema)],
+            start(),
+        ));
+        filter.set_condition_salt(7);
+        let builder = ParquetMorselizerBuilder::new()
+            .with_store(Arc::clone(&store))
+            .with_schema(Arc::clone(&schema))
+            .with_projection_indices(&[0, 1])
+            .with_predicate(conjunction([Arc::clone(&fixed), filter.clone()]))
+            .with_adaptive_row_filters(true)
+            .with_condition_cache(Arc::clone(&cache))
+            .with_condition_scan(1);
+        let mut stream = open_file(&builder.build(), file.clone()).await.unwrap();
+        let first = stream.try_next().await.unwrap().unwrap();
+        assert_eq!(first.num_rows(), 1);
+        assert_eq!(first.column(0).as_primitive::<Int32Type>().value(0), 0);
+        // ORDER BY a LIMIT 1 has seen a=0. No later row improves on it.
+        filter
+            .update(logical2physical(&col("a").lt(lit(0)), &schema))
+            .unwrap();
+        stream.try_collect::<Vec<_>>().await.unwrap();
+
+        // A fresh execution must still see the winner. The cache should
+        // now skip every other granule even before it learns a new bound.
+        let predicate = conjunction([fixed, top_k_filter(&schema, start(), 7)]);
+        assert_eq!(
+            scan_with_condition_cache(
+                &store,
+                &file,
+                &schema,
+                &predicate,
+                &cache,
+                None,
+                Some(1),
+            )
+            .await,
+            (1, 9 * GRANULE_ROWS)
+        );
     }
 
     #[tokio::test]
