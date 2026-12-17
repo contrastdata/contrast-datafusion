@@ -4621,6 +4621,15 @@ mod test {
         filter
     }
 
+    /// Identify the test sort by its key and fetch, as SortExec does.
+    fn top_k_id(fetch: Option<usize>) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+
+        let mut hasher = DefaultHasher::new();
+        (col("a"), fetch).hash(&mut hasher);
+        hasher.finish()
+    }
+
     #[tokio::test]
     async fn top_k_can_tighten_before_a_filtered_file_fills_a_batch() {
         let (store, file, schema) = ten_granules().await;
@@ -4634,7 +4643,8 @@ mod test {
             vec![logical2physical(&col("a"), &schema)],
             start(),
         ));
-        filter.set_condition_salt_with_fetch(7, Some(1));
+        let id = top_k_id(Some(1));
+        filter.set_condition_salt_with_fetch(id, Some(1));
         let builder = ParquetMorselizerBuilder::new()
             .with_store(Arc::clone(&store))
             .with_schema(Arc::clone(&schema))
@@ -4655,7 +4665,7 @@ mod test {
 
         // A fresh execution must still see the winner. The cache should
         // now skip every other granule even before it learns a new bound.
-        let predicate = conjunction([fixed, top_k_filter(&schema, start(), 7)]);
+        let predicate = conjunction([fixed, top_k_filter(&schema, start(), id)]);
         assert_eq!(
             scan_with_condition_cache(
                 &store,
@@ -4690,7 +4700,7 @@ mod test {
                 vec![logical2physical(&col("a"), &schema)],
                 logical2physical(&lit(true), &schema),
             ));
-            filter.set_condition_salt_with_fetch(7, fetch);
+            filter.set_condition_salt_with_fetch(top_k_id(fetch), fetch);
             let mut builder = ParquetMorselizerBuilder::new()
                 .with_store(Arc::clone(&store))
                 .with_schema(Arc::clone(&schema))
