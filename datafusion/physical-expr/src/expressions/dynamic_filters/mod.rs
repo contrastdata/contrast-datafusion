@@ -147,6 +147,8 @@ struct Inner {
     /// What the filter's producer computes its bounds from, as
     /// [`DynamicFilterPhysicalExpr::condition_salt`] describes.
     condition_salt: Option<u64>,
+    /// How many rows fill the producing TopK, when known.
+    topk_fetch: Option<std::num::NonZeroUsize>,
 }
 
 impl Inner {
@@ -159,6 +161,7 @@ impl Inner {
             expr,
             is_complete: false,
             condition_salt: None,
+            topk_fetch: None,
         }
     }
 
@@ -535,7 +538,21 @@ impl DynamicFilterPhysicalExpr {
     /// the filter kept, and skip them in the next run of the same producer
     /// over the same rows; a filter without one is never remembered.
     pub fn set_condition_salt(&self, salt: u64) {
-        self.inner.write().condition_salt = Some(salt);
+        self.set_condition_salt_with_fetch(salt, None);
+    }
+
+    /// Like [`Self::set_condition_salt`], with the number of rows the TopK
+    /// keeps. A scan can use this as a batching hint. It is not a scan limit.
+    pub fn set_condition_salt_with_fetch(&self, salt: u64, fetch: Option<usize>) {
+        let mut inner = self.inner.write();
+        inner.condition_salt = Some(salt);
+        inner.topk_fetch = fetch.and_then(std::num::NonZeroUsize::new);
+    }
+
+    /// The condition salt and the positive fetch, if supplied by the producer.
+    pub fn condition_salt_with_fetch(&self) -> Option<(u64, Option<usize>)> {
+        let inner = self.inner.read();
+        Some((inner.condition_salt?, inner.topk_fetch.map(|n| n.get())))
     }
 
     /// The salt [`Self::set_condition_salt`] gave the filter, if any.
@@ -779,6 +796,7 @@ impl PhysicalExpr for DynamicFilterPhysicalExpr {
             expr,
             is_complete,
             condition_salt: _,
+            topk_fetch: _,
         } = inner.read().clone();
         let inner_expr = Box::new(ctx.encode_child(&expr)?);
 
@@ -864,6 +882,7 @@ impl DynamicFilterPhysicalExpr {
             is_complete: *is_complete,
             // Another process's scans do not share this one's condition cache.
             condition_salt: None,
+            topk_fetch: None,
         };
 
         Ok(Arc::new(Self::from_parts(

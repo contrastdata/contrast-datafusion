@@ -2424,6 +2424,7 @@ impl RowGroupsPrunedParquetOpen {
         // A file that the scan reads in full records the granules its filter
         // matches no row of where no scan has yet: of its TopK filters with
         // its static conjuncts if it has any, else of the latter.
+        let top_k_fetch = condition.as_ref().and_then(|c| c.hashes.top_k_fetch);
         let recorder = match (&prepared.condition_cache, condition) {
             (Some(cache), Some(ConditionState { hashes, recording })) => {
                 recording.and_then(|(key, entry)| {
@@ -2807,7 +2808,16 @@ impl RowGroupsPrunedParquetOpen {
         stream.start_first_fetch()?;
         let mut stream = stream.into_stream();
         if after_decoding.is_some() || !dynamic_after_decoding.is_empty() {
-            stream = coalesce_batches(stream, prepared.batch_size, prepared.limit);
+            // A full output batch may take the whole file to fill. While
+            // recording a TopK, give it enough rows to tighten its bound
+            // before reading further. Large heaps still get full batches.
+            let batch_size = match (&recorder, top_k_fetch) {
+                (Some(r), Some(fetch)) if r.observes_output() => {
+                    prepared.batch_size.min(fetch)
+                }
+                _ => prepared.batch_size,
+            };
+            stream = coalesce_batches(stream, batch_size, prepared.limit);
         }
         // Wrap the stream so a dynamic filter can stop the file scan early, but
         // only when the pruner is still watching a filter that can change
@@ -4609,6 +4619,113 @@ mod test {
         ));
         filter.set_condition_salt(salt);
         filter
+    }
+
+    /// Identify the test sort by its key and fetch, as SortExec does.
+    fn top_k_id(fetch: Option<usize>) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+
+        let mut hasher = DefaultHasher::new();
+        (col("a"), fetch).hash(&mut hasher);
+        hasher.finish()
+    }
+
+    #[tokio::test]
+    async fn top_k_can_tighten_before_a_filtered_file_fills_a_batch() {
+        let (store, file, schema) = ten_granules().await;
+        let cache = Arc::new(ConditionCache::new(1 << 20));
+        // One row survives in every granule. Waiting for a full output batch
+        // would read the whole file before the TopK could set its first bound.
+        let fixed =
+            logical2physical(&(col("b") % lit(GRANULE_ROWS as i32)).eq(lit(0)), &schema);
+        let start = || logical2physical(&lit(true), &schema);
+        let filter = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![logical2physical(&col("a"), &schema)],
+            start(),
+        ));
+        let id = top_k_id(Some(1));
+        filter.set_condition_salt_with_fetch(id, Some(1));
+        let builder = ParquetMorselizerBuilder::new()
+            .with_store(Arc::clone(&store))
+            .with_schema(Arc::clone(&schema))
+            .with_projection_indices(&[0, 1])
+            .with_predicate(conjunction([Arc::clone(&fixed), filter.clone()]))
+            .with_adaptive_row_filters(true)
+            .with_condition_cache(Arc::clone(&cache))
+            .with_condition_scan(1);
+        let mut stream = open_file(&builder.build(), file.clone()).await.unwrap();
+        let first = stream.try_next().await.unwrap().unwrap();
+        assert_eq!(first.num_rows(), 1);
+        assert_eq!(first.column(0).as_primitive::<Int32Type>().value(0), 0);
+        // ORDER BY a LIMIT 1 has seen a=0. No later row improves on it.
+        filter
+            .update(logical2physical(&col("a").lt(lit(0)), &schema))
+            .unwrap();
+        stream.try_collect::<Vec<_>>().await.unwrap();
+
+        // A fresh execution must still see the winner. The cache should
+        // now skip every other granule even before it learns a new bound.
+        let predicate = conjunction([fixed, top_k_filter(&schema, start(), id)]);
+        assert_eq!(
+            scan_with_condition_cache(
+                &store,
+                &file,
+                &schema,
+                &predicate,
+                &cache,
+                None,
+                Some(1),
+            )
+            .await,
+            (1, 9 * GRANULE_ROWS)
+        );
+    }
+
+    #[tokio::test]
+    async fn recording_top_k_batches_up_to_fetch_without_limiting_the_scan() {
+        let (store, file, schema) = ten_granules().await;
+        // One row out of each decoder batch. With no bound installed, all
+        // must reach the sort, even once the first fetch rows have arrived.
+        let batch_size = 1024;
+        let rows = 10 * GRANULE_ROWS / batch_size;
+        let fixed =
+            logical2physical(&(col("b") % lit(batch_size as i32)).eq(lit(0)), &schema);
+        for (fetch, first) in [
+            (Some(4), 4),
+            (Some(batch_size * 2), rows),
+            (Some(0), rows),
+            (None, rows),
+        ] {
+            let filter = Arc::new(DynamicFilterPhysicalExpr::new(
+                vec![logical2physical(&col("a"), &schema)],
+                logical2physical(&lit(true), &schema),
+            ));
+            filter.set_condition_salt_with_fetch(top_k_id(fetch), fetch);
+            let mut builder = ParquetMorselizerBuilder::new()
+                .with_store(Arc::clone(&store))
+                .with_schema(Arc::clone(&schema))
+                .with_projection_indices(&[0, 1])
+                .with_predicate(conjunction([Arc::clone(&fixed), filter]))
+                .with_adaptive_row_filters(true)
+                .with_condition_cache(Arc::new(ConditionCache::new(1 << 20)))
+                .with_condition_scan(1);
+            builder.batch_size = batch_size;
+            let opener = builder.build();
+            // Once recorded, the same scan coalesces as usual.
+            for expected in [first, rows] {
+                let batches: Vec<_> = open_file(&opener, file.clone())
+                    .await
+                    .unwrap()
+                    .try_collect()
+                    .await
+                    .unwrap();
+                assert_eq!(batches[0].num_rows(), expected);
+                assert_eq!(
+                    batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+                    rows
+                );
+            }
+        }
     }
 
     #[tokio::test]

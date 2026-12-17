@@ -2002,7 +2002,10 @@ impl ExecutionPlan for SortExec {
         if let (Some(filter), Some(fetch)) = (&self.filter, self.fetch)
             && let Some(salt) = topk_condition_salt(&self.expr, fetch, &self.input)
         {
-            filter.read().expr().set_condition_salt(salt);
+            filter
+                .read()
+                .expr()
+                .set_condition_salt_with_fetch(salt, Some(fetch));
         }
 
         let mut input = self.input.execute(partition, Arc::clone(&context))?;
