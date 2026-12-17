@@ -865,6 +865,15 @@ impl DecoderReadPlans {
         })
     }
 
+    /// Count predicate-only columns too, stopping at the second leaf.
+    fn reads_one_leaf(&self, num_columns: usize) -> bool {
+        (0..num_columns)
+            .filter(|&leaf| self.reads_leaf(leaf))
+            .take(2)
+            .count()
+            == 1
+    }
+
     fn reads_leaf(&self, leaf_idx: usize) -> bool {
         self.projection.projection_mask().leaf_included(leaf_idx)
             || self
@@ -2504,14 +2513,7 @@ impl RowGroupsPrunedParquetOpen {
 
         // Reuse plans built for the external-selection index check. Other
         // scans defer this work until the stream is built.
-        let DecoderReadPlans {
-            projection: decoder_projection,
-            row_filter_context: precomputed_context,
-            after_decoding,
-            dynamic_after_decoding,
-            byte_strings,
-            records,
-        } = match decoder_read_plans {
+        let plans = match decoder_read_plans {
             // A file that records filters for its recorder.
             Some(plans) if recorder.is_none() => plans,
             _ => DecoderReadPlans::try_new(
@@ -2523,6 +2525,31 @@ impl RowGroupsPrunedParquetOpen {
                 recorder.as_ref().zip(prepared.condition_rows.as_ref()),
             )?,
         };
+
+        // A normal output batch may take the whole file to fill. While
+        // recording a TopK, give it enough rows to tighten its bound first.
+        let coalesce =
+            plans.after_decoding.is_some() || !plans.dynamic_after_decoding.is_empty();
+        let batch_size = match (&recorder, top_k_fetch) {
+            (Some(r), Some(fetch)) if coalesce && r.observes_output() => {
+                prepared.batch_size.min(fetch)
+            }
+            _ => prepared.batch_size,
+        };
+        // Waiting for the cutoff can also delay reads of other columns.
+        // Preserve that overlap for scans reading more than the sort key.
+        let delay_lookahead = batch_size < prepared.batch_size
+            && prepared.enable_page_index
+            && prepared.parquet_file_reader_factory.files_ahead() == 1
+            && plans.reads_one_leaf(reader_metadata.parquet_schema().num_columns());
+        let DecoderReadPlans {
+            projection: decoder_projection,
+            row_filter_context: precomputed_context,
+            after_decoding,
+            dynamic_after_decoding: _,
+            byte_strings,
+            records,
+        } = plans;
         // A file that records its static filter alone reads every row group
         // it plans; one that records its TopK filters too reads as any other.
         let recorder = recorder
@@ -2569,9 +2596,7 @@ impl RowGroupsPrunedParquetOpen {
                 arrow_reader_metrics: &arrow_reader_metrics,
                 force_filter_selections: prepared.force_filter_selections,
                 // Rows that filters after decoding drop do not count toward the limit.
-                decoder_limit: prepared.limit.filter(|_| {
-                    after_decoding.is_none() && dynamic_after_decoding.is_empty()
-                }),
+                decoder_limit: prepared.limit.filter(|_| !coalesce),
                 page_cache: prepared
                     .parquet_file_reader_factory
                     .page_cache(&prepared.partitioned_file),
@@ -2807,16 +2832,7 @@ impl RowGroupsPrunedParquetOpen {
         };
         stream.start_first_fetch()?;
         let mut stream = stream.into_stream();
-        let mut batch_size = prepared.batch_size;
-        if after_decoding.is_some() || !dynamic_after_decoding.is_empty() {
-            // A full output batch may take the whole file to fill. While
-            // recording a TopK, give it enough rows to tighten its bound
-            // before reading further. Large heaps still get full batches.
-            if let (Some(recorder), Some(fetch)) = (&recorder, top_k_fetch)
-                && recorder.observes_output()
-            {
-                batch_size = batch_size.min(fetch);
-            }
+        if coalesce {
             stream = coalesce_batches(stream, batch_size, prepared.limit);
         }
         // Wrap the stream so a dynamic filter can stop the file scan early, but
@@ -2861,11 +2877,7 @@ impl RowGroupsPrunedParquetOpen {
                 // The first small batch can publish a loose cutoff. Planning
                 // ahead then fixes the next file's page ranges too early.
                 // Give the sort up to one normal batch to refine the bound.
-                // Keep overlap for readers that request deeper prefetch.
-                if batch_size < prepared.batch_size
-                    && prepared.enable_page_index
-                    && prepared.parquet_file_reader_factory.files_ahead() == 1
-                {
+                if delay_lookahead {
                     rows_before_lookahead = prepared.batch_size;
                 }
                 stream
@@ -4713,17 +4725,25 @@ mod test {
         // must reach the sort, even once the first fetch rows have arrived.
         let batch_size = 1024;
         let rows = 10 * GRANULE_ROWS / batch_size;
-        let fixed =
-            logical2physical(&(col("b") % lit(batch_size as i32)).eq(lit(0)), &schema);
-        for (fetch, page_index, pending, first, delay) in [
-            (Some(4), true, true, 4, batch_size),
-            (Some(4), false, true, 4, 0),
-            (Some(4), true, false, 4, 0),
-            (Some(batch_size), true, true, rows, 0),
-            (Some(batch_size * 2), true, true, rows, 0),
-            (Some(0), true, true, rows, 0),
-            (None, true, true, rows, 0),
+        let one = &[0][..];
+        let both = &[0, 1][..];
+        for (projection, column, fetch, page_index, pending, first, delay) in [
+            (one, "a", Some(4), true, true, 4, batch_size),
+            // Preserve lookahead when a second column is projected or
+            // read only for the predicate. Still emit small batches.
+            (both, "a", Some(4), true, true, 4, 0),
+            (one, "b", Some(4), true, true, 4, 0),
+            (one, "a", Some(4), false, true, 4, 0),
+            (one, "a", Some(4), true, false, 4, 0),
+            (one, "a", Some(batch_size), true, true, rows, 0),
+            (one, "a", Some(batch_size * 2), true, true, rows, 0),
+            (one, "a", Some(0), true, true, rows, 0),
+            (one, "a", None, true, true, rows, 0),
         ] {
+            let fixed = logical2physical(
+                &(col(column) % lit(batch_size as i32)).eq(lit(0)),
+                &schema,
+            );
             let filter = Arc::new(DynamicFilterPhysicalExpr::new(
                 vec![logical2physical(&col("a"), &schema)],
                 logical2physical(&lit(true), &schema),
@@ -4737,8 +4757,8 @@ mod test {
             let mut builder = ParquetMorselizerBuilder::new()
                 .with_store(Arc::clone(&store))
                 .with_schema(Arc::clone(&schema))
-                .with_projection_indices(&[0, 1])
-                .with_predicate(conjunction([Arc::clone(&fixed), filter]))
+                .with_projection_indices(projection)
+                .with_predicate(conjunction([fixed, filter]))
                 .with_adaptive_row_filters(true)
                 .with_condition_cache(Arc::new(ConditionCache::new(1 << 20)))
                 .with_enable_page_index(page_index)
