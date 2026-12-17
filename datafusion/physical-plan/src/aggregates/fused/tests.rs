@@ -1535,6 +1535,116 @@ async fn fused_splits_preserve_groups_and_exchange_partitions() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn direct_merge_accounts_for_group_width_and_reduction() {
+    let mut observed = super::Reduction::default();
+    // No history, or not enough of a reduction.
+    assert_eq!(observed.direct(100_000, 1, 16_384), None);
+    observed.rows = 100_000;
+    observed.groups = 90_000;
+    assert_eq!(observed.direct(100_000, 1, 16_384), None);
+    // The same groups fit for a narrow sum, but not with ten more words
+    // of keys and aggregate state.
+    observed.groups = 4000;
+    assert!(observed.direct(100_000, 2, 16_384).is_some());
+    assert_eq!(observed.direct(100_000, 12, 16_384), None);
+    observed.groups = 1;
+    assert_eq!(observed.direct(65 * 16_384, 1, 16_384), None);
+}
+
+#[tokio::test]
+async fn fused_direct_merge_handles_raw_rows_and_strings() -> Result<()> {
+    use datafusion_execution::memory_pool::MemoryPool as _;
+
+    for key in [DataType::Int64, DataType::Utf8View] {
+        let raw = key == DataType::Int64;
+        let mut case = null_keys(&[key], 96_000, 600, 31)?;
+        // Keep COUNT, SUM and AVG so the fixed key can use packed arguments.
+        case.aggregates.truncate(4);
+        case.outputs = 3;
+        case.batch_size = 257;
+        let expected = run(&case.plan()?, &context(session(257, None))).await?;
+        let tuning = Tuning {
+            own: false,
+            preagg: Preagg::Never,
+            partition_bits: 4,
+            split_rows: 1024,
+            ..Default::default()
+        };
+        for refuse_optional in [false, true] {
+            let pool = Arc::new(ReclaimingPool {
+                at: usize::MAX,
+                refuse_optional,
+                ..Default::default()
+            });
+            let runtime = RuntimeEnvBuilder::new()
+                .with_memory_pool(Arc::clone(&pool) as _)
+                .build_arc()?;
+            let task = Arc::new(
+                TaskContext::default()
+                    .with_session_config(session(257, Some(&tuning)))
+                    .with_runtime(runtime),
+            );
+            let plan = case.plan()?;
+            let ran = run(&plan, &task).await?;
+            assert!(ran.fused);
+            assert_eq!(ran.partitions, expected.partitions);
+            assert_eq!(ran.fallbacks, 0);
+            assert_eq!(plan.metrics().unwrap().spilled_bytes().unwrap_or(0), 0);
+            assert_eq!(pool.reserved(), 0);
+            assert!(pool.optional.load(Ordering::Relaxed) > 0);
+            assert_eq!(super::try_plan(&plan, &task).unwrap().raw.is_some(), raw);
+            let direct = rows_of(&plan, "fused_direct_merge_rows");
+            if refuse_optional {
+                assert_eq!(direct, 0);
+            } else {
+                assert!(direct > case.rows / 2, "{direct}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The first hash partition contains a few recurring keys. The second
+/// has all unique keys, so a table based on the first must grow repeatedly.
+#[tokio::test]
+async fn fused_direct_merge_grows_on_unexpected_groups() -> Result<()> {
+    let types = [DataType::Int64];
+    let mut case = null_keys(&types, 8192, 100, u32::MAX)?;
+    case.outputs = 1;
+    case.aggregates.truncate(1);
+    let mut unique = (1u64..).filter(|k| super::mix(*k) >> 63 == 1);
+    let frequent = (0u64..)
+        .filter(|k| super::mix(*k) >> 63 == 0)
+        .take(16)
+        .collect::<Vec<_>>();
+    let mut i = 0;
+    with_keys(&mut case, &types, 32_000, || {
+        i += 1;
+        let k = if i <= 16_000 {
+            frequent[i % 16]
+        } else {
+            unique.next().unwrap()
+        };
+        (k, false)
+    })?;
+    let expected = run(&case.plan()?, &context(session(257, None))).await?;
+    let tuning = Tuning {
+        own: false,
+        preagg: Preagg::Never,
+        partition_bits: 1,
+        split_rows: 1024,
+        ..Default::default()
+    };
+    let ctx = context(session(257, Some(&tuning)));
+    let plan = case.plan()?;
+    let ran = run(&plan, &ctx).await?;
+    assert_eq!(rows_of(&plan, "fused_direct_merge_rows"), 16_000);
+    assert_eq!(ran.partitions, expected.partitions);
+    assert_eq!(ctx.memory_pool().reserved(), 0);
+    Ok(())
+}
+
 /// COUNT(*) and COUNT(v) can both use the run length until a batch has
 /// a null in v. The choice is per batch, even within one input partition.
 #[tokio::test]
