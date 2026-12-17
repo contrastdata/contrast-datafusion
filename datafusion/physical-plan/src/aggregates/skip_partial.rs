@@ -124,18 +124,26 @@ impl SkipAggregationProbe {
         self.input_rows += input_rows;
         self.num_groups += new_groups;
         if self.input_rows >= self.probe_rows_threshold {
-            let ratio = self.num_groups as f64 / self.input_rows as f64;
-            let input_rows = self.input_rows;
-            self.should_skip = ratio > self.probe_ratio_threshold
+            self.should_skip = self.exceeds_ratio()
                 || self.uncached.as_ref().is_some_and(|uncached| {
-                    input_rows >= uncached.rows
+                    self.input_rows >= uncached.rows
                         && table_groups > uncached.cached_groups
-                        && ratio >= uncached.ratio
+                        && self.ratio() >= uncached.ratio
                 });
             // Set is_locked to true only if we have decided to skip, otherwise we can try to skip
             // during processing the next record_batch.
             self.is_locked = self.should_skip;
         }
+    }
+
+    fn ratio(&self) -> f64 {
+        self.num_groups as f64 / self.input_rows as f64
+    }
+
+    /// Whether the observed group rate exceeds the configured threshold,
+    /// even if the full probe window has yet to arrive.
+    pub(super) fn exceeds_ratio(&self) -> bool {
+        self.ratio() > self.probe_ratio_threshold
     }
 
     pub(super) fn should_skip(&self) -> bool {
