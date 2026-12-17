@@ -124,6 +124,9 @@ pub(crate) struct ConditionHashes {
     /// scan's files: the granules no row of which they kept as the TopKs
     /// ran, which hold no row of the TopKs' output.
     pub(crate) top_k: Option<u64>,
+    /// The smallest TopK that can tighten its bound from one output batch.
+    /// The salt already accounts for the fetch, so this only guides batching.
+    pub(crate) top_k_fetch: Option<usize>,
 }
 
 /// The hashes of `predicate` over `schema` that a
@@ -142,11 +145,15 @@ pub(super) fn condition_hashes(
     schema: &Schema,
     scan: Option<u64>,
 ) -> ConditionHashes {
+    let mut top_k_fetch = None;
     let (mut fixed, mut salts, mut unsalted) = (vec![], vec![], false);
     for conjunct in split_conjunction(predicate) {
         if let Some(dynamic) = conjunct.downcast_ref::<DynamicFilterPhysicalExpr>() {
-            match dynamic.condition_salt() {
-                Some(salt) => salts.push(salt),
+            match dynamic.condition_salt_with_fetch() {
+                Some((salt, fetch)) => {
+                    salts.push(salt);
+                    top_k_fetch = top_k_fetch.into_iter().chain(fetch).min();
+                }
                 None => unsalted = true,
             }
             continue;
@@ -173,7 +180,11 @@ pub(super) fn condition_hashes(
         fixed.hash(&mut hasher);
         hasher.finish()
     });
-    ConditionHashes { fixed, top_k }
+    ConditionHashes {
+        fixed,
+        top_k,
+        top_k_fetch,
+    }
 }
 
 /// The hash of a static conjunct over `schema`, as [`condition_hashes`] takes
