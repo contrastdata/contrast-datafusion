@@ -800,9 +800,19 @@ impl FileSource for ParquetSource {
             )?),
             _ => None,
         };
+        // Only a TopK filter's hash reads the scan's files. Hashing all of
+        // them costs every partition of a scan of many files, so a predicate
+        // without a dynamic conjunct, which no TopK salts, skips it.
+        let dynamic = self.predicate.as_ref().is_some_and(|predicate| {
+            split_conjunction(predicate).iter().any(|conjunct| {
+                conjunct
+                    .downcast_ref::<DynamicFilterPhysicalExpr>()
+                    .is_some()
+            })
+        });
         let condition_scan = condition_rows
             .as_ref()
-            .filter(|_| options.condition_cache_top_k)
+            .filter(|_| options.condition_cache_top_k && dynamic)
             .and_then(|_| {
                 scan_hash(
                     base_config
