@@ -484,6 +484,11 @@ impl FileGroup {
         }
     }
 
+    /// Get the shared statistics for this group, without copying them
+    pub fn statistics(&self) -> Option<&Arc<Statistics>> {
+        self.statistics.as_ref()
+    }
+
     /// Get the mutable reference to the statistics for this group
     pub fn statistics_mut(&mut self) -> Option<&mut Statistics> {
         self.statistics.as_mut().map(Arc::make_mut)

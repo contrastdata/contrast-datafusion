@@ -5,7 +5,7 @@
 //! DFSchema is an extended schema struct that DataFusion uses to provide support for
 //! fields with optional relation names.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::fmt::{Display, Formatter};
 use std::hash::Hash;
@@ -226,8 +226,12 @@ impl DFSchema {
 
     /// Check if the schema have some fields with the same name
     pub fn check_names(&self) -> Result<()> {
-        let mut qualified_names = BTreeSet::new();
-        let mut unqualified_names = BTreeSet::new();
+        // Hash sets with a fast hasher: wide schemas are checked on every plan node.
+        let fields = self.inner.fields().len();
+        let state = foldhash::fast::FixedState::default();
+        let mut qualified_names =
+            HashSet::with_capacity_and_hasher(fields, state.clone());
+        let mut unqualified_names = HashSet::with_hasher(state);
 
         for (field, qualifier) in self.inner.fields().iter().zip(&self.field_qualifiers) {
             if let Some(qualifier) = qualifier {
@@ -244,12 +248,18 @@ impl DFSchema {
             }
         }
 
-        for (qualifier, name) in qualified_names {
-            if unqualified_names.contains(name) {
-                return _schema_err!(SchemaError::AmbiguousReference {
-                    field: Box::new(Column::new(Some(qualifier.clone()), name))
-                });
-            }
+        if unqualified_names.is_empty() {
+            return Ok(());
+        }
+        // Report the least ambiguous reference, as a sorted walk would.
+        if let Some((qualifier, name)) = qualified_names
+            .into_iter()
+            .filter(|(_, name)| unqualified_names.contains(name))
+            .min()
+        {
+            return _schema_err!(SchemaError::AmbiguousReference {
+                field: Box::new(Column::new(Some(qualifier.clone()), name))
+            });
         }
         Ok(())
     }

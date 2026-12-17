@@ -5,6 +5,7 @@
 use std::cmp::Reverse;
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Waker};
 
 use crate::PartitionedFile;
@@ -123,6 +124,21 @@ pub(super) struct SharedWorkSourceInner {
     ahead_as_complete: bool,
     /// Told of the files the streams take and of the streams that wait.
     observer: Option<Arc<dyn WorkObserver>>,
+    /// The files queued, as of the last change under the lock: streams that
+    /// plan ahead poll the queue often, and those that would find too few
+    /// files learn that without taking the lock. A stale count only delays
+    /// planning ahead, never a stream's next file.
+    queued: AtomicUsize,
+    /// Whether files may still arrive, as [`SharedState::open`], read without
+    /// the lock for the same check.
+    open: AtomicBool,
+}
+
+impl SharedWorkSourceInner {
+    /// Records the files `state` queues, under its lock.
+    fn count(&self, state: &SharedState) {
+        self.queued.store(state.files.len(), Ordering::Relaxed);
+    }
 }
 
 /// Observes a [`SharedWorkSource::seeded`] queue as its streams run: which
@@ -163,9 +179,10 @@ impl SharedWorkSource {
     /// Create a shared work source containing the provided unopened files,
     /// which `streams` sibling streams take.
     pub fn new(files: impl IntoIterator<Item = PartitionedFile>, streams: usize) -> Self {
-        let files = files.into_iter().collect();
+        let files: VecDeque<_> = files.into_iter().collect();
         Self {
             inner: Arc::new(SharedWorkSourceInner {
+                queued: AtomicUsize::new(files.len()),
                 state: Mutex::new(SharedState {
                     files,
                     ..Default::default()
@@ -173,6 +190,7 @@ impl SharedWorkSource {
                 streams,
                 ahead_as_complete: false,
                 observer: None,
+                open: AtomicBool::new(false),
             }),
         }
     }
@@ -192,6 +210,8 @@ impl SharedWorkSource {
                 streams,
                 ahead_as_complete: false,
                 observer: None,
+                queued: AtomicUsize::new(0),
+                open: AtomicBool::new(true),
             }),
         };
         let feed = FileFeed {
@@ -217,16 +237,19 @@ impl SharedWorkSource {
         streams: usize,
         observer: Option<Arc<dyn WorkObserver>>,
     ) -> (Self, FileFeed) {
+        let files: VecDeque<_> = files.into_iter().collect();
         let source = Self {
             inner: Arc::new(SharedWorkSourceInner {
+                queued: AtomicUsize::new(files.len()),
                 state: Mutex::new(SharedState {
-                    files: files.into_iter().collect(),
+                    files,
                     open: true,
                     ..Default::default()
                 }),
                 streams,
                 ahead_as_complete: true,
                 observer,
+                open: AtomicBool::new(true),
             }),
         };
         let feed = FileFeed {
@@ -267,6 +290,7 @@ impl SharedWorkSource {
                 taken.push(file);
             }
         }
+        self.inner.count(&state);
         taken.reverse();
         taken
     }
@@ -304,6 +328,7 @@ impl SharedWorkSource {
             return None;
         }
         let file = state.files.pop_front()?;
+        self.inner.count(&state);
         if let Some(observer) = &self.inner.observer {
             observer.taken(&file, state.files.len());
         }
@@ -314,6 +339,12 @@ impl SharedWorkSource {
     /// queue is open, more files arrive: the next is given if one is left for every sibling
     /// that waits for one.
     fn pop_ahead(&self) -> Option<PartitionedFile> {
+        let queued = self.inner.queued.load(Ordering::Relaxed);
+        let complete =
+            self.inner.ahead_as_complete || !self.inner.open.load(Ordering::Relaxed);
+        if queued == 0 || (complete && queued < self.inner.streams) {
+            return None;
+        }
         let mut state = self.inner.state.lock();
         let ahead = if state.open && !self.inner.ahead_as_complete {
             state.files.len() > state.waiting.len()
@@ -322,6 +353,7 @@ impl SharedWorkSource {
         };
         if state.error.is_none() && ahead {
             let file = state.files.pop_front()?;
+            self.inner.count(&state);
             if let Some(observer) = &self.inner.observer {
                 observer.taken(&file, state.files.len());
             }
@@ -376,6 +408,7 @@ impl FileFeed {
             if state.files.len() == before {
                 return;
             }
+            self.inner.count(&state);
             std::mem::take(&mut state.waiting)
         };
         waiting.into_iter().for_each(Waker::wake);
@@ -397,6 +430,7 @@ impl FileFeed {
         let waiting = {
             let mut state = self.inner.state.lock();
             state.open = false;
+            self.inner.open.store(false, Ordering::Relaxed);
             if state.error.is_none() {
                 state.error = error;
             }

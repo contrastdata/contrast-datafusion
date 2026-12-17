@@ -121,8 +121,8 @@ impl GroupCounts {
 
     /// Whether most tasks of the last fused aggregation over a partial aggregation of
     /// the shape of `agg` left it, if one did. It says less than [`Self::fused_left`]:
-    /// other rows may hold fewer groups. A run whose own plan has not run leaves
-    /// the partial aggregation as soon as its table outgrows the cache if so.
+    /// other rows may hold fewer groups. On a first run this is a hint to check
+    /// reduction and memory once the partial table outgrows the cache.
     pub(super) fn fused_left_shape(&self, agg: &AggregateExec) -> Option<bool> {
         let key = self.shape_key(agg);
         let left = FUSED_LEFT_SHAPE.lock().unwrap_or_else(|e| e.into_inner());

@@ -15,8 +15,7 @@ mod value;
 use datafusion_common::HashMap;
 pub use datafusion_common::format::{MetricCategory, MetricType};
 use datafusion_common::human_readable_size;
-use parking_lot::Mutex;
-use snapshot::{Registry, Snapshot};
+use snapshot::{Registry, Shared, Snapshot};
 use std::{
     borrow::Cow,
     fmt::{self, Debug, Display},
@@ -528,7 +527,7 @@ impl FromIterator<Arc<Metric>> for MetricsSet {
 /// underlying metrics set
 #[derive(Default, Debug, Clone)]
 pub struct ExecutionPlanMetricsSet {
-    inner: Arc<Mutex<Registry>>,
+    inner: Arc<Shared>,
 }
 
 impl ExecutionPlanMetricsSet {
@@ -539,14 +538,14 @@ impl ExecutionPlanMetricsSet {
 
     /// Add the specified metric to the underlying metric set
     pub fn register(&self, metric: Arc<Metric>) {
-        self.inner.lock().register(metric)
+        self.inner.register([metric])
     }
 
     /// Add the metrics of `other` to the underlying metric set, taking its
     /// lock once for all of them
     pub fn extend(&self, other: &ExecutionPlanMetricsSet) {
         let metrics = other.inner.lock().registered().to_vec();
-        self.inner.lock().extend(metrics)
+        self.inner.register(metrics)
     }
 
     /// Return a snapshot of the currently registered metrics.
@@ -563,7 +562,7 @@ impl ExecutionPlanMetricsSet {
 impl From<MetricsSet> for ExecutionPlanMetricsSet {
     fn from(metrics: MetricsSet) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(Registry::new(metrics.into_iter().collect()))),
+            inner: Arc::new(Shared::new(Registry::new(metrics.into_iter().collect()))),
         }
     }
 }
