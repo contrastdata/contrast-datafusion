@@ -19,8 +19,11 @@ use std::sync::{Arc, OnceLock};
 #[derive(Debug, Default)]
 pub(super) struct Shared {
     registry: Mutex<Registry>,
-    shards: OnceLock<Box<[Mutex<Vec<Arc<Metric>>>]>>,
+    shards: OnceLock<Box<[Shard]>>,
 }
+
+/// Registrations made while the registry was contended, not yet folded into it.
+type Shard = Mutex<Vec<Arc<Metric>>>;
 
 /// How many shards a contended registry spreads registrations over.
 const SHARDS: usize = 64;
