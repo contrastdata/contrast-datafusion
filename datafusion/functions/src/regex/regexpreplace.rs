@@ -41,6 +41,7 @@ use regex_automata::meta;
 use regex_automata::{Anchored, Input};
 use regex_syntax::hir::{Class, Hir, HirKind, Look, Repetition};
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
@@ -635,8 +636,8 @@ fn byte_class(class: &Class) -> Option<[bool; 256]> {
 
 /// Holds the normal compiled regex together with the optional fast path used
 /// for `regexp_replace(str, '^...(capture)...*$', '\1')`.
-struct OptimizedRegex<'a> {
-    pattern: &'a str,
+struct OptimizedRegex {
+    pattern: Box<str>,
     /// Full regex used for the normal replacement path and as a correctness
     /// fallback, compiled when a value first needs it.
     re: Option<Regex>,
@@ -644,12 +645,12 @@ struct OptimizedRegex<'a> {
     short: Option<ShortExtract>,
 }
 
-impl<'a> OptimizedRegex<'a> {
+impl OptimizedRegex {
     /// Builds any reusable state needed by the extraction fast path.
     ///
     /// The fast path is only enabled for single replacements where the pattern
     /// and replacement satisfy [`short_extract_pattern`].
-    fn try_new(pattern: &'a str, limit: usize, replacement: &str) -> Result<Self> {
+    fn try_new(pattern: &str, limit: usize, replacement: &str) -> Result<Self> {
         let short = if limit == 1 {
             short_extract_pattern(pattern, replacement).and_then(ShortExtract::try_new)
         } else {
@@ -657,7 +658,7 @@ impl<'a> OptimizedRegex<'a> {
         };
 
         let mut optimized = Self {
-            pattern,
+            pattern: pattern.into(),
             re: None,
             short,
         };
@@ -670,7 +671,7 @@ impl<'a> OptimizedRegex<'a> {
     fn re(&mut self) -> Result<&Regex> {
         match &mut self.re {
             Some(re) => Ok(re),
-            re => Ok(re.insert(compile_regex("regexp_replace", self.pattern, None)?)),
+            re => Ok(re.insert(compile_regex("regexp_replace", &self.pattern, None)?)),
         }
     }
 
@@ -946,6 +947,69 @@ macro_rules! fetch_string_arg {
         }
     }};
 }
+/// The most patterns [`RecentRegex`] keeps compiled on each thread.
+const RECENT_PATTERNS: usize = 8;
+
+thread_local! {
+    /// The compiled replacements a thread used last, by limit and replacement.
+    static RECENT: RefCell<Vec<(usize, String, OptimizedRegex)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// A compiled replacement taken from the thread's recent ones, or compiled,
+/// and kept among them when dropped. A query evaluates the same constant
+/// pattern for each of its batches, which then compiles once per thread.
+struct RecentRegex(Option<(usize, String, OptimizedRegex)>);
+
+impl RecentRegex {
+    fn take(pattern: &str, limit: usize, replacement: &str) -> Result<Self> {
+        let recent = RECENT.with_borrow_mut(|recent| {
+            let found = recent.iter().position(|(l, r, re)| {
+                *l == limit && r == replacement && &*re.pattern == pattern
+            })?;
+            Some(recent.remove(found))
+        });
+        Ok(Self(Some(match recent {
+            Some(recent) => recent,
+            None => (
+                limit,
+                replacement.to_owned(),
+                OptimizedRegex::try_new(pattern, limit, replacement)?,
+            ),
+        })))
+    }
+}
+
+impl std::ops::Deref for RecentRegex {
+    type Target = OptimizedRegex;
+
+    fn deref(&self) -> &OptimizedRegex {
+        &self.0.as_ref().expect("taken until dropped").2
+    }
+}
+
+impl std::ops::DerefMut for RecentRegex {
+    fn deref_mut(&mut self) -> &mut OptimizedRegex {
+        &mut self.0.as_mut().expect("taken until dropped").2
+    }
+}
+
+impl Drop for RecentRegex {
+    fn drop(&mut self) {
+        let Some(regex) = self.0.take() else {
+            return;
+        };
+        // A thread that is exiting has no recent replacements to keep.
+        let _ = RECENT.try_with(|recent| {
+            let mut recent = recent.borrow_mut();
+            if recent.len() == RECENT_PATTERNS {
+                recent.remove(0);
+            }
+            recent.push(regex);
+        });
+    }
+}
+
 /// Special cased regex_replace implementation for the scenario where
 /// the pattern, replacement and flags are static (arrays that are derived
 /// from scalars). This means we can skip regex caching system and basically
@@ -989,7 +1053,7 @@ fn regexp_replace_static_pattern_replace<T: OffsetSizeTrait>(
     // with rust ones.
     let replacement = regex_replace_posix_groups(replacement);
 
-    let mut opt_re = OptimizedRegex::try_new(&pattern, limit, &replacement)?;
+    let mut opt_re = RecentRegex::take(&pattern, limit, &replacement)?;
 
     let string_array_type = args[0].data_type();
     match string_array_type {
@@ -1295,6 +1359,34 @@ mod tests {
                 assert_eq!(re.as_ref(), &expected);
             }
         };
+    }
+
+    #[test]
+    fn a_thread_reuses_its_recent_patterns() {
+        let replace = |values: Vec<&str>, pattern: &str, replacement: &str| {
+            let rows = values.len();
+            regexp_replace_static_pattern_replace::<i32>(&[
+                Arc::new(StringArray::from(values)),
+                Arc::new(StringArray::from(vec![pattern; rows])),
+                Arc::new(StringArray::from(vec![replacement; rows])),
+            ])
+            .unwrap()
+        };
+        let pattern = "^https?://(?:www\\.)?([^/]+)/.*$";
+        let first = replace(vec!["https://www.a.com/x"], pattern, "\\1");
+        assert_eq!(first.as_ref(), &StringArray::from(vec!["a.com"]));
+        let recent = || RECENT.with_borrow(|recent| recent.len());
+        assert_eq!(recent(), 1);
+        let second = replace(vec!["http://b.org/y", "c"], pattern, "\\1");
+        assert_eq!(second.as_ref(), &StringArray::from(vec!["b.org", "c"]));
+        assert_eq!(recent(), 1);
+        let other = replace(vec!["b.org"], "o", "0");
+        assert_eq!(other.as_ref(), &StringArray::from(vec!["b.0rg"]));
+        assert_eq!(recent(), 2);
+        for i in 0..2 * RECENT_PATTERNS {
+            replace(vec!["x"], &format!("x{i}"), "y");
+        }
+        assert_eq!(recent(), RECENT_PATTERNS);
     }
 
     static_pattern_regexp_replace!(string_array, StringArray, i32);
