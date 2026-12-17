@@ -119,9 +119,8 @@ pub(crate) struct Tuning {
     /// Whether a run begins where most tasks of the last run of the same plan ended up:
     /// past the partial aggregation if they left it.
     pub(crate) remembers: bool,
-    /// Whether a run whose plan has not run leaves the partial aggregation as soon as its
-    /// table outgrows the cache, where a plan of the same shape left it the last time or
-    /// the statistics of the input put the groups of a task well past the cache.
+    /// Whether input statistics and the last run of a plan of the same shape
+    /// guide a first run's decision to leave the partial aggregation.
     pub(crate) priors: bool,
     pub(crate) preagg: Preagg,
     /// The rows after which phase 1 decides whether its table reduces them. Sixteen times
@@ -374,6 +373,8 @@ pub(super) struct FusedPlan {
     /// Whether the statistics of the input put the groups of a task well past what the
     /// partial aggregation holds in the cache: see [`input_estimate`].
     many_groups: bool,
+    /// Per-task headroom for testing a larger partial table on a first run.
+    probe_bytes: usize,
 }
 
 impl FusedPlan {
@@ -837,11 +838,18 @@ pub(super) fn try_plan(agg: &AggregateExec, context: &TaskContext) -> Option<Fus
         of_nulls: false,
         begins_own,
         many_groups: estimate.as_ref().is_some_and(|e| e.many_groups),
+        probe_bytes: 0,
     };
     if let Some(estimate) = estimate {
         let row_bytes = plan.stride() * 8;
         let bytes = estimate.rows.saturating_mul(row_bytes);
-        let (_, window) = spill::limits(context, outputs);
+        let (limit, window) = spill::limits(context, outputs);
+        // A larger partial can make spill prefer a streaming handoff just
+        // before we abandon the table. Budget for staging even if no rows
+        // collapse, leaving half the pool for other operators and replay.
+        // Without a row estimate, keep the original exit at the cache.
+        let tasks = plan.input.output_partitioning().partition_count().max(1);
+        plan.probe_bytes = FALLBACK_BYTES.min((limit / 2).saturating_sub(bytes) / tasks);
         if has_decimal && !estimate.fuse_decimal(outputs, row_bytes, window) {
             return None;
         }
@@ -2009,13 +2017,13 @@ impl Fused {
                 )
             });
         let past_own = left == Some(true);
-        // Where the plan has not run, but one of its shape left the partial aggregation or
-        // the statistics put the groups well past the cache, the tasks leave it once its
-        // table outgrows the cache. Those whose groups fit stay: a filter's other constant
-        // may keep fewer, and then they never get there.
-        let leaves_at_cache = left.is_none()
+        // A shape match or a large distinct count can overstate how many
+        // groups a task sees. Allow a reducing table to grow within the
+        // projected headroom. An exact observation takes precedence.
+        let probe_limit = (left.is_none()
             && plan.tuning.priors
-            && (shape_left == Some(true) || plan.many_groups);
+            && (shape_left == Some(true) || plan.many_groups))
+            .then_some(plan.probe_bytes);
         let remaining = Arc::new(AtomicUsize::new(inputs));
         let mut pending: Vec<BoxFuture<'static, ()>> = vec![];
         for partition in 0..inputs {
@@ -2042,7 +2050,7 @@ impl Fused {
             let own = if past_own {
                 None
             } else {
-                Own::new(&plan, context, partition, leaves_at_cache)?
+                Own::new(&plan, context, partition, probe_limit)?
             };
             let context = Arc::clone(context);
             pending.push(Box::pin(async move {
@@ -2809,8 +2817,9 @@ fn state_ops<'a>(plan: &FusedPlan, states: &'a [Option<ArrayRef>]) -> Vec<Op<'a>
 /// Where most tasks of the last run of the same plan left, those of the next begin past it
 /// ([`Tuning::remembers`]): what a task aggregates before it leaves costs more than it
 /// would in the table of phase 1. Where the plan has not run, but the last run of one of its
-/// shape left, or the statistics of the input put its groups well past the cache, the tasks
-/// leave as soon as their table outgrows the cache ([`Tuning::priors`]).
+/// shape left, or the statistics of the input put its groups well past the cache, a task
+/// continues past the cache only while the table reduces enough rows and fits
+/// its budget ([`Tuning::priors`]).
 struct Own {
     table: AggregateHashTable<PartialMarker>,
     skip: Option<SkipAggregationProbe>,
@@ -2828,9 +2837,8 @@ struct Own {
     partition: usize,
     /// The rows aggregated.
     rows: usize,
-    /// Whether it leaves as soon as its table outgrows the cache, rather than first
-    /// growing it to twice that to see whether it holds the groups better.
-    leaves_at_cache: bool,
+    /// Peak bytes allowed past the cache when a prior predicts many groups.
+    probe_limit: Option<usize>,
 }
 
 /// What a task in the partial aggregation of the plan does after a batch.
@@ -2861,7 +2869,7 @@ impl Own {
         plan: &FusedPlan,
         context: &Arc<TaskContext>,
         partition: usize,
-        leaves_at_cache: bool,
+        probe_limit: Option<usize>,
     ) -> Result<Option<Self>> {
         if !plan.begins_own {
             return Ok(None);
@@ -2894,7 +2902,7 @@ impl Own {
             counts: agg.group_counts.shared(),
             partition,
             rows: 0,
-            leaves_at_cache,
+            probe_limit,
         }))
     }
 
@@ -2912,12 +2920,12 @@ impl Own {
         {
             return Ok(After::Leaves);
         }
-        if self.leaves_at_cache && groups > CACHED_GROUPS {
-            return Ok(After::Leaves);
-        }
+        // A prior lets us check the ordinary reduction threshold early.
+        // A large table can still discard most of the input as duplicates.
+        let limit = self.probe_limit.filter(|_| groups > CACHED_GROUPS);
         if let Some(skip) = &mut self.skip {
             skip.update_state_with_table(rows, groups - before, groups);
-            if skip.should_skip() {
+            if skip.should_skip() || (limit.is_some() && skip.exceeds_ratio()) {
                 return Ok(After::Leaves);
             }
         }
@@ -2926,6 +2934,9 @@ impl Own {
             return Ok(After::Leaves);
         }
         let size = self.table.memory_size_for_next_batch(rows);
+        if limit.is_some_and(|bytes| size > bytes) {
+            return Ok(After::Leaves);
+        }
         let growth = size.saturating_sub(self.table.memory_size());
         match self
             .share
@@ -2948,7 +2959,7 @@ impl Own {
 const WINDOW: usize = 4;
 /// The rows phase 1 handles at a time.
 const CHUNK: usize = 1024;
-/// The bytes of rows a task of phase 1 holds, after the fallback, before it sends them on.
+/// Per-task cap for a first-run probe or for buffering rows after fallback.
 const FALLBACK_BYTES: usize = 8 << 20;
 /// The bytes of the largest block of a partition. A task holds a block of each partition
 /// open, and blocks double up to this, so it bounds what the open blocks take beyond their

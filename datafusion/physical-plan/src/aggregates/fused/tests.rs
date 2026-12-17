@@ -1461,6 +1461,74 @@ async fn fused_first_runs_leave_at_the_cache_where_their_shape_left() -> Result<
     Ok(())
 }
 
+#[tokio::test]
+async fn reducing_partials_can_outgrow_the_cache_despite_a_shape_hint() -> Result<()> {
+    // A different input of this shape left the partial table.
+    let types = [DataType::UInt64];
+    let mut unique = null_keys(&types, 160_000, 1 << 50, u32::MAX)?;
+    unique.aggregates.clear();
+    let ctx = context(session(8192, Some(&Tuning::default())));
+    let plan = unique.plan()?;
+    assert!(run(&plan, &ctx).await?.fused);
+    assert!(rows_of(&plan, "fused_own_rows") < unique.rows);
+
+    // Each task sees more keys than fit in cache, but already eliminates
+    // many duplicates by the time it crosses the boundary.
+    let mut case = null_keys(&types, 600_000, 50_000, 19)?;
+    case.aggregates.clear();
+    let expected = run(&case.plan()?, &context(session(8192, None))).await?;
+    let fused = super::try_plan(case.plan()?.as_ref(), &ctx).unwrap();
+    let partial = fused.partial.downcast_ref::<AggregateExec>().unwrap();
+    assert_eq!(partial.group_counts.fused_left_shape(partial), Some(true));
+    assert_eq!(partial.group_counts.fused_left(partial), None);
+    for _ in 0..2 {
+        let plan = case.plan()?;
+        let ran = run(&plan, &ctx).await?;
+        assert!(ran.fused);
+        assert_eq!(ran.partitions, expected.partitions);
+        assert_eq!(rows_of(&plan, "fused_own_rows"), case.rows);
+        let states = rows_of(&plan, "fused_partitioned_rows");
+        assert!((4 * super::CACHED_GROUPS..=4 * 50_001).contains(&states));
+        assert_eq!(ctx.memory_pool().reserved(), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn partial_probe_rechecks_reduction_and_projected_memory() -> Result<()> {
+    use super::{After, Own};
+
+    let types = [DataType::Int64];
+    let mut case = null_keys(&types, 4000, 1, u32::MAX)?;
+    case.aggregates.truncate(1);
+    // Two rows per key at first, then only new groups. The initial
+    // reduction earns more time, until the group rate rises past 60%.
+    let mut row = 0;
+    with_keys(&mut case, &types, 400_000, || {
+        // Each task receives every fourth batch of 1000 rows.
+        let i = row / 4000 * 1000 + row % 1000;
+        row += 1;
+        (if i < 70_000 { i / 2 } else { i - 35_000 }, false)
+    })?;
+    let config = session(8192, Some(&Tuning::default())).set_str(
+        "datafusion.execution.skip_partial_aggregation_probe_ratio_threshold",
+        "0.6",
+    );
+    let ctx = context(config);
+    let plan = super::try_plan(case.plan()?.as_ref(), &ctx).unwrap();
+    for (limit, expected) in [(0, 66_000), (super::FALLBACK_BYTES, 88_000)] {
+        let mut own = Own::new(&plan, &ctx, 0, Some(limit))?.unwrap();
+        for batch in &case.partitions[0] {
+            if matches!(own.batch(batch)?, After::Leaves) {
+                break;
+            }
+        }
+        assert_eq!(own.rows, expected);
+    }
+    assert_eq!(ctx.memory_pool().reserved(), 0);
+    Ok(())
+}
+
 #[test]
 fn partition_count_tracks_size_and_memory() {
     use super::sub_partition_bits;
@@ -1484,6 +1552,10 @@ fn fused_sizing_keeps_both_key_layouts_aligned() -> Result<()> {
     let ctx = limited(config, 1 << 20)?;
     let small = super::try_plan(&plan, &ctx).unwrap();
     assert!(small.subs() > large.subs());
+    // The same input can probe a larger partial only where staging
+    // all its rows still leaves room for the table.
+    assert_eq!(small.probe_bytes, 0);
+    assert_eq!(large.probe_bytes, super::FALLBACK_BYTES);
     for fused in [large, small] {
         let nulls = fused.nulls.as_ref().unwrap();
         assert_eq!(nulls.subs(), fused.subs());
