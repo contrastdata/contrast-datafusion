@@ -30,7 +30,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::Poll;
 
-use arrow::datatypes::SchemaRef;
+use arrow::datatypes::{DataType, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use datafusion_common::{Result, ScalarValue};
 use datafusion_physical_expr::expressions::{DynamicFilterPhysicalExpr, Literal};
@@ -198,10 +198,15 @@ impl AdaptiveRowFilters {
             mut after_decoding,
             static_after_decoding,
             verified_stops,
-        } = self.place_conjuncts(&conjunction(conjuncts.to_vec()), projected, |roots| {
-            root_column_bytes(roots, metadata) as f64
-                / metadata.file_metadata().num_rows().max(1) as f64
-        });
+        } = self.place_in_file(
+            &conjunction(conjuncts.to_vec()),
+            file_schema,
+            projected,
+            |roots| {
+                root_column_bytes(roots, metadata) as f64
+                    / metadata.file_metadata().num_rows().max(1) as f64
+            },
+        );
         // The dynamic conjuncts follow the static ones on the decoded batches,
         // and a file that records after decoding notes the rows the static
         // ones keep there before the dynamic ones see them.
@@ -299,9 +304,10 @@ impl AdaptiveRowFilters {
     /// Where the next file evaluates the conjuncts of `predicate`, of which the scan
     /// outputs the `projected` file columns; `column_bytes` gives the compressed
     /// bytes a row of file columns takes.
-    fn place_conjuncts(
+    fn place_in_file(
         &self,
         predicate: &Arc<dyn PhysicalExpr>,
+        file_schema: &Schema,
         projected: &[usize],
         column_bytes: impl Fn(&[usize]) -> f64,
     ) -> PlacedConjuncts {
@@ -315,12 +321,15 @@ impl AdaptiveRowFilters {
                 None => {}
             }
         }
-        let keys: Vec<Key> = fixed
-            .iter()
-            .map(|conjunct| Key::Static(hash(conjunct)))
-            .collect();
         let mut placed = PlacedConjuncts::default();
-        placed.place_static(fixed, &keys, &self.counts, files, projected, &column_bytes);
+        placed.place_static(
+            fixed,
+            file_schema,
+            &self.counts,
+            files,
+            projected,
+            &column_bytes,
+        );
         placed.static_after_decoding = placed.after_decoding.len();
         let verified_probe = !self.no_verified_probe.load(Ordering::Relaxed);
         placed.place_dynamic(
@@ -336,7 +345,7 @@ impl AdaptiveRowFilters {
 }
 
 impl PlacedConjuncts {
-    /// Places the static conjuncts `fixed`, known by `keys`. One is evaluated while
+    /// Places the static conjuncts `fixed`. One is evaluated while
     /// decoding if the rows it rejects spare decoding output columns that no static
     /// conjunct reads, or the other conjuncts' columns where those outweigh its
     /// own, and it has proved that it pays or, before it is measured, promises to;
@@ -345,12 +354,16 @@ impl PlacedConjuncts {
     fn place_static(
         &mut self,
         fixed: Vec<&Arc<dyn PhysicalExpr>>,
-        keys: &[Key],
+        file_schema: &Schema,
         counts: &Mutex<HashMap<Key, Arc<Counts>>>,
         files: u64,
         projected: &[usize],
         column_bytes: &impl Fn(&[usize]) -> f64,
     ) {
+        let keys: Vec<Key> = fixed
+            .iter()
+            .map(|conjunct| Key::Static(hash(conjunct)))
+            .collect();
         let reads: Vec<Vec<usize>> =
             fixed.iter().map(|conjunct| columns(conjunct)).collect();
         let read: HashSet<usize> = reads.iter().flatten().copied().collect();
@@ -366,7 +379,26 @@ impl PlacedConjuncts {
                     .filter(|index| !read.contains(index))
                     .collect();
                 let read: Vec<usize> = read.iter().copied().collect();
-                column_bytes(&saved) >= column_bytes(&read) * PROMISING_RATIO
+                // The decoder caches a projected view as a 16-byte descriptor
+                // per row even when its dictionary indices take a fraction of
+                // a bit. Before we have a sample, require the columns we might
+                // skip to cover at least that buffer. A measured filter still
+                // earns its place by rejecting long runs.
+                let views = read
+                    .iter()
+                    .filter(|&&index| {
+                        projected.contains(&index)
+                            && file_schema.fields().get(index).is_some_and(|field| {
+                                matches!(
+                                    field.data_type(),
+                                    DataType::Utf8View | DataType::BinaryView
+                                )
+                            })
+                    })
+                    .count();
+                let cache_bytes = (views * size_of::<u128>()) as f64;
+                column_bytes(&saved)
+                    >= (column_bytes(&read) * PROMISING_RATIO).max(cache_bytes)
             })
         };
         // The share of rows the filters evaluated while decoding keep.
@@ -963,10 +995,21 @@ mod tests {
     use super::counted::SAMPLE_ROWS;
     use super::*;
     use arrow::array::{BooleanArray, Int32Array};
-    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::datatypes::Field;
     use datafusion_expr::ColumnarValue;
     use datafusion_expr::Operator;
     use datafusion_physical_expr::expressions::{BinaryExpr, col, lit};
+
+    impl AdaptiveRowFilters {
+        fn place_conjuncts(
+            &self,
+            predicate: &Arc<dyn PhysicalExpr>,
+            projected: &[usize],
+            column_bytes: impl Fn(&[usize]) -> f64,
+        ) -> PlacedConjuncts {
+            self.place_in_file(predicate, &schema(), projected, column_bytes)
+        }
+    }
 
     fn schema() -> Arc<Schema> {
         Arc::new(Schema::new(vec![
@@ -1810,6 +1853,48 @@ mod tests {
         let file = filters.place_conjuncts(&predicate, &[0, 1], sizes);
         assert_eq!(file.static_row_filters.len(), 1);
         assert_eq!(file.after_decoding.len(), 1);
+    }
+
+    #[test]
+    fn projected_view_cost_only_affects_the_initial_sample() {
+        use arrow::array::StringViewArray;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("label", DataType::Utf8View, false),
+            Field::new("value", DataType::Int32, false),
+        ]));
+        let predicate: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            col("label", &schema).unwrap(),
+            Operator::Eq,
+            lit(ScalarValue::Utf8View(Some("keep".to_owned()))),
+        ));
+        let rows = SAMPLE_ROWS as usize;
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringViewArray::from_iter_values(
+                    (0..rows).map(|i| if i < rows / 8 { "keep" } else { "drop" }),
+                )),
+                Arc::new(Int32Array::from_value(1, rows)),
+            ],
+        )
+        .unwrap();
+        let filters = AdaptiveRowFilters::default();
+        let place = |payload| {
+            filters.place_in_file(&predicate, &schema, &[0, 1], |columns| {
+                columns
+                    .iter()
+                    .map(|&i| if i == 0 { 0.125 } else { payload })
+                    .sum()
+            })
+        };
+        // A wide payload pays even before the filter has been measured.
+        assert_eq!(place(16.0).static_row_filters.len(), 1);
+        let mut first = place(4.0);
+        assert!(first.static_row_filters.is_empty());
+        let measured = first.after_decoding.remove(0);
+        assert_eq!(true_count(kept(&measured, &batch), rows), rows / 8);
+        // The next file can skip the long rejected run even for a narrow payload.
+        assert_eq!(place(4.0).static_row_filters.len(), 1);
     }
 
     #[test]
