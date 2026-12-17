@@ -23,9 +23,10 @@
 //! - A group's partition is the output partition the exchange would send it to (so the output
 //!   is hash partitioned as the plan says), split again by bits of the hash of its key. The
 //!   number of destinations depends on the estimated input size and memory pool.
-//! - Phase 2, one stream per output partition: each of its partitions, split by more bits of
-//!   the hash where it is large, is aggregated in a table that fits the cache, and its groups
-//!   are emitted. A group of one raw row is emitted from that row.
+//! - Phase 2, one stream per output partition, splits large partitions by more hash bits
+//!   to keep the final table in cache. It can skip the split when earlier partitions
+//!   yielded few groups and the memory pool allows it. A group of one raw row is
+//!   emitted from that row.
 //! - The rows of the partitions are reserved in the memory pool. When the pool refuses them,
 //!   phase 1 spills packed partitions and phase 2 reads them back one at a time. If a
 //!   separate null-key map is needed, disk is disabled, or the partial tables suggest
@@ -41,8 +42,8 @@
 //!   batch goes away. Phase 2 borrows from those arenas or from spill replay buffers.
 //!   String view results can share dense buffers; sparse results copy only live strings.
 //!
-//! Not done: a say for the memory pool in what phase 2 holds for a partition, which it
-//! reserves only once it holds it (no more than a partition's rows and their table).
+//! The ordinary phase 2 path still accounts for its table after allocation. Only the
+//! optional shortcut for large partitions needs the pool's approval in advance.
 
 use std::collections::{BinaryHeap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -139,8 +140,8 @@ pub(crate) struct Tuning {
     /// Whether rows that go straight to their partitions go as their key and arguments,
     /// to become states in phase 2.
     pub(crate) raw: bool,
-    /// The rows of a partition that phase 2 aggregates at once: it splits a partition of
-    /// many more by more bits of the hash first. 0 for never.
+    /// Target rows per split in phase 2. A small projected working set can
+    /// avoid splitting a larger partition. Zero disables splitting.
     pub(crate) split_rows: usize,
     /// For tests: the rows of input after which a task of phase 1 acts as if the memory pool
     /// had refused it.
@@ -1404,6 +1405,7 @@ unsafe fn copy_row(from: *const u64, to: *mut u64, stride: usize) {
     // SAFETY: by the contract of this function.
     unsafe {
         match stride {
+            1 => fixed!(1),
             2 => fixed!(2),
             3 => fixed!(3),
             4 => fixed!(4),
@@ -2143,6 +2145,8 @@ impl Fused {
         let total_wall = MetricBuilder::new(&agg.metrics).global_gauge("fused_wall_us");
         let fallbacks =
             MetricBuilder::new(&agg.metrics).global_counter("fused_fallbacks");
+        let direct_rows =
+            MetricBuilder::new(&agg.metrics).global_counter("fused_direct_merge_rows");
         let final_agg = agg.clone();
         let context = Arc::clone(context);
         let reader = Reader {
@@ -2187,8 +2191,8 @@ impl Fused {
             }
             phase1_wall.set_max(run.started().elapsed().as_micros() as usize);
             let elapsed = baseline.elapsed_compute().clone();
-            // What phase 2 holds, a partition at a time: it is reserved after the fact,
-            // as nothing can be done about it then but to say so.
+            // Reconcile the phase 2 buffers after each reduction, releasing any
+            // excess reserved to skip a split before yielding a batch.
             let held = run.shared.reservation.new_empty();
             let subs = plan.subs();
             let mut batches = vec![];
@@ -2244,11 +2248,11 @@ impl Fused {
                         }
                     }
                     let timer = elapsed.timer();
-                    let input = Partition { states: bufs, raws };
+                    let input = Partition::new(bufs, raws);
                     // The stream now owns these blocks. Keep them charged while
                     // earlier parts are emitted, even if the consumer pauses.
                     let pending = run.shared.reservation.split(input.bytes());
-                    let parts = phase2.partition(input);
+                    let parts = phase2.partition(input, Some((&held, &direct_rows)));
                     pending.resize(parts.iter().map(Partition::bytes).sum());
                     timer.done();
                     for part in parts {
@@ -5206,9 +5210,19 @@ impl TopKBound {
 struct Partition {
     states: Vec<PartBuf>,
     raws: Vec<PartBuf>,
+    /// A sizing hint only for a partition whose split was skipped.
+    initial_groups: Option<usize>,
 }
 
 impl Partition {
+    fn new(states: Vec<PartBuf>, raws: Vec<PartBuf>) -> Self {
+        Self {
+            states,
+            raws,
+            initial_groups: None,
+        }
+    }
+
     fn bytes(&self) -> usize {
         self.states
             .iter()
@@ -5216,6 +5230,49 @@ impl Partition {
             .map(|buf| buf.bytes)
             .sum()
     }
+}
+
+/// Observations from completed hash partitions of this output. Rows with
+/// null keys have their own reducer. No estimate affects group membership.
+#[derive(Default)]
+struct Reduction {
+    rows: usize,
+    groups: usize,
+}
+
+impl Reduction {
+    /// Allow twice the observed group rate for skew. Only consider strong
+    /// reduction (at least eight rows per group) and cap the work between
+    /// yields at 64 split targets even if the first partition had one key.
+    fn direct(&self, rows: usize, stride: usize, target: usize) -> Option<usize> {
+        if self.rows < target
+            || rows > target.saturating_mul(64)
+            || self.groups > self.rows / 8
+        {
+            return None;
+        }
+        let groups = rows.checked_mul(self.groups)?.div_ceil(self.rows) * 2;
+        // Budget a narrow split (one key, address and about two slots per
+        // row). Wider keys and states fit proportionally fewer groups.
+        let words = groups * (stride + 1) + slots_for(groups);
+        (words <= target.saturating_mul(4)).then_some(groups)
+    }
+
+    /// Even if every row turns out to be distinct, make room for the slot
+    /// table and group addresses. A promoted raw group also needs a packed
+    /// state and keeps its old address until emission. The caller resizes
+    /// this reservation to the actual buffers immediately after reduction.
+    fn reservation(rows: usize, raw: usize, stride: usize) -> usize {
+        let promoted = if raw == 0 { 0 } else { (raw / 2 + 1) * stride };
+        // Address vectors can grow geometrically. At most one address
+        // per input row across both lists, including promoted groups.
+        (slots_for(rows) + 2 * rows + promoted) * size_of::<u64>()
+    }
+}
+
+/// The final table fills to 13/16 and probes up to 1024 rows at a time.
+fn slots_for(groups: usize) -> usize {
+    (groups * 16 / 13 + 1).next_power_of_two().max(1 << 10)
 }
 
 /// Phase 2 of one output partition.
@@ -5234,6 +5291,7 @@ struct Phase2 {
     hashes: Vec<u64>,
     into: Vec<usize>,
     from: Vec<usize>,
+    reduction: Reduction,
     /// Groups of sub-partitions too small to make a batch.
     carry: Vec<u64>,
     /// The raw rows that are groups: a group that only raw rows are of is its first until it
@@ -5253,12 +5311,11 @@ impl Phase2 {
         batch_size: usize,
         batches: &mut Vec<RecordBatch>,
     ) -> Result<()> {
-        let (states, raws) = (&mut part.states, &mut part.raws);
         match self.plan.k {
-            1 => self.aggregate::<1>(states, raws)?,
-            2 => self.aggregate::<2>(states, raws)?,
-            3 => self.aggregate::<3>(states, raws)?,
-            _ => self.aggregate::<4>(states, raws)?,
+            1 => self.aggregate::<1>(&mut part)?,
+            2 => self.aggregate::<2>(&mut part)?,
+            3 => self.aggregate::<3>(&mut part)?,
+            _ => self.aggregate::<4>(&mut part)?,
         }
         // Group addresses are valid until part drops.
         self.emit(batch_size, batches)
@@ -5272,7 +5329,7 @@ impl Phase2 {
         batch_size: usize,
         batches: &mut Vec<RecordBatch>,
     ) -> Result<()> {
-        for part in self.partition(Partition { states, raws }) {
+        for part in self.partition(Partition::new(states, raws), None) {
             self.reduce(part, batch_size, batches)?;
         }
         Ok(())
@@ -5304,6 +5361,7 @@ impl Phase2 {
         Self {
             plan,
             topk: None,
+            reduction: Reduction::default(),
             buffers: vec![],
             slots: vec![],
             heads: vec![],
@@ -5366,7 +5424,11 @@ impl Phase2 {
 
     /// Split large partitions by additional hash bits to keep the final
     /// tables in cache. The caller holds the strings across all parts.
-    fn partition(&self, input: Partition) -> Vec<Partition> {
+    fn partition(
+        &self,
+        mut input: Partition,
+        in_memory: Option<(&MemoryReservation, &Count)>,
+    ) -> Vec<Partition> {
         let rows: usize = input
             .states
             .iter()
@@ -5376,6 +5438,17 @@ impl Phase2 {
         let most = self.plan.tuning.split_rows;
         if most == 0 || rows <= most.saturating_add(most / 2) {
             return vec![input];
+        }
+        if let Some((held, direct_rows)) = in_memory
+            && let Some(groups) = self.reduction.direct(rows, self.plan.stride(), most)
+        {
+            let raw_rows: usize = input.raws.iter().map(|buf| buf.rows).sum();
+            let bytes = Reduction::reservation(rows, raw_rows, self.plan.stride());
+            if held.try_grow_optional(bytes).is_ok() {
+                input.initial_groups = Some(groups);
+                direct_rows.add(rows);
+                return vec![input];
+            }
         }
         let ways = rows.div_ceil(most).next_power_of_two().clamp(2, 256);
         match self.plan.k {
@@ -5432,20 +5505,13 @@ impl Phase2 {
         states
             .into_iter()
             .zip(raws)
-            .map(|(state, raw)| Partition {
-                states: vec![state],
-                raws: vec![raw],
-            })
+            .map(|(state, raw)| Partition::new(vec![state], vec![raw]))
             .collect()
     }
 
-    /// Aggregates the rows of one sub-partition in place and leaves the addresses of its
-    /// groups' rows in `heads`. They hold until `bufs` is dropped.
-    fn aggregate<const K: usize>(
-        &mut self,
-        bufs: &mut [PartBuf],
-        raws: &mut [PartBuf],
-    ) -> Result<()> {
+    /// Aggregate in place. Group addresses remain valid while `part` lives.
+    fn aggregate<const K: usize>(&mut self, part: &mut Partition) -> Result<()> {
+        let (bufs, raws) = (&mut part.states, &mut part.raws);
         self.heads.clear();
         self.raw_heads.clear();
         self.any_dead = false;
@@ -5460,9 +5526,8 @@ impl Phase2 {
         // The rows bound the groups from above. Where they are many more than the groups a
         // table sized for them would not fit the cache, so it starts no larger than
         // `final_slots` and grows. It fills to 13/16.
-        let cap = (rows * 16 / 13 + 1)
-            .next_power_of_two()
-            .clamp(1 << 10, plan.tuning.final_slots.max(1 << 10));
+        let cap = slots_for(part.initial_groups.unwrap_or(rows))
+            .min(plan.tuning.final_slots.max(1 << 10));
         self.slots.clear();
         self.slots.resize(cap, 0);
         const CHUNK: usize = 1024;
@@ -5558,9 +5623,14 @@ impl Phase2 {
                 }
             }
         }
+        // Count before top-k pruning. A raw group promoted to a state
+        // stays in raw_heads, so count only the states we have now.
+        let states = self.heads.len();
         if raw_rows > 0 {
             self.aggregate_raw::<K>(raws, raw_rows)?;
         }
+        self.reduction.rows += rows;
+        self.reduction.groups += states + self.raw_heads.len();
         Ok(())
     }
 
