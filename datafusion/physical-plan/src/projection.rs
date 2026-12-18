@@ -7,7 +7,7 @@
 //! of a projection on table `t1` where the expressions `a`, `b`, and `a+b` are the
 //! projection expressions. `SELECT` without `FROM` will only evaluate expressions.
 
-use super::expressions::Column;
+use super::expressions::{Column, LambdaExpr};
 use super::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
 use super::{
     DisplayAs, ExecutionPlanProperties, PlanProperties, RecordBatchStream,
@@ -1075,14 +1075,80 @@ pub fn remove_unnecessary_projections(
         if projection.overrides_metadata() {
             return Ok(Transformed::no(plan));
         }
-        // Otherwise, check if we can push it under its child(ren):
-        projection
+        // Otherwise, check if we can push it under its child(ren), or else narrow
+        // its child to the columns it reads:
+        match projection
             .input()
             .try_swapping_with_projection(projection)?
+        {
+            Some(swapped) => Some(swapped),
+            None => try_narrow_projection_input(projection)?,
+        }
     } else {
         return Ok(Transformed::no(plan));
     };
     Ok(maybe_modified.map_or_else(|| Transformed::no(plan), Transformed::yes))
+}
+
+/// Narrows the input of `projection` to the columns that `projection` reads, if the input takes a
+/// projection of only those columns. This is for a projection that cannot move below its input,
+/// as one computing more columns than it reads: its input otherwise produces every column it has,
+/// read or not, and carries them through every operator below.
+fn try_narrow_projection_input(
+    projection: &ProjectionExec,
+) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    let input = projection.input();
+    let input_schema = input.schema();
+    let mut reads = vec![false; input_schema.fields().len()];
+    for proj_expr in projection.expr() {
+        // A lambda's body names columns of the lambda's own arguments.
+        let mut narrowable = true;
+        proj_expr.expr.apply(|expr| {
+            if expr.is::<LambdaExpr>() {
+                narrowable = false;
+                return Ok(TreeNodeRecursion::Stop);
+            }
+            if let Some(column) = expr.downcast_ref::<Column>()
+                && let Some(read) = reads.get_mut(column.index())
+            {
+                *read = true;
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        if !narrowable {
+            return Ok(None);
+        }
+    }
+    if reads.iter().all(|&read| read) || !reads.iter().any(|&read| read) {
+        return Ok(None);
+    }
+
+    let mut narrowing_exprs = Vec::new();
+    for (index, field) in input_schema.fields().iter().enumerate() {
+        if reads[index] {
+            narrowing_exprs.push(ProjectionExpr {
+                expr: Arc::new(Column::new(field.name(), index)) as _,
+                alias: field.name().clone(),
+            });
+        }
+    }
+    let narrowing = ProjectionExec::try_new(narrowing_exprs.clone(), Arc::clone(input))?;
+    let Some(narrowed) = input.try_swapping_with_projection(&narrowing)? else {
+        return Ok(None);
+    };
+
+    let mut new_exprs = Vec::with_capacity(projection.expr().len());
+    for proj_expr in projection.expr() {
+        let Some(expr) = update_expr(&proj_expr.expr, &narrowing_exprs, false)? else {
+            return Ok(None);
+        };
+        new_exprs.push(ProjectionExpr {
+            expr,
+            alias: proj_expr.alias.clone(),
+        });
+    }
+    ProjectionExec::try_new(new_exprs, narrowed)
+        .map(|narrowed| Some(Arc::new(narrowed) as _))
 }
 
 /// Compare the inputs and outputs of the projection. All expressions must be

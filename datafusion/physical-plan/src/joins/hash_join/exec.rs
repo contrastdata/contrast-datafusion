@@ -51,7 +51,7 @@ use crate::joins::visited::Visited;
 use crate::joins::{JoinOn, JoinOnRef, PartitionMode};
 use crate::metrics::{Count, MetricBuilder, MetricCategory, SpillMetrics, Time};
 use crate::projection::{
-    EmbeddedProjection, JoinData, ProjectionExec, try_embed_projection,
+    EmbeddedProjection, JoinData, ProjectionExec, ProjectionExpr, try_embed_projection,
     try_pushdown_through_join_with_column_indices,
 };
 use crate::repartition::REPARTITION_RANDOM_STATE;
@@ -106,8 +106,11 @@ use datafusion_functions_aggregate_common::min_max::{MaxAccumulator, MinAccumula
 use datafusion_physical_expr::equivalence::{
     ProjectionMapping, join_equivalence_properties,
 };
-use datafusion_physical_expr::expressions::{Column, DynamicFilterPhysicalExpr, lit};
+use datafusion_physical_expr::expressions::{
+    Column, DynamicFilterPhysicalExpr, LambdaExpr, LambdaVariable, lit,
+};
 use datafusion_physical_expr::projection::{ProjectionRef, combine_projections};
+use datafusion_physical_expr::utils::collect_columns;
 use datafusion_physical_expr::{PhysicalExpr, PhysicalExprRef};
 
 use datafusion_common::hash_utils::RandomState;
@@ -2504,6 +2507,164 @@ impl HashJoinExec {
         self.projection.is_some()
     }
 
+    /// Returns this join with each input narrowed to the columns that the join reads of it: the
+    /// ones its projection outputs and the ones its keys and filter compare.
+    ///
+    /// A join without a projection outputs every column of its inputs, so only a join with one
+    /// can read less than its inputs produce. An input is narrowed by a [`ProjectionExec`] over
+    /// it, which projection pushdown can then move further down, into the joins and scans below.
+    ///
+    /// Returns `None` if the join reads every column of its inputs, or if it cannot take new
+    /// inputs: it holds a build prepared for its current one, or a dynamic filter over its keys.
+    pub fn try_narrow_inputs(&self) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        let Some(projection) = self.projection.as_deref() else {
+            return Ok(None);
+        };
+        if self.prepared_build.is_some() || self.dynamic_filter.is_some() {
+            return Ok(None);
+        }
+        let has_lambda = |expr: &Arc<dyn PhysicalExpr>| {
+            expr.exists(|expr| Ok(expr.is::<LambdaExpr>() || expr.is::<LambdaVariable>()))
+        };
+        for (left_key, right_key) in &self.on {
+            if has_lambda(left_key)? || has_lambda(right_key)? {
+                return Ok(None);
+            }
+        }
+
+        let mut left_reads = vec![false; self.left.schema().fields().len()];
+        let mut right_reads = vec![false; self.right.schema().fields().len()];
+        let mut read = |side: JoinSide, index: usize| {
+            let reads = match side {
+                JoinSide::Left => &mut left_reads,
+                JoinSide::Right => &mut right_reads,
+                JoinSide::None => return,
+            };
+            if let Some(read) = reads.get_mut(index) {
+                *read = true;
+            }
+        };
+        for &output in projection {
+            if let Some(column) = self.column_indices.get(output) {
+                read(column.side, column.index);
+            }
+        }
+        for (left_key, right_key) in &self.on {
+            for column in collect_columns(left_key) {
+                read(JoinSide::Left, column.index());
+            }
+            for column in collect_columns(right_key) {
+                read(JoinSide::Right, column.index());
+            }
+        }
+        if let Some(filter) = &self.filter {
+            for column in filter.column_indices() {
+                read(column.side, column.index);
+            }
+        }
+
+        let (left, left_positions) = narrow_join_input(&self.left, &left_reads)?;
+        let (right, right_positions) = narrow_join_input(&self.right, &right_reads)?;
+        if left_positions.is_none() && right_positions.is_none() {
+            return Ok(None);
+        }
+        let position = |side: JoinSide, index: usize| -> Result<usize> {
+            let positions = match side {
+                JoinSide::Left => &left_positions,
+                JoinSide::Right => &right_positions,
+                JoinSide::None => return Ok(index),
+            };
+            match positions {
+                None => Ok(index),
+                Some(positions) => {
+                    positions.get(index).copied().flatten().ok_or_else(|| {
+                        internal_datafusion_err!(
+                            "Join input column {index} was narrowed away"
+                        )
+                    })
+                }
+            }
+        };
+        let remap = |expr: &Arc<dyn PhysicalExpr>, side: JoinSide| {
+            Arc::clone(expr)
+                .transform(|expr| {
+                    let Some(column) = expr.downcast_ref::<Column>() else {
+                        return Ok(Transformed::no(expr));
+                    };
+                    let index = position(side, column.index())?;
+                    Ok(Transformed::yes(
+                        Arc::new(Column::new(column.name(), index))
+                            as Arc<dyn PhysicalExpr>,
+                    ))
+                })
+                .map(|transformed| transformed.data)
+        };
+        let on = self
+            .on
+            .iter()
+            .map(|(left_key, right_key)| {
+                Ok((
+                    remap(left_key, JoinSide::Left)?,
+                    remap(right_key, JoinSide::Right)?,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let filter = self
+            .filter
+            .as_ref()
+            .map(|filter| -> Result<JoinFilter> {
+                let column_indices = filter
+                    .column_indices()
+                    .iter()
+                    .map(|column| {
+                        Ok(ColumnIndex {
+                            index: position(column.side, column.index)?,
+                            side: column.side,
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(JoinFilter::new(
+                    Arc::clone(filter.expression()),
+                    column_indices,
+                    Arc::clone(filter.schema()),
+                ))
+            })
+            .transpose()?;
+
+        // The same output columns, at their places in the narrowed inputs' join.
+        let (_, narrowed_columns) =
+            build_join_schema(&left.schema(), &right.schema(), &self.join_type);
+        let projection = projection
+            .iter()
+            .map(|&output| {
+                let column = self.column_indices.get(output).ok_or_else(|| {
+                    internal_datafusion_err!(
+                        "Join projection column {output} is out of range"
+                    )
+                })?;
+                let index = position(column.side, column.index)?;
+                narrowed_columns
+                    .iter()
+                    .position(|narrowed| {
+                        narrowed.side == column.side && narrowed.index == index
+                    })
+                    .ok_or_else(|| {
+                        internal_datafusion_err!(
+                            "Join output column {output} has no place after narrowing"
+                        )
+                    })
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        self.builder()
+            .with_new_children(vec![left, right])?
+            .with_on(on)
+            .with_filter(filter)
+            .with_projection(Some(projection))
+            .build_exec()
+            .map(Some)
+    }
+
     /// Return new instance of [HashJoinExec] with the given projection.
     pub fn with_projection(&self, projection: Option<Vec<usize>>) -> Result<Self> {
         let projection = projection.map(Into::into);
@@ -3680,14 +3841,10 @@ impl ExecutionPlan for HashJoinExec {
         &self,
         projection: &ProjectionExec,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
-        // TODO: currently if there is projection in HashJoinExec, we can't push down projection to left or right input. Maybe we can pushdown the mixed projection later.
+        // A join with a projection of its own composes `projection` with it. Projection pushdown
+        // then narrows its inputs to what it reads (see `try_narrow_inputs`).
         if self.contains_projection() {
-            // A join reorder may already have narrowed or permuted the output.
-            // An empty projection needs no column mapping through that projection.
-            if projection.expr().is_empty() {
-                return try_embed_projection(projection, self);
-            }
-            return Ok(None);
+            return try_embed_projection(projection, self);
         }
         if self.prepared_build.is_some() {
             return try_embed_projection(projection, self);
@@ -6121,6 +6278,35 @@ fn build_in_memory(
     Ok(data)
 }
 
+/// Where each column of a plan went when it was narrowed, if it was kept.
+type ColumnPositions = Vec<Option<usize>>;
+
+/// `input` narrowed to the columns in `reads`, and where each of its columns went, or `input`
+/// and `None` if it keeps all of them. An input of which the join reads no column keeps them all,
+/// since a join's inputs need columns.
+fn narrow_join_input(
+    input: &Arc<dyn ExecutionPlan>,
+    reads: &[bool],
+) -> Result<(Arc<dyn ExecutionPlan>, Option<ColumnPositions>)> {
+    if reads.iter().all(|&read| read) || !reads.iter().any(|&read| read) {
+        return Ok((Arc::clone(input), None));
+    }
+    let schema = input.schema();
+    let mut positions = vec![None; reads.len()];
+    let mut exprs = Vec::new();
+    for (index, field) in schema.fields().iter().enumerate() {
+        if reads.get(index).copied().unwrap_or(true) {
+            positions[index] = Some(exprs.len());
+            exprs.push(ProjectionExpr {
+                expr: Arc::new(Column::new(field.name(), index)) as Arc<dyn PhysicalExpr>,
+                alias: field.name().clone(),
+            });
+        }
+    }
+    let narrowed = ProjectionExec::try_new(exprs, Arc::clone(input))?;
+    Ok((Arc::new(narrowed), Some(positions)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8354,7 +8540,7 @@ mod tests {
         )?
         .with_projection(Some(vec![3, 1]))?;
         let project = ProjectionExec::try_new(
-            Vec::<crate::projection::ProjectionExpr>::new(),
+            Vec::<ProjectionExpr>::new(),
             Arc::new(join.builder().build()?),
         )?;
         let pushed = join.try_swapping_with_projection(&project)?.unwrap();
