@@ -1294,9 +1294,9 @@ fn test_hash_join_after_projection() -> Result<()> {
         actual,
         @r"
     ProjectionExec: expr=[c@0 as c_from_left, b@1 as b_from_left, a@2 as a_from_left, c@3 as c_from_right]
-      HashJoinExec: mode=Auto, join_type=Inner, on=[(b@1, c@2)], filter=b_left_inter@0 - 1 + a_right_inter@1 <= a_right_inter@1 + c_left_inter@2, projection=[c@2, b@1, a@0, c@7]
-        DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c, d, e], file_type=csv, has_header=false
-        DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c, d, e], file_type=csv, has_header=false
+      HashJoinExec: mode=Auto, join_type=Inner, on=[(b@1, c@1)], filter=b_left_inter@0 - 1 + a_right_inter@1 <= a_right_inter@1 + c_left_inter@2, projection=[c@2, b@1, a@0, c@4]
+        DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c], file_type=csv, has_header=false
+        DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, c], file_type=csv, has_header=false
     "
     );
 
@@ -1321,9 +1321,9 @@ fn test_hash_join_after_projection() -> Result<()> {
     assert_snapshot!(
         actual,
         @r"
-    HashJoinExec: mode=Auto, join_type=Inner, on=[(b@1, c@2)], filter=b_left_inter@0 - 1 + a_right_inter@1 <= a_right_inter@1 + c_left_inter@2, projection=[a@0, b@1, c@2, c@7]
-      DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c, d, e], file_type=csv, has_header=false
-      DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c, d, e], file_type=csv, has_header=false
+    HashJoinExec: mode=Auto, join_type=Inner, on=[(b@1, c@1)], filter=b_left_inter@0 - 1 + a_right_inter@1 <= a_right_inter@1 + c_left_inter@2, projection=[a@0, b@1, c@2, c@4]
+      DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c], file_type=csv, has_header=false
+      DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, c], file_type=csv, has_header=false
     "
     );
 
@@ -1733,12 +1733,207 @@ fn test_hash_join_empty_projection_embeds() -> Result<()> {
 
     // The empty projection should be embedded into the HashJoinExec,
     // resulting in projection=[] on the join and no ProjectionExec wrapper.
+    // The join then reads only its keys of its inputs.
     assert_snapshot!(
         actual,
         @r"
     HashJoinExec: mode=CollectLeft, join_type=Right, on=[(a@0, a@0)], projection=[]
-      DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c, d, e], file_type=csv, has_header=false
-      DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b, c, d, e], file_type=csv, has_header=false
+      DataSourceExec: file_groups={1 group: [[x]]}, projection=[a], file_type=csv, has_header=false
+      DataSourceExec: file_groups={1 group: [[x]]}, projection=[a], file_type=csv, has_header=false
+    "
+    );
+
+    Ok(())
+}
+
+/// A join with a projection of its own reads less than its inputs produce. Projection pushdown
+/// composes the projection above with the join's, narrows the join's inputs to what the join
+/// reads, and carries that down into the join below and the scans.
+#[test]
+fn test_hash_join_with_projection_narrows_its_inputs() -> Result<()> {
+    // t1 JOIN t2 ON t1.a = t2.a, without a projection: every column of both.
+    let inner = Arc::new(HashJoinExec::try_new(
+        create_simple_csv_exec(),
+        create_simple_csv_exec(),
+        vec![(Arc::new(Column::new("a", 0)), Arc::new(Column::new("a", 0)))],
+        None,
+        &JoinType::Inner,
+        None,
+        PartitionMode::Auto,
+        NullEquality::NullEqualsNothing,
+        false,
+    )?);
+    // ... JOIN t3 ON t2.b = t3.b, keeping t1.c, t2.b, t2.d and t3.e.
+    let outer = Arc::new(HashJoinExec::try_new(
+        inner,
+        create_simple_csv_exec(),
+        vec![(Arc::new(Column::new("b", 6)), Arc::new(Column::new("b", 1)))],
+        None,
+        &JoinType::Inner,
+        Some(vec![2, 6, 8, 14]),
+        PartitionMode::Auto,
+        NullEquality::NullEqualsNothing,
+        false,
+    )?);
+    // SELECT t1.c, t3.e: t2.b is only a key and t2.d is read by nothing.
+    let projection: Arc<dyn ExecutionPlan> = Arc::new(ProjectionExec::try_new(
+        vec![
+            ProjectionExpr::new(Arc::new(Column::new("c", 0)), "c"),
+            ProjectionExpr::new(Arc::new(Column::new("e", 3)), "e"),
+        ],
+        outer,
+    )?);
+
+    let after_optimize =
+        ProjectionPushdown::new().optimize(projection, &ConfigOptions::new())?;
+    let after_optimize_string = displayable(after_optimize.as_ref())
+        .indent(true)
+        .to_string();
+    let actual = after_optimize_string.trim();
+
+    assert_snapshot!(
+        actual,
+        @r"
+    HashJoinExec: mode=Auto, join_type=Inner, on=[(b@1, b@0)], projection=[c@0, e@3]
+      HashJoinExec: mode=Auto, join_type=Inner, on=[(a@0, a@0)], projection=[c@1, b@3]
+        DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, c], file_type=csv, has_header=false
+        DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b], file_type=csv, has_header=false
+      DataSourceExec: file_groups={1 group: [[x]]}, projection=[b, e], file_type=csv, has_header=false
+    "
+    );
+
+    Ok(())
+}
+
+/// A join with a projection of its own narrows its inputs also without a projection above it.
+#[test]
+fn test_hash_join_with_projection_under_another_operator_narrows_its_inputs() -> Result<()>
+{
+    let join: Arc<dyn ExecutionPlan> = Arc::new(HashJoinExec::try_new(
+        create_simple_csv_exec(),
+        create_simple_csv_exec(),
+        vec![(Arc::new(Column::new("a", 0)), Arc::new(Column::new("b", 1)))],
+        None,
+        &JoinType::Left,
+        Some(vec![2, 9]),
+        PartitionMode::CollectLeft,
+        NullEquality::NullEqualsNothing,
+        false,
+    )?);
+    let plan: Arc<dyn ExecutionPlan> = Arc::new(CoalescePartitionsExec::new(join));
+
+    let after_optimize =
+        ProjectionPushdown::new().optimize(plan, &ConfigOptions::new())?;
+    let after_optimize_string = displayable(after_optimize.as_ref())
+        .indent(true)
+        .to_string();
+    let actual = after_optimize_string.trim();
+
+    assert_snapshot!(
+        actual,
+        @r"
+    CoalescePartitionsExec
+      HashJoinExec: mode=CollectLeft, join_type=Left, on=[(a@0, b@0)], projection=[c@1, e@3]
+        DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, c], file_type=csv, has_header=false
+        DataSourceExec: file_groups={1 group: [[x]]}, projection=[b, e], file_type=csv, has_header=false
+    "
+    );
+
+    Ok(())
+}
+
+/// A join reads every column of its inputs that its projection, keys or filter name, and is
+/// left as it is when that is all of them.
+#[test]
+fn test_hash_join_reading_all_of_its_inputs_is_unchanged() -> Result<()> {
+    let join: Arc<dyn ExecutionPlan> = Arc::new(HashJoinExec::try_new(
+        create_projecting_csv_exec(),
+        create_projecting_csv_exec(),
+        vec![(Arc::new(Column::new("d", 0)), Arc::new(Column::new("d", 0)))],
+        Some(JoinFilter::new(
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("c", 0)),
+                Operator::Lt,
+                Arc::new(Column::new("b", 1)),
+            )),
+            vec![
+                ColumnIndex {
+                    index: 1,
+                    side: JoinSide::Left,
+                },
+                ColumnIndex {
+                    index: 2,
+                    side: JoinSide::Right,
+                },
+            ],
+            Arc::new(Schema::new(vec![
+                Field::new("c", DataType::Int32, true),
+                Field::new("b", DataType::Int32, true),
+            ])),
+        )),
+        &JoinType::Inner,
+        Some(vec![2, 4]),
+        PartitionMode::CollectLeft,
+        NullEquality::NullEqualsNothing,
+        false,
+    )?);
+    let plan: Arc<dyn ExecutionPlan> = Arc::new(CoalescePartitionsExec::new(join));
+    let initial = displayable(plan.as_ref()).indent(true).to_string();
+
+    let after_optimize =
+        ProjectionPushdown::new().optimize(plan, &ConfigOptions::new())?;
+    let after_optimize_string = displayable(after_optimize.as_ref())
+        .indent(true)
+        .to_string();
+    assert_eq!(after_optimize_string, initial);
+
+    Ok(())
+}
+
+/// A projection that computes more columns than it reads stays above its input, but narrows the
+/// input to the columns it reads.
+#[test]
+fn test_projection_narrows_an_input_it_stays_above() -> Result<()> {
+    let csv = create_simple_csv_exec();
+    let schema = csv.schema();
+    let repartition: Arc<dyn ExecutionPlan> = Arc::new(RepartitionExec::try_new(
+        csv,
+        Partitioning::RoundRobinBatch(4),
+    )?);
+    let a = || Arc::new(Column::new("a", 0)) as Arc<dyn PhysicalExpr>;
+    let b = || Arc::new(Column::new("b", 1)) as Arc<dyn PhysicalExpr>;
+    // Six columns of the input's five, reading two of them.
+    let projection: Arc<dyn ExecutionPlan> = Arc::new(ProjectionExec::try_new(
+        vec![
+            ProjectionExpr::new(a(), "a"),
+            ProjectionExpr::new(b(), "b"),
+            ProjectionExpr::new(binary(a(), Operator::Plus, b(), &schema)?, "sum"),
+            ProjectionExpr::new(
+                binary(a(), Operator::Minus, b(), &schema)?,
+                "difference",
+            ),
+            ProjectionExpr::new(
+                binary(a(), Operator::Multiply, b(), &schema)?,
+                "product",
+            ),
+            ProjectionExpr::new(binary(a(), Operator::Divide, b(), &schema)?, "quotient"),
+        ],
+        repartition,
+    )?);
+
+    let after_optimize =
+        ProjectionPushdown::new().optimize(projection, &ConfigOptions::new())?;
+    let after_optimize_string = displayable(after_optimize.as_ref())
+        .indent(true)
+        .to_string();
+    let actual = after_optimize_string.trim();
+
+    assert_snapshot!(
+        actual,
+        @r"
+    ProjectionExec: expr=[a@0 as a, b@1 as b, a@0 + b@1 as sum, a@0 - b@1 as difference, a@0 * b@1 as product, a@0 / b@1 as quotient]
+      RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+        DataSourceExec: file_groups={1 group: [[x]]}, projection=[a, b], file_type=csv, has_header=false
     "
     );
 

@@ -421,9 +421,9 @@ logical_plan
 05)----SubqueryAlias: t2
 06)------TableScan: t_list_str projection=[l]
 physical_plan
-01)HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(l@0, CAST(t2.l AS List(Int64))@1)], projection=[l@0]
+01)HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(l@0, CAST(t2.l AS List(Int64))@0)], projection=[l@0]
 02)--DataSourceExec: partitions=1, partition_sizes=[1]
-03)--ProjectionExec: expr=[l@0 as l, CAST(l@0 AS List(Int64)) as CAST(t2.l AS List(Int64))]
+03)--ProjectionExec: expr=[CAST(l@0 AS List(Int64)) as CAST(t2.l AS List(Int64))]
 04)----DataSourceExec: partitions=1, partition_sizes=[1]
 
 # List in UNION uses type union coercion (string preferred).
