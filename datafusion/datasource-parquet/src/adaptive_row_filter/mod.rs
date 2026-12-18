@@ -51,6 +51,9 @@ use self::counted::{BaselineExpr, CountedExpr, Counts, DeferredExpr, MIN_MEAN_RU
 use crate::row_filter::{is_row_filter_candidate, root_column_bytes};
 use crate::row_group_filter::{proven_by_statistics, proving_predicate};
 
+/// Bytes occupied by one decoded Arrow string or binary view.
+const VIEW_BYTES: usize = size_of::<u128>();
+
 /// Files a scan opens after a filter proved not to pay before it is sampled
 /// again.
 const RESAMPLE_FILES: u64 = 16;
@@ -370,17 +373,29 @@ impl PlacedConjuncts {
         let read: HashSet<usize> = reads.iter().flatten().copied().collect();
         // Only price the other output columns when sampling or weighing
         // the cost of caching a projected view. Share the work across conjuncts.
-        let saved_bytes = LazyCell::new(|| {
-            let saved: Vec<_> = projected
+        let saved = LazyCell::new(|| {
+            projected
                 .iter()
                 .copied()
                 .filter(|index| !read.contains(index))
-                .collect();
-            column_bytes(&saved)
+                .collect::<Vec<_>>()
         });
+        let saved_bytes = LazyCell::new(|| column_bytes(&saved));
         let promising = LazyCell::new(|| {
             let read: Vec<_> = read.iter().copied().collect();
             *saved_bytes >= column_bytes(&read) * PROMISING_RATIO
+        });
+        // Dictionary encoding can hide a wide output too. Keep the ordinary
+        // decision if the other columns already fill a view per decoded row.
+        // For variable-width or nested data we cannot establish a narrow row.
+        let narrow_payload = LazyCell::new(|| {
+            saved
+                .iter()
+                .try_fold(0usize, |width, &i| {
+                    let field = file_schema.fields().get(i)?;
+                    Some(width + field.data_type().primitive_width()?)
+                })
+                .is_some_and(|width| width < VIEW_BYTES)
         });
         // The share of rows the filters evaluated while decoding keep.
         let mut kept = 1.0;
@@ -446,18 +461,7 @@ impl PlacedConjuncts {
                 if !hands_off || !spares_output {
                     return true;
                 }
-                let views = reads[index]
-                    .iter()
-                    .filter(|&&i| {
-                        file_schema.fields().get(i).is_some_and(|field| {
-                            matches!(
-                                field.data_type(),
-                                DataType::Utf8View | DataType::BinaryView
-                            )
-                        })
-                    })
-                    .count();
-                if views == 0 {
+                if !compares_view(conjunct, file_schema) || !*narrow_payload {
                     return true;
                 }
                 // Each cached view takes 16 bytes, however small its dictionary
@@ -469,7 +473,7 @@ impl PlacedConjuncts {
                 } else {
                     counts.mean_run()
                 };
-                run * *saved_bytes >= MIN_MEAN_RUN * (views * size_of::<u128>()) as f64
+                run * *saved_bytes >= MIN_MEAN_RUN * VIEW_BYTES as f64
             };
             match sampled {
                 Some(counts) if !decode_early(&counts) => {
@@ -945,6 +949,33 @@ fn cheapest_first(
         .collect();
     filters.sort_by(|(a, _), (b, _)| a.total_cmp(b));
     filters.into_iter().map(|(_, filter)| filter).collect()
+}
+
+/// Only trade a cache pass for a direct equality or inequality on decoded views.
+/// Pattern matching and computed keys can cost more than the cache saves.
+fn compares_view(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> bool {
+    use datafusion_expr::Operator;
+    use datafusion_physical_expr::expressions::{BinaryExpr, Column};
+
+    let Some(binary) = expr.downcast_ref::<BinaryExpr>() else {
+        return false;
+    };
+    if !matches!(binary.op(), Operator::Eq | Operator::NotEq) {
+        return false;
+    }
+    let column = if binary.right().downcast_ref::<Literal>().is_some() {
+        binary.left()
+    } else if binary.left().downcast_ref::<Literal>().is_some() {
+        binary.right()
+    } else {
+        return false;
+    };
+    column
+        .downcast_ref::<Column>()
+        .and_then(|c| schema.fields().get(c.index()))
+        .is_some_and(|field| {
+            matches!(field.data_type(), DataType::Utf8View | DataType::BinaryView)
+        })
 }
 
 /// The file columns that `filter` reads.
@@ -1927,6 +1958,57 @@ mod tests {
             assert_eq!(true_count(kept(&measured, &batch(rows)), rows), rows / 8);
         }
         assert_eq!(place(4.0).static_row_filters.len(), 1);
+    }
+
+    #[test]
+    fn compressed_payload_width_and_predicate_work_limit_deferral() {
+        use datafusion_physical_expr::expressions::LikeExpr;
+
+        let schema = Schema::new(vec![
+            Field::new("tag", DataType::Utf8View, false),
+            Field::new("x", DataType::Int64, false),
+            Field::new("y", DataType::Int64, false),
+            Field::new("z", DataType::Utf8View, false),
+        ]);
+        let filters = AdaptiveRowFilters::default();
+        let tag = col("tag", &schema).unwrap();
+        let value = lit(ScalarValue::Utf8View(Some("local".into())));
+        let eq: Arc<dyn PhysicalExpr> =
+            Arc::new(BinaryExpr::new(value, Operator::Eq, Arc::clone(&tag)));
+        let like: Arc<dyn PhysicalExpr> = Arc::new(LikeExpr::new(
+            false,
+            false,
+            tag,
+            lit(ScalarValue::Utf8View(Some("l%".into()))),
+        ));
+        let early = |expr: &Arc<dyn PhysicalExpr>, projected: &[usize]| {
+            filters
+                .place_in_file(expr, &schema, projected, |cols| {
+                    cols.iter().map(|&i| if i == 0 { 0.1 } else { 1.0 }).sum()
+                })
+                .static_row_filters
+                .len()
+        };
+        // The encoded values each take only one byte. Two decoded i64s
+        // already cost as much as a view. A variable payload can be wider.
+        assert_eq!(early(&eq, &[0, 1]), 0);
+        assert_eq!(early(&eq, &[0, 1, 2]), 1);
+        assert_eq!(early(&eq, &[0, 3]), 1);
+        assert_eq!(early(&like, &[0, 1]), 1);
+
+        let counts = Arc::new(Counts::new(false));
+        counts.checked.store(SAMPLE_ROWS, Ordering::Relaxed);
+        counts.kept.store(SAMPLE_ROWS / 8, Ordering::Relaxed);
+        counts.runs.store(SAMPLE_ROWS / 64, Ordering::Relaxed);
+        for expr in [&eq, &like] {
+            filters
+                .counts
+                .lock()
+                .insert(Key::Static(hash(expr)), Arc::clone(&counts));
+        }
+        assert_eq!(early(&eq, &[0, 1]), 0);
+        assert_eq!(early(&eq, &[0, 1, 2]), 1);
+        assert_eq!(early(&like, &[0, 1]), 1);
     }
 
     #[test]
