@@ -2729,13 +2729,8 @@ fn topk_condition_salt(
     fetch: usize,
     input: &Arc<dyn ExecutionPlan>,
 ) -> Option<u64> {
-    let mut hasher = DefaultHasher::new();
-    fetch.hash(&mut hasher);
-    for sort in expr.iter() {
-        sort.expr.to_string().hash(&mut hasher);
-        sort.options.descending.hash(&mut hasher);
-        sort.options.nulls_first.hash(&mut hasher);
-    }
+    use crate::fingerprint::{Fingerprinter, NodeFingerprint};
+
     let fixed = |expr: &Arc<dyn PhysicalExpr>| {
         !is_volatile(expr)
             && !expr
@@ -2744,6 +2739,16 @@ fn topk_condition_salt(
                 })
                 .unwrap_or(true)
     };
+    let mut hasher = DefaultHasher::new();
+    fetch.hash(&mut hasher);
+    for sort in expr.iter() {
+        if !fixed(&sort.expr) {
+            return None;
+        }
+        sort.expr.to_string().hash(&mut hasher);
+        sort.options.descending.hash(&mut hasher);
+        sort.options.nulls_first.hash(&mut hasher);
+    }
     let mut node = Arc::clone(input);
     loop {
         let child = match node.children().as_slice() {
@@ -2753,6 +2758,19 @@ fn topk_condition_salt(
             [child] if node.fetch().is_none() => Arc::clone(child),
             _ => return None,
         };
+        // A tracing wrapper downcasts as the operator it traces. Visit
+        // that operator once, through the real edge, and only if the
+        // wrapper explicitly passes on all its rows unchanged.
+        if let Some(delegate) = node.downcast_delegate() {
+            if !std::ptr::addr_eq(delegate, child.as_ref())
+                || node.fingerprint(&mut Fingerprinter::part()).ok()?
+                    != NodeFingerprint::Transparent
+            {
+                return None;
+            }
+            node = child;
+            continue;
+        }
         if let Some(projection) = node.downcast_ref::<ProjectionExec>() {
             for projected in projection.expr() {
                 if !fixed(&projected.expr) {
@@ -5249,6 +5267,85 @@ mod tests {
         Ok(())
     }
 
+    /// An instrumentation node that also exposes its child's downcast identity.
+    #[derive(Debug)]
+    struct Wrapper {
+        input: Arc<dyn ExecutionPlan>,
+        transparent: bool,
+    }
+
+    impl DisplayAs for Wrapper {
+        fn fmt_as(&self, t: DisplayFormatType, f: &mut Formatter) -> fmt::Result {
+            self.input.fmt_as(t, f)
+        }
+    }
+
+    impl ExecutionPlan for Wrapper {
+        fn name(&self) -> &'static str {
+            "Wrapper"
+        }
+
+        fn properties(&self) -> &Arc<PlanProperties> {
+            self.input.properties()
+        }
+
+        fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+            vec![&self.input]
+        }
+
+        fn downcast_delegate(&self) -> Option<&dyn ExecutionPlan> {
+            Some(self.input.as_ref())
+        }
+
+        fn fingerprint(
+            &self,
+            _state: &mut crate::fingerprint::Fingerprinter,
+        ) -> Result<crate::fingerprint::NodeFingerprint, crate::fingerprint::NoFingerprint>
+        {
+            if self.transparent {
+                Ok(crate::fingerprint::NodeFingerprint::Transparent)
+            } else {
+                Err(crate::fingerprint::NoFingerprint::no_rule::<Self>())
+            }
+        }
+
+        fn apply_expressions(
+            &self,
+            _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+        ) -> Result<TreeNodeRecursion> {
+            Ok(TreeNodeRecursion::Continue)
+        }
+
+        fn replace_children(
+            self: Arc<Self>,
+            children: Vec<Arc<dyn ExecutionPlan>>,
+            _: ReplaceChildrenOptions,
+        ) -> Result<Arc<dyn ExecutionPlan>> {
+            Ok(Arc::new(Self {
+                input: Arc::clone(&children[0]),
+                transparent: self.transparent,
+            }))
+        }
+
+        fn with_new_children(
+            self: Arc<Self>,
+            children: Vec<Arc<dyn ExecutionPlan>>,
+        ) -> Result<Arc<dyn ExecutionPlan>> {
+            self.replace_children(
+                children,
+                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+            )
+        }
+
+        fn execute(
+            &self,
+            partition: usize,
+            context: Arc<TaskContext>,
+        ) -> Result<SendableRecordBatchStream> {
+            self.input.execute(partition, context)
+        }
+    }
+
     #[test]
     fn top_k_salts_cover_the_top_k_and_what_its_input_computes() -> Result<()> {
         let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, true)]));
@@ -5281,6 +5378,27 @@ mod tests {
         let filtered = salt(order(false), 10, filter(1, scan())?).unwrap();
         assert_ne!(filtered, base);
         assert_ne!(salt(order(false), 10, filter(2, scan())?), Some(filtered));
+        let wrap = |input, transparent| -> Arc<dyn ExecutionPlan> {
+            Arc::new(Wrapper { input, transparent })
+        };
+        let trace = |input| wrap(input, true);
+        assert_eq!(salt(order(false), 10, trace(scan())), Some(base));
+        let traced = trace(filter(1, trace(scan()))?);
+        assert_eq!(salt(order(false), 10, traced), Some(filtered));
+        // A downcast identity alone says nothing about the rows.
+        assert_eq!(
+            salt(order(false), 10, wrap(filter(1, scan())?, false)),
+            None
+        );
+        let dynamic: Arc<dyn PhysicalExpr> =
+            Arc::new(DynamicFilterPhysicalExpr::new(vec![], lit(true)));
+        let dynamic_filter = FilterExec::try_new(Arc::clone(&dynamic), trace(scan()))?;
+        assert_eq!(
+            salt(order(false), 10, trace(Arc::new(dynamic_filter))),
+            None
+        );
+        let dynamic_key = [PhysicalSortExpr::new_default(dynamic)].into();
+        assert_eq!(salt(dynamic_key, 10, trace(scan())), None);
         let coalesced: Arc<dyn ExecutionPlan> =
             Arc::new(CoalescePartitionsExec::new(scan()));
         assert!(salt(order(false), 10, coalesced).is_some());
@@ -5291,6 +5409,7 @@ mod tests {
         );
         let limited: Arc<dyn ExecutionPlan> =
             Arc::new(CoalescePartitionsExec::new(scan()).with_fetch(Some(5)));
+        assert_eq!(salt(order(false), 10, trace(Arc::clone(&limited))), None);
         assert_eq!(salt(order(false), 10, limited), None);
         let limit: Arc<dyn ExecutionPlan> =
             Arc::new(GlobalLimitExec::new(scan(), 0, Some(5)));

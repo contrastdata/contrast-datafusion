@@ -305,17 +305,13 @@ impl DecoderProjection {
             }
         }
         if observes_output {
-            match self
-                .observed
-                .as_ref()
-                .map(|filter| filter.kept_rows(batch))
-                .transpose()?
-                .flatten()
-            {
-                Some(observed) => observe(Some(&match &kept {
-                    Some(kept) => and(kept, &observed)?,
-                    None => observed,
-                })),
+            // The recorder also checks TopK bounds the adaptive filters
+            // may have skipped. Only surviving rows can match. Keep the
+            // scan's own mask independent of this extra observation.
+            match &self.observed {
+                Some(filter) => {
+                    observe(filter.observed_rows(batch, kept.as_ref())?.as_ref())
+                }
                 None => observe(kept.as_ref()),
             }
         }
@@ -386,6 +382,36 @@ impl BatchFilter {
         kept_rows(&self.expr, &batch.project(&self.columns)?)
     }
 
+    /// Intersect the recorder's bounds with the scan's survivors. Map
+    /// sparse results back to the original batch so that they still line
+    /// up with the file row numbers.
+    fn observed_rows(
+        &self,
+        batch: &RecordBatch,
+        kept: Option<&BooleanArray>,
+    ) -> Result<Option<BooleanArray>> {
+        let Some(mask) = kept else {
+            return self.kept_rows(batch);
+        };
+        // TopK bounds can be cheap numeric comparisons. Compact more
+        // conservatively than for arbitrary dynamic predicates.
+        let count = mask.true_count();
+        if count == 0 {
+            return Ok(Some(mask.clone()));
+        }
+        if count <= batch.num_rows() / 16 {
+            let selected = selected_rows(mask);
+            return Ok(Some(match self.kept_rows_of(batch, &selected)? {
+                Some(rows) => narrow(&selected, &rows),
+                None => mask.clone(),
+            }));
+        }
+        Ok(Some(match self.kept_rows(batch)? {
+            Some(rows) => and(mask, &rows)?,
+            None => mask.clone(),
+        }))
+    }
+
     /// Of the rows of `batch` that `selected` (without NULLs) selects, the
     /// ones the filter keeps, one value for each; `None` if it keeps them all.
     fn kept_rows_of(
@@ -436,5 +462,40 @@ fn kept_rows(
         kept => Ok(Some(
             as_boolean_array(&kept.into_array(batch.num_rows())?)?.clone(),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datafusion_physical_expr::expressions::{Column, lit};
+
+    #[test]
+    fn refining_a_sparse_mask_keeps_original_row_numbers() -> Result<()> {
+        let values = BooleanArray::from_iter((0..64).map(|i| match i {
+            7 => None,
+            25 => Some(false),
+            _ => Some(true),
+        }));
+        let batch = RecordBatch::try_from_iter([("b", Arc::new(values) as _)])?;
+        let column: Arc<dyn PhysicalExpr> = Arc::new(Column::new("b", 0));
+        let filter = BatchFilter::try_new(&column, &batch.schema())?;
+        let mask = BooleanArray::from_iter((0..64).map(|i| match i {
+            2 => None,
+            7 | 9 | 25 | 31 => Some(true),
+            _ => Some(false),
+        }));
+        let rows = filter.observed_rows(&batch, Some(&mask))?.unwrap();
+        assert_eq!(rows.values().set_indices().collect::<Vec<_>>(), [9, 31]);
+        let dense = BooleanArray::from(vec![true; 64]);
+        let all = filter.kept_rows(&batch)?;
+        assert_eq!(filter.observed_rows(&batch, Some(&dense))?, all);
+        assert_eq!(filter.observed_rows(&batch, None)?, all);
+        // A bound may still be pending, in which case it keeps all survivors.
+        let pending = BatchFilter::try_new(&lit(true), &batch.schema())?;
+        assert_eq!(pending.observed_rows(&batch, Some(&mask))?, Some(mask));
+        let empty = BooleanArray::from(vec![false; 64]);
+        assert_eq!(filter.observed_rows(&batch, Some(&empty))?, Some(empty));
+        Ok(())
     }
 }
