@@ -22,7 +22,9 @@ use datafusion_physical_expr::expressions::{Column, LambdaExpr, LambdaVariable};
 use datafusion_physical_expr_common::physical_expr::{PhysicalExpr, is_volatile};
 use datafusion_physical_plan::ExecutionPlan;
 use datafusion_physical_plan::joins::utils::{ColumnIndex, JoinFilter};
-use datafusion_physical_plan::joins::{NestedLoopJoinExec, NestedLoopJoinExecBuilder};
+use datafusion_physical_plan::joins::{
+    HashJoinExec, NestedLoopJoinExec, NestedLoopJoinExecBuilder,
+};
 use datafusion_physical_plan::projection::{
     ProjectionExec, remove_unnecessary_projections,
 };
@@ -61,7 +63,10 @@ impl PhysicalOptimizerRule for ProjectionPushdown {
             })
             .map(|t| t.data)?;
 
-        plan.transform_down(remove_unnecessary_projections).data()
+        plan.transform_down(|plan| {
+            remove_unnecessary_projections(plan)?.transform_data(narrow_join_inputs)
+        })
+        .data()
     }
 
     fn name(&self) -> &str {
@@ -71,6 +76,22 @@ impl PhysicalOptimizerRule for ProjectionPushdown {
     fn schema_check(&self) -> bool {
         true
     }
+}
+
+/// Narrows the inputs of a hash join with a projection of its own to the columns that the join
+/// reads, so that the narrowing projections move down from there. A join whose projection is
+/// narrower than its inputs, as one that a projection above was moved into, otherwise carries
+/// columns that nothing reads through every operator below it.
+fn narrow_join_inputs(
+    plan: Arc<dyn ExecutionPlan>,
+) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
+    let Some(join) = plan.downcast_ref::<HashJoinExec>() else {
+        return Ok(Transformed::no(plan));
+    };
+    Ok(match join.try_narrow_inputs()? {
+        Some(narrowed) => Transformed::yes(narrowed),
+        None => Transformed::no(plan),
+    })
 }
 
 /// Tries to push down parts of the filter.

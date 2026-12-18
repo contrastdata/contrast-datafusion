@@ -2449,10 +2449,10 @@ logical_plan
 09)----------TableScan: probe_constant_t projection=[a]
 physical_plan
 01)SortExec: expr=[k@1 DESC, a@0 ASC NULLS LAST], preserve_partitioning=[false]
-02)--HashJoinExec: mode=CollectLeft, join_type=Left, on=[(a@0, CAST(s.a AS Int64)@2)], projection=[a@0, k@2]
+02)--HashJoinExec: mode=CollectLeft, join_type=Left, on=[(a@0, CAST(s.a AS Int64)@1)], projection=[a@0, k@1]
 03)----ProjectionExec: expr=[column1@0 as a]
 04)------DataSourceExec: partitions=1, partition_sizes=[1]
-05)----ProjectionExec: expr=[a@0 as a, x as k, CAST(a@0 AS Int64) as CAST(s.a AS Int64)]
+05)----ProjectionExec: expr=[x as k, CAST(a@0 AS Int64) as CAST(s.a AS Int64)]
 06)------DataSourceExec: partitions=1, partition_sizes=[1]
 
 query IT

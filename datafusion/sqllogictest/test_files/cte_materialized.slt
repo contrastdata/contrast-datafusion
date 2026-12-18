@@ -269,10 +269,10 @@ logical_plan
 05)------SubqueryAlias: t2
 06)--------TableScan: t projection=[k]
 physical_plan
-01)HashJoinExec: mode=CollectLeft, join_type=LeftSemi, on=[(t.k + Int64(1)@1, CAST(__correlated_sq_1.k AS Int64)@1)], projection=[k@0]
+01)HashJoinExec: mode=CollectLeft, join_type=LeftSemi, on=[(t.k + Int64(1)@1, CAST(__correlated_sq_1.k AS Int64)@0)], projection=[k@0]
 02)--ProjectionExec: expr=[k@0 as k, CAST(k@0 AS Int64) + 1 as t.k + Int64(1)]
 03)----DataSourceExec: partitions=1, partition_sizes=[1]
-04)--ProjectionExec: expr=[k@0 as k, CAST(k@0 AS Int64) as CAST(__correlated_sq_1.k AS Int64)]
+04)--ProjectionExec: expr=[CAST(k@0 AS Int64) as CAST(__correlated_sq_1.k AS Int64)]
 05)----DataSourceExec: partitions=1, partition_sizes=[1]
 
 # In a WITH RECURSIVE block, MATERIALIZED applies to a CTE that does not refer
