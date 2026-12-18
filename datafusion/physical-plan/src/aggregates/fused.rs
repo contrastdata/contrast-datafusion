@@ -30,7 +30,8 @@
 //! - The rows of the partitions are reserved in the memory pool. When the pool refuses them,
 //!   phase 1 spills packed partitions and phase 2 reads them back one at a time. If a
 //!   separate null-key map is needed, disk is disabled, or the partial tables suggest
-//!   that the final groups fit, the plan's final aggregation streams partial states instead.
+//!   that the final groups fit alongside retained strings, the plan's final aggregation
+//!   streams partial states instead.
 //! - A row with a null key column has a key with a bit for each column that is null, which
 //!   may take a word more. Such rows are aggregated as the others are, but apart, in a
 //!   table and in partitions of their own, so that the keys of the others stay as they are:
@@ -1771,7 +1772,8 @@ impl Shared {
                 if self.spilling.load(Ordering::Acquire) {
                     return false;
                 }
-                if !spill.prefers_streaming() {
+                if !spill.prefers_streaming(self.strings.size(), self.reservation.size())
+                {
                     self.spilling.store(true, Ordering::Release);
                     started = true;
                     return false;
@@ -3487,10 +3489,11 @@ impl<const K: usize> Phase1<K> {
         let Some(states) = own.table.take_state_batch()? else {
             return Ok(());
         };
+        let bytes = states.get_array_memory_size();
         if let Some(spill) = &self.shared.spill {
-            spill.observe_partial(own.rows, &states);
+            spill.observe_partial(own.rows, states.num_rows(), bytes);
         }
-        own.reservation.resize(states.get_array_memory_size());
+        own.reservation.resize(bytes);
         let plan = Arc::clone(&self.plan);
         let keys = plan.group_exprs.len();
         let mut columns = states.columns()[keys..].iter();
@@ -4355,6 +4358,15 @@ impl<const K: usize> Phase1<K> {
             self.shared
                 .strings
                 .grow(self.arena.bytes - self.arena_reserved);
+        }
+        // The partitions pin a finished task's arena until phase 2. Count
+        // it before splitting it out of the shared reservation. A concurrent
+        // estimate may briefly include it in both counts.
+        if !self.spilling
+            && !self.fallback
+            && let Some(spill) = &self.shared.spill
+        {
+            spill.hand_over_strings(self.arena.bytes);
         }
         let reservation = self.shared.strings.split(self.arena.bytes);
         self.arena_reserved = 0;
@@ -5875,7 +5887,7 @@ mod spill {
 
     use std::hash::{BuildHasher, DefaultHasher, Hasher, RandomState};
     use std::io::Write;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, OnceLock};
 
     use arrow::datatypes::ToByteSlice;
@@ -5908,7 +5920,8 @@ mod spill {
         layout: OnceLock<Layout>,
         storage: Arc<Storage>,
         limit: usize,
-        compact: AtomicBool,
+        partial_bytes: AtomicUsize,
+        handed_strings: AtomicUsize,
     }
 
     struct Layout {
@@ -5964,7 +5977,8 @@ mod spill {
             Some(Self {
                 layout: OnceLock::new(),
                 limit,
-                compact: AtomicBool::new(false),
+                partial_bytes: AtomicUsize::new(0),
+                handed_strings: AtomicUsize::new(0),
                 storage: Arc::new(Storage {
                     disk,
                     metrics: SpillMetrics::new(metrics, 0),
@@ -5974,22 +5988,41 @@ mod spill {
             })
         }
 
-        /// Where the partial already combines many rows, streaming into a final table
-        /// can avoid I/O altogether. Allow space for unseen groups in inverse proportion
-        /// to the observed duplicate rate, and half the budget for table overhead.
-        pub(super) fn observe_partial(&self, rows: usize, states: &RecordBatch) {
-            let duplicates = rows.saturating_sub(states.num_rows());
-            if rows > 0
-                && duplicates >= rows.div_ceil(4)
-                && (states.get_array_memory_size() as u128) * rows as u128
-                    <= (self.limit / 2) as u128 * duplicates as u128
-            {
-                self.compact.store(true, Ordering::Relaxed);
+        /// Estimate the final states from a reducing partial, allowing for unseen
+        /// groups in inverse proportion to the observed duplicate rate. A small
+        /// sample from another task must not override a larger estimate.
+        pub(super) fn observe_partial(&self, rows: usize, groups: usize, bytes: usize) {
+            let duplicates = rows.saturating_sub(groups);
+            if rows > 0 && duplicates >= rows.div_ceil(4) {
+                let bytes = (bytes as u128 * rows as u128).div_ceil(duplicates as u128);
+                self.partial_bytes.fetch_max(
+                    usize::try_from(bytes).unwrap_or(usize::MAX),
+                    Ordering::Relaxed,
+                );
             }
         }
 
-        pub(super) fn prefers_streaming(&self) -> bool {
-            self.compact.load(Ordering::Relaxed)
+        pub(super) fn hand_over_strings(&self, bytes: usize) {
+            self.handed_strings.fetch_add(bytes, Ordering::Relaxed);
+        }
+
+        /// Streaming releases packed blocks as it goes, but each task's string
+        /// arena can remain pinned until its last partition is consumed. Budget
+        /// for the overlap at the point of refusal, keeping half the pool for
+        /// table growth and batches. Other operators may already be using
+        /// much of the pool. Require enough releasable blocks to cover a
+        /// copy of the strings even then.
+        pub(super) fn prefers_streaming(
+            &self,
+            active_strings: usize,
+            packed: usize,
+        ) -> bool {
+            let states = self.partial_bytes.load(Ordering::Relaxed);
+            let strings = active_strings
+                .saturating_add(self.handed_strings.load(Ordering::Relaxed));
+            states != 0
+                && strings <= packed
+                && states.saturating_add(strings) <= self.limit / 2
         }
 
         pub(super) fn take(&self, part: usize) -> Option<Bucket> {
