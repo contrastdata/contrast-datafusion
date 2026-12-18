@@ -2437,6 +2437,73 @@ async fn fused_streams_reducing_partials_before_spilling() -> Result<()> {
 }
 
 #[test]
+fn streaming_budget_includes_finished_tasks_and_largest_partial() -> Result<()> {
+    let case = null_keys(&[DataType::Utf8View], 4000, 100, 10)?;
+    let states = &case.partitions[0][0];
+    let bytes = states.get_array_memory_size();
+    let context = limited(session(8192, Some(&case.tuning)), 8 * bytes)?;
+    let plan = super::try_plan(case.plan()?.as_ref(), &context).unwrap();
+    let spill = super::spill::Spill::new(&plan, &context, &Default::default()).unwrap();
+
+    // With no reduction, prefer packed spill. A 50% duplicate rate
+    // projects twice the sampled bytes, leaving another two for strings.
+    let groups = states.num_rows();
+    spill.observe_partial(groups, groups, bytes);
+    assert!(!spill.prefers_streaming(0, 4 * bytes));
+    spill.observe_partial(2 * groups, groups, bytes);
+    assert!(spill.prefers_streaming(2 * bytes, 4 * bytes));
+    assert!(!spill.prefers_streaming(2 * bytes + 1, 4 * bytes));
+
+    // A more optimistic sample and a task transferring its strings to
+    // the partitions must not increase the remaining budget.
+    spill.observe_partial(4 * groups, groups, bytes);
+    spill.hand_over_strings(bytes);
+    // Under external pressure the releasable blocks can be the tighter limit.
+    assert!(spill.prefers_streaming(bytes, 2 * bytes));
+    assert!(!spill.prefers_streaming(bytes, 2 * bytes - 1));
+    assert!(!spill.prefers_streaming(bytes + 1, 4 * bytes));
+    Ok(())
+}
+
+/// A reducing first batch suggests streaming. Later batches can pin much
+/// more memory than that sample, even after the partial table is gone.
+#[tokio::test]
+async fn fused_spills_when_strings_outgrow_a_reducing_partial() -> Result<()> {
+    let mut case = null_keys(&[DataType::Utf8View], 40_000, 1, u32::MAX)?;
+    case.aggregates.truncate(1);
+    case.tuning.probe_rows = 1000;
+    case.tuning.min_hit_inverse = 2;
+    case.tuning.remembers = false;
+    let prefix = "x".repeat(256);
+    for (task, partition) in case.partitions.iter_mut().enumerate() {
+        for (batch_index, batch) in partition.iter_mut().enumerate() {
+            let mut columns = batch.columns().to_vec();
+            columns[0] = Arc::new(StringViewArray::from_iter_values(
+                (0..batch.num_rows()).map(|i| {
+                    if batch_index == 0 {
+                        format!("{}", i % 600)
+                    } else {
+                        format!("{prefix}-{task}-{batch_index}-{i}")
+                    }
+                }),
+            ));
+            *batch = RecordBatch::try_new(batch.schema(), columns)?;
+        }
+    }
+    let expected = run(&case.plan()?, &context(session(8192, None))).await?;
+    let context = limited(session(8192, Some(&case.tuning)), 6 << 20)?;
+    let plan = case.plan()?;
+    let ran = run(&plan, &context).await?;
+    assert!(ran.fused);
+    assert_eq!(rows_of(&plan, "fused_own_rows"), 4000);
+    assert_eq!(ran.fallbacks, 0);
+    assert!(plan.metrics().unwrap().spilled_bytes().unwrap_or(0) > 0);
+    assert_eq!(ran.partitions, expected.partitions);
+    assert_eq!(context.memory_pool().reserved(), 0);
+    Ok(())
+}
+
+#[test]
 fn fused_topk_passes_tied_runs_and_resumes_pruning() {
     use super::{BUILD_ROWS, TopKBound, TopKHint};
     use datafusion_execution::memory_pool::MemoryConsumer;
