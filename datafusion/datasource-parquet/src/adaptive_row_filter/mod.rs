@@ -24,6 +24,7 @@
 
 mod counted;
 
+use std::cell::LazyCell;
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -367,40 +368,20 @@ impl PlacedConjuncts {
         let reads: Vec<Vec<usize>> =
             fixed.iter().map(|conjunct| columns(conjunct)).collect();
         let read: HashSet<usize> = reads.iter().flatten().copied().collect();
-        // Whether decoding the static filters first promises to save decoding
-        // the output columns that none of them reads, by the file's column
-        // sizes; needed only for a filter not yet measured.
-        let mut promising = None;
-        let mut promising = || {
-            *promising.get_or_insert_with(|| {
-                let saved: Vec<usize> = projected
-                    .iter()
-                    .copied()
-                    .filter(|index| !read.contains(index))
-                    .collect();
-                let read: Vec<usize> = read.iter().copied().collect();
-                // The decoder caches a projected view as a 16-byte descriptor
-                // per row even when its dictionary indices take a fraction of
-                // a bit. Before we have a sample, require the columns we might
-                // skip to cover at least that buffer. A measured filter still
-                // earns its place by rejecting long runs.
-                let views = read
-                    .iter()
-                    .filter(|&&index| {
-                        projected.contains(&index)
-                            && file_schema.fields().get(index).is_some_and(|field| {
-                                matches!(
-                                    field.data_type(),
-                                    DataType::Utf8View | DataType::BinaryView
-                                )
-                            })
-                    })
-                    .count();
-                let cache_bytes = (views * size_of::<u128>()) as f64;
-                column_bytes(&saved)
-                    >= (column_bytes(&read) * PROMISING_RATIO).max(cache_bytes)
-            })
-        };
+        // Only price the other output columns when sampling or weighing
+        // the cost of caching a projected view. Share the work across conjuncts.
+        let saved_bytes = LazyCell::new(|| {
+            let saved: Vec<_> = projected
+                .iter()
+                .copied()
+                .filter(|index| !read.contains(index))
+                .collect();
+            column_bytes(&saved)
+        });
+        let promising = LazyCell::new(|| {
+            let read: Vec<_> = read.iter().copied().collect();
+            *saved_bytes >= column_bytes(&read) * PROMISING_RATIO
+        });
         // The share of rows the filters evaluated while decoding keep.
         let mut kept = 1.0;
         let mut unpaying = vec![];
@@ -455,8 +436,43 @@ impl PlacedConjuncts {
             // decoded batches before files evaluate it while decoding, and
             // checks to the end of the files that do.
             let hands_off = reads[index].iter().all(|column| projected.contains(column));
+            let decode_early = |counts: &Counts| {
+                let sampling = counts.sampling();
+                if sampling && !(hands_off && *promising) {
+                    return false;
+                }
+                // A filter-only column needs no cache. Keep the existing
+                // decision for filters that spare only other predicates.
+                if !hands_off || !spares_output {
+                    return true;
+                }
+                let views = reads[index]
+                    .iter()
+                    .filter(|&&i| {
+                        file_schema.fields().get(i).is_some_and(|field| {
+                            matches!(
+                                field.data_type(),
+                                DataType::Utf8View | DataType::BinaryView
+                            )
+                        })
+                    })
+                    .count();
+                if views == 0 {
+                    return true;
+                }
+                // Each cached view takes 16 bytes, however small its dictionary
+                // index. At the reader's shortest skippable run, require at
+                // least that much payload per row. Longer measured runs can
+                // amortize the second pass even over a narrow payload.
+                let run = if sampling {
+                    MIN_MEAN_RUN
+                } else {
+                    counts.mean_run()
+                };
+                run * *saved_bytes >= MIN_MEAN_RUN * (views * size_of::<u128>()) as f64
+            };
             match sampled {
-                Some(counts) if counts.sampling() && !(hands_off && promising()) => {
+                Some(counts) if !decode_early(&counts) => {
                     self.after_decoding.push(counted(conjunct, counts));
                 }
                 Some(counts) => {
@@ -1856,7 +1872,7 @@ mod tests {
     }
 
     #[test]
-    fn projected_view_cost_only_affects_the_initial_sample() {
+    fn projected_view_cache_weighs_payload_and_measured_runs() {
         use arrow::array::StringViewArray;
         let schema = Arc::new(Schema::new(vec![
             Field::new("label", DataType::Utf8View, false),
@@ -1868,16 +1884,22 @@ mod tests {
             lit(ScalarValue::Utf8View(Some("keep".to_owned()))),
         ));
         let rows = SAMPLE_ROWS as usize;
-        let batch = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![
-                Arc::new(StringViewArray::from_iter_values(
-                    (0..rows).map(|i| if i < rows / 8 { "keep" } else { "drop" }),
-                )),
-                Arc::new(Int32Array::from_value(1, rows)),
-            ],
-        )
-        .unwrap();
+        let batch = |period| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(StringViewArray::from_iter_values((0..rows).map(|i| {
+                        if i % period < period / 8 {
+                            "keep"
+                        } else {
+                            "drop"
+                        }
+                    }))),
+                    Arc::new(Int32Array::from_value(1, rows)),
+                ],
+            )
+            .unwrap()
+        };
         let filters = AdaptiveRowFilters::default();
         let place = |payload| {
             filters.place_in_file(&predicate, &schema, &[0, 1], |columns| {
@@ -1892,9 +1914,59 @@ mod tests {
         let mut first = place(4.0);
         assert!(first.static_row_filters.is_empty());
         let measured = first.after_decoding.remove(0);
-        assert_eq!(true_count(kept(&measured, &batch), rows), rows / 8);
-        // The next file can skip the long rejected run even for a narrow payload.
+        // Moderate runs clear the reader's 32-row threshold, but skipping
+        // four bytes per row still does not pay for the cached views.
+        assert_eq!(true_count(kept(&measured, &batch(128)), rows), rows / 8);
+        assert_eq!(place(16.0).static_row_filters.len(), 1);
+        let mut next = place(4.0);
+        assert!(next.static_row_filters.is_empty());
+        // Keep measuring after decoding. The same narrow payload can pay
+        // once the filter starts rejecting much longer runs.
+        let measured = next.after_decoding.remove(0);
+        for _ in 0..3 {
+            assert_eq!(true_count(kept(&measured, &batch(rows)), rows), rows / 8);
+        }
         assert_eq!(place(4.0).static_row_filters.len(), 1);
+    }
+
+    #[test]
+    fn only_the_projected_view_pays_for_its_cache() {
+        let schema = Schema::new(vec![
+            Field::new("tag", DataType::BinaryView, true),
+            Field::new("id", DataType::Int32, false),
+            Field::new("payload", DataType::Int64, true),
+        ]);
+        let tag: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            col("tag", &schema).unwrap(),
+            Operator::Eq,
+            lit(ScalarValue::BinaryView(Some(vec![1]))),
+        ));
+        let id: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            col("id", &schema).unwrap(),
+            Operator::Gt,
+            lit(0i32),
+        ));
+        let predicate = conjunction([Arc::clone(&tag), Arc::clone(&id)]);
+        let filters = AdaptiveRowFilters::default();
+        let sizes =
+            |cols: &[usize]| cols.iter().map(|&col| [0.125, 0.25, 4.0][col]).sum();
+        let file = filters.place_in_file(&predicate, &schema, &[0, 1, 2], sizes);
+        assert_eq!(file.static_row_filters.len(), 1);
+        assert_eq!(file.after_decoding.len(), 1);
+        assert!(Arc::ptr_eq(&file.static_row_filters[0].conjunct, &id));
+
+        // When only the payload is returned, a selective filter reads its
+        // key once. The width of a view should not prevent skipping rows.
+        let counts = Arc::new(Counts::new(false));
+        counts.checked.store(SAMPLE_ROWS, Ordering::Relaxed);
+        counts.kept.store(SAMPLE_ROWS / 8, Ordering::Relaxed);
+        counts.runs.store(SAMPLE_ROWS / 64, Ordering::Relaxed);
+        filters
+            .counts
+            .lock()
+            .insert(Key::Static(hash(&tag)), counts);
+        let file = filters.place_in_file(&tag, &schema, &[2], sizes);
+        assert_eq!(file.static_row_filters.len(), 1);
     }
 
     #[test]
