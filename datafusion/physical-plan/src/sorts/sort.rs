@@ -2762,7 +2762,14 @@ fn topk_condition_salt(
         // that operator once, through the real edge, and only if the
         // wrapper explicitly passes on all its rows unchanged.
         if let Some(delegate) = node.downcast_delegate() {
-            if !std::ptr::addr_eq(delegate, child.as_ref())
+            // Extend recording only to small, single-column TopKs. A
+            // loose first cutoff can start extra reads of other columns.
+            // Larger fetches also leave fewer whole granules to skip on
+            // the next scan, making the initial delay hard to recover.
+            const MAX_WRAPPED_FETCH: usize = 64;
+            if child.schema().fields().len() != 1
+                || fetch > MAX_WRAPPED_FETCH
+                || !std::ptr::addr_eq(delegate, child.as_ref())
                 || node.fingerprint(&mut Fingerprinter::part()).ok()?
                     != NodeFingerprint::Transparent
             {
@@ -5383,6 +5390,19 @@ mod tests {
         };
         let trace = |input| wrap(input, true);
         assert_eq!(salt(order(false), 10, trace(scan())), Some(base));
+        assert_eq!(
+            salt(order(false), 64, trace(scan())),
+            salt(order(false), 64, scan())
+        );
+        assert!(salt(order(false), 65, scan()).is_some());
+        assert_eq!(salt(order(false), 65, trace(scan())), None);
+        let wide: Arc<dyn ExecutionPlan> =
+            Arc::new(EmptyExec::new(Arc::new(Schema::new(vec![
+                Field::new("a", DataType::Int64, true),
+                Field::new("b", DataType::Int64, true),
+            ]))));
+        assert!(salt(order(false), 10, Arc::clone(&wide)).is_some());
+        assert_eq!(salt(order(false), 10, trace(wide)), None);
         let traced = trace(filter(1, trace(scan()))?);
         assert_eq!(salt(order(false), 10, traced), Some(filtered));
         // A downcast identity alone says nothing about the rows.
