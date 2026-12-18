@@ -1054,6 +1054,38 @@ mod tests {
             .unwrap_or_else(|| panic!("no line {line:?} in\n{run}"))
     }
 
+    /// A short morsel releases its delay at EOF. A longer one resumes
+    /// planning after the requested rows, even as it keeps producing data.
+    #[tokio::test]
+    async fn morsel_lookahead_waits_for_rows_or_end_of_morsel() -> Result<()> {
+        let mut test = FileStreamMorselTest::new().with_max_lookahead(1);
+        for (id, batches) in [(1, vec![41]), (2, vec![42, 43, 44]), (3, vec![45])] {
+            test = test.with_file(
+                MockPlanner::builder(format!("file{id}.parquet"))
+                    .add_plan(MockPlanBuilder::new().with_delayed_lookahead(
+                        MorselId(id),
+                        batches,
+                        2,
+                    ))
+                    .return_none(),
+            );
+        }
+        let run = test.run().await?;
+        let position = |line| line_of(&run, line);
+        assert!(
+            position("morsel_stream_finished: MorselId(1)")
+                < position("morselize_file: file2.parquet")
+        );
+        let third = position("morselize_file: file3.parquet");
+        assert!(
+            position("morsel_stream_batch_produced: MorselId(2), BatchId(43)") < third
+        );
+        assert!(
+            third < position("morsel_stream_batch_produced: MorselId(2), BatchId(44)")
+        );
+        Ok(())
+    }
+
     /// Verifies that a morselizer that plans two files with data ahead has the
     /// third file planned while the first is read, its batches in order.
     #[tokio::test]

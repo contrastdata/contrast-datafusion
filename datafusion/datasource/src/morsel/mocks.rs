@@ -220,6 +220,7 @@ enum PlannerStep {
 struct MockMorselSpec {
     morsel_id: MorselId,
     batch_ids: Vec<i32>,
+    rows_before_lookahead: usize,
 }
 
 /// One pending planner I/O future returned from a planning step.
@@ -245,23 +246,30 @@ impl MockPlanBuilder {
     }
 
     /// Add one ready morsel with a single batch.
-    pub(crate) fn with_morsel(mut self, morsel_id: MorselId, batch_id: i32) -> Self {
-        self.morsels.push(MockMorselSpec {
-            morsel_id,
-            batch_ids: vec![batch_id],
-        });
-        self
+    pub(crate) fn with_morsel(self, morsel_id: MorselId, batch_id: i32) -> Self {
+        self.with_morsel_batches(morsel_id, vec![batch_id])
     }
 
     /// Add one ready morsel with multiple batches.
     pub(crate) fn with_morsel_batches(
+        self,
+        morsel_id: MorselId,
+        batch_ids: Vec<i32>,
+    ) -> Self {
+        self.with_delayed_lookahead(morsel_id, batch_ids, 0)
+    }
+
+    /// Add a morsel that asks to read some rows before planning another file.
+    pub(crate) fn with_delayed_lookahead(
         mut self,
         morsel_id: MorselId,
         batch_ids: Vec<i32>,
+        rows_before_lookahead: usize,
     ) -> Self {
         self.morsels.push(MockMorselSpec {
             morsel_id,
             batch_ids,
+            rows_before_lookahead,
         });
         self
     }
@@ -552,20 +560,15 @@ impl MorselPlanner for MockMorselPlanner {
                 pending_planner,
             } => {
                 let mut ready_morsels = Vec::new();
-                for MockMorselSpec {
-                    morsel_id,
-                    batch_ids,
-                } in morsels
-                {
+                for spec in morsels {
                     observer.push(MorselEvent::MorselProduced {
                         planner_name: planner_name.clone(),
-                        morsel_id,
+                        morsel_id: spec.morsel_id,
                     });
-                    ready_morsels.push(Box::new(MockMorsel::new(
-                        observer.clone(),
-                        morsel_id,
-                        batch_ids,
-                    )) as Box<dyn Morsel>);
+                    ready_morsels.push(Box::new(MockMorsel {
+                        observer: observer.clone(),
+                        spec,
+                    }) as Box<dyn Morsel>);
                 }
 
                 let mut planners = child_planners(observer.clone(), ready_planners);
@@ -624,30 +627,22 @@ impl MorselPlanner for MockMorselPlanner {
 #[derive(Debug)]
 pub(crate) struct MockMorsel {
     observer: MorselObserver,
-    morsel_id: MorselId,
-    batch_ids: Vec<i32>,
-}
-
-impl MockMorsel {
-    /// Creates a mock morsel with a deterministic sequence of batches.
-    fn new(observer: MorselObserver, morsel_id: MorselId, batch_ids: Vec<i32>) -> Self {
-        Self {
-            observer,
-            morsel_id,
-            batch_ids,
-        }
-    }
+    spec: MockMorselSpec,
 }
 
 impl Morsel for MockMorsel {
+    fn rows_before_lookahead(&self) -> usize {
+        self.spec.rows_before_lookahead
+    }
+
     fn into_stream(self: Box<Self>) -> BoxStream<'static, Result<RecordBatch>> {
         self.observer.push(MorselEvent::MorselStreamStarted {
-            morsel_id: self.morsel_id,
+            morsel_id: self.spec.morsel_id,
         });
         Box::pin(MockMorselStream {
             observer: self.observer.clone(),
-            morsel_id: self.morsel_id,
-            batch_ids: self.batch_ids.into(),
+            morsel_id: self.spec.morsel_id,
+            batch_ids: self.spec.batch_ids.into(),
             finished: false,
         })
     }

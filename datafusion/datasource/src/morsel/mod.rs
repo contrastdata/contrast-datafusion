@@ -34,6 +34,14 @@ use std::task::{Context, Poll};
 /// has all data necessary (does not need any I/O) and is ready to be turned
 /// into a stream of [`RecordBatch`]es for processing by the execution engine.
 pub trait Morsel: Send + Debug {
+    /// How many rows to read from this morsel before planning more files
+    /// ahead. A morsel that emits small batches to seed a dynamic filter
+    /// can give it time to tighten before the next file is pruned. The
+    /// delay ends with the morsel, even if it yields fewer rows.
+    fn rows_before_lookahead(&self) -> usize {
+        0
+    }
+
     /// Consume this morsel and produce a stream of [`RecordBatch`]es for processing.
     ///
     /// Note: This may do CPU work to decode already-loaded data, but should not

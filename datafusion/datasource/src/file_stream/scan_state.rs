@@ -91,6 +91,8 @@ pub(super) struct ScanState {
     wait_for_more_ahead: Duration,
     /// The active reader, if any.
     reader: Option<BoxStream<'static, Result<RecordBatch>>>,
+    /// Rows left of the active morsel's requested delay before planning ahead.
+    rows_before_lookahead: usize,
     /// The cost of the file whose last morsel the active reader reads, which is finished once
     /// the reader ends.
     reader_finishes: Option<u64>,
@@ -169,6 +171,7 @@ impl ScanState {
             waiting: None,
             wait_for_more_ahead,
             reader: None,
+            rows_before_lookahead: 0,
             reader_finishes: None,
             metrics,
         }
@@ -200,15 +203,16 @@ impl ScanState {
                 self.short += before - self.files.len();
             }
             self.files.retain(|file| !file.is_finished());
-            let wanted = if !self.morselizer.plans_ahead() {
-                1
-            } else if self.remain.is_some() {
-                self.wanted_under_limit()
-            } else if self.reader.is_none() && self.lookahead == 1 {
-                1
-            } else {
-                1 + self.lookahead
-            };
+            let wanted =
+                if self.rows_before_lookahead > 0 || !self.morselizer.plans_ahead() {
+                    1
+                } else if self.remain.is_some() {
+                    self.wanted_under_limit()
+                } else if self.reader.is_none() && self.lookahead == 1 {
+                    1
+                } else {
+                    1 + self.lookahead
+                };
             let mut progressed = false;
             while self.files.len() + usize::from(self.reader.is_some()) < wanted {
                 let file = if self.files.is_empty() && self.reader.is_none() {
@@ -361,6 +365,8 @@ impl ScanState {
                 Poll::Ready(Some(Ok(batch))) => {
                     self.metrics.time_scanning_until_data.stop();
                     self.metrics.time_scanning_total.stop();
+                    self.rows_before_lookahead =
+                        self.rows_before_lookahead.saturating_sub(batch.num_rows());
                     // Apply any remaining row limit.
                     let (batch, finished) = match &mut self.remain {
                         Some(remain) => {
@@ -449,6 +455,7 @@ impl ScanState {
             self.metrics.time_opening.stop();
             self.metrics.time_scanning_until_data.start();
             self.metrics.time_scanning_total.start();
+            self.rows_before_lookahead = morsel.rows_before_lookahead();
             self.reader = Some(morsel.into_stream());
             // Having waited as long as a remote read takes for the file, the stream plans
             // twice as many ahead, at most the morselizer's files ahead, as a TCP sender
@@ -483,6 +490,7 @@ impl ScanState {
 impl ScanState {
     /// Tells the work source that the file whose last morsel the ended reader read is finished.
     fn finish_reader(&mut self) {
+        self.rows_before_lookahead = 0;
         if let Some(cost) = self.reader_finishes.take() {
             self.work_source.finished(cost);
         }
