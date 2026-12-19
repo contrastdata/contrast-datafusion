@@ -265,7 +265,7 @@ fn neon_continuation_bytes(bytes: &[u8]) -> usize {
     }
 }
 
-/// [`neon_continuation_bytes`] with SSE2, which every x86-64 CPU has: counts continuation
+/// `neon_continuation_bytes` with SSE2, which every x86-64 CPU has: counts continuation
 /// bytes 16 at a time in per-lane counters, summed once per 255 blocks rather than once per
 /// block, and covers a partial last block with an overlapping load whose already counted
 /// lanes are masked.
