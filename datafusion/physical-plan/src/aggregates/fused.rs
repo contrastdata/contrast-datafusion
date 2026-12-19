@@ -127,7 +127,9 @@ pub(crate) struct Tuning {
     /// The rows after which phase 1 decides whether its table reduces them. Sixteen times
     /// as many then go straight to their partitions before it tries its table again.
     pub(crate) probe_rows: usize,
-    /// Phase 1 keeps its table while more than one row in this many finds its group there.
+    /// Phase 1 keeps its table while more than one row in this many of those that look up
+    /// their group in it finds it there. A row with the key of the row before does not look:
+    /// a run of equal keys makes one group in the partitions as well.
     pub(crate) min_hit_inverse: usize,
     /// Most slots a phase 2 table starts with.
     pub(crate) final_slots: usize,
@@ -3069,6 +3071,9 @@ struct Phase1<const K: usize> {
     /// The rows seen, and those that found their group, since the last decision.
     window_rows: usize,
     window_hits: usize,
+    /// Of those, the rows that looked up their group in the table, and those that found it.
+    window_looked: usize,
+    window_found: usize,
     /// The rows of the last window decided on, and those of them that found their group.
     judged: Option<(usize, usize)>,
     /// The partial aggregation of the plan, while the task is in it, and whether the
@@ -3144,6 +3149,8 @@ impl<const K: usize> Phase1<K> {
             },
             window_rows: 0,
             window_hits: 0,
+            window_looked: 0,
+            window_found: 0,
             judged: None,
             own: None,
             began_own: false,
@@ -3477,6 +3484,8 @@ impl<const K: usize> Phase1<K> {
         self.bypass_left = 0;
         self.window_rows = 0;
         self.window_hits = 0;
+        self.window_looked = 0;
+        self.window_found = 0;
         Ok(())
     }
 
@@ -3682,6 +3691,8 @@ impl<const K: usize> Phase1<K> {
             let bypass = self.bypass_left > 0 || states;
             used_table |= !bypass;
             let mut hits = 0;
+            let mut looked = 0;
+            let mut found_there = 0;
             let mut passed = 0;
             let mut evicted = 0;
             let mut skipped = 0;
@@ -3786,14 +3797,17 @@ impl<const K: usize> Phase1<K> {
                         passed += 1;
                         row.add(kw)
                     } else if key.iter().all(|word| *word == 0) {
+                        looked += 1;
                         if self.has_zero {
                             hits += 1;
+                            found_there += 1;
                         } else {
                             self.has_zero = true;
                             self.slot_part[zero_slot] = part_of(i, hash_key(&key));
                         }
                         base.add(zero_slot * stride + kw)
                     } else {
+                        looked += 1;
                         let hash = hash_of(&key, string);
                         let pos = hash as usize & mask;
                         let mut found = usize::MAX;
@@ -3820,6 +3834,7 @@ impl<const K: usize> Phase1<K> {
                         }
                         if found != usize::MAX {
                             hits += 1;
+                            found_there += 1;
                             base.add(found * stride + kw)
                         } else {
                             let slot = if free != usize::MAX {
@@ -3869,6 +3884,8 @@ impl<const K: usize> Phase1<K> {
                 self.metrics.partitioned.add(evicted);
                 self.window_rows += n - skipped;
                 self.window_hits += hits;
+                self.window_looked += looked;
+                self.window_found += found_there;
                 let window = match &self.own {
                     Some(own) if own.tries => OWN_TRY_ROWS.min(plan.tuning.probe_rows),
                     _ => plan.tuning.probe_rows,
@@ -3876,13 +3893,20 @@ impl<const K: usize> Phase1<K> {
                 if self.window_rows >= window {
                     let (seen, hits) = (self.window_rows, self.window_hits);
                     self.judged = Some((seen, hits));
+                    // A bypass merges a run of equal keys too, so only the rows that found
+                    // their group by looking it up show what the table adds. A window of
+                    // one run looked up nothing, and the table holds its group.
                     if plan.tuning.preagg == Preagg::Auto
-                        && hits * plan.tuning.min_hit_inverse <= seen
+                        && self.window_looked > 0
+                        && self.window_found * plan.tuning.min_hit_inverse
+                            <= self.window_looked
                     {
                         self.bypass_left = plan.tuning.probe_rows.saturating_mul(BYPASS);
                     }
                     self.window_rows = 0;
                     self.window_hits = 0;
+                    self.window_looked = 0;
+                    self.window_found = 0;
                 }
             }
             lo += n;
@@ -3933,6 +3957,8 @@ impl<const K: usize> Phase1<K> {
         if self.bypass_left == 0 {
             self.window_rows = 0;
             self.window_hits = 0;
+            self.window_looked = 0;
+            self.window_found = 0;
         }
     }
 
