@@ -1328,7 +1328,11 @@ impl<'a> Strings<'a> {
             let len = view as u32 as usize;
             if len <= INLINE_BYTES {
                 // The bytes after the string are not said to be zero.
-                let view = view & (u128::MAX >> (8 * (INLINE_BYTES - len)));
+                let view = if len == 0 {
+                    0
+                } else {
+                    view & (u128::MAX >> (8 * (INLINE_BYTES - len)))
+                };
                 return (
                     view,
                     std::ptr::from_ref::<u128>(&array.views()[row]) as usize + 4,
@@ -3546,14 +3550,24 @@ impl<const K: usize> Phase1<K> {
     ) -> Result<()> {
         // A loop of the rows that asks whether to skip each costs one without.
         if skip.is_some() {
-            self.rows_skipping::<true>(groups, args, raw, skip, states)
+            self.rows_skipping::<true, false>(groups, args, raw, skip, states)
+        } else if !states
+            && self.plan.string_count == 1
+            && self.plan.aggs.len() == 1
+            && self.plan.aggs[0].kind == Kind::CountStar
+        {
+            self.rows_skipping::<false, true>(groups, args, raw, None, states)
         } else {
-            self.rows_skipping::<false>(groups, args, raw, None, states)
+            self.rows_skipping::<false, false>(groups, args, raw, None, states)
         }
     }
 
-    /// [`Self::rows`], where `SKIPS` is whether `skip` is some.
-    fn rows_skipping<const SKIPS: bool>(
+    /// [`Self::rows`], with the skip check and the common string count
+    /// layout selected once per batch. With `COUNT_ONE_STRING` there is
+    /// one string key (possibly alongside fixed keys) and one COUNT(*).
+    /// Its two string words and one count have fixed offsets, so table
+    /// probes and updates need neither a dynamic stride nor an op loop.
+    fn rows_skipping<const SKIPS: bool, const COUNT_ONE_STRING: bool>(
         &mut self,
         groups: &[ArrayRef],
         args: &[Option<ArrayRef>],
@@ -3579,7 +3593,12 @@ impl<const K: usize> Phase1<K> {
             self.batch_raw::<SKIPS>(raw, &key_data, &key_nulls, args, skip);
             return Ok(());
         }
-        let string = plan.string_count != 0;
+        let string_count = if COUNT_ONE_STRING {
+            1
+        } else {
+            plan.string_count
+        };
+        let string = string_count != 0;
         let strings = plan
             .keys
             .iter()
@@ -3587,7 +3606,9 @@ impl<const K: usize> Phase1<K> {
             .filter(|(col, _)| col.string)
             .map(|(col, array)| (Strings::new(array), col.null, array.nulls()))
             .collect::<Vec<_>>();
-        let ops = if states {
+        let ops = if COUNT_ONE_STRING {
+            vec![]
+        } else if states {
             state_ops(&plan, args)
         } else {
             plan.aggs
@@ -3598,15 +3619,22 @@ impl<const K: usize> Phase1<K> {
         };
         // With only counts of non-null values (including no aggregates), the key
         // and run length are the entire row. There is no need to stage it in scratch.
-        let counts_only = !SKIPS
-            && !states
-            && !string
-            && ops.iter().all(|op| {
-                op.kind == Kind::CountStar || op.kind == Kind::Count && op.nulls.is_none()
-            });
+        let counts_only = COUNT_ONE_STRING
+            || !SKIPS
+                && !states
+                && !string
+                && ops.iter().all(|op| {
+                    op.kind == Kind::CountStar
+                        || op.kind == Kind::Count && op.nulls.is_none()
+                });
         let foff = plan.flags_off.unwrap_or(0);
-        let stride = plan.stride();
-        let kw = plan.kw();
+        let kw = K + 2 * string_count;
+        let stride = if COUNT_ONE_STRING {
+            kw + 1
+        } else {
+            plan.stride()
+        };
+        debug_assert_eq!(stride, plan.stride());
         let outputs = plan.outputs as u64;
         let outputs_mask = outputs.is_power_of_two().then(|| outputs - 1);
         let (subs, sub_shift) = (self.subs as u32, 64 - plan.sub_bits);
@@ -3656,6 +3684,18 @@ impl<const K: usize> Phase1<K> {
             if string {
                 self.strings.resize(n * (kw - K), 0);
                 for (index, (column, bit, nulls)) in strings.iter().enumerate() {
+                    // With one view column its pairs are contiguous. Walk
+                    // the views directly when no null bits need setting.
+                    if COUNT_ONE_STRING
+                        && nulls.is_none()
+                        && matches!(column, Strings::View(_))
+                    {
+                        let (pairs, _) = self.strings.as_chunks_mut::<2>();
+                        for (row, pair) in pairs.iter_mut().enumerate() {
+                            *pair = column.pair(lo + row);
+                        }
+                        continue;
+                    }
                     for (row, key) in self.keys.iter_mut().enumerate() {
                         let pair = if nulls.is_some_and(|valid| valid.is_null(lo + row)) {
                             if let Some((word, shift)) = bit {
@@ -3710,16 +3750,34 @@ impl<const K: usize> Phase1<K> {
                 while i < n {
                     let key = self.keys[i];
                     let mut end = i + 1;
+                    let text = self.strings.as_ptr().wrapping_add(i * (kw - K));
                     while end < n && self.keys[end] == key {
+                        // An exchange hash alone cannot establish equality.
+                        // SAFETY: both rows have their string pairs in this chunk.
+                        if COUNT_ONE_STRING
+                            && !unsafe {
+                                same_strings(
+                                    text,
+                                    self.strings.as_ptr().add(end * (kw - K)),
+                                    string_count,
+                                )
+                            }
+                        {
+                            break;
+                        }
                         end += 1;
                     }
-                    let part = part_of(i, hash_key(&key)) as usize;
-                    // SAFETY: i < n, so part_of gives a partition. The row is
-                    // exactly K key words followed by one word per count.
+                    let part = part_of(i, hash_of(&key, COUNT_ONE_STRING)) as usize;
+                    // SAFETY: i < n, so part_of gives a partition. The row has K
+                    // fixed words and two words per string, then one per count.
+                    // The strings are readable for the duration of this batch.
                     unsafe {
                         let row = self.next_row(part, stride);
                         row.cast::<[u64; K]>().write(key);
-                        for word in K..stride {
+                        if COUNT_ONE_STRING {
+                            self.arena.copy_keys(text, row.add(K), string_count);
+                        }
+                        for word in kw..stride {
                             row.add(word).write((end - i) as u64);
                         }
                     }
@@ -3757,7 +3815,7 @@ impl<const K: usize> Phase1<K> {
                             || same_strings(
                                 text,
                                 self.strings.as_ptr().add(end * (kw - K)),
-                                plan.string_count,
+                                string_count,
                             ))
                         && !(SKIPS && skip.is_some_and(|skip| skip.skips(lo + end)))
                     {
@@ -3766,7 +3824,7 @@ impl<const K: usize> Phase1<K> {
                     let state = if let Some((last_key, state)) = last
                         && last_key == key
                         && (!string
-                            || same_strings(text, state.sub(kw - K), plan.string_count))
+                            || same_strings(text, state.sub(kw - K), string_count))
                     {
                         hits += 1;
                         state
@@ -3779,7 +3837,7 @@ impl<const K: usize> Phase1<K> {
                             *row.add(word) = *value;
                         }
                         if string {
-                            self.arena.copy_keys(text, row.add(K), plan.string_count);
+                            self.arena.copy_keys(text, row.add(K), string_count);
                         }
                         *self.scratch_parts.get_unchecked_mut(passed) =
                             part_of(i, hash_of(&key, string));
@@ -3808,8 +3866,7 @@ impl<const K: usize> Phase1<K> {
                                 empty &= held == 0;
                             }
                             if same
-                                && (!string
-                                    || same_strings(text, p.add(K), plan.string_count))
+                                && (!string || same_strings(text, p.add(K), string_count))
                             {
                                 found = slot;
                                 break;
@@ -3839,14 +3896,18 @@ impl<const K: usize> Phase1<K> {
                                 *p.add(word) = *value;
                             }
                             if string {
-                                self.arena.copy_keys(text, p.add(K), plan.string_count);
+                                self.arena.copy_keys(text, p.add(K), string_count);
                             }
                             *self.slot_part.get_unchecked_mut(slot) = part_of(i, hash);
                             p.add(kw)
                         }
                     };
                     hits += end - i - 1;
-                    apply_run(&ops, foff, state, lo + i, end - i);
+                    if COUNT_ONE_STRING {
+                        *state += (end - i) as u64;
+                    } else {
+                        apply_run(&ops, foff, state, lo + i, end - i);
+                    }
                     last = Some((key, state));
                     i = end;
                 }

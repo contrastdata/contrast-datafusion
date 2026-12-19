@@ -1717,6 +1717,83 @@ async fn fused_direct_merge_grows_on_unexpected_groups() -> Result<()> {
     Ok(())
 }
 
+/// Count runs across chunk boundaries with a string and up to two fixed
+/// words. Exercise eviction from a small table and direct partitioning.
+#[tokio::test]
+async fn string_counts_across_chunks() -> Result<()> {
+    use DataType::{Int64, LargeUtf8, Utf8, Utf8View};
+
+    for (string, words, nullable) in [
+        (Utf8View, 0, false),
+        (Utf8, 1, false),
+        (LargeUtf8, 2, false),
+        (Utf8View, 2, true),
+    ] {
+        let mut types = vec![string];
+        types.resize(words + 1, Int64);
+        // The string generator includes empty, inline and long keys with
+        // identical prefixes. Each run spans three rows.
+        let bits = (0..16_389)
+            .map(|row| (row / 3 % 809) as u64)
+            .collect::<Vec<_>>();
+        // The nullable string needs an additional word for null bits.
+        let no_nulls = vec![false; bits.len()];
+        let nulls = (0..bits.len())
+            .map(|i| nullable && i % 3 == 1)
+            .collect::<Vec<_>>();
+        let batch =
+            RecordBatch::try_from_iter(types.iter().enumerate().map(|(i, ty)| {
+                (
+                    format!("k{i}"),
+                    column(ty, &bits, if i == 0 { &nulls } else { &no_nulls }),
+                )
+            }))?;
+        let schema = batch.schema();
+        let batches = vec![
+            vec![batch.slice(0, 8192)],
+            vec![batch.slice(8192, bits.len() - 8192)],
+        ];
+        let input: Arc<dyn ExecutionPlan> =
+            TestMemoryExec::try_new_exec(&batches, Arc::clone(&schema), None)?;
+        let count = Arc::new(
+            AggregateExprBuilder::new(count_udaf(), vec![lit(1i64)])
+                .schema(schema)
+                .alias("rows")
+                .build()?,
+        );
+        let keys = (0..types.len()).collect::<Vec<_>>();
+        let make_plan = || {
+            plan_over(
+                Arc::clone(&input),
+                keys.len(),
+                &[Arc::clone(&count)],
+                &keys,
+                3,
+            )
+        };
+        let expected = run(&make_plan()?, &context(session(8192, None))).await?;
+        for preagg in [Preagg::Always, Preagg::Never] {
+            let tuning = Tuning {
+                own: false,
+                local_bytes: 8192,
+                preagg,
+                ..Default::default()
+            };
+            let ctx = context(session(8192, Some(&tuning)));
+            let plan = make_plan()?;
+            let ran = run(&plan, &ctx).await?;
+            assert!(ran.fused);
+            assert_eq!(ran.partitions, expected.partitions);
+            assert_eq!(
+                rows_of(&plan, "fused_passed_rows") > 0,
+                preagg == Preagg::Never
+            );
+            assert_eq!(ctx.memory_pool().reserved(), 0);
+        }
+    }
+    Ok(())
+}
+
 /// COUNT(*) and COUNT(v) can both use the run length until a batch has
 /// a null in v. The choice is per batch, even within one input partition.
 #[tokio::test]
