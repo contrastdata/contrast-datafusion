@@ -357,10 +357,9 @@ where
                             return header.view == view_u128;
                         }
 
-                        // For larger strings: first compare the 4-byte prefix
-                        let stored_prefix = (header.view >> 32) as u32;
-                        let input_prefix = (view_u128 >> 32) as u32;
-                        if stored_prefix != input_prefix {
+                        // Compare length and prefix together. An inline entry can
+                        // share the hash and prefix but has no buffer index or offset.
+                        if header.view as u64 != view_u128 as u64 {
                             return false;
                         }
 
@@ -725,6 +724,17 @@ mod tests {
                 Some("BBBBBQBBBAAA"),
             ],
         );
+    }
+
+    #[test]
+    fn string_view_set_shared_prefix_across_inline_boundary() {
+        // With force_hash_collisions the long key probes the inline entry.
+        let short = "same-prefix!";
+        let long = "same-prefix!!";
+        let array: ArrayRef = Arc::new(StringViewArray::from(vec![short, long, long]));
+        let mut set = ArrowBytesViewSet::new(OutputType::Utf8View);
+        set.insert(&array);
+        assert_set(set, &[Some(short), Some(long)]);
     }
 
     #[test]
