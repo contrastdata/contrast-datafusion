@@ -1717,6 +1717,37 @@ async fn fused_direct_merge_grows_on_unexpected_groups() -> Result<()> {
     Ok(())
 }
 
+/// Keys that come in runs, each run of a key of its own, as rows sorted by their key do:
+/// the runs merge where the rows go straight to their partitions too, so the table of
+/// phase 1 adds nothing and the rows bypass it.
+#[tokio::test]
+async fn runs_of_equal_keys_bypass_the_table() -> Result<()> {
+    let types = [DataType::Int64];
+    let mut case = null_keys(&types, 8192, 100, u32::MAX)?;
+    case.outputs = 2;
+    case.aggregates.truncate(2);
+    let mut i = 0u64;
+    with_keys(&mut case, &types, 64 * 1024, || {
+        i += 1;
+        (i / 4, false)
+    })?;
+    let expected = run(&case.plan()?, &context(session(case.batch_size, None))).await?;
+    let tuning = Tuning {
+        own: false,
+        probe_rows: 1024,
+        ..Default::default()
+    };
+    let plan = case.plan()?;
+    let ran = run(&plan, &context(session(case.batch_size, Some(&tuning)))).await?;
+    assert!(ran.fused);
+    assert!(rows_of(&plan, "fused_passed_rows") > 0);
+    assert_eq!(
+        batches_to_sort_string(&ran.batches.concat()),
+        batches_to_sort_string(&expected.batches.concat())
+    );
+    Ok(())
+}
+
 /// COUNT(*) and COUNT(v) can both use the run length until a batch has
 /// a null in v. The choice is per batch, even within one input partition.
 #[tokio::test]
