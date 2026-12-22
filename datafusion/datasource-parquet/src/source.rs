@@ -608,14 +608,31 @@ impl ParquetSource {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_reverse_row_groups(mut self, reverse_row_groups: bool) -> Self {
+    /// Read the row groups of each file last to first.
+    ///
+    /// Without a sort order for reordering (which only sort pushdown sets),
+    /// the opener reads the row groups a file's access plan selects in the
+    /// exact reverse of their order in the file. Rows within a row group
+    /// keep their order in the file, so a file sorted ascending is read as
+    /// descending runs of ascending rows, which a caller can reverse run by
+    /// run for an exact descending order. Files keep their order in the
+    /// scan's file groups.
+    pub fn with_reverse_row_groups(mut self, reverse_row_groups: bool) -> Self {
         self.reverse_row_groups = reverse_row_groups;
         self
     }
-    #[cfg(test)]
-    pub(crate) fn reverse_row_groups(&self) -> bool {
+
+    /// Whether the row groups of each file are read last to first. See
+    /// [`Self::with_reverse_row_groups`].
+    pub fn reverse_row_groups(&self) -> bool {
         self.reverse_row_groups
+    }
+
+    /// The sort order that the opener reorders each file's row groups by,
+    /// before [`Self::reverse_row_groups`] reverses them. Sort pushdown sets
+    /// it; it is `None` otherwise.
+    pub fn sort_order_for_reorder(&self) -> Option<&LexOrdering> {
+        self.sort_order_for_reorder.as_ref()
     }
 }
 

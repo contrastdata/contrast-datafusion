@@ -196,6 +196,10 @@ fn continuation_bytes(bytes: &[u8]) -> usize {
     if bytes.len() >= 16 {
         return neon_continuation_bytes(bytes);
     }
+    #[cfg(target_arch = "x86_64")]
+    if bytes.len() >= 16 {
+        return sse2_continuation_bytes(bytes);
+    }
     let is_continuation = |byte: &u8| (*byte as i8) < -0x40;
     if bytes.len() < 8 {
         return bytes.iter().filter(|byte| is_continuation(byte)).count();
@@ -258,6 +262,53 @@ fn neon_continuation_bytes(bytes: &[u8]) -> usize {
             counts = vsubq_u8(counts, vandq_u8(vcltq_s8(last, threshold), new));
         }
         count + vaddlvq_u8(counts) as usize
+    }
+}
+
+/// `neon_continuation_bytes` with SSE2, which every x86-64 CPU has: counts continuation
+/// bytes 16 at a time in per-lane counters, summed once per 255 blocks rather than once per
+/// block, and covers a partial last block with an overlapping load whose already counted
+/// lanes are masked.
+#[cfg(target_arch = "x86_64")]
+fn sse2_continuation_bytes(bytes: &[u8]) -> usize {
+    use std::arch::x86_64::*;
+    debug_assert!(bytes.len() >= 16);
+    // SAFETY: SSE2 is part of the x86-64 baseline, and each load reads 16 bytes that lie
+    // within `bytes`, which holds at least 16.
+    unsafe {
+        let p = bytes.as_ptr();
+        let threshold = _mm_set1_epi8(-0x40);
+        let zero = _mm_setzero_si128();
+        // Two 64-bit sums of the per-lane counters.
+        let mut sums = zero;
+        let blocks = bytes.len() / 16;
+        let mut block = 0;
+        while block < blocks {
+            // A lane counts at most 255 blocks.
+            let end = blocks.min(block + u8::MAX as usize);
+            let mut counts = zero;
+            for block in block..end {
+                let bytes = _mm_loadu_si128(p.add(16 * block).cast());
+                // A continuation byte is below -0x40 as a signed byte; the comparison sets
+                // its lane to -1, so subtracting adds one.
+                counts = _mm_sub_epi8(counts, _mm_cmpgt_epi8(threshold, bytes));
+            }
+            sums = _mm_add_epi64(sums, _mm_sad_epu8(counts, zero));
+            block = end;
+        }
+        let left = bytes.len() % 16;
+        if left != 0 {
+            let lanes =
+                _mm_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+            // The last 16 bytes, of which the lanes from `16 - left` on are not counted yet.
+            let new = _mm_cmpgt_epi8(lanes, _mm_set1_epi8(15 - left as i8));
+            let last = _mm_loadu_si128(p.add(bytes.len() - 16).cast());
+            let counts =
+                _mm_sub_epi8(zero, _mm_and_si128(_mm_cmpgt_epi8(threshold, last), new));
+            sums = _mm_add_epi64(sums, _mm_sad_epu8(counts, zero));
+        }
+        (_mm_cvtsi128_si64(sums) + _mm_cvtsi128_si64(_mm_unpackhi_epi64(sums, sums)))
+            as usize
     }
 }
 
@@ -396,7 +447,14 @@ mod tests {
                         .collect::<String>()
                 })
             })
-            .chain(["a".repeat(40), "é".repeat(3000) + "a"])
+            // Values of whole and partial groups of the 255 16-byte blocks whose per-lane
+            // counts are summed at once, with every lane at its most.
+            .chain(["a".repeat(40), "é".repeat(3000) + "a", "é".repeat(2040)])
+            .chain([
+                "é".repeat(2040) + "a",
+                "é".repeat(2048),
+                "é".repeat(4080) + "€",
+            ])
             .collect();
         let expected: Vec<i32> =
             values.iter().map(|v| v.chars().count() as i32).collect();
