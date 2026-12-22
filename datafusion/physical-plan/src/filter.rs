@@ -1847,7 +1847,7 @@ pub fn batch_filter(
     filter_and_project(batch, predicate, None)
 }
 
-fn filter_and_project(
+pub(crate) fn filter_and_project(
     batch: &RecordBatch,
     predicate: &Arc<dyn PhysicalExpr>,
     projection: Option<&[usize]>,
