@@ -855,6 +855,10 @@ impl DecoderReadPlans {
             },
             byte_strings.as_ref(),
         )?;
+        let row_filter_context = row_filter_context.map(|context| RowFilterContext {
+            stop: prepared.parquet_file_reader_factory.scan_stop(),
+            ..context
+        });
         Ok(Self {
             projection,
             row_filter_context,
@@ -2829,6 +2833,7 @@ impl RowGroupsPrunedParquetOpen {
             prefetch,
             ahead: None,
             prefetch_plan,
+            stop: prepared.parquet_file_reader_factory.scan_stop(),
         };
         stream.start_first_fetch()?;
         let mut stream = stream.into_stream();
@@ -5640,6 +5645,103 @@ mod test {
             .unwrap();
         let accesses = accesses.lock().unwrap().clone();
         (rows, accesses, Arc::new(metadata))
+    }
+
+    /// Stops a scan when it asks for the `after`th time.
+    #[derive(Debug)]
+    struct StopAfter {
+        asked: AtomicUsize,
+        after: usize,
+    }
+
+    impl crate::ScanStop for StopAfter {
+        fn is_stopped(&self) -> bool {
+            self.asked.fetch_add(1, Ordering::Relaxed) + 1 >= self.after
+        }
+    }
+
+    #[derive(Debug)]
+    struct StoppingReaderFactory {
+        inner: DefaultParquetFileReaderFactory,
+        stop: Arc<StopAfter>,
+    }
+
+    impl ParquetFileReaderFactory for StoppingReaderFactory {
+        fn create_reader(
+            &self,
+            partition_index: usize,
+            partitioned_file: PartitionedFile,
+            metadata_size_hint: Option<usize>,
+            metrics: &ExecutionPlanMetricsSet,
+        ) -> Result<Box<dyn AsyncFileReader + Send>> {
+            self.inner.create_reader(
+                partition_index,
+                partitioned_file,
+                metadata_size_hint,
+                metrics,
+            )
+        }
+
+        fn scan_stop(&self) -> Option<Arc<dyn crate::ScanStop>> {
+            Some(Arc::clone(&self.stop) as _)
+        }
+    }
+
+    /// A stopped scan ends after the batch at hand, also amid the row filter of
+    /// a row group, rather than once it has read the row group.
+    #[tokio::test]
+    async fn test_a_stopped_scan_ends_amid_a_row_group() {
+        const BATCHES: usize = 10;
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let rows = ParquetMorselizerBuilder::new().batch_size * BATCHES;
+        let values: Vec<_> = (0..rows as i32).map(Some).collect();
+        let batch = record_batch!(("a", Int32, values)).unwrap();
+        let schema = batch.schema();
+        let size =
+            write_parquet_batches(Arc::clone(&store), "test.parquet", vec![batch], None)
+                .await;
+        for (filtered, after) in [(true, 8), (true, 1000), (false, 8), (false, 1000)] {
+            let stop = Arc::new(StopAfter {
+                asked: Default::default(),
+                after,
+            });
+            let mut builder = ParquetMorselizerBuilder::new()
+                .with_store(Arc::clone(&store))
+                .with_schema(Arc::clone(&schema))
+                .with_parquet_file_reader_factory(Arc::new(StoppingReaderFactory {
+                    inner: DefaultParquetFileReaderFactory::new(Arc::clone(&store)),
+                    stop: Arc::clone(&stop),
+                }))
+                .with_row_group_stats_pruning(false);
+            if filtered {
+                builder = builder
+                    .with_predicate(logical2physical(&col("a").gt(lit(-1)), &schema))
+                    .with_pushdown_filters(true);
+            }
+            let file = PartitionedFile::new("test.parquet".to_string(), size as u64);
+            let mut stream = open_file(&builder.build(), file).await.unwrap();
+            let (mut read, mut error) = (0, None);
+            while let Some(batch) = stream.next().await {
+                match batch {
+                    Ok(batch) => read += batch.num_rows(),
+                    Err(e) => {
+                        error = Some(e.to_string());
+                        break;
+                    }
+                }
+            }
+            let asked = stop.asked.load(Ordering::Relaxed);
+            if after == 1000 {
+                assert_eq!((read, error), (rows, None));
+                assert!(asked >= BATCHES);
+            } else {
+                let error = error.expect("the scan stops");
+                assert!(error.contains("the scan was stopped"), "{error}");
+                assert_eq!(asked, after);
+                // The row filter reads the whole row group before the first batch.
+                assert!(if filtered { read == 0 } else { read < rows });
+            }
+        }
     }
 
     /// A scan whose prefetch reaches beyond what the decoder asks for: of a file
