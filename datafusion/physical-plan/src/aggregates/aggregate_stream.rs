@@ -20,20 +20,23 @@ use crate::{RecordBatchStream, SendableRecordBatchStream};
 use arrow::array::ArrayRef;
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
+use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion_common::{Result, ScalarValue, internal_datafusion_err, internal_err};
 use datafusion_execution::TaskContext;
 use datafusion_expr::Operator;
 use datafusion_physical_expr::PhysicalExpr;
-use datafusion_physical_expr::expressions::{BinaryExpr, lit};
+use datafusion_physical_expr::expressions::{BinaryExpr, Column, lit};
+use datafusion_physical_expr::utils::collect_columns;
+use datafusion_physical_expr_common::physical_expr::is_volatile;
 use futures::stream::BoxStream;
 use itertools::Itertools;
-use std::borrow::Cow;
 use std::cmp::Ordering;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use super::AggregateExec;
-use crate::filter::batch_filter;
+use crate::filter::filter_and_project;
 use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use futures::stream::{Stream, StreamExt};
 
@@ -56,7 +59,7 @@ struct AggregateStreamInner {
     mode: AggregateMode,
     input: SendableRecordBatchStream,
     aggregate_arguments: Vec<Vec<AggregateArgument>>,
-    filter_expressions: Arc<[Option<Arc<dyn PhysicalExpr>>]>,
+    filters: AggregateFilters,
     aggregate_argument_metrics: AggregateArgumentMetrics,
     aggregate_accumulator_metrics: AggregateAccumulatorMetrics,
 
@@ -290,14 +293,18 @@ impl AggregateStream {
         let baseline_metrics = BaselineMetrics::new(&agg.metrics, partition);
         let input = agg.input.execute(partition, Arc::clone(context))?;
 
-        let aggregate_arguments = aggregate_expressions(agg.aggr_expr(), &agg.mode, 0)?
+        let mut argument_expressions =
+            aggregate_expressions(agg.aggr_expr(), &agg.mode, 0)?;
+        let filters = match agg.mode.input_mode() {
+            AggregateInputMode::Raw => {
+                AggregateFilters::try_new(&agg_filter_expr, &mut argument_expressions)?
+            }
+            AggregateInputMode::Partial => AggregateFilters::none(agg.aggr_expr().len()),
+        };
+        let aggregate_arguments = argument_expressions
             .into_iter()
             .map(|exprs| exprs.into_iter().map(AggregateArgument::new).collect())
             .collect();
-        let filter_expressions = match agg.mode.input_mode() {
-            AggregateInputMode::Raw => agg_filter_expr,
-            AggregateInputMode::Partial => vec![None; agg.aggr_expr().len()].into(),
-        };
         let aggregate_labels = agg
             .aggr_expr()
             .iter()
@@ -355,7 +362,7 @@ impl AggregateStream {
             input,
             baseline_metrics,
             aggregate_arguments,
-            filter_expressions,
+            filters,
             aggregate_argument_metrics,
             aggregate_accumulator_metrics,
             accumulators,
@@ -380,7 +387,7 @@ impl AggregateStream {
                                 &batch,
                                 &mut this.accumulators,
                                 &mut this.aggregate_arguments,
-                                &this.filter_expressions,
+                                &this.filters,
                                 &this.aggregate_argument_metrics,
                                 &this.aggregate_accumulator_metrics,
                             )
@@ -460,6 +467,103 @@ impl RecordBatchStream for AggregateStream {
     }
 }
 
+/// The `FILTER` clauses of aggregates without groups. Aggregates of the same
+/// filter share the rows it keeps, of the columns that their arguments read, so
+/// that many aggregates over a few filters evaluate each filter once per batch.
+struct AggregateFilters {
+    distinct: Vec<AggregateFilter>,
+    /// The position in `distinct` of the filter of each aggregate, if it has one.
+    of_aggregate: Vec<Option<usize>>,
+}
+
+struct AggregateFilter {
+    predicate: Arc<dyn PhysicalExpr>,
+    /// The input columns that the arguments of its aggregates read.
+    columns: Vec<usize>,
+}
+
+impl AggregateFilters {
+    /// No filters, for `aggregates` aggregates.
+    fn none(aggregates: usize) -> Self {
+        Self {
+            distinct: vec![],
+            of_aggregate: vec![None; aggregates],
+        }
+    }
+
+    /// The `filters` of aggregates, as many as there are. The `arguments` of
+    /// the aggregates that have a filter are rewritten to read the columns that
+    /// [`AggregateFilter::filter`] keeps.
+    fn try_new(
+        filters: &[Option<Arc<dyn PhysicalExpr>>],
+        arguments: &mut [Vec<Arc<dyn PhysicalExpr>>],
+    ) -> Result<Self> {
+        let mut distinct: Vec<(Arc<dyn PhysicalExpr>, BTreeSet<usize>)> = vec![];
+        let mut of_aggregate = Vec::with_capacity(filters.len());
+        for (filter, arguments) in filters.iter().zip(arguments.iter()) {
+            let Some(filter) = filter else {
+                of_aggregate.push(None);
+                continue;
+            };
+            let position = distinct
+                .iter()
+                // A volatile filter keeps other rows each time it is evaluated.
+                .position(|(other, _)| other == filter && !is_volatile(filter))
+                .unwrap_or_else(|| {
+                    distinct.push((Arc::clone(filter), BTreeSet::new()));
+                    distinct.len() - 1
+                });
+            for argument in arguments {
+                let columns = collect_columns(argument);
+                distinct[position]
+                    .1
+                    .extend(columns.iter().map(Column::index));
+            }
+            of_aggregate.push(Some(position));
+        }
+        let distinct = distinct
+            .into_iter()
+            .map(|(predicate, columns)| AggregateFilter {
+                predicate,
+                columns: columns.into_iter().collect(),
+            })
+            .collect::<Vec<_>>();
+        for (filter, arguments) in of_aggregate.iter().zip(arguments) {
+            let Some(filter) = filter else {
+                continue;
+            };
+            let columns = &distinct[*filter].columns;
+            for argument in arguments {
+                *argument = Arc::clone(argument)
+                    .transform_up(|expr| {
+                        let Some(column) = expr.downcast_ref::<Column>() else {
+                            return Ok(Transformed::no(expr));
+                        };
+                        let Ok(index) = columns.binary_search(&column.index()) else {
+                            return internal_err!(
+                                "Aggregate argument reads an unknown column: {column}"
+                            );
+                        };
+                        let column = Column::new(column.name(), index);
+                        Ok(Transformed::yes(Arc::new(column) as _))
+                    })
+                    .data()?;
+            }
+        }
+        Ok(Self {
+            distinct,
+            of_aggregate,
+        })
+    }
+}
+
+impl AggregateFilter {
+    /// The rows of `batch` that it keeps, of its columns.
+    fn filter(&self, batch: &RecordBatch) -> Result<RecordBatch> {
+        filter_and_project(batch, &self.predicate, Some(&self.columns))
+    }
+}
+
 /// Perform group-by aggregation for the given [`RecordBatch`].
 ///
 /// If successful, this returns the additional number of bytes that were allocated during this process.
@@ -470,14 +574,15 @@ fn aggregate_batch(
     batch: &RecordBatch,
     accumulators: &mut [AccumulatorItem],
     arguments: &mut [Vec<AggregateArgument>],
-    filters: &[Option<Arc<dyn PhysicalExpr>>],
+    filters: &AggregateFilters,
     aggregate_argument_metrics: &AggregateArgumentMetrics,
     aggregate_accumulator_metrics: &AggregateAccumulatorMetrics,
 ) -> Result<usize> {
     let mut allocated = 0usize;
+    let mut filtered: Vec<Option<RecordBatch>> = vec![None; filters.distinct.len()];
 
     // 1.1 iterate accumulators and respective expressions together
-    // 1.2 filter the batch if necessary
+    // 1.2 filter the batch if necessary, once for the aggregates of the same filter
     // 1.3 evaluate expressions
     // 1.4 update / merge accumulators with the expressions' values
 
@@ -485,18 +590,23 @@ fn aggregate_batch(
     accumulators
         .iter_mut()
         .zip(arguments)
-        .zip(filters)
+        .zip(&filters.of_aggregate)
         .enumerate()
         .try_for_each(|(index, ((accum, arguments), filter))| {
             // 1.2 and 1.3
             let values = aggregate_argument_metrics.time(index, || {
-                let batch = match filter {
-                    Some(filter) => Cow::Owned(batch_filter(batch, filter)?),
-                    None => Cow::Borrowed(batch),
+                let batch: &RecordBatch = match *filter {
+                    Some(filter) => match &mut filtered[filter] {
+                        Some(filtered) => filtered,
+                        filtered => {
+                            filtered.insert(filters.distinct[filter].filter(batch)?)
+                        }
+                    },
+                    None => batch,
                 };
                 arguments
                     .iter_mut()
-                    .map(|argument| argument.evaluate(batch.as_ref()))
+                    .map(|argument| argument.evaluate(batch))
                     .collect::<Result<Vec<_>>>()
             })?;
 
@@ -578,7 +688,7 @@ mod tests {
     use crate::metrics::{MetricValue, MetricsSet};
     use crate::test::TestMemoryExec;
     use crate::{ExecutionPlan, collect};
-    use arrow::array::{Float64Array, Int32Array, UInt32Array};
+    use arrow::array::{Float64Array, Int32Array, Int64Array, UInt32Array};
     use arrow::datatypes::{DataType, Field, Schema};
     use datafusion_functions_aggregate::{
         array_agg::array_agg_udaf,
@@ -1009,6 +1119,92 @@ mod tests {
         assert!(aggregate_metrics(&final_metrics, "update").is_empty());
         assert!(aggregate_metrics(&final_metrics, "state").is_empty());
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn aggregates_share_the_rows_of_equal_filters() -> Result<()> {
+        use datafusion_functions_aggregate::count::count_udaf;
+        use datafusion_physical_expr::expressions::{binary, col};
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("unused", DataType::Int64, true),
+            Field::new("a", DataType::Int64, true),
+            Field::new("q", DataType::Int64, true),
+            Field::new("b", DataType::Int64, true),
+        ]));
+        let batch = |rows: std::ops::Range<i64>| {
+            let column = |value: &dyn Fn(i64) -> Option<i64>| {
+                Arc::new(rows.clone().map(value).collect::<Int64Array>()) as ArrayRef
+            };
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    column(&|_| None),
+                    column(&|i| (i % 5 != 0).then_some(i)),
+                    // Rows whose filter is null are dropped.
+                    column(&|i| (i % 7 != 0).then_some(i % 10)),
+                    column(&|i| Some(i * 2)),
+                ],
+            )
+        };
+        let batches = vec![batch(0..100)?, batch(0..0)?, batch(100..150)?];
+        let below = |bound: i64| {
+            binary(col("q", &schema)?, Operator::Lt, lit(bound), &schema).map(Some)
+        };
+        // Two filters that several aggregates have, in turns, one that keeps no
+        // row, and none.
+        let aggregates = [
+            (sum_udaf(), col("b", &schema)?, below(3)?),
+            (count_udaf(), lit(1i64), below(6)?),
+            (sum_udaf(), col("a", &schema)?, below(3)?),
+            (count_udaf(), col("a", &schema)?, below(6)?),
+            (sum_udaf(), col("b", &schema)?, None),
+            (max_udaf(), col("a", &schema)?, below(-1)?),
+            (count_udaf(), lit(1i64), below(-1)?),
+        ];
+        let mut functions = vec![];
+        let mut filters = vec![];
+        for (index, (function, argument, filter)) in aggregates.into_iter().enumerate() {
+            let function = AggregateExprBuilder::new(function, vec![argument])
+                .schema(Arc::clone(&schema))
+                .alias(format!("f{index}"))
+                .build()?;
+            functions.push(Arc::new(function));
+            filters.push(filter);
+        }
+        let input = TestMemoryExec::try_new_exec(&[batches], Arc::clone(&schema), None)?;
+        let aggregate = Arc::new(AggregateExec::try_new(
+            AggregateMode::Single,
+            PhysicalGroupBy::default(),
+            functions,
+            filters,
+            input,
+            Arc::clone(&schema),
+        )?);
+        let output = collect(aggregate, Arc::new(TaskContext::default())).await?;
+
+        let rows = || (0..150i64).filter(|i| i % 7 != 0);
+        let kept = |bound: i64| rows().filter(move |i| i % 10 < bound);
+        let valid = |i: &i64| i % 5 != 0;
+        let sum = |rows: &mut dyn Iterator<Item = i64>| rows.sum::<i64>();
+        let expected = [
+            Some(sum(&mut kept(3).map(|i| i * 2))),
+            Some(kept(6).count() as i64),
+            Some(sum(&mut kept(3).filter(valid))),
+            Some(kept(6).filter(valid).count() as i64),
+            Some(sum(&mut (0..150).map(|i| i * 2))),
+            None,
+            Some(0),
+        ];
+        let actual = output[0]
+            .columns()
+            .iter()
+            .map(|column| {
+                ScalarValue::try_from_array(column, 0)?.cast_to(&DataType::Int64)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        assert_eq!(actual, expected.map(ScalarValue::Int64));
         Ok(())
     }
 }
