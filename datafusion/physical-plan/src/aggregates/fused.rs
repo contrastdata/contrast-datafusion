@@ -160,7 +160,7 @@ impl Default for Tuning {
             priors: true,
             preagg: Preagg::Auto,
             probe_rows: 1 << 16,
-            min_hit_inverse: 8,
+            min_hit_inverse: 16,
             final_slots: 1 << 16,
             strings: true,
             null_keys: true,
