@@ -248,11 +248,12 @@ fn evaluate(expr: &Arc<dyn PhysicalExpr>, batch: &RecordBatch) -> Option<ArrayRe
         .ok()
 }
 
-/// Appends an integer for each value of `array`, in the same order as the values, and
-/// `null_key` for NULL. Values that are equal in some order of floats have one key.
+/// Appends an integer for each value of `array`, and `null_key` for NULL. A value has no
+/// greater key than the values after it. Values that are equal in some order of floats have
+/// one key, and so have strings that start with the same [`STRING_KEY_BYTES`].
 ///
-/// `None` for types other than numbers, dates and times, and for floats with a NaN, whose
-/// place depends on the filter.
+/// `None` for types other than numbers, dates, times, strings and binaries, and for floats
+/// with a NaN, whose place depends on the filter.
 fn extend_keys(keys: &mut Vec<i128>, array: &ArrayRef, null_key: i128) -> Option<()> {
     macro_rules! extend {
         ($($data_type:pat => $primitive:ty,)*) => {
@@ -266,6 +267,22 @@ fn extend_keys(keys: &mut Vec<i128>, array: &ArrayRef, null_key: i128) -> Option
                 _ => None,
             }
         };
+    }
+    macro_rules! extend_strings {
+        ($array:expr) => {{
+            let key = |value| string_key(AsRef::<[u8]>::as_ref(value));
+            keys.extend($array.iter().map(|value| value.map_or(null_key, key)));
+            return Some(());
+        }};
+    }
+    match array.data_type() {
+        DataType::Utf8 => extend_strings!(array.as_string::<i32>()),
+        DataType::LargeUtf8 => extend_strings!(array.as_string::<i64>()),
+        DataType::Utf8View => extend_strings!(array.as_string_view()),
+        DataType::Binary => extend_strings!(array.as_binary::<i32>()),
+        DataType::LargeBinary => extend_strings!(array.as_binary::<i64>()),
+        DataType::BinaryView => extend_strings!(array.as_binary_view()),
+        _ => {}
     }
     if array.data_type().is_floating() {
         let array = cast(array, &DataType::Float64).ok()?;
@@ -311,10 +328,22 @@ fn extend_keys(keys: &mut Vec<i128>, array: &ArrayRef, null_key: i128) -> Option
     }
 }
 
+/// How many bytes of a string are part of its key, which leaves the sign bit unset and the
+/// keys of NULLs apart.
+const STRING_KEY_BYTES: usize = 15;
+
+/// The first bytes of `value` as a number, with zeros after the end of a shorter value.
+fn string_key(value: &[u8]) -> i128 {
+    let mut bytes = [0; 16];
+    let length = value.len().min(STRING_KEY_BYTES);
+    bytes[1..=length].copy_from_slice(&value[..length]);
+    i128::from_be_bytes(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow::array::{Float64Array, Int32Array};
+    use arrow::array::{Float64Array, Int32Array, StringArray, StringViewArray};
     use arrow::datatypes::{Field, Schema};
 
     fn keys(array: ArrayRef) -> Option<Vec<i128>> {
@@ -341,6 +370,21 @@ mod tests {
             keys(Arc::new(Float64Array::from(vec![1.0, f64::NAN]))),
             None
         );
+        let long = "a string of more than 15 bytes";
+        let strings = [
+            "",
+            "a",
+            "a ",
+            long,
+            "b",
+            "\u{10ffff}\u{10ffff}\u{10ffff}\u{10ffff}",
+        ];
+        let ordered = keys(Arc::new(StringArray::from(strings.to_vec()))).unwrap();
+        assert!(ordered.is_sorted_by(|a, b| a < b));
+        assert!(ordered.iter().all(|key| (0..i128::MAX).contains(key)));
+        let alike = StringViewArray::from(vec![long, &long[..STRING_KEY_BYTES]]);
+        let alike = keys(Arc::new(alike)).unwrap();
+        assert_eq!(alike[0], alike[1]);
         let integers = Int32Array::from(vec![Some(i32::MIN), Some(3), None]);
         assert_eq!(
             keys(Arc::new(integers)).unwrap(),
