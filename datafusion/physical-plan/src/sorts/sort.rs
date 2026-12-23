@@ -35,6 +35,7 @@ use crate::metrics::{
 use crate::projection::{ProjectionExec, make_with_child, update_ordering};
 use crate::repartition::RepartitionExec;
 use crate::sorts::IncrementalSortIterator;
+use crate::sorts::row_sort::sorts_by_rows;
 use crate::sorts::streaming_merge::{SortedSpillFile, StreamingMergeBuilder};
 use crate::spill::get_record_batch_memory_size;
 use crate::spill::in_progress_spill_file::InProgressSpillFile;
@@ -871,13 +872,15 @@ impl ExternalSorter {
             return Ok(self.observe_if_output(sorted_stream, is_output_stream));
         }
 
-        // For single-column sorts, coalesce the buffered batches into fewer,
-        // larger runs to cut the merge fan-in (where the cheap per-key compare is
-        // dominated by per-stream cursor/merge overhead). Multi-column sorts are
-        // left as one run per batch: the row-format merge of many small runs
-        // beats sorting a few large runs with the lexicographic comparator.
+        // Coalesce the buffered batches into fewer, larger runs to cut the merge
+        // fan-in, where the cheap comparison of keys is dominated by the overhead
+        // of each stream's cursor. Keys that only the lexicographic comparator can
+        // sort are left as one run per batch: the row-format merge of many small
+        // runs beats sorting a few large runs with that comparator.
         let batches = std::mem::take(&mut self.in_mem_batches);
-        let runs = if coalesce_runs && self.expr.len() == 1 {
+        let coalesce_runs = coalesce_runs
+            && (self.expr.len() == 1 || sorts_by_rows(&self.expr, &self.schema)?);
+        let runs = if coalesce_runs {
             self.coalesce_in_mem_batches_into_runs(batches)?
         } else {
             batches
