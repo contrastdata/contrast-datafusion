@@ -1126,6 +1126,10 @@ impl ReplaceChildrenOptions {
 pub enum ChildrenPropertiesMode {
     /// The plan properties of the new children are identical to the properties
     /// of the existing children, so we can skip recomputation.
+    ///
+    /// Only the properties are: the children can differ in anything else, such
+    /// as their statistics. A node whose own properties also depend on that has
+    /// to check it here, as `FilterExec` does.
     Keep,
     /// The plan properties of the new children are different from the properties
     /// of the existing children, so we must recompute the properties from scratch.
@@ -1655,6 +1659,38 @@ impl PlanProperties {
         self
     }
 
+    /// Whether `other` holds the same properties, so that a node derives the
+    /// same ones from a child with either. Not `PartialEq`, because `false` can
+    /// also mean that they are written differently: see
+    /// [`EquivalenceProperties::is_identical`].
+    pub fn is_identical(&self, other: &Self) -> bool {
+        let Self {
+            eq_properties,
+            partitioning,
+            emission_type,
+            boundedness,
+            evaluation_type,
+            scheduling_type,
+            output_ordering,
+        } = self;
+        // An unknown partitioning equals no other, since the rows of two nodes
+        // can be laid out differently. The node above learns only its count.
+        let same_partitioning = match (partitioning, &other.partitioning) {
+            (
+                Partitioning::UnknownPartitioning(count),
+                Partitioning::UnknownPartitioning(other_count),
+            ) => count == other_count,
+            (partitioning, other) => partitioning == other,
+        };
+        same_partitioning
+            && *emission_type == other.emission_type
+            && *boundedness == other.boundedness
+            && *evaluation_type == other.evaluation_type
+            && *scheduling_type == other.scheduling_type
+            && *output_ordering == other.output_ordering
+            && eq_properties.is_identical(&other.eq_properties)
+    }
+
     pub fn equivalence_properties(&self) -> &EquivalenceProperties {
         &self.eq_properties
     }
@@ -1786,8 +1822,8 @@ pub fn need_data_exchange(plan: Arc<dyn ExecutionPlan>) -> bool {
 ///    corresponding existing child, the original `plan` is returned
 ///    unchanged (no allocation, no [`ExecutionPlan::replace_children`]
 ///    call).
-/// 2. **Same child properties** — if the children's `PlanProperties` Arcs
-///    match (via [`has_same_children_properties`]), the plan's own
+/// 2. **Same child properties** — if the children's `PlanProperties` are the
+///    same, shared or equal (via [`has_same_children_properties`]), the plan's own
 ///    `PlanProperties` cache can be reused. This calls
 ///    [`ExecutionPlan::replace_children`] with [`ChildrenPropertiesMode::Keep`],
 ///    which swaps the child pointers without recomputing `PlanProperties`.
@@ -2085,6 +2121,10 @@ pub fn reset_plan_states(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn Executi
 /// Check if the `plan` children has the same properties as passed `children`.
 /// In this case plan can avoid self properties re-computation when its children
 /// replace is requested.
+///
+/// Properties are the same when they are shared, or when they hold the same
+/// content: optimizer rules often rebuild a child without changing what it
+/// says about its output, and every node above it would otherwise recompute.
 /// The size of `children` must be equal to the size of `ExecutionPlan::children()`.
 pub fn has_same_children_properties(
     plan: &dyn ExecutionPlan,
@@ -2097,7 +2137,8 @@ pub fn has_same_children_properties(
         "Wrong number of children"
     );
     for (lhs, rhs) in old_children.iter().zip(children.iter()) {
-        if !Arc::ptr_eq(lhs.properties(), rhs.properties()) {
+        let (lhs, rhs) = (lhs.properties(), rhs.properties());
+        if !Arc::ptr_eq(lhs, rhs) && !lhs.is_identical(rhs) {
             return Ok(false);
         }
     }
@@ -2950,15 +2991,16 @@ mod tests {
             Arc::new(WithChildrenTestLeaf::new(Arc::clone(&leaf_props)));
         let leaf_b: Arc<dyn ExecutionPlan> =
             Arc::new(WithChildrenTestLeaf::new(Arc::clone(&leaf_props)));
-        // A third leaf with a *different* `PlanProperties` Arc — for layer 3.
-        let leaf_c_props = Arc::new(PlanProperties::new(
-            EquivalenceProperties::new(Arc::new(Schema::empty())),
-            Partitioning::UnknownPartitioning(1),
-            EmissionType::Final,
-            Boundedness::Bounded,
-        ));
-        let leaf_c: Arc<dyn ExecutionPlan> =
-            Arc::new(WithChildrenTestLeaf::new(leaf_c_props));
+        // A leaf with another `PlanProperties` Arc of the same content — also
+        // for layer 2 — and one whose properties differ, for layer 3.
+        let [leaf_equal, leaf_c] = [1, 2].map(|partitions| {
+            Arc::new(WithChildrenTestLeaf::new(Arc::new(PlanProperties::new(
+                EquivalenceProperties::new(Arc::new(Schema::empty())),
+                Partitioning::UnknownPartitioning(partitions),
+                EmissionType::Final,
+                Boundedness::Bounded,
+            )))) as Arc<dyn ExecutionPlan>
+        });
 
         let parent = Arc::new(WithChildrenTestParent::new(Arc::clone(&leaf_a)));
         let parent_dyn: Arc<dyn ExecutionPlan> = Arc::clone(&parent) as _;
@@ -2986,15 +3028,25 @@ mod tests {
         assert_eq!(parent.recompute_calls.load(Ordering::SeqCst), 0);
         assert_eq!(parent.fast_path_calls.load(Ordering::SeqCst), 1);
 
-        // Layer 3: child's `PlanProperties` Arc differs → full recompute.
-        assert!(!Arc::ptr_eq(leaf_a.properties(), leaf_c.properties()));
+        // Layer 2 again: equal properties in another Arc take the fast path too.
+        assert!(!Arc::ptr_eq(leaf_a.properties(), leaf_equal.properties()));
+        let out = replace_children_if_necessary(
+            Arc::clone(&parent_dyn),
+            vec![Arc::clone(&leaf_equal)],
+        )?;
+        assert!(Arc::ptr_eq(out.properties(), &orig_props));
+        assert_eq!(parent.recompute_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(parent.fast_path_calls.load(Ordering::SeqCst), 2);
+
+        // Layer 3: the child's properties differ → full recompute.
+        assert!(!leaf_a.properties().is_identical(leaf_c.properties()));
         let out = replace_children_if_necessary(
             Arc::clone(&parent_dyn),
             vec![Arc::clone(&leaf_c)],
         )?;
         assert!(!Arc::ptr_eq(out.properties(), &orig_props));
         assert_eq!(parent.recompute_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(parent.fast_path_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(parent.fast_path_calls.load(Ordering::SeqCst), 2);
 
         Ok(())
     }
