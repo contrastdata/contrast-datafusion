@@ -6,13 +6,15 @@ mod literal_lookup_table;
 
 use super::{Column, Literal};
 use crate::expressions::{
-    BinaryExpr, CastExpr, LambdaVariable, NegativeExpr, NotExpr, lit, try_cast,
+    BinaryExpr, CastExpr, InListExpr, IsNotNullExpr, IsNullExpr, LambdaVariable,
+    NegativeExpr, NotExpr, lit, try_cast,
 };
 use crate::{PhysicalExpr, ScalarFunctionExpr};
 use arrow::array::*;
+use arrow::buffer::BooleanBuffer;
 use arrow::compute::kernels::zip::zip;
 use arrow::compute::{
-    FilterBuilder, FilterPredicate, is_not_null, not, nullif, prep_null_mask_filter,
+    FilterBuilder, FilterPredicate, is_not_null, not, nullif, prep_null_mask_filter, take,
 };
 use arrow::datatypes::{DataType, Schema, UInt32Type, UnionMode};
 use arrow::error::ArrowError;
@@ -79,6 +81,113 @@ enum EvalMethod {
     ///
     /// See [`LiteralLookupTable`] for more details
     WithExprScalarLookupTable(LiteralLookupTable),
+
+    /// This is a specialization for [`EvalMethod::NoExpression`] when the results are literals
+    /// and the conditions can be computed for the entire record batch
+    ///
+    /// See [`LiteralResults`] for more details
+    LiteralResults(LiteralResults),
+}
+
+/// The results of a CASE of the form
+///
+/// ```sql
+/// CASE WHEN condition THEN literal
+///      [WHEN ...]
+///      [ELSE literal]
+/// END
+/// ```
+///
+/// whose conditions cannot fail and are cheap. Every condition is evaluated on
+/// the entire batch, so that no column has to be filtered for the rows that are
+/// left, and the number of the first that holds picks the result of a row.
+#[derive(Debug)]
+struct LiteralResults {
+    /// The result of each branch, then that of `ELSE`.
+    values: ArrayRef,
+}
+
+/// The values are derived from the expressions of the body, which are hashed.
+impl Hash for LiteralResults {
+    fn hash<H: std::hash::Hasher>(&self, _state: &mut H) {}
+}
+
+/// The values are derived from the expressions of the body, which are compared.
+impl PartialEq for LiteralResults {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for LiteralResults {}
+
+impl LiteralResults {
+    /// Returns `None` if `body` is not of the form that this evaluates.
+    fn maybe_new(body: &CaseBody) -> Option<Self> {
+        if body.expr.is_some()
+            || !body
+                .when_then_expr
+                .iter()
+                .all(|(when, _)| is_cheap_and_infallible_predicate(when))
+        {
+            return None;
+        }
+        let literal = |expr: &Arc<dyn PhysicalExpr>| {
+            expr.downcast_ref::<Literal>()
+                .map(|literal| literal.value().clone())
+        };
+        let mut values = body
+            .when_then_expr
+            .iter()
+            .map(|(_, then)| literal(then))
+            .collect::<Option<Vec<_>>>()?;
+        values.push(match &body.else_expr {
+            Some(else_expr) => literal(else_expr)?,
+            None => ScalarValue::Null,
+        });
+        let data_type = values
+            .iter()
+            .map(ScalarValue::data_type)
+            .find(|data_type| !data_type.equals_datatype(&DataType::Null))?;
+        if data_type.is_nested() {
+            return None;
+        }
+        let values = values
+            .iter()
+            .map(|value| value.cast_to(&data_type).ok())
+            .collect::<Option<Vec<_>>>()?;
+        let values = ScalarValue::iter_to_array(values).ok()?;
+        (values.data_type() == &data_type).then_some(Self { values })
+    }
+
+    fn evaluate(&self, body: &CaseBody, batch: &RecordBatch) -> Result<ColumnarValue> {
+        let num_rows = batch.num_rows();
+        let else_branch = body.when_then_expr.len() as u32;
+        let mut branches = vec![else_branch; num_rows];
+        let mut remaining = BooleanBuffer::new_set(num_rows);
+        for (branch, (when, _)) in body.when_then_expr.iter().enumerate() {
+            let when = when.evaluate(batch)?.into_array(num_rows)?;
+            let when = as_boolean_array(&when).map_err(|_| {
+                internal_datafusion_err!("WHEN expression did not return a BooleanArray")
+            })?;
+            let mut holds = &remaining & when.values();
+            if let Some(nulls) = when.nulls() {
+                holds = &holds & nulls.inner();
+            }
+            for row in holds.set_indices() {
+                branches[row] = branch as u32;
+            }
+            remaining &= &!&holds;
+            if remaining.count_set_bits() == 0 {
+                break;
+            }
+        }
+        Ok(ColumnarValue::Array(take(
+            self.values.as_ref(),
+            &UInt32Array::from(branches),
+            None,
+        )?))
+    }
 }
 
 /// Implementing hash so we can use `derive` on [`EvalMethod`].
@@ -338,6 +447,45 @@ impl std::fmt::Display for CaseExpr {
 /// expressions in the future
 fn is_cheap_and_infallible(expr: &Arc<dyn PhysicalExpr>) -> bool {
     expr.is::<Column>()
+}
+
+/// Whether `expr` is a condition on columns and literals that cannot fail for any
+/// row and costs little to compute, made of comparisons, null checks and lists of
+/// literals.
+fn is_cheap_and_infallible_predicate(expr: &Arc<dyn PhysicalExpr>) -> bool {
+    let operand = |expr: &Arc<dyn PhysicalExpr>| {
+        is_cheap_and_infallible(expr) || expr.is::<Literal>()
+    };
+    if let Some(binary) = expr.downcast_ref::<BinaryExpr>() {
+        match binary.op() {
+            Operator::And | Operator::Or => {
+                is_cheap_and_infallible_predicate(binary.left())
+                    && is_cheap_and_infallible_predicate(binary.right())
+            }
+            Operator::Eq
+            | Operator::NotEq
+            | Operator::Lt
+            | Operator::LtEq
+            | Operator::Gt
+            | Operator::GtEq
+            | Operator::IsDistinctFrom
+            | Operator::IsNotDistinctFrom => {
+                operand(binary.left()) && operand(binary.right())
+            }
+            _ => false,
+        }
+    } else if let Some(not) = expr.downcast_ref::<NotExpr>() {
+        is_cheap_and_infallible_predicate(not.arg())
+    } else if let Some(is_null) = expr.downcast_ref::<IsNullExpr>() {
+        operand(is_null.arg())
+    } else if let Some(is_not_null) = expr.downcast_ref::<IsNotNullExpr>() {
+        operand(is_not_null.arg())
+    } else if let Some(in_list) = expr.downcast_ref::<InListExpr>() {
+        operand(in_list.expr()) && in_list.list().iter().all(|item| item.is::<Literal>())
+    } else {
+        // A boolean column or literal
+        operand(expr)
+    }
 }
 
 /// Creates a [FilterPredicate] from a boolean array.
@@ -722,6 +870,8 @@ impl CaseExpr {
                 EvalMethod::ScalarOrScalar
             } else if body.when_then_expr.len() == 1 {
                 EvalMethod::ExpressionOrExpression(body.project()?)
+            } else if let Some(results) = LiteralResults::maybe_new(body) {
+                EvalMethod::LiteralResults(results)
             } else {
                 EvalMethod::NoExpression(body.project()?)
             },
@@ -1346,6 +1496,7 @@ impl PhysicalExpr for CaseExpr {
             EvalMethod::WithExprScalarLookupTable(lookup_table) => {
                 self.with_lookup_table(batch, lookup_table)
             }
+            EvalMethod::LiteralResults(results) => results.evaluate(&self.body, batch),
         }
     }
 
@@ -1605,7 +1756,7 @@ mod tests {
     use arrow::buffer::Buffer;
     use arrow::datatypes::DataType::Float64;
     use arrow::datatypes::Field;
-    use datafusion_common::cast::{as_float64_array, as_int32_array};
+    use datafusion_common::cast::{as_float64_array, as_int32_array, as_int64_array};
     use datafusion_common::config::ConfigOptions;
     use datafusion_common::plan_err;
     use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
@@ -1660,6 +1811,75 @@ mod tests {
         fn fmt_sql(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
             self.inner.fmt_sql(f)
         }
+    }
+
+    #[test]
+    fn case_with_literal_results_picks_the_first_condition_that_holds() -> Result<()> {
+        let numbers =
+            Int32Array::from_iter((0..100).map(|row| (row % 9 != 4).then_some(row % 10)));
+        let strings = StringArray::from_iter(
+            (0..100).map(|row| (row % 7 != 3).then(|| format!("s{}", row % 5))),
+        );
+        let batch = RecordBatch::try_from_iter_with_nullable([
+            ("a", Arc::new(numbers) as ArrayRef, true),
+            ("b", Arc::new(strings) as ArrayRef, true),
+        ])?;
+        let schema = batch.schema();
+        let a = col("a", &schema)?;
+        let b = col("b", &schema)?;
+        let whens = |literals: bool| -> Result<Vec<Arc<dyn PhysicalExpr>>> {
+            let conditions = vec![
+                binary(Arc::clone(&a), Operator::Lt, lit(2i32), &schema)?,
+                binary(
+                    binary(Arc::clone(&a), Operator::Gt, lit(6i32), &schema)?,
+                    Operator::And,
+                    binary(Arc::clone(&b), Operator::Eq, lit("s2"), &schema)?,
+                    &schema,
+                )?,
+                // Holds for rows that an earlier condition took
+                binary(Arc::clone(&a), Operator::Lt, lit(4i32), &schema)?,
+                expressions::is_null(Arc::clone(&b))?,
+            ];
+            conditions
+                .into_iter()
+                .map(|condition| {
+                    if literals {
+                        return Ok(condition);
+                    }
+                    // The general method, for an arithmetic condition
+                    let zero = binary(lit(1i32), Operator::Minus, lit(1i32), &schema)?;
+                    let holds = binary(zero, Operator::Eq, lit(0i32), &schema)?;
+                    binary(condition, Operator::And, holds, &schema)
+                })
+                .collect()
+        };
+        let null = lit(ScalarValue::Utf8(None));
+        for else_expr in [None, Some(lit("else")), Some(lit(ScalarValue::Null))] {
+            let thens = [lit("first"), Arc::clone(&null), lit("third"), lit("fourth")];
+            let evaluate = |literals: bool| -> Result<ArrayRef> {
+                let when_then = whens(literals)?.into_iter().zip(thens.clone()).collect();
+                let expr = CaseExpr::try_new(None, when_then, else_expr.clone())?;
+                assert_eq!(
+                    matches!(expr.eval_method, EvalMethod::LiteralResults(_)),
+                    literals
+                );
+                expr.evaluate(&batch)?.into_array(batch.num_rows())
+            };
+            assert_eq!(&evaluate(true)?, &evaluate(false)?);
+        }
+        // Some rows take each result
+        let expr = CaseExpr::try_new(
+            None,
+            whens(true)?
+                .into_iter()
+                .zip([lit(1i64), lit(2i64), lit(3i64), lit(4i64)])
+                .collect(),
+            Some(lit(5i64)),
+        )?;
+        let result = expr.evaluate(&batch)?.into_array(batch.num_rows())?;
+        let results = as_int64_array(&result)?.iter().collect::<BTreeSet<_>>();
+        assert_eq!(results, (1..=5).map(Some).collect());
+        Ok(())
     }
 
     #[test]
