@@ -295,7 +295,7 @@ impl BranchResults {
                 PickedResult::try_new(value, return_type, false)
             })
             .collect::<Result<Vec<_>>>()?;
-        pick_rows(results, branches.iter().map(|branch| *branch as usize))
+        pick_rows(&results, branches.iter().map(|branch| *branch as usize))
     }
 }
 
@@ -350,7 +350,7 @@ fn can_pick_rows(data_type: &DataType) -> bool {
 
 /// Returns for each row the value of the result that `branches` names for it.
 fn pick_rows(
-    results: Vec<PickedResult>,
+    results: &[PickedResult],
     branches: impl Iterator<Item = usize>,
 ) -> Result<ColumnarValue> {
     let mut next = vec![0; results.len()];
@@ -1426,7 +1426,7 @@ impl CaseBody {
                         PickedResult::try_new(expr.evaluate(batch)?, &return_type, true)
                     })
                     .collect::<Result<Vec<_>>>()?;
-                return pick_rows(results, when_value.values().iter().map(usize::from));
+                return pick_rows(&results, when_value.values().iter().map(usize::from));
             }
         }
 
@@ -2204,7 +2204,7 @@ mod tests {
             (0..1000).map(|row| (row % 97 != 5).then_some(row % 11)),
         );
         let b = Int32Array::from_iter_values((0..1000).map(|row| row % 3));
-        let c = StringArray::from_iter((0..1000).map(|row| (row % 7 != 3).then(|| "c")));
+        let c = StringArray::from_iter((0..1000).map(|row| (row % 7 != 3).then_some("c")));
         let batch = RecordBatch::try_from_iter_with_nullable([
             ("unused", new_null_array(&DataType::Utf8, 1000), true),
             ("a", Arc::new(a) as ArrayRef, true),
