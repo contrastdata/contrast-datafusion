@@ -2,15 +2,17 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+use std::cmp::Ordering;
 use std::mem::size_of;
 use std::sync::Arc;
 
 use arrow::array::{
-    Array, ArrayRef, ArrowPrimitiveType, AsArray, BinaryBuilder, BinaryViewBuilder,
-    BooleanBufferBuilder, LargeBinaryBuilder, LargeStringBuilder, PrimitiveArray,
-    StringBuilder, StringViewBuilder,
+    Array, ArrayRef, ArrowNativeTypeOp, ArrowPrimitiveType, AsArray, BinaryBuilder,
+    BinaryViewBuilder, BooleanBufferBuilder, LargeBinaryBuilder, LargeStringBuilder,
+    PrimitiveArray, StringBuilder, StringViewBuilder, downcast_primitive,
 };
 use arrow::buffer::{BooleanBuffer, NullBuffer};
+use arrow::compute::SortOptions;
 use arrow::datatypes::DataType;
 use datafusion_common::{Result, ScalarValue, internal_err};
 use datafusion_expr::EmitTo;
@@ -37,8 +39,60 @@ pub(crate) trait ValueState: Send + Sync {
     fn update(&mut self, group_idx: usize, array: &ArrayRef, idx: usize) -> Result<()>;
     /// Takes the accumulated state and returns it as an [`ArrayRef`], respecting the `emit_to` strategy.
     fn take(&mut self, emit_to: EmitTo) -> Result<ArrayRef>;
+    /// Drops the state that [`Self::take`] would return.
+    fn discard(&mut self, emit_to: EmitTo) -> Result<()> {
+        self.take(emit_to).map(drop)
+    }
+    /// How the value of `group_idx` sorts relative to the one at `idx` of `array`.
+    fn compare(
+        &self,
+        group_idx: usize,
+        array: &ArrayRef,
+        idx: usize,
+        options: SortOptions,
+    ) -> Result<Ordering>;
     /// Returns the estimated memory size of the state in bytes.
     fn size(&self) -> usize;
+}
+
+/// The state for values that no more specific one is known for at compile time.
+pub(crate) fn value_state(data_type: &DataType) -> Result<Box<dyn ValueState>> {
+    macro_rules! primitive {
+        ($t:ty) => {
+            Box::new(PrimitiveValueState::<$t>::new(data_type.clone()))
+        };
+    }
+    Ok(downcast_primitive! {
+        data_type => (primitive),
+        DataType::Utf8
+        | DataType::LargeUtf8
+        | DataType::Utf8View
+        | DataType::Binary
+        | DataType::LargeBinary
+        | DataType::BinaryView => Box::new(BytesValueState::try_new(data_type.clone())?),
+        _ => Box::new(GenericValueState::new(data_type.clone())),
+    })
+}
+
+/// Orders two values, of which `None` is NULL.
+fn compare_values<T>(
+    left: Option<T>,
+    right: Option<T>,
+    options: SortOptions,
+    compare: impl FnOnce(T, T) -> Result<Ordering>,
+) -> Result<Ordering> {
+    let null_side = if options.nulls_first {
+        Ordering::Less
+    } else {
+        Ordering::Greater
+    };
+    match (left, right) {
+        (None, None) => Ok(Ordering::Equal),
+        (None, Some(_)) => Ok(null_side),
+        (Some(_), None) => Ok(null_side.reverse()),
+        (Some(left), Some(right)) if options.descending => compare(right, left),
+        (Some(left), Some(right)) => compare(left, right),
+    }
 }
 
 pub(crate) struct PrimitiveValueState<T: ArrowPrimitiveType + Send> {
@@ -78,6 +132,19 @@ impl<T: ArrowPrimitiveType + Send> ValueState for PrimitiveValueState<T> {
             PrimitiveArray::<T>::new(values.into(), Some(null_buf))
                 .with_data_type(self.data_type.clone());
         Ok(Arc::new(array))
+    }
+
+    fn compare(
+        &self,
+        group_idx: usize,
+        array: &ArrayRef,
+        idx: usize,
+        options: SortOptions,
+    ) -> Result<Ordering> {
+        let array = array.as_primitive::<T>();
+        let left = self.nulls.get_bit(group_idx).then(|| self.vals[group_idx]);
+        let right = array.is_valid(idx).then(|| array.value(idx));
+        compare_values(left, right, options, |left, right| Ok(left.compare(right)))
     }
 
     fn size(&self) -> usize {
@@ -124,6 +191,24 @@ impl BytesValueState {
             total_capacity: 0,
         })
     }
+
+    /// The bytes at `idx` of `array`, which is not NULL there.
+    fn value<'a>(&self, array: &'a ArrayRef, idx: usize) -> Result<&'a [u8]> {
+        Ok(match self.data_type {
+            DataType::Utf8 => array.as_string::<i32>().value(idx).as_bytes(),
+            DataType::LargeUtf8 => array.as_string::<i64>().value(idx).as_bytes(),
+            DataType::Utf8View => array.as_string_view().value(idx).as_bytes(),
+            DataType::Binary => array.as_binary::<i32>().value(idx),
+            DataType::LargeBinary => array.as_binary::<i64>().value(idx),
+            DataType::BinaryView => array.as_binary_view().value(idx),
+            _ => {
+                return internal_err!(
+                    "Unsupported data type for BytesValueState: {}",
+                    self.data_type
+                );
+            }
+        })
+    }
 }
 
 impl ValueState for BytesValueState {
@@ -144,20 +229,7 @@ impl ValueState for BytesValueState {
         if array.is_null(idx) {
             self.vals[group_idx] = None;
         } else {
-            let val = match self.data_type {
-                DataType::Utf8 => array.as_string::<i32>().value(idx).as_bytes(),
-                DataType::LargeUtf8 => array.as_string::<i64>().value(idx).as_bytes(),
-                DataType::Utf8View => array.as_string_view().value(idx).as_bytes(),
-                DataType::Binary => array.as_binary::<i32>().value(idx),
-                DataType::LargeBinary => array.as_binary::<i64>().value(idx),
-                DataType::BinaryView => array.as_binary_view().value(idx),
-                _ => {
-                    return internal_err!(
-                        "Unsupported data type for BytesValueState: {}",
-                        self.data_type
-                    );
-                }
-            };
+            let val = self.value(array, idx)?;
 
             if let Some(v) = &mut self.vals[group_idx] {
                 v.clear();
@@ -264,6 +336,29 @@ impl ValueState for BytesValueState {
         }
     }
 
+    fn discard(&mut self, emit_to: EmitTo) -> Result<()> {
+        for value in emit_to.take_needed(&mut self.vals).iter().flatten() {
+            self.total_capacity -= value.capacity();
+        }
+        Ok(())
+    }
+
+    fn compare(
+        &self,
+        group_idx: usize,
+        array: &ArrayRef,
+        idx: usize,
+        options: SortOptions,
+    ) -> Result<Ordering> {
+        let right = if array.is_null(idx) {
+            None
+        } else {
+            Some(self.value(array, idx)?)
+        };
+        let left = self.vals[group_idx].as_deref();
+        compare_values(left, right, options, |left, right| Ok(left.cmp(right)))
+    }
+
     fn size(&self) -> usize {
         self.vals.capacity() * size_of::<Option<Vec<u8>>>() + self.total_capacity
     }
@@ -344,6 +439,26 @@ impl ValueState for GenericValueState {
         ScalarValue::iter_to_array(scalars).map(ScalarValue::compact_view_buffers)
     }
 
+    fn discard(&mut self, emit_to: EmitTo) -> Result<()> {
+        for value in emit_to.take_needed(&mut self.vals).iter().flatten() {
+            self.total_size -= value.size();
+        }
+        Ok(())
+    }
+
+    fn compare(
+        &self,
+        group_idx: usize,
+        array: &ArrayRef,
+        idx: usize,
+        options: SortOptions,
+    ) -> Result<Ordering> {
+        let right = ScalarValue::try_from_array(array, idx)?;
+        let left = self.vals[group_idx].as_ref().filter(|left| !left.is_null());
+        let right = (!right.is_null()).then_some(&right);
+        compare_values(left, right, options, |left, right| left.try_cmp(right))
+    }
+
     fn size(&self) -> usize {
         self.vals.capacity() * size_of::<Option<ScalarValue>>() + self.total_size
     }
@@ -377,6 +492,77 @@ mod tests {
     };
     use arrow::buffer::{OffsetBuffer, ScalarBuffer};
     use arrow::datatypes::{DataType, Field, Fields};
+
+    #[test]
+    fn compares_like_rows_of_scalars() -> Result<()> {
+        use arrow::array::{BooleanArray, Decimal128Array, Float64Array};
+        use datafusion_common::utils::compare_rows;
+
+        let strings = [
+            Some("b"),
+            None,
+            Some(""),
+            Some("a longer string than a view"),
+        ];
+        let mut lists = ListBuilder::new(Int32Builder::new());
+        lists.append_value([Some(1), None]);
+        lists.append_null();
+        lists.append_value([Some(1), Some(2), Some(3)]);
+        lists.append_value([Some(2)]);
+        let arrays: Vec<ArrayRef> = vec![
+            Arc::new(Int32Array::from(vec![Some(3), None, Some(-7), Some(3)])),
+            Arc::new(Float64Array::from(vec![
+                Some(f64::NAN),
+                None,
+                Some(-0.0),
+                Some(0.0),
+            ])),
+            Arc::new(
+                Decimal128Array::from(vec![Some(10), None, Some(-1), Some(0)])
+                    .with_precision_and_scale(20, 3)?,
+            ),
+            Arc::new(StringArray::from(strings.to_vec())),
+            Arc::new(StringViewArray::from(strings.to_vec())),
+            Arc::new(BinaryArray::from(vec![
+                Some(b"b" as &[u8]),
+                None,
+                Some(b""),
+            ])),
+            Arc::new(BooleanArray::from(vec![Some(true), None, Some(false)])),
+            Arc::new(lists.finish()),
+        ];
+        for array in arrays {
+            let mut state = value_state(array.data_type())?;
+            state.resize(array.len());
+            for idx in 0..array.len() {
+                state.update(idx, &array, idx)?;
+            }
+            for (descending, nulls_first) in
+                [(false, false), (false, true), (true, false), (true, true)]
+            {
+                let options = SortOptions::new(descending, nulls_first);
+                for left in 0..array.len() {
+                    for right in 0..array.len() {
+                        let expected = compare_rows(
+                            &[ScalarValue::try_from_array(&array, left)?],
+                            &[ScalarValue::try_from_array(&array, right)?],
+                            &[options],
+                        )?;
+                        assert_eq!(
+                            state.compare(left, &array, right, options)?,
+                            expected,
+                            "{} {left} {right} {options:?}",
+                            array.data_type()
+                        );
+                    }
+                }
+            }
+            // What is left after some groups were emitted moves to the front.
+            state.discard(EmitTo::First(1))?;
+            assert_eq!(&state.take(EmitTo::All)?, &array.slice(1, array.len() - 1));
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_bytes_value_state_utf8() -> Result<()> {
