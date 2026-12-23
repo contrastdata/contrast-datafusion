@@ -100,6 +100,16 @@ pub trait ParquetFileReaderFactory: Debug + Send + Sync + 'static {
         None
     }
 
+    /// Tells the scans whose readers this creates, for the caller's query, when
+    /// nothing needs their rows any more; `None` (the default) if it cannot tell.
+    /// Asked as each file opens.
+    ///
+    /// A stream that is dropped stops at its next yield, but the row filters of a
+    /// row group whose data is at hand all run without one.
+    fn scan_stop(&self) -> Option<Arc<dyn ScanStop>> {
+        None
+    }
+
     /// How many files with data a scan plans ahead of the one it reads, each
     /// prefetching its first data meanwhile: see
     /// [`Morselizer::files_ahead`](datafusion_datasource::morsel::Morselizer::files_ahead).
@@ -132,6 +142,13 @@ pub trait ParquetFileReaderFactory: Debug + Send + Sync + 'static {
     ) -> Option<Vec<u64>> {
         None
     }
+}
+
+/// Whether a scan may stop: see [`ParquetFileReaderFactory::scan_stop`].
+pub trait ScanStop: Debug + Send + Sync {
+    /// Whether nothing needs the scan's rows any more. The scan asks before it
+    /// evaluates a row filter on a batch, and fails once this returns true.
+    fn is_stopped(&self) -> bool;
 }
 
 /// Starts fetching byte ranges of a Parquet file before its reader reads them.
