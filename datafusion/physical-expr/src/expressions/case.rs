@@ -2204,7 +2204,8 @@ mod tests {
             (0..1000).map(|row| (row % 97 != 5).then_some(row % 11)),
         );
         let b = Int32Array::from_iter_values((0..1000).map(|row| row % 3));
-        let c = StringArray::from_iter((0..1000).map(|row| (row % 7 != 3).then_some("c")));
+        let c =
+            StringArray::from_iter((0..1000).map(|row| (row % 7 != 3).then_some("c")));
         let batch = RecordBatch::try_from_iter_with_nullable([
             ("unused", new_null_array(&DataType::Utf8, 1000), true),
             ("a", Arc::new(a) as ArrayRef, true),
