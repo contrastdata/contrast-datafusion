@@ -14,7 +14,8 @@ use arrow::array::*;
 use arrow::buffer::BooleanBuffer;
 use arrow::compute::kernels::zip::zip;
 use arrow::compute::{
-    FilterBuilder, FilterPredicate, is_not_null, not, nullif, prep_null_mask_filter, take,
+    FilterBuilder, FilterPredicate, interleave, is_not_null, not, nullif,
+    prep_null_mask_filter, take,
 };
 use arrow::datatypes::{DataType, Schema, UInt32Type, UnionMode};
 use arrow::error::ArrowError;
@@ -87,9 +88,15 @@ enum EvalMethod {
     ///
     /// See [`LiteralResults`] for more details
     LiteralResults(LiteralResults),
+
+    /// This is a specialization for [`EvalMethod::NoExpression`] when the conditions can be
+    /// computed for the entire record batch, but some result is not a literal
+    ///
+    /// See [`BranchResults`] for more details
+    BranchResults(BranchResults),
 }
 
-/// [`LiteralResults`] filters the batch for the rows that no condition took once there
+/// Conditions evaluated on entire batches filter the batch for the rows that none took once there
 /// are this many times fewer of them than rows in the batch.
 const MIN_ROWS_PER_REMAINING_ROW: usize = 8;
 
@@ -169,53 +176,204 @@ impl LiteralResults {
     }
 
     fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
-        let body = &self.projected.body;
-        let mut batch = batch.project(&self.projected.projection)?;
-        let num_branches = body.when_then_expr.len();
-        let mut branches = vec![num_branches as u32; batch.num_rows()];
-        // The row of `branches` for each row of `batch`, once that is filtered
-        let mut rows: Option<Vec<usize>> = None;
-        let mut remaining = BooleanBuffer::new_set(batch.num_rows());
-        for (branch, (when, _)) in body.when_then_expr.iter().enumerate() {
-            let when = when.evaluate(&batch)?.into_array(batch.num_rows())?;
-            let when = as_boolean_array(&when).map_err(|_| {
-                internal_datafusion_err!("WHEN expression did not return a BooleanArray")
-            })?;
-            let mut holds = &remaining & when.values();
-            if let Some(nulls) = when.nulls() {
-                holds = &holds & nulls.inner();
-            }
-            match &rows {
-                None => holds
-                    .set_indices()
-                    .for_each(|row| branches[row] = branch as u32),
-                Some(rows) => holds
-                    .set_indices()
-                    .for_each(|row| branches[rows[row]] = branch as u32),
-            }
-            remaining &= &!&holds;
-            let num_remaining = remaining.count_set_bits();
-            if num_remaining == 0 {
-                break;
-            }
-            if num_remaining <= batch.num_rows() / MIN_ROWS_PER_REMAINING_ROW
-                && num_branches - branch > 2
-            {
-                rows = Some(match rows {
-                    None => remaining.set_indices().collect(),
-                    Some(rows) => remaining.set_indices().map(|row| rows[row]).collect(),
-                });
-                let filter = create_filter(&BooleanArray::new(remaining, None), true);
-                batch = filter_record_batch(&batch, &filter)?;
-                remaining = BooleanBuffer::new_set(num_remaining);
-            }
-        }
+        let branches = self.projected.first_branches_that_hold(batch)?;
         Ok(ColumnarValue::Array(take(
             self.values.as_ref(),
             &UInt32Array::from(branches),
             None,
         )?))
     }
+}
+
+/// The parts of a CASE of the form
+///
+/// ```sql
+/// CASE WHEN condition THEN result
+///      [WHEN ...]
+///      [ELSE result]
+/// END
+/// ```
+///
+/// whose conditions cannot fail and are cheap. They are evaluated as for
+/// [`LiteralResults`]. A result that is a column or a literal is then read in place, and
+/// any other is evaluated for the rows of its branch alone, with only the columns it uses,
+/// so that the rows left over from a branch are never copied for the next.
+#[derive(Debug, Hash, PartialEq, Eq)]
+struct BranchResults {
+    /// The conditions, with NULL for each result
+    conditions: ProjectedCaseBody,
+    /// The result of each branch, then that of `ELSE`, each as the `ELSE` of a body
+    results: Vec<ProjectedCaseBody>,
+    /// The entire body, for results of a type that [`can_pick_rows`] does not take
+    general: ProjectedCaseBody,
+}
+
+impl BranchResults {
+    /// Returns `None` if `body` is not of the form that this evaluates.
+    fn maybe_new(body: &CaseBody) -> Result<Option<Self>> {
+        if body.expr.is_some()
+            || !body
+                .when_then_expr
+                .iter()
+                .all(|(when, _)| is_cheap_and_infallible_predicate(when))
+        {
+            return Ok(None);
+        }
+        let conditions = CaseBody {
+            expr: None,
+            when_then_expr: body
+                .when_then_expr
+                .iter()
+                .map(|(when, _)| (Arc::clone(when), lit(ScalarValue::Null)))
+                .collect(),
+            else_expr: None,
+        };
+        let thens = body.when_then_expr.iter().map(|(_, then)| Arc::clone(then));
+        let else_expr = body
+            .else_expr
+            .clone()
+            .unwrap_or_else(|| lit(ScalarValue::Null));
+        let results = thens
+            .chain([else_expr])
+            .map(|result| {
+                CaseBody {
+                    expr: None,
+                    when_then_expr: vec![],
+                    else_expr: Some(result),
+                }
+                .project()
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let conditions = conditions.project()?;
+        if !conditions.supports_projection
+            || results.iter().any(|result| !result.supports_projection)
+        {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            conditions,
+            results,
+            general: body.project()?,
+        }))
+    }
+
+    fn evaluate(
+        &self,
+        batch: &RecordBatch,
+        return_type: &DataType,
+    ) -> Result<ColumnarValue> {
+        let branches = self.conditions.first_branches_that_hold(batch)?;
+        if let Some(&first) = branches.first()
+            && branches.iter().all(|branch| *branch == first)
+        {
+            let result = &self.results[first as usize];
+            let value = result.else_value(&result.project_batch(batch)?)?;
+            return value.cast_to(return_type, None);
+        }
+        let results = self
+            .results
+            .iter()
+            .enumerate()
+            .map(|(branch, result)| {
+                let expr = result.body.else_expr.as_ref();
+                let projected = result.project_batch(batch)?;
+                if expr.is_some_and(is_column_or_literal) {
+                    let value = result.else_value(&projected)?;
+                    return PickedResult::try_new(value, return_type, true);
+                }
+                let rows = BooleanBuffer::collect_bool(branches.len(), |row| {
+                    branches[row] == branch as u32
+                });
+                if rows.count_set_bits() == 0 {
+                    // Must not be evaluated, not even for an empty batch
+                    let none = ColumnarValue::Array(new_empty_array(return_type));
+                    return PickedResult::try_new(none, return_type, false);
+                }
+                let filter = create_filter(&BooleanArray::new(rows, None), true);
+                let value =
+                    result.else_value(&filter_record_batch(&projected, &filter)?)?;
+                PickedResult::try_new(value, return_type, false)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        pick_rows(results, branches.iter().map(|branch| *branch as usize))
+    }
+}
+
+/// The result of one branch, for [`pick_rows`].
+struct PickedResult {
+    values: ArrayRef,
+    /// Whether `values` has a value for each row, and not only for those of the branch
+    every_row: bool,
+    /// 1 if `values` has a value for each row of the branch, and 0 if it has one for all
+    step: usize,
+}
+
+impl PickedResult {
+    fn try_new(
+        value: ColumnarValue,
+        return_type: &DataType,
+        every_row: bool,
+    ) -> Result<Self> {
+        let value = if value.data_type().equals_datatype(return_type) {
+            value
+        } else {
+            value.cast_to(return_type, None)?
+        };
+        Ok(match value {
+            ColumnarValue::Array(values) => Self {
+                values,
+                every_row,
+                step: 1,
+            },
+            ColumnarValue::Scalar(value) => Self {
+                values: value.to_array()?,
+                every_row: false,
+                step: 0,
+            },
+        })
+    }
+}
+
+/// Whether [`pick_rows`] is cheap for results of type `data_type`.
+fn can_pick_rows(data_type: &DataType) -> bool {
+    data_type.is_primitive()
+        || matches!(
+            data_type,
+            DataType::Utf8
+                | DataType::LargeUtf8
+                | DataType::Utf8View
+                | DataType::Binary
+                | DataType::LargeBinary
+                | DataType::BinaryView
+        )
+}
+
+/// Returns for each row the value of the result that `branches` names for it.
+fn pick_rows(
+    results: Vec<PickedResult>,
+    branches: impl Iterator<Item = usize>,
+) -> Result<ColumnarValue> {
+    let mut next = vec![0; results.len()];
+    let indices = branches
+        .enumerate()
+        .map(|(row, branch)| {
+            if results[branch].every_row {
+                return (branch, row);
+            }
+            let index = next[branch];
+            next[branch] += results[branch].step;
+            (branch, index)
+        })
+        .collect::<Vec<_>>();
+    let values = results
+        .iter()
+        .map(|result| result.values.as_ref())
+        .collect::<Vec<_>>();
+    Ok(ColumnarValue::Array(interleave(&values, &indices)?))
+}
+
+fn is_column_or_literal(expr: &Arc<dyn PhysicalExpr>) -> bool {
+    is_cheap_and_infallible(expr) || expr.is::<Literal>()
 }
 
 /// Implementing hash so we can use `derive` on [`EvalMethod`].
@@ -407,6 +565,69 @@ impl ProjectedCaseBody {
             .collect::<Vec<_>>();
         (self.supports_projection && projection.len() < batch.num_columns())
             .then_some(projection)
+    }
+
+    /// The columns of `batch` that `body` uses, which must support projection.
+    fn project_batch(&self, batch: &RecordBatch) -> Result<RecordBatch> {
+        Ok(match self.projection_for(batch) {
+            Some(projection) => batch.project(&projection)?,
+            None => batch.clone(),
+        })
+    }
+
+    /// Evaluates the `ELSE` expression of the body on a projected batch.
+    fn else_value(&self, projected: &RecordBatch) -> Result<ColumnarValue> {
+        let Some(else_expr) = &self.body.else_expr else {
+            return internal_err!("CASE body without a result");
+        };
+        else_expr.evaluate(projected)
+    }
+
+    /// Returns for each row the number of the first condition that holds, or the number of
+    /// conditions if none does. The conditions must not fail for any row.
+    fn first_branches_that_hold(&self, batch: &RecordBatch) -> Result<Vec<u32>> {
+        let body = &self.body;
+        let mut batch = self.project_batch(batch)?;
+        let num_branches = body.when_then_expr.len();
+        let mut branches = vec![num_branches as u32; batch.num_rows()];
+        // The row of `branches` for each row of `batch`, once that is filtered
+        let mut rows: Option<Vec<usize>> = None;
+        let mut remaining = BooleanBuffer::new_set(batch.num_rows());
+        for (branch, (when, _)) in body.when_then_expr.iter().enumerate() {
+            let when = when.evaluate(&batch)?.into_array(batch.num_rows())?;
+            let when = as_boolean_array(&when).map_err(|_| {
+                internal_datafusion_err!("WHEN expression did not return a BooleanArray")
+            })?;
+            let mut holds = &remaining & when.values();
+            if let Some(nulls) = when.nulls() {
+                holds = &holds & nulls.inner();
+            }
+            match &rows {
+                None => holds
+                    .set_indices()
+                    .for_each(|row| branches[row] = branch as u32),
+                Some(rows) => holds
+                    .set_indices()
+                    .for_each(|row| branches[rows[row]] = branch as u32),
+            }
+            remaining &= &!&holds;
+            let num_remaining = remaining.count_set_bits();
+            if num_remaining == 0 {
+                break;
+            }
+            if num_remaining <= batch.num_rows() / MIN_ROWS_PER_REMAINING_ROW
+                && num_branches - branch > 2
+            {
+                rows = Some(match rows {
+                    None => remaining.set_indices().collect(),
+                    Some(rows) => remaining.set_indices().map(|row| rows[row]).collect(),
+                });
+                let filter = create_filter(&BooleanArray::new(remaining, None), true);
+                batch = filter_record_batch(&batch, &filter)?;
+                remaining = BooleanBuffer::new_set(num_remaining);
+            }
+        }
+        Ok(branches)
     }
 }
 
@@ -900,6 +1121,8 @@ impl CaseExpr {
                 EvalMethod::ExpressionOrExpression(body.project()?)
             } else if let Some(results) = LiteralResults::maybe_new(body) {
                 EvalMethod::LiteralResults(results)
+            } else if let Some(results) = BranchResults::maybe_new(body)? {
+                EvalMethod::BranchResults(results)
             } else {
                 EvalMethod::NoExpression(body.project()?)
             },
@@ -1188,6 +1411,24 @@ impl CaseBody {
                 Cow::Owned(prep_null_mask_filter(when_value))
             }
         };
+
+        if let Some(else_expr) = &self.else_expr {
+            let then_expr = &self.when_then_expr[0].1;
+            let return_type = self.data_type(&batch.schema())?;
+            if can_pick_rows(&return_type)
+                && is_column_or_literal(then_expr)
+                && is_column_or_literal(else_expr)
+            {
+                // Nothing to evaluate, so that no row has to be copied for it
+                let results = [else_expr, then_expr]
+                    .into_iter()
+                    .map(|expr| {
+                        PickedResult::try_new(expr.evaluate(batch)?, &return_type, true)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                return pick_rows(results, when_value.values().iter().map(usize::from));
+            }
+        }
 
         let optimize_filter = batch.num_columns() > 1
             || (batch.num_columns() == 1 && multiple_arrays(batch.column(0).data_type()));
@@ -1525,6 +1766,14 @@ impl PhysicalExpr for CaseExpr {
                 self.with_lookup_table(batch, lookup_table)
             }
             EvalMethod::LiteralResults(results) => results.evaluate(batch),
+            EvalMethod::BranchResults(results) => {
+                let return_type = self.data_type(&batch.schema())?;
+                if can_pick_rows(&return_type) {
+                    results.evaluate(batch, &return_type)
+                } else {
+                    self.case_when_no_expr(batch, &results.general)
+                }
+            }
         }
     }
 
@@ -1945,6 +2194,91 @@ mod tests {
         let result = expr.evaluate(&batch)?.into_array(batch.num_rows())?;
         let results = as_int64_array(&result)?.iter().collect::<BTreeSet<_>>();
         assert_eq!(results, (1..=5).map(Some).collect());
+        Ok(())
+    }
+
+    #[test]
+    fn case_with_other_results_evaluates_each_for_its_rows_alone() -> Result<()> {
+        // `10 / b` fails for the rows with b = 0, which the first condition takes
+        let a = Int32Array::from_iter(
+            (0..1000).map(|row| (row % 97 != 5).then_some(row % 11)),
+        );
+        let b = Int32Array::from_iter_values((0..1000).map(|row| row % 3));
+        let c = StringArray::from_iter((0..1000).map(|row| (row % 7 != 3).then(|| "c")));
+        let batch = RecordBatch::try_from_iter_with_nullable([
+            ("unused", new_null_array(&DataType::Utf8, 1000), true),
+            ("a", Arc::new(a) as ArrayRef, true),
+            ("b", Arc::new(b) as ArrayRef, true),
+            ("c", Arc::new(c) as ArrayRef, true),
+        ])?;
+        let schema = batch.schema();
+        let a = col("a", &schema)?;
+        let b = col("b", &schema)?;
+        let c = col("c", &schema)?;
+        let compare = |expr: &Arc<dyn PhysicalExpr>, op: Operator, value: i32| {
+            binary(Arc::clone(expr), op, lit(value), &schema)
+        };
+        let quotient = binary(lit(10i32), Operator::Divide, Arc::clone(&b), &schema)?;
+        let numbers = vec![
+            (compare(&b, Operator::Eq, 0)?, Arc::clone(&a)),
+            (compare(&a, Operator::Lt, 2)?, Arc::clone(&quotient)),
+            (compare(&a, Operator::Lt, 4)?, lit(-1i32)),
+            // Holds for no row, and would fail
+            (
+                compare(&a, Operator::Lt, 1)?,
+                binary(lit(1i32), Operator::Divide, lit(0i32), &schema)?,
+            ),
+            (compare(&a, Operator::Lt, 6)?, lit(ScalarValue::Int32(None))),
+        ];
+        let strings = vec![
+            (compare(&a, Operator::Lt, 3)?, Arc::clone(&c)),
+            (compare(&a, Operator::Lt, 5)?, lit("literal")),
+        ];
+        let bodies = [
+            (numbers.clone(), Some(quotient)),
+            (numbers.clone(), Some(Arc::clone(&b))),
+            (numbers, None),
+            (strings.clone(), Some(lit("else"))),
+            (strings, None),
+        ];
+        let is_true = binary(
+            binary(lit(1i32), Operator::Minus, lit(1i32), &schema)?,
+            Operator::Eq,
+            lit(0i32),
+            &schema,
+        )?;
+        // Every row, rows of one branch alone, one row, and none
+        let selections: [&dyn Fn(usize) -> bool; 5] = [
+            &|_| true,
+            &|row| row % 3 == 0,
+            &|row| row % 3 != 0 && row % 11 < 2,
+            &|row| row == 500,
+            &|_| false,
+        ];
+        for (when_then, else_expr) in bodies {
+            let expr = CaseExpr::try_new(None, when_then.clone(), else_expr.clone())?;
+            assert!(matches!(expr.eval_method, EvalMethod::BranchResults(_)));
+            // The general method, for an arithmetic condition
+            let general = when_then
+                .into_iter()
+                .map(|(when, then)| {
+                    let when =
+                        binary(when, Operator::And, Arc::clone(&is_true), &schema)?;
+                    Ok((when, then))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let general = CaseExpr::try_new(None, general, else_expr)?;
+            assert!(matches!(general.eval_method, EvalMethod::NoExpression(_)));
+            for selection in selections {
+                let rows =
+                    BooleanArray::from_iter((0..1000).map(|row| Some(selection(row))));
+                let batch = arrow::compute::filter_record_batch(&batch, &rows)?;
+                assert_eq!(
+                    &expr.evaluate(&batch)?.into_array(batch.num_rows())?,
+                    &general.evaluate(&batch)?.into_array(batch.num_rows())?,
+                );
+            }
+        }
         Ok(())
     }
 
