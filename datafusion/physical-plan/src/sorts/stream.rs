@@ -3,6 +3,7 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use crate::sorts::cursor::{ArrayValues, CursorArray, RowValues};
+use crate::sorts::row_sort::sort_to_indices;
 use crate::spill::gc_columns;
 use crate::spill::spilled_row_sizes::SpilledRowSizes;
 use crate::{EmptyRecordBatchStream, SendableRecordBatchStream};
@@ -12,7 +13,6 @@ use arrow::compute::take_record_batch;
 use arrow::datatypes::Schema;
 use arrow::record_batch::RecordBatch;
 use arrow::row::{RowConverter, Rows, SortField};
-use arrow_ord::sort::lexsort_to_indices;
 use datafusion_common::{Result, internal_datafusion_err};
 use datafusion_execution::memory_pool::MemoryReservation;
 use datafusion_physical_expr_common::sort_expr::LexOrdering;
@@ -330,7 +330,7 @@ impl<T: CursorArray> PartitionedStream for FieldCursorStream<T> {
 /// peak memory to hold both the unsorted and sorted copies simultaneously).
 ///
 /// On the first call to `next()`, a sorted index array (`UInt32Array`) is
-/// computed via `lexsort_to_indices`. Subsequent calls yield chunks of up to
+/// computed via [`sort_to_indices`]. Subsequent calls yield chunks of up to
 /// `batch_size` rows, fewer if [`Self::with_max_batch_bytes`] is set, by
 /// `take`-ing from the original batch using slices of this index array. Each
 /// `take` copies data for the chunk (not zero-copy), but only one chunk is
@@ -425,9 +425,9 @@ impl Iterator for IncrementalSortIterator {
                     Err(e) => return Some(Err(e)),
                 };
 
-                let indices = match lexsort_to_indices(&sort_columns, None) {
+                let indices = match sort_to_indices(&sort_columns) {
                     Ok(indices) => indices,
-                    Err(e) => return Some(Err(e.into())),
+                    Err(e) => return Some(Err(e)),
                 };
                 self.indices = Some(indices);
                 if self.max_batch_bytes.is_some() {
