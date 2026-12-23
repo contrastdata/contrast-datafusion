@@ -3091,15 +3091,15 @@ impl NestedLoopJoinStream {
         let Some(left_keys) = left_data.range_keys(bounds) else {
             return Ok(right_batch);
         };
-        Ok(
-            match RangeIndex::try_new(bounds, left_keys, &right_batch)? {
-                Some((ordered, index)) => {
-                    self.range_index = Some(index);
-                    ordered
-                }
-                None => right_batch,
-            },
-        )
+        let reservation = left_data.reservation.new_empty();
+        let index = RangeIndex::try_new(bounds, left_keys, &right_batch, reservation)?;
+        Ok(match index {
+            Some((ordered, index)) => {
+                self.range_index = Some(index);
+                ordered
+            }
+            None => right_batch,
+        })
     }
 
     /// Handle ProbeRight state - process current probe batch

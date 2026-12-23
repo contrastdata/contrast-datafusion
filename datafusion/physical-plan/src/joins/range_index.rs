@@ -14,6 +14,7 @@ use arrow::datatypes::*;
 use arrow::record_batch::RecordBatch;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{JoinSide, Result};
+use datafusion_execution::memory_pool::MemoryReservation;
 use datafusion_expr::Operator;
 use datafusion_physical_expr::PhysicalExpr;
 use datafusion_physical_expr::expressions::{BinaryExpr, Column};
@@ -168,15 +169,19 @@ pub(super) struct RangeIndex {
     /// before the first that reaches a left key is below it. Empty without that bound.
     lower: Vec<i128>,
     num_rows: usize,
+    /// Accounts for the keys and for the ordered copy of the batch
+    _reservation: MemoryReservation,
 }
 
 impl RangeIndex {
     /// Returns `batch` in the order of the index, and the index. `None` if `batch` has no
-    /// keys to compare with those of the left input.
+    /// keys to compare with those of the left input, or if `reservation` does not grant the
+    /// memory for them and for the ordered copy.
     pub(super) fn try_new(
         bounds: &RangeBounds,
         left: &LeftKeys,
         batch: &RecordBatch,
+        reservation: MemoryReservation,
     ) -> Result<Option<(RecordBatch, Self)>> {
         let keys = |bound: &Option<Bound>, left: &Option<BoundKeys>, null_key| {
             let (bound, left) = (bound.as_ref()?, left.as_ref()?);
@@ -195,7 +200,21 @@ impl RangeIndex {
             return Ok(None);
         };
         let num_rows = batch.num_rows();
-        let batch = if sort_keys.is_sorted() {
+        let is_sorted = sort_keys.is_sorted();
+        let mut size = upper
+            .iter()
+            .chain(&lower)
+            .map(|keys| size_of_val(&keys[..]))
+            .sum::<usize>();
+        if !is_sorted {
+            for column in batch.columns() {
+                size += column.to_data().get_slice_memory_size()?;
+            }
+        }
+        if reservation.try_grow(size).is_err() {
+            return Ok(None);
+        }
+        let batch = if is_sorted {
             batch.clone()
         } else {
             let mut order = (0..num_rows as u32).collect::<Vec<_>>();
@@ -216,6 +235,7 @@ impl RangeIndex {
             upper: upper.unwrap_or_default(),
             lower: lower.unwrap_or_default(),
             num_rows,
+            _reservation: reservation,
         };
         Ok(Some((batch, index)))
     }
@@ -345,6 +365,9 @@ mod tests {
     use super::*;
     use arrow::array::{Float64Array, Int32Array, StringArray, StringViewArray};
     use arrow::datatypes::{Field, Schema};
+    use datafusion_execution::memory_pool::{
+        GreedyMemoryPool, MemoryConsumer, MemoryPool,
+    };
 
     fn keys(array: ArrayRef) -> Option<Vec<i128>> {
         let mut keys = vec![];
@@ -430,7 +453,17 @@ mod tests {
             schema(&["lo", "hi"]),
             vec![Arc::new(lo), Arc::new(hi)],
         )?;
-        let (right, index) = RangeIndex::try_new(&bounds, &left_keys, &right)?.unwrap();
+        // Two keys of 16 bytes for each of the five rows, and more for the ordered copy
+        let small: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(5 * 32));
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024));
+        let index = |pool: &Arc<dyn MemoryPool>| {
+            let reservation = MemoryConsumer::new("test").register(pool);
+            RangeIndex::try_new(&bounds, &left_keys, &right, reservation)
+        };
+        assert!(index(&small)?.is_none());
+        assert_eq!(small.reserved(), 0);
+        let (right, index) = index(&pool)?.unwrap();
+        assert!(pool.reserved() > 5 * 32);
         let expected = Int32Array::from(vec![Some(0), Some(4), Some(10), Some(20), None]);
         assert_eq!(right.column(0).as_primitive::<Int32Type>(), &expected);
         let candidates = |row| index.candidates(&left_keys, row);
@@ -438,6 +471,8 @@ mod tests {
         assert_eq!(candidates(1), 2..3);
         assert!(candidates(2).is_empty());
         assert!(candidates(3).is_empty());
+        drop(index);
+        assert_eq!(pool.reserved(), 0);
         Ok(())
     }
 }
