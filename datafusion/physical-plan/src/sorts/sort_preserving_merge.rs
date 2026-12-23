@@ -1046,7 +1046,10 @@ mod tests {
     ///
     /// Note: If you adjust constants in this test, ensure that memory usage differs
     /// based on whether the tie breaker is enabled or disabled.
-    #[tokio::test(flavor = "multi_thread")]
+    ///
+    /// The runtime has one thread, so one task merges: several wait for the merged rows to
+    /// be returned when memory is short, and then have enough of it.
+    #[tokio::test]
     async fn test_round_robin_tie_breaker_fail() -> Result<()> {
         let task_ctx = generate_task_ctx_for_round_robin_tie_breaker(8192)?;
         let spm = generate_spm_for_round_robin_tie_breaker(false)?;

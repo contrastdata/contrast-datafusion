@@ -7,10 +7,10 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use crate::SendableRecordBatchStream;
 use crate::metrics::{BaselineMetrics, RecordOutput};
 use crate::sorts::streaming_merge::StreamingMergeBuilder;
 use crate::stream::RecordBatchStreamAdapter;
-use crate::{RecordBatchStream, SendableRecordBatchStream};
 
 use arrow::array::{ArrayRef, RecordBatch};
 use arrow::datatypes::{DataType, SchemaRef};
@@ -23,14 +23,21 @@ use datafusion_execution::memory_pool::{
     MemoryConsumer, MemoryPool, MemoryReservation, UnboundedMemoryPool,
 };
 use datafusion_physical_expr_common::sort_expr::LexOrdering;
+use futures::future::try_join_all;
 use futures::{StreamExt, TryStreamExt};
 use tokio::runtime::{Handle, RuntimeFlavor};
+use tokio::sync::mpsc::{Receiver, Sender, channel};
 
 /// The most batches of one input that a window waits for.
 const WINDOW_BATCHES: usize = 4;
 
-/// How many batches of each input are produced ahead of the windows.
-pub(super) const INPUT_BUFFER: usize = 2;
+/// How many batches of each input are produced ahead of the windows: those of
+/// the next one, while the last is being returned.
+pub(super) const INPUT_BUFFER: usize = WINDOW_BATCHES;
+
+/// How many merged batches wait to be returned, so that the inputs are cut and
+/// merged on while the consumer is busy.
+const OUTPUT_BUFFER: usize = 16;
 
 /// The memory of the batches at which a window stops waiting for more of them.
 const WINDOW_BYTES: usize = 16 * 1024 * 1024;
@@ -47,7 +54,7 @@ const MIN_FETCH: usize = 256 * 1024;
 /// later, from any input, so the window holds the next rows of the result and
 /// is merged independently of the windows after it. Finding the bound takes a
 /// few comparisons for each input, so one task cuts windows for many that merge
-/// them. The merged windows are returned in order.
+/// them. The merged windows are returned in order, through a small buffer.
 ///
 /// ```text
 ///  input 0  1 3 5 | 8 9       the inputs delivered keys up to 9, 6 and 12,
@@ -63,7 +70,7 @@ pub(super) struct ParallelMerge {
     schema: SchemaRef,
     metrics: BaselineMetrics,
     batch_size: usize,
-    /// How many rows are left to return, if there is a limit.
+    /// How many rows to return, if there is a limit.
     fetch: Option<usize>,
     /// How many of those rows are not part of a window yet.
     fetch_uncut: Option<usize>,
@@ -76,8 +83,6 @@ pub(super) struct ParallelMerge {
     merging: VecDeque<SpawnedTask<Result<Merged>>>,
     /// The merged window that is being returned.
     merged: Option<Merged>,
-    /// Merges what is left in one task, after memory ran out.
-    rest: Option<SendableRecordBatchStream>,
     all_cut: bool,
 }
 
@@ -97,10 +102,143 @@ struct Batch {
     size: usize,
 }
 
+/// Why an input delivered less than a window waits for.
+enum Unfilled {
+    Error(DataFusionError),
+    OutOfMemory(DataFusionError),
+}
+
+impl From<DataFusionError> for Unfilled {
+    fn from(error: DataFusionError) -> Self {
+        Self::Error(error)
+    }
+}
+
+impl Input {
+    /// Waits for the batches of the next window: `batches` of them, or fewer once
+    /// the inputs hold enough memory.
+    ///
+    /// Dropping the future loses no batch.
+    async fn fill(
+        &mut self,
+        batches: usize,
+        expr: &LexOrdering,
+        converter: &RowConverter,
+        reservation: &MemoryReservation,
+    ) -> std::result::Result<(), Unfilled> {
+        while self.batches.len() < batches
+            && (self.batches.is_empty() || reservation.size() < WINDOW_BYTES)
+        {
+            let Some(stream) = &mut self.stream else {
+                break;
+            };
+            let Some(batch) = stream.next().await.transpose()? else {
+                self.stream = None;
+                break;
+            };
+            if batch.num_rows() == 0 {
+                continue;
+            }
+            // The merged rows need as much memory as the batches, which are
+            // held until all of their window is merged.
+            let size = 2 * get_record_batch_memory_size(&batch);
+            let reserved = reservation.try_grow_optional(size);
+            let size = if reserved.is_ok() { size } else { 0 };
+            self.batches
+                .push_back(Batch::try_new(batch, size, expr, converter)?);
+            reserved.map_err(Unfilled::OutOfMemory)?;
+        }
+        Ok(())
+    }
+}
+
+impl Batch {
+    fn try_new(
+        batch: RecordBatch,
+        size: usize,
+        expr: &LexOrdering,
+        converter: &RowConverter,
+    ) -> Result<Self> {
+        let keys = expr
+            .iter()
+            .map(|sort_expr| {
+                sort_expr
+                    .expr
+                    .evaluate(&batch)?
+                    .into_array(batch.num_rows())
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let last = key(converter, &keys, batch.num_rows() - 1)?;
+        Ok(Self {
+            batch,
+            keys,
+            last,
+            size,
+        })
+    }
+}
+
+/// The sort key of a row.
+fn key(converter: &RowConverter, keys: &[ArrayRef], row: usize) -> Result<OwnedRow> {
+    let keys = keys
+        .iter()
+        .map(|keys| keys.slice(row, 1))
+        .collect::<Vec<_>>();
+    Ok(converter.convert_columns(&keys)?.row(0).owned())
+}
+
 struct Merged {
     batches: std::vec::IntoIter<RecordBatch>,
-    /// Accounts for the batches until they have been returned.
-    _reservation: MemoryReservation,
+    reservation: Arc<MemoryReservation>,
+}
+
+/// A merged batch that waits to be returned.
+struct MergedBatch {
+    batch: RecordBatch,
+    /// Accounts for the batches of a window until all have been returned.
+    _reservation: Arc<MemoryReservation>,
+}
+
+/// Returns what the task of a [`ParallelMerge`] merged.
+struct Output {
+    merged: Receiver<MergedBatch>,
+    /// Ends with the merge of what is left if memory ran out.
+    task: Option<SpawnedTask<Result<Option<SendableRecordBatchStream>>>>,
+    /// Merges what is left without another task, after memory ran out.
+    rest: Option<SendableRecordBatchStream>,
+    /// How many rows are left to return, if there is a limit.
+    fetch: Option<usize>,
+    metrics: BaselineMetrics,
+}
+
+impl Output {
+    async fn next_batch(&mut self) -> Result<Option<RecordBatch>> {
+        if self.fetch == Some(0) {
+            return Ok(None);
+        }
+        let batch = match self.merged.recv().await {
+            Some(merged) => Some(merged.batch),
+            None => {
+                if let Some(task) = self.task.take() {
+                    self.rest = join(task).await?;
+                }
+                match &mut self.rest {
+                    Some(rest) => rest.next().await.transpose()?,
+                    None => None,
+                }
+            }
+        };
+        let Some(mut batch) = batch else {
+            return Ok(None);
+        };
+        if let Some(fetch) = &mut self.fetch {
+            if batch.num_rows() > *fetch {
+                batch = batch.slice(0, *fetch);
+            }
+            *fetch -= batch.num_rows();
+        }
+        Ok(Some(batch.record_output(&self.metrics)))
+    }
 }
 
 enum Cut {
@@ -188,42 +326,55 @@ impl ParallelMerge {
             parallelism,
             merging: VecDeque::new(),
             merged: None,
-            rest: None,
             all_cut: false,
         })
     }
 
-    pub(super) fn into_stream(self) -> SendableRecordBatchStream {
+    /// Starts to merge in a task that stops when the stream is dropped.
+    pub(super) fn into_stream(mut self) -> SendableRecordBatchStream {
         let schema = Arc::clone(&self.schema);
-        let batches = futures::stream::try_unfold(self, |mut merge| async move {
-            if merge.fetch == Some(0) {
-                return Ok(None);
-            }
-            let Some(mut batch) = merge.next_batch().await? else {
-                return Ok(None);
-            };
-            if let Some(fetch) = &mut merge.fetch {
-                if batch.num_rows() > *fetch {
-                    batch = batch.slice(0, *fetch);
-                }
-                *fetch -= batch.num_rows();
-            }
-            let batch = batch.record_output(&merge.metrics);
-            Ok(Some((batch, merge)))
+        // Only the rows that are returned count as output.
+        let merging = self.metrics.intermediate();
+        let metrics = std::mem::replace(&mut self.metrics, merging);
+        let fetch = self.fetch;
+        let (sender, merged) = channel(OUTPUT_BUFFER);
+        let output = Output {
+            merged,
+            task: Some(SpawnedTask::spawn(self.run(sender))),
+            rest: None,
+            fetch,
+            metrics,
+        };
+        let batches = futures::stream::try_unfold(output, |mut output| async move {
+            let batch = output.next_batch().await?;
+            Ok(batch.map(|batch| (batch, output)))
         });
         Box::pin(RecordBatchStreamAdapter::new(schema, batches))
     }
 
-    async fn next_batch(&mut self) -> Result<Option<RecordBatch>> {
+    /// Merges until all is merged or memory runs out, and then returns the merge
+    /// of what is left.
+    async fn run(
+        mut self,
+        sender: Sender<MergedBatch>,
+    ) -> Result<Option<SendableRecordBatchStream>> {
         loop {
-            if let Some(merged) = &mut self.merged {
-                if let Some(batch) = merged.batches.next() {
-                    return Ok(Some(batch));
+            while let Some(Merged {
+                batches,
+                reservation,
+            }) = &mut self.merged
+            {
+                let Some(batch) = batches.next() else {
+                    self.merged = None;
+                    break;
+                };
+                let batch = MergedBatch {
+                    batch,
+                    _reservation: Arc::clone(reservation),
+                };
+                if sender.send(batch).await.is_err() {
+                    return Ok(None);
                 }
-                self.merged = None;
-            }
-            if let Some(rest) = &mut self.rest {
-                return rest.next().await.transpose();
             }
             let mut front = self.merging.pop_front();
             if self.all_cut || self.merging.len() + 1 >= self.parallelism {
@@ -269,9 +420,15 @@ impl ParallelMerge {
                         self.merged = Some(join(front).await?);
                     }
                 }
+                // Or once that of the buffered batches is.
+                Cut::OutOfMemory(_) if sender.capacity() < OUTPUT_BUFFER => {
+                    if sender.reserve_many(OUTPUT_BUFFER).await.is_err() {
+                        return Ok(None);
+                    }
+                }
                 Cut::OutOfMemory(error) => {
                     log::debug!("Merging in one task: {error}");
-                    self.rest = Some(self.merge_rest()?);
+                    return Ok(Some(self.merge_rest()?));
                 }
             }
         }
@@ -281,34 +438,19 @@ impl ParallelMerge {
     ///
     /// Dropping the future loses no batch.
     async fn cut(&mut self) -> Result<Cut> {
-        for index in 0..self.inputs.len() {
-            loop {
-                let waiting = self.inputs[index].batches.len();
-                if waiting >= self.window_batches
-                    || waiting > 0 && self.reservation.size() >= WINDOW_BYTES
-                {
-                    break;
-                }
-                let Some(stream) = &mut self.inputs[index].stream else {
-                    break;
-                };
-                let Some(batch) = stream.next().await.transpose()? else {
-                    self.inputs[index].stream = None;
-                    break;
-                };
-                if batch.num_rows() == 0 {
-                    continue;
-                }
-                // The merged rows need as much memory as the batches, which are
-                // held until all of their window is merged.
-                let size = 2 * get_record_batch_memory_size(&batch);
-                let reserved = self.reservation.try_grow_optional(size);
-                let batch = self.batch(batch, if reserved.is_ok() { size } else { 0 })?;
-                self.inputs[index].batches.push_back(batch);
-                if let Err(error) = reserved {
-                    return Ok(Cut::OutOfMemory(error));
-                }
-            }
+        let batches = self.window_batches;
+        let (expr, converter) = (&self.expr, &self.converter);
+        let reservation = &self.reservation;
+        let filled = self
+            .inputs
+            .iter_mut()
+            .map(|input| input.fill(batches, expr, converter, reservation));
+        // All inputs at once: one that is not waited for stops once its buffer is
+        // full, and with it the sort that delivers it.
+        match try_join_all(filled).await {
+            Ok(_) => {}
+            Err(Unfilled::OutOfMemory(error)) => return Ok(Cut::OutOfMemory(error)),
+            Err(Unfilled::Error(error)) => return Err(error),
         }
         self.window_batches = (self.window_batches * 2).min(WINDOW_BATCHES);
 
@@ -363,34 +505,6 @@ impl ParallelMerge {
         Ok(Cut::Window(window, self.reservation.split(size)))
     }
 
-    fn batch(&self, batch: RecordBatch, size: usize) -> Result<Batch> {
-        let keys = self
-            .expr
-            .iter()
-            .map(|sort_expr| {
-                sort_expr
-                    .expr
-                    .evaluate(&batch)?
-                    .into_array(batch.num_rows())
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let last = self.key(&keys, batch.num_rows() - 1)?;
-        Ok(Batch {
-            batch,
-            keys,
-            last,
-            size,
-        })
-    }
-
-    fn key(&self, keys: &[ArrayRef], row: usize) -> Result<OwnedRow> {
-        let keys = keys
-            .iter()
-            .map(|keys| keys.slice(row, 1))
-            .collect::<Vec<_>>();
-        Ok(self.converter.convert_columns(&keys)?.row(0).owned())
-    }
-
     /// How many rows at the start of `batch` sort before `bound`, or with it if
     /// `inclusive`.
     fn rows_within(
@@ -411,7 +525,7 @@ impl ParallelMerge {
         let (mut start, mut end) = (0, num_rows - 1);
         while start < end {
             let middle = start + (end - start) / 2;
-            if within(&self.key(&batch.keys, middle)?) {
+            if within(&key(&self.converter, &batch.keys, middle)?) {
                 start = middle + 1;
             } else {
                 end = middle;
@@ -437,7 +551,7 @@ impl ParallelMerge {
             let batches = merged.try_collect::<Vec<_>>().await?;
             Ok(Merged {
                 batches: batches.into_iter(),
-                _reservation: reservation,
+                reservation: Arc::new(reservation),
             })
         }))
     }
@@ -481,7 +595,6 @@ impl ParallelMerge {
             .with_streams(streams)
             .with_schema(Arc::clone(&self.schema))
             .with_expressions(&self.expr)
-            // Only the rows that are returned count as output.
             .with_metrics(self.metrics.intermediate())
             .with_batch_size(self.batch_size)
             .with_reservation(reservation)
@@ -490,14 +603,14 @@ impl ParallelMerge {
     }
 }
 
-async fn join(task: SpawnedTask<Result<Merged>>) -> Result<Merged> {
+async fn join<T: 'static>(task: SpawnedTask<Result<T>>) -> Result<T> {
     unwind(task.await)
 }
 
 /// The result of a task, whose panic goes on in this one.
-fn unwind(
-    joined: std::result::Result<Result<Merged>, tokio::task::JoinError>,
-) -> Result<Merged> {
+fn unwind<T>(
+    joined: std::result::Result<Result<T>, tokio::task::JoinError>,
+) -> Result<T> {
     match joined {
         Ok(merged) => merged,
         Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
@@ -694,6 +807,45 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn waits_for_all_inputs_at_once() -> Result<()> {
+        let expr = orderings().remove(0);
+        let inputs = inputs(4, 500, &expr);
+        let expected = expected(&inputs, &expr)?;
+        // No input delivers a batch until all of them have been asked for one.
+        let asked = Arc::new(tokio::sync::Barrier::new(inputs.len()));
+        let streams = streams(&inputs)
+            .into_iter()
+            .map(|stream| {
+                let asked = Arc::clone(&asked);
+                let all_asked = futures::stream::once(async move {
+                    asked.wait().await;
+                    Ok(RecordBatch::new_empty(schema()))
+                });
+                let stream = all_asked.chain(stream);
+                Box::pin(RecordBatchStreamAdapter::new(schema(), stream)) as _
+            })
+            .collect();
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let merge = ParallelMerge::try_new(
+            streams,
+            expr,
+            schema(),
+            BaselineMetrics::new(&ExecutionPlanMetricsSet::new(), 0),
+            BATCH_SIZE,
+            None,
+            false,
+            MemoryConsumer::new("test").register(&pool),
+            4,
+        )?;
+        let merged = merge.into_stream().try_collect::<Vec<_>>();
+        let merged = tokio::time::timeout(std::time::Duration::from_secs(60), merged)
+            .await
+            .expect("each input waits for the others")?;
+        assert_eq!(concat_batches(&schema(), &merged)?, expected);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn passes_on_an_error_of_an_input() -> Result<()> {
         let expr = orderings().remove(0);
         let inputs = inputs(3, 1000, &expr);
@@ -726,6 +878,66 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("the input failed"), "{error}");
+        Ok(())
+    }
+
+    /// Waits until `pool` accounts for as much memory as `reserved` allows.
+    async fn wait_for(pool: &Arc<dyn MemoryPool>, reserved: impl Fn(usize) -> bool) {
+        let wait = async {
+            while !reserved(pool.reserved()) {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(60), wait)
+            .await
+            .expect("the memory is accounted for as expected");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn accounts_for_buffered_batches_until_they_are_returned() -> Result<()> {
+        let expr = orderings().remove(0);
+        let batch = expected(&inputs(3, BATCH_SIZE, &expr), &expr)?;
+        let size = get_record_batch_memory_size(&batch);
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let merge = |endless: bool| {
+            let streams = (0..2)
+                .map(|_| {
+                    let batches = futures::stream::repeat(batch.slice(0, 1));
+                    let batches = batches.take(if endless { usize::MAX } else { 1 });
+                    let batches = batches.map(Ok);
+                    Box::pin(RecordBatchStreamAdapter::new(schema(), batches)) as _
+                })
+                .collect();
+            ParallelMerge::try_new(
+                streams,
+                expr.clone(),
+                schema(),
+                BaselineMetrics::new(&ExecutionPlanMetricsSet::new(), 0),
+                1,
+                None,
+                false,
+                MemoryConsumer::new("test").register(&pool),
+                2,
+            )
+            .map(ParallelMerge::into_stream)
+        };
+
+        // All rows fit into the buffer, and hold their memory there.
+        let mut merged = merge(false)?;
+        wait_for(&pool, |reserved| reserved > 0).await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(pool.reserved() > 0 && pool.reserved() <= 4 * size);
+        while let Some(batch) = merged.next().await {
+            assert_eq!(batch?.num_rows(), 1);
+        }
+        assert_eq!(pool.reserved(), 0);
+
+        // The tasks go on for ever, but not without the stream.
+        let mut merged = merge(true)?;
+        assert_eq!(merged.next().await.unwrap()?.num_rows(), 1);
+        wait_for(&pool, |reserved| reserved > 0).await;
+        drop(merged);
+        wait_for(&pool, |reserved| reserved == 0).await;
         Ok(())
     }
 }
