@@ -338,6 +338,19 @@ impl EquivalenceGroup {
         self.classes == other.classes
     }
 
+    /// Like [`Self::has_same_classes`], but the members of each class must also
+    /// come in the same order. The first member of a class is its canonical
+    /// expression, which normalization writes in place of the others, so only
+    /// groups that agree here normalize every expression to the same result.
+    pub(crate) fn is_identical(&self, other: &Self) -> bool {
+        self.classes.len() == other.classes.len()
+            && self.classes.iter().zip(&other.classes).all(|(a, b)| {
+                a.constant == b.constant
+                    && a.exprs.len() == b.exprs.len()
+                    && a.exprs.iter().eq(b.exprs.iter())
+            })
+    }
+
     /// Creates an equivalence group from the given equivalence classes.
     pub fn new(classes: impl IntoIterator<Item = EquivalenceClass>) -> Self {
         classes.into_iter().collect::<Vec<_>>().into()
