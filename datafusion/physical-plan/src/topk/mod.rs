@@ -117,6 +117,11 @@ pub struct TopK {
     /// The positions in `scratch_rows` of the rows of the last batch that the
     /// heap took.
     kept_rows: Vec<usize>,
+    /// How many kept rows each row given to the shared `filter` stands for.
+    rows_per_shared_row: usize,
+    /// The sort-key rows that the heap took and the shared `filter` does not
+    /// know of yet, if one shared row stands for several.
+    unshared_rows: Rows,
     /// row converter, for common keys between the sort keys and the input ordering
     common_sort_prefix_converter: Option<RowConverter>,
     /// Common sort prefix between the input and the sort expressions to allow early exit optimization
@@ -179,6 +184,10 @@ pub struct TopKDynamicFilters {
     /// have kept between them, the worst on top; at most as many as each emitter
     /// keeps. Rows of several emitters reach that count, and then tighten the
     /// threshold, long before any one emitter's own rows do.
+    ///
+    /// When the emitters keep many rows, each of these stands for several that
+    /// sort no later than it (see [`rows_per_shared_row`]), and there are fewer
+    /// in proportion.
     best_rows: BinaryHeap<Vec<u8>>,
     /// The memory `best_rows` holds.
     best_rows_bytes: usize,
@@ -339,6 +348,24 @@ impl TopKDynamicFilters {
     }
 }
 
+/// The most rows that the emitters of a TopK share to find their threshold.
+const MAX_SHARED_ROWS: usize = 4096;
+
+/// How many shared rows an emitter gives at a time if each stands for several
+/// kept rows. The kept rows left over, fewer than one shared row stands for, are
+/// not counted, so the threshold trails the exact one by about one part in this.
+const SHARED_ROWS_PER_OFFER: usize = 32;
+
+/// How many of the rows an emitter keeps each row that it shares stands for: 1
+/// unless it keeps more than [`MAX_SHARED_ROWS`].
+///
+/// Every row shared costs each emitter time under one lock. Sharing the last of
+/// every `n` kept rows in sort order bounds the first `k` rows as well as sharing
+/// all of them does, up to `n` rows.
+fn rows_per_shared_row(k: usize) -> usize {
+    k.div_ceil(MAX_SHARED_ROWS)
+}
+
 // Guesstimate for memory allocation: estimated number of bytes used per row in the RowConverter
 const ESTIMATED_BYTES_PER_ROW: usize = 20;
 
@@ -384,6 +411,7 @@ impl TopK {
         let row_converter = RowConverter::new(sort_fields)?;
         let scratch_rows =
             row_converter.empty_rows(batch_size, ESTIMATED_BYTES_PER_ROW * batch_size);
+        let unshared_rows = row_converter.empty_rows(0, 0);
 
         let common_prefix_row_converter = if common_sort_prefix.is_empty() {
             None
@@ -402,6 +430,8 @@ impl TopK {
             scratch_rows,
             heap: TopKHeap::new(k),
             kept_rows: vec![],
+            rows_per_shared_row: rows_per_shared_row(k),
+            unshared_rows,
             common_sort_prefix_converter: common_prefix_row_converter,
             common_sort_prefix: Arc::from(common_sort_prefix),
             finished: false,
@@ -571,21 +601,12 @@ impl TopK {
     /// a > 1 OR (a = 1 AND b < 5)
     /// ```
     fn update_filter(&mut self) -> Result<()> {
-        let k = self.heap.k;
-        // Fast path: with a read only lock, the rows that would join the best.
-        let rows: Vec<Vec<u8>> = {
-            let filter = self.filter.read();
-            self.kept_rows
-                .iter()
-                .map(|&position| self.scratch_rows.row(position))
-                .filter(|row| filter.admits(row.as_ref(), k))
-                .map(|row| row.as_ref().to_vec())
-                .collect()
-        };
+        let rows = self.rows_to_share();
         if rows.is_empty() {
             return Ok(());
         }
-        let Some(worst) = self.filter.write().offer(rows, k) else {
+        let shared_rows = self.heap.k.div_ceil(self.rows_per_shared_row);
+        let Some(worst) = self.filter.write().offer(rows, shared_rows) else {
             return Ok(());
         };
 
@@ -633,6 +654,41 @@ impl TopK {
         }
 
         Ok(())
+    }
+
+    /// The rows to offer to the shared filter: those that the heap took of the
+    /// last batch and that would join the best, or once there are enough of
+    /// them, the last of every [`Self::rows_per_shared_row`] in sort order.
+    fn rows_to_share(&mut self) -> Vec<Vec<u8>> {
+        let rows_per_shared_row = self.rows_per_shared_row;
+        let shared_rows = self.heap.k.div_ceil(rows_per_shared_row);
+        {
+            // Fast path: a read only lock
+            let filter = self.filter.read();
+            let admitted = self
+                .kept_rows
+                .iter()
+                .map(|&position| self.scratch_rows.row(position))
+                .filter(|row| filter.admits(row.as_ref(), shared_rows));
+            if rows_per_shared_row == 1 {
+                return admitted.map(|row| row.as_ref().to_vec()).collect();
+            }
+            for row in admitted {
+                self.unshared_rows.push(row);
+            }
+        }
+        let rows = &self.unshared_rows;
+        if rows.num_rows() < SHARED_ROWS_PER_OFFER * rows_per_shared_row {
+            return vec![];
+        }
+        let mut order: Vec<usize> = (0..rows.num_rows()).collect();
+        order.sort_unstable_by(|&a, &b| rows.row(a).cmp(&rows.row(b)));
+        let shared = order
+            .chunks_exact(rows_per_shared_row)
+            .map(|chunk| rows.row(chunk[chunk.len() - 1]).as_ref().to_vec())
+            .collect();
+        self.unshared_rows.clear();
+        shared
     }
 
     /// Build the filter expression with the given thresholds.
@@ -873,6 +929,8 @@ impl TopK {
             scratch_rows: _,
             mut heap,
             kept_rows: _,
+            rows_per_shared_row: _,
+            unshared_rows: _,
             common_sort_prefix_converter: _,
             common_sort_prefix: _,
             finished: _,
@@ -882,7 +940,15 @@ impl TopK {
 
         // Mark this local TopK as emitted. For shared filters, the final
         // local emitter marks the dynamic filter complete.
-        filter.read().mark_topk_emitted();
+        {
+            let filter = filter.read();
+            filter.mark_topk_emitted();
+            // The emitters have kept enough rows up to the threshold between
+            // them, so none past it needs to be sorted and merged.
+            if let Some(threshold) = &filter.shared_threshold {
+                heap.discard_past(threshold.full_sort_key_row());
+            }
+        }
 
         // break into record batches as needed
         let mut batches = vec![];
@@ -916,6 +982,7 @@ impl TopK {
                 .as_ref()
                 .map_or(0, RowConverter::size)
             + self.scratch_rows.size()
+            + self.unshared_rows.size()
             + self.heap.size()
             + self.filter.read().size_per_emitter()
     }
@@ -1045,6 +1112,18 @@ impl TopKHeap {
         }
     }
 
+    /// Removes the rows that sort after `row`. Their batches stay stored.
+    fn discard_past(&mut self, row: &[u8]) {
+        let owned_bytes = &mut self.owned_bytes;
+        self.inner.retain(|kept| {
+            let keep = kept.row() <= row;
+            if !keep {
+                *owned_bytes -= kept.owned_size();
+            }
+            keep
+        });
+    }
+
     /// Returns the values stored in this heap, from values low to
     /// high, as a single [`RecordBatch`], resetting the inner heap
     pub fn emit(&mut self) -> Result<Option<RecordBatch>> {
@@ -1056,9 +1135,17 @@ impl TopKHeap {
     /// current heap's contents
     fn emit_with_state(&mut self) -> Result<(Option<RecordBatch>, Vec<TopKRow>)> {
         // generate sorted rows
-        let topk_rows = std::mem::take(&mut self.inner).into_sorted_vec();
+        let rows = std::mem::take(&mut self.inner);
+        let topk_rows = if self.k > MAX_SHARED_ROWS {
+            let mut rows = rows.into_vec();
+            rows.sort_unstable();
+            rows
+        } else {
+            // Leaves rows with equal keys in the order that a small top-K gave them before
+            rows.into_sorted_vec()
+        };
 
-        if self.store.is_empty() {
+        if topk_rows.is_empty() {
             return Ok((None, topk_rows));
         }
 
@@ -1358,11 +1445,6 @@ impl RecordBatchStore {
             positions.insert(*batch_id, pos);
         }
         (batches, positions)
-    }
-
-    /// returns true if the store has nothing stored
-    fn is_empty(&self) -> bool {
-        self.batches.is_empty()
     }
 
     /// remove a use from the specified batch id. If the use count
@@ -3392,6 +3474,7 @@ mod tests {
             size_of::<TopK>()
                 + without_prefix.row_converter.size()
                 + without_prefix.scratch_rows.size()
+                + without_prefix.unshared_rows.size()
                 + without_prefix.heap.size()
         );
         assert_eq!(with_prefix.size(), without_prefix.size() + converter_size);
@@ -4204,9 +4287,21 @@ mod tests {
     /// with nulls first or last, and with ties.
     #[tokio::test]
     async fn test_shared_filter_keeps_the_first_rows_of_all_emitters() -> Result<()> {
+        check_first_rows_of_all_emitters(600, 5, 8).await?;
+        // Each shared row stands for several kept rows.
+        let k = 3 * MAX_SHARED_ROWS;
+        assert_eq!(rows_per_shared_row(k), 3);
+        check_first_rows_of_all_emitters(60_000, k, 1000).await
+    }
+
+    async fn check_first_rows_of_all_emitters(
+        num_rows: u32,
+        k: usize,
+        batch_size: usize,
+    ) -> Result<()> {
         let schema = make_ab_schema_with_nullable_a(true);
         // Rows with few distinct keys, nulls among them, in a fixed order.
-        let rows: Vec<AbRow> = (0..600u32)
+        let rows: Vec<AbRow> = (0..num_rows)
             .map(|i| {
                 let x = i.wrapping_mul(2_654_435_761) >> 8;
                 let a = (x % 7 != 0).then_some((x % 23) as i32);
@@ -4236,8 +4331,8 @@ mod tests {
                         Arc::clone(&schema),
                         vec![],
                         ordering.clone(),
-                        5,
-                        8,
+                        k,
+                        batch_size,
                         Arc::new(RuntimeEnv::default()),
                         &ExecutionPlanMetricsSet::new(),
                         Arc::clone(&shared_filter),
@@ -4246,7 +4341,7 @@ mod tests {
                 .collect::<Result<Vec<_>>>()?;
             // Batches go to the emitters in turn, each pruned by the filter
             // as it stands, as a scan would prune it.
-            for (index, chunk) in rows.chunks(8).enumerate() {
+            for (index, chunk) in rows.chunks(batch_size).enumerate() {
                 let batch = make_ab_rows_batch(Arc::clone(&schema), chunk)?;
                 let kept = dynamic_filter
                     .current()?
@@ -4256,6 +4351,7 @@ mod tests {
                     arrow::compute::filter_record_batch(&batch, kept.as_boolean())?;
                 emitters[index % 3].insert_batch(batch)?;
             }
+            assert_ne!(dynamic_filter.current()?.to_string(), "true");
             let mut emitted = vec![];
             for emitter in emitters {
                 let batches: Vec<RecordBatch> = emitter.emit()?.try_collect().await?;
@@ -4270,7 +4366,7 @@ mod tests {
                         options: Some(options),
                     })
                     .collect::<Vec<_>>();
-                let indices = arrow::compute::lexsort_to_indices(&columns, Some(5))?;
+                let indices = arrow::compute::lexsort_to_indices(&columns, Some(k))?;
                 Ok(take_record_batch(batch, &indices)?)
             };
             let all = make_ab_rows_batch(Arc::clone(&schema), &rows)?;
@@ -4281,6 +4377,64 @@ mod tests {
                 "descending: {descending}, nulls first: {nulls_first}"
             );
         }
+        Ok(())
+    }
+
+    /// Tests how closely the threshold of a large top-K follows the k-th best
+    /// row, and that the emitters drop what they kept past it.
+    #[tokio::test]
+    async fn test_large_shared_topk_threshold_and_output() -> Result<()> {
+        const EMITTERS: usize = 4;
+        const BATCH_SIZE: usize = 1000;
+        let k = 5 * MAX_SHARED_ROWS;
+        let num_rows = 200_000_u64;
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+        let dynamic_filter = Arc::new(DynamicFilterPhysicalExpr::new(vec![], lit(true)));
+        let shared_filter = Arc::new(RwLock::new(
+            TopKDynamicFilters::new_with_topk_emitter_count(dynamic_filter, EMITTERS),
+        ));
+        let mut emitters = (0..EMITTERS)
+            .map(|partition| {
+                TopK::try_new(
+                    partition,
+                    Arc::clone(&schema),
+                    vec![],
+                    LexOrdering::from([PhysicalSortExpr::new_default(col(
+                        "a", &schema,
+                    )?)]),
+                    k,
+                    BATCH_SIZE,
+                    Arc::new(RuntimeEnv::default()),
+                    &ExecutionPlanMetricsSet::new(),
+                    Arc::clone(&shared_filter),
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        // The numbers below `num_rows`, each once, in a scrambled order.
+        let values: Vec<i32> = (0..num_rows)
+            .map(|i| (i * 7_368_787 % num_rows) as i32)
+            .collect();
+        for (index, chunk) in values.chunks(BATCH_SIZE).enumerate() {
+            let array: ArrayRef = Arc::new(Int32Array::from(chunk.to_vec()));
+            emitters[index % EMITTERS]
+                .insert_batch(RecordBatch::try_new(Arc::clone(&schema), vec![array])?)?;
+        }
+        let mut emitted = vec![];
+        for emitter in emitters {
+            let batches: Vec<RecordBatch> = emitter.emit()?.try_collect().await?;
+            for batch in batches {
+                emitted.extend_from_slice(
+                    batch.column(0).as_primitive::<Int32Type>().values(),
+                );
+            }
+        }
+        emitted.sort_unstable();
+        assert_eq!(emitted[..k], (0..k as i32).collect::<Vec<_>>());
+        assert!(
+            emitted.len() < k + k / 4,
+            "{} rows emitted for a limit of {k}",
+            emitted.len()
+        );
         Ok(())
     }
 
