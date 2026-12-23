@@ -7565,8 +7565,8 @@ pub(crate) mod tests {
     /// Left and right tables of the given values, the right one in batches of
     /// 10, and the filter `a1 <= a2`.
     fn fetch_tables(
-        left: std::ops::Range<i32>,
-        right: std::ops::Range<i32>,
+        left: Range<i32>,
+        right: Range<i32>,
     ) -> (Arc<dyn ExecutionPlan>, Arc<dyn ExecutionPlan>, JoinFilter) {
         let left = left.collect::<Vec<_>>();
         let left = build_table(("a1", &left), ("b1", &left), ("c1", &left), None, vec![]);
