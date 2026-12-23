@@ -62,6 +62,7 @@ use arrow::datatypes::{
 };
 use datafusion_common::hash_utils::create_hashes;
 use datafusion_common::instant::Instant;
+use datafusion_common::utils::memory::estimate_memory_size;
 use datafusion_common::{DataFusionError, Result, exec_datafusion_err, exec_err};
 use datafusion_common_runtime::SpawnedTask;
 use datafusion_execution::memory_pool::{
@@ -377,7 +378,7 @@ pub(super) struct FusedPlan {
     /// partial aggregation holds in the cache: see [`input_estimate`].
     many_groups: bool,
     /// Per-task headroom for testing a larger partial table on a first run.
-    probe_bytes: usize,
+    probe: ProbeBudget,
 }
 
 impl FusedPlan {
@@ -841,18 +842,19 @@ pub(super) fn try_plan(agg: &AggregateExec, context: &TaskContext) -> Option<Fus
         of_nulls: false,
         begins_own,
         many_groups: estimate.as_ref().is_some_and(|e| e.many_groups),
-        probe_bytes: 0,
+        probe: ProbeBudget::default(),
     };
     if let Some(estimate) = estimate {
         let row_bytes = plan.stride() * 8;
         let bytes = estimate.rows.saturating_mul(row_bytes);
         let (limit, window) = spill::limits(context, outputs);
-        // A larger partial can make spill prefer a streaming handoff just
-        // before we abandon the table. Budget for staging even if no rows
-        // collapse, leaving half the pool for other operators and replay.
-        // Without a row estimate, keep the original exit at the cache.
         let tasks = plan.input.output_partitioning().partition_count().max(1);
-        plan.probe_bytes = FALLBACK_BYTES.min((limit / 2).saturating_sub(bytes) / tasks);
+        plan.probe = estimate.probe_budget(
+            tasks,
+            row_bytes,
+            limit,
+            plan.string_count == 0 && plan.extrema.is_empty(),
+        );
         if has_decimal && !estimate.fuse_decimal(outputs, row_bytes, window) {
             return None;
         }
@@ -896,7 +898,89 @@ struct InputEstimate {
     many_groups: bool,
 }
 
+/// Per-task limits for a first run. The larger probe is optional, even
+/// when the estimates fit, since the pool can be busy at execution time.
+#[derive(Clone, Copy, Debug, Default)]
+struct ProbeBudget {
+    staging: usize,
+    reducing: usize,
+}
+
+/// How the producers start, decided once for the whole run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase1Start {
+    /// Start in the ordinary partial aggregation with an optional probe limit.
+    Partial(Option<usize>),
+    /// Send rows straight to the fused partitions.
+    Partition,
+}
+
+impl ProbeBudget {
+    fn admit(&self, tasks: usize, reservation: &MemoryReservation) -> Phase1Start {
+        if self.reducing <= self.staging {
+            return Phase1Start::Partial(Some(self.staging));
+        }
+        // Release the temporary reservation before individual tables
+        // start charging their actual growth.
+        if reservation
+            .new_empty()
+            .try_grow_optional(self.reducing.saturating_mul(tasks))
+            .is_ok()
+        {
+            Phase1Start::Partial(Some(self.reducing))
+        } else if self.staging > 0 {
+            Phase1Start::Partial(Some(self.staging))
+        } else {
+            // With no staging allowance, abandoning a small reducing
+            // sample can make spill stream into another table just
+            // when the pool has refused the memory for it.
+            Phase1Start::Partition
+        }
+    }
+}
+
 impl InputEstimate {
+    /// A task normally has to leave room for staging every input row in
+    /// case it abandons its partial table. This can rule out the very table
+    /// that would keep a large, repetitive input from spilling.
+    fn probe_budget(
+        &self,
+        tasks: usize,
+        row_bytes: usize,
+        limit: usize,
+        fixed_width: bool,
+    ) -> ProbeBudget {
+        let input = self.rows.saturating_mul(row_bytes);
+        let mut probe = ProbeBudget {
+            staging: FALLBACK_BYTES.min((limit / 2).saturating_sub(input) / tasks),
+            reducing: 0,
+        };
+
+        // Charge every task for the full set of groups. The packed row
+        // width does not include out-of-line strings.
+        let Some(groups) = self.groups.filter(|&n| fixed_width && n > 0) else {
+            return probe;
+        };
+        let packed = groups.saturating_mul(row_bytes);
+        // Model the index as a group id and hash, as in the primitive
+        // grouping table, plus the packed key and state per group.
+        let Ok(table) = estimate_memory_size::<(usize, u64)>(groups, packed) else {
+            return probe;
+        };
+
+        // As in DuckDB, compare growth with the duplicate bytes it saves.
+        // Allow a second copy during resize or handoff. The combined peak
+        // must still leave half the pool for other operators and replay.
+        let budget = FALLBACK_BYTES.min(limit / 4 / tasks);
+        let saved = (self.rows / tasks)
+            .saturating_sub(groups)
+            .saturating_mul(row_bytes);
+        if table <= budget && saved >= 2 * table && 2 * table > probe.staging {
+            probe.reducing = 2 * budget;
+        }
+        probe
+    }
+
     /// A small group set stays in the ordinary partial table. At the other
     /// extreme, if even one packed state per group would exceed a replay
     /// window per output, prefer a streaming merge to holding back all the
@@ -2024,14 +2108,18 @@ impl Fused {
                     agg.group_counts.fused_left_shape(agg),
                 )
             });
-        let past_own = left == Some(true);
         // A shape match or a large distinct count can overstate how many
         // groups a task sees. Allow a reducing table to grow within the
         // projected headroom. An exact observation takes precedence.
-        let probe_limit = (left.is_none()
-            && plan.tuning.priors
-            && (shape_left == Some(true) || plan.many_groups))
-            .then_some(plan.probe_bytes);
+        let start = match left {
+            Some(true) => Phase1Start::Partition,
+            None if plan.tuning.priors
+                && (shape_left == Some(true) || plan.many_groups) =>
+            {
+                plan.probe.admit(inputs, &shared.reservation)
+            }
+            _ => Phase1Start::Partial(None),
+        };
         let remaining = Arc::new(AtomicUsize::new(inputs));
         let mut pending: Vec<BoxFuture<'static, ()>> = vec![];
         for partition in 0..inputs {
@@ -2055,10 +2143,11 @@ impl Fused {
             let plan = Arc::clone(plan);
             let batch_size = context.session_config().batch_size().max(1);
             let shared = Arc::clone(&shared);
-            let own = if past_own {
-                None
-            } else {
-                Own::new(&plan, context, partition, probe_limit)?
+            let own = match start {
+                Phase1Start::Partition => None,
+                Phase1Start::Partial(limit) => {
+                    Own::new(&plan, context, partition, limit)?
+                }
             };
             let context = Arc::clone(context);
             pending.push(Box::pin(async move {
@@ -2967,7 +3056,7 @@ impl Own {
 const WINDOW: usize = 4;
 /// The rows phase 1 handles at a time.
 const CHUNK: usize = 1024;
-/// Per-task cap for a first-run probe or for buffering rows after fallback.
+/// Per-task budget for a partial table or buffering rows after fallback.
 const FALLBACK_BYTES: usize = 8 << 20;
 /// The bytes of the largest block of a partition. A task holds a block of each partition
 /// open, and blocks double up to this, so it bounds what the open blocks take beyond their
