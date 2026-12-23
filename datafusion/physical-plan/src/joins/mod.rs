@@ -38,6 +38,7 @@ mod logical_batch;
 mod nested_loop_join;
 mod piecewise_merge_join;
 mod probe_completion;
+mod range_index;
 #[cfg(feature = "proto")]
 mod proto;
 mod sort_merge_join;
