@@ -89,6 +89,10 @@ enum EvalMethod {
     LiteralResults(LiteralResults),
 }
 
+/// [`LiteralResults`] filters the batch for the rows that no condition took once there
+/// are this many times fewer of them than rows in the batch.
+const MIN_ROWS_PER_REMAINING_ROW: usize = 8;
+
 /// The results of a CASE of the form
 ///
 /// ```sql
@@ -98,21 +102,23 @@ enum EvalMethod {
 /// END
 /// ```
 ///
-/// whose conditions cannot fail and are cheap. Every condition is evaluated on
-/// the entire batch, so that no column has to be filtered for the rows that are
-/// left, and the number of the first that holds picks the result of a row.
+/// whose conditions cannot fail and are cheap. A condition is evaluated on the
+/// entire batch, not only on the rows that are left, until so few are left that
+/// filtering the columns for them pays. The number of the first condition that
+/// holds picks the result of a row.
 #[derive(Debug)]
 struct LiteralResults {
+    projected: ProjectedCaseBody,
     /// The result of each branch, then that of `ELSE`.
     values: ArrayRef,
 }
 
-/// The values are derived from the expressions of the body, which are hashed.
+/// The fields are derived from the expressions of the body, which are hashed.
 impl Hash for LiteralResults {
     fn hash<H: std::hash::Hasher>(&self, _state: &mut H) {}
 }
 
-/// The values are derived from the expressions of the body, which are compared.
+/// The fields are derived from the expressions of the body, which are compared.
 impl PartialEq for LiteralResults {
     fn eq(&self, _other: &Self) -> bool {
         true
@@ -157,16 +163,21 @@ impl LiteralResults {
             .map(|value| value.cast_to(&data_type).ok())
             .collect::<Option<Vec<_>>>()?;
         let values = ScalarValue::iter_to_array(values).ok()?;
-        (values.data_type() == &data_type).then_some(Self { values })
+        let projected = body.project().ok()?;
+        (values.data_type() == &data_type && projected.supports_projection)
+            .then_some(Self { projected, values })
     }
 
-    fn evaluate(&self, body: &CaseBody, batch: &RecordBatch) -> Result<ColumnarValue> {
-        let num_rows = batch.num_rows();
-        let else_branch = body.when_then_expr.len() as u32;
-        let mut branches = vec![else_branch; num_rows];
-        let mut remaining = BooleanBuffer::new_set(num_rows);
+    fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
+        let body = &self.projected.body;
+        let mut batch = batch.project(&self.projected.projection)?;
+        let num_branches = body.when_then_expr.len();
+        let mut branches = vec![num_branches as u32; batch.num_rows()];
+        // The row of `branches` for each row of `batch`, once that is filtered
+        let mut rows: Option<Vec<usize>> = None;
+        let mut remaining = BooleanBuffer::new_set(batch.num_rows());
         for (branch, (when, _)) in body.when_then_expr.iter().enumerate() {
-            let when = when.evaluate(batch)?.into_array(num_rows)?;
+            let when = when.evaluate(&batch)?.into_array(batch.num_rows())?;
             let when = as_boolean_array(&when).map_err(|_| {
                 internal_datafusion_err!("WHEN expression did not return a BooleanArray")
             })?;
@@ -174,12 +185,29 @@ impl LiteralResults {
             if let Some(nulls) = when.nulls() {
                 holds = &holds & nulls.inner();
             }
-            for row in holds.set_indices() {
-                branches[row] = branch as u32;
+            match &rows {
+                None => holds
+                    .set_indices()
+                    .for_each(|row| branches[row] = branch as u32),
+                Some(rows) => holds
+                    .set_indices()
+                    .for_each(|row| branches[rows[row]] = branch as u32),
             }
             remaining &= &!&holds;
-            if remaining.count_set_bits() == 0 {
+            let num_remaining = remaining.count_set_bits();
+            if num_remaining == 0 {
                 break;
+            }
+            if num_remaining <= batch.num_rows() / MIN_ROWS_PER_REMAINING_ROW
+                && num_branches - branch > 2
+            {
+                rows = Some(match rows {
+                    None => remaining.set_indices().collect(),
+                    Some(rows) => remaining.set_indices().map(|row| rows[row]).collect(),
+                });
+                let filter = create_filter(&BooleanArray::new(remaining, None), true);
+                batch = filter_record_batch(&batch, &filter)?;
+                remaining = BooleanBuffer::new_set(num_remaining);
             }
         }
         Ok(ColumnarValue::Array(take(
@@ -1496,7 +1524,7 @@ impl PhysicalExpr for CaseExpr {
             EvalMethod::WithExprScalarLookupTable(lookup_table) => {
                 self.with_lookup_table(batch, lookup_table)
             }
-            EvalMethod::LiteralResults(results) => results.evaluate(&self.body, batch),
+            EvalMethod::LiteralResults(results) => results.evaluate(batch),
         }
     }
 
@@ -1867,6 +1895,44 @@ mod tests {
             };
             assert_eq!(&evaluate(true)?, &evaluate(false)?);
         }
+        // Few rows are left after the first condition, and again after the third
+        let numbers = Int32Array::from_iter(
+            (0..1000).map(|row| (row % 97 != 5).then_some((row * 7) % 1000)),
+        );
+        let few = RecordBatch::try_from_iter_with_nullable([
+            ("unused", new_null_array(&DataType::Utf8, 1000), true),
+            ("a", Arc::new(numbers) as ArrayRef, true),
+        ])?;
+        let below = |limit: i32| {
+            let a = col("a", &few.schema())?;
+            binary(a, Operator::Lt, lit(limit), &few.schema())
+        };
+        let at_least = |limit: i32| {
+            let a = col("a", &few.schema())?;
+            binary(a, Operator::GtEq, lit(limit), &few.schema())
+        };
+        let when_then = vec![
+            (at_least(100)?, lit(0i32)),
+            (below(2)?, lit(1i32)),
+            (at_least(6)?, lit(2i32)),
+            (below(3)?, lit(3i32)),
+            (below(4)?, lit(4i32)),
+        ];
+        let expr = CaseExpr::try_new(None, when_then, Some(lit(5i32)))?;
+        assert!(matches!(expr.eval_method, EvalMethod::LiteralResults(_)));
+        let result = expr.evaluate(&few)?.into_array(1000)?;
+        let expected =
+            Int32Array::from_iter_values((0..1000).map(|row| match (row * 7) % 1000 {
+                _ if row % 97 == 5 => 5,
+                100.. => 0,
+                0..2 => 1,
+                6..100 => 2,
+                2 => 3,
+                3 => 4,
+                _ => 5,
+            }));
+        assert_eq!(as_int32_array(&result)?, &expected);
+
         // Some rows take each result
         let expr = CaseExpr::try_new(
             None,
