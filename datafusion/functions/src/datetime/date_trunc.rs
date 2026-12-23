@@ -290,8 +290,9 @@ impl ScalarUDFImpl for DateTruncFunc {
                 return Ok(ColumnarValue::Array(result));
             }
 
+            let tz = calendar_tz(tz_opt, parsed_tz);
             let array: PrimitiveArray<T> = array
-                .try_unary(|x| general_date_trunc(T::UNIT, x, parsed_tz, granularity))?
+                .try_unary(|x| general_date_trunc(T::UNIT, x, tz, granularity))?
                 .with_timezone_opt(tz_opt.cloned());
             Ok(ColumnarValue::Array(Arc::new(array)))
         }
@@ -322,7 +323,10 @@ impl ScalarUDFImpl for DateTruncFunc {
                         None => Some(*v),
                     }
                 }
-                Some(v) => Some(general_date_trunc(T::UNIT, *v, parsed_tz, granularity)?),
+                Some(v) => {
+                    let tz = calendar_tz(tz_opt, parsed_tz);
+                    Some(general_date_trunc(T::UNIT, *v, tz, granularity)?)
+                }
                 None => None,
             };
             let value = ScalarValue::new_timestamp::<T>(value, tz_opt.cloned());
@@ -1176,7 +1180,9 @@ fn date_trunc_coarse(granularity: DatePart, value: i64, tz: Option<Tz>) -> Resul
             // Use chrono DateTime<Tz> to clear the various fields because need to clear per timezone,
             // and NaiveDateTime (ISO 8601) has no concept of timezones
             let value = as_datetime_with_timezone::<TimestampNanosecondType>(value, tz)
-                .ok_or(exec_datafusion_err!("Timestamp {value} out of range"))?;
+                .ok_or_else(|| {
+                exec_datafusion_err!("Timestamp {value} out of range")
+            })?;
             _date_trunc_coarse_with_tz(granularity, value)?
         }
         None => _date_trunc_coarse_without_tz(granularity, value),
@@ -1342,6 +1348,13 @@ fn general_date_trunc(
         },
     };
     Ok(result)
+}
+
+/// The zone whose calendar `date_trunc` follows, or `None` when that is the UTC
+/// calendar, which integer arithmetic truncates without converting each value to
+/// a local time and back.
+fn calendar_tz(tz_name: Option<&Arc<str>>, tz: Option<Tz>) -> Option<Tz> {
+    tz.filter(|_| !tz_name.is_some_and(|name| is_utc_zone(name)))
 }
 
 /// Returns true if `tz` names a zone that is always at UTC: a UTC alias of the
@@ -1886,6 +1899,81 @@ mod tests {
             "+",
         ] {
             assert!(!is_utc_zone(tz), "{tz}");
+        }
+    }
+
+    #[test]
+    fn utc_zones_truncate_calendar_units_like_the_zone_rules() {
+        let values = [
+            i64::MIN / 2,
+            // 1900-02-28T23:59:59, 1968-02-29T12:00:00 and the epoch's edges
+            -2_203_891_201_000_000_000,
+            -58_017_600_000_000_000,
+            -1,
+            0,
+            1,
+            // 2000-02-29T00:00:00, 2024-12-30T00:00:00 (a Monday)
+            951_782_400_000_000_000,
+            1_735_516_800_000_000_000,
+            1_599_525_000_123_456_789,
+            i64::MAX / 2,
+        ];
+        for tz in ["UTC", "Etc/UTC", "GMT", "Zulu", "+00:00"] {
+            let parsed = crate::datetime::common::parse_tz(Some(&tz.into())).unwrap();
+            assert!(parsed.is_some(), "{tz}");
+            for granularity in ["week", "month", "quarter", "year"] {
+                let part = parse_granularity(granularity).unwrap();
+                let expected = values
+                    .iter()
+                    .map(|v| {
+                        general_date_trunc(TimeUnit::Nanosecond, *v, parsed, part)
+                            .unwrap()
+                    })
+                    .collect::<Vec<_>>();
+                let invoke = |arg: ColumnarValue| {
+                    let data_type = arg.data_type();
+                    let args = ScalarFunctionArgs {
+                        args: vec![
+                            ColumnarValue::Scalar(ScalarValue::from(granularity)),
+                            arg,
+                        ],
+                        arg_fields: vec![
+                            Field::new("a", DataType::Utf8, false).into(),
+                            Field::new("b", data_type.clone(), true).into(),
+                        ],
+                        number_rows: values.len(),
+                        return_field: Field::new("f", data_type, true).into(),
+                        config_options: Arc::new(ConfigOptions::default()),
+                    };
+                    DateTruncFunc::new().invoke_with_args(args).unwrap()
+                };
+                let input =
+                    TimestampNanosecondArray::from(values.to_vec()).with_timezone(tz);
+                let ColumnarValue::Array(result) =
+                    invoke(ColumnarValue::Array(Arc::new(input.clone())))
+                else {
+                    panic!("unexpected column type");
+                };
+                assert_eq!(result.data_type(), input.data_type());
+                assert_eq!(
+                    as_primitive_array::<TimestampNanosecondType>(&result).values(),
+                    &expected[..],
+                    "{tz} {granularity}"
+                );
+                for (value, expected) in values.iter().zip(expected) {
+                    let zone = Some(Arc::from(tz));
+                    let ColumnarValue::Scalar(result) = invoke(ColumnarValue::Scalar(
+                        ScalarValue::TimestampNanosecond(Some(*value), zone.clone()),
+                    )) else {
+                        panic!("unexpected column type");
+                    };
+                    assert_eq!(
+                        result,
+                        ScalarValue::TimestampNanosecond(Some(expected), zone),
+                        "{tz} {granularity} {value}"
+                    );
+                }
+            }
         }
     }
 
