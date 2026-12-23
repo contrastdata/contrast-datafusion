@@ -11,6 +11,7 @@ use crate::execution_plan::LimitBehavior;
 use crate::limit::LimitStream;
 use crate::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
 use crate::projection::{ProjectionExec, make_with_child, update_ordering};
+use crate::sorts::parallel_merge::{INPUT_BUFFER, ParallelMerge, merge_parallelism};
 use crate::sorts::streaming_merge::StreamingMergeBuilder;
 use crate::statistics::{ChildStats, StatisticsArgs};
 use crate::{
@@ -380,13 +381,35 @@ impl ExecutionPlan for SortPreservingMergeExec {
                 }
             },
             _ => {
+                let parallelism =
+                    merge_parallelism(input_partitions, &self.expr, &schema, self.fetch)?;
+                let buffer = if parallelism.is_some() {
+                    INPUT_BUFFER
+                } else {
+                    1
+                };
                 let receivers = (0..input_partitions)
                     .map(|partition| {
                         let stream =
                             self.input.execute(partition, Arc::clone(&context))?;
-                        Ok(spawn_buffered(stream, 1))
+                        Ok(spawn_buffered(stream, buffer))
                     })
                     .collect::<Result<_>>()?;
+
+                if let Some(parallelism) = parallelism {
+                    return Ok(ParallelMerge::try_new(
+                        receivers,
+                        self.expr.clone(),
+                        schema,
+                        BaselineMetrics::new(&self.metrics, partition),
+                        context.session_config().batch_size(),
+                        self.fetch,
+                        self.enable_round_robin_repartition,
+                        reservation,
+                        parallelism,
+                    )?
+                    .into_stream());
+                }
 
                 debug!(
                     "Done setting up sender-receiver for SortPreservingMergeExec::execute"
