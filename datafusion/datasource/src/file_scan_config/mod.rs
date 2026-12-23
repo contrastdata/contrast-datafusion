@@ -1301,7 +1301,11 @@ impl DataSource for FileScanConfig {
             return None;
         }
 
-        Some(Arc::new(SharedWorkSource::from_config(self)) as Arc<dyn Any + Send + Sync>)
+        let shares_batches = config.execution.enable_file_stream_batch_sharing;
+        Some(
+            Arc::new(SharedWorkSource::from_config(self, shares_batches))
+                as Arc<dyn Any + Send + Sync>,
+        )
     }
 
     /// Serialize this file scan by delegating to the concrete

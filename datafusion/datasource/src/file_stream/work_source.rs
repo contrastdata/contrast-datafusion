@@ -4,8 +4,8 @@
 
 use std::cmp::Reverse;
 use std::collections::VecDeque;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
 use std::task::{Context, Waker};
 
 use crate::PartitionedFile;
@@ -13,6 +13,9 @@ use crate::file_groups::FileGroup;
 use crate::file_scan_config::FileScanConfig;
 use datafusion_common::DataFusionError;
 use parking_lot::Mutex;
+
+use super::desk::MIN_SHARED_COST;
+use super::shared_scan::ScanDesk;
 
 /// Source of work for `ScanState`.
 ///
@@ -77,6 +80,14 @@ impl WorkSource {
         }
     }
 
+    /// Whether files are queued that no stream has taken. Never false while one is left.
+    pub(super) fn has_queued(&self) -> bool {
+        match self {
+            Self::Local(files) => !files.is_empty(),
+            Self::Shared(shared) => shared.inner.queued.load(Ordering::Relaxed) > 0,
+        }
+    }
+
     /// What a stream with no file to plan does next: it is done unless files
     /// may still arrive, in which case `cx` is woken when one does.
     pub(super) fn wait(&self, cx: &mut Context<'_>) -> Wait {
@@ -132,6 +143,10 @@ pub(super) struct SharedWorkSourceInner {
     /// Whether files may still arrive, as [`SharedState::open`], read without
     /// the lock for the same check.
     open: AtomicBool,
+    /// Whether streams that find the queue empty help their siblings with the files those read.
+    shares_batches: bool,
+    /// Where the streams keep what they read, if they share batches.
+    desks: Mutex<Vec<Weak<ScanDesk>>>,
 }
 
 impl SharedWorkSourceInner {
@@ -188,9 +203,8 @@ impl SharedWorkSource {
                     ..Default::default()
                 }),
                 streams,
-                ahead_as_complete: false,
-                observer: None,
                 open: AtomicBool::new(false),
+                ..Default::default()
             }),
         }
     }
@@ -208,10 +222,8 @@ impl SharedWorkSource {
                     ..Default::default()
                 }),
                 streams,
-                ahead_as_complete: false,
-                observer: None,
-                queued: AtomicUsize::new(0),
                 open: AtomicBool::new(true),
+                ..Default::default()
             }),
         };
         let feed = FileFeed {
@@ -250,6 +262,7 @@ impl SharedWorkSource {
                 ahead_as_complete: true,
                 observer,
                 open: AtomicBool::new(true),
+                ..Default::default()
             }),
         };
         let feed = FileFeed {
@@ -302,8 +315,42 @@ impl SharedWorkSource {
     /// together. The file source then reorders them (e.g. by statistics for
     /// TopK), so the most promising files are processed first across all
     /// partitions.
-    pub(crate) fn from_config(config: &FileScanConfig) -> Self {
-        Self::new(Self::order_of(config), config.file_groups.len())
+    ///
+    /// With `shares_batches`, streams that find the queue empty help their siblings with the
+    /// large files those read. A scan under a limit does not: its streams end early.
+    pub(crate) fn from_config(config: &FileScanConfig, shares_batches: bool) -> Self {
+        let mut source = Self::new(Self::order_of(config), config.file_groups.len());
+        if shares_batches
+            && config.limit.is_none()
+            && let Some(inner) = Arc::get_mut(&mut source.inner)
+        {
+            inner.shares_batches = inner.streams > 1
+                && (inner.state.get_mut().files.iter())
+                    .any(|file| file.scan_cost() >= MIN_SHARED_COST);
+        }
+        source
+    }
+
+    /// Whether streams that find the queue empty help their siblings.
+    pub(super) fn shares_batches(&self) -> bool {
+        self.inner.shares_batches
+    }
+
+    /// Adds the desk of a stream, before the stream takes a file.
+    pub(super) fn register(&self, desk: &Arc<ScanDesk>) {
+        self.inner.desks.lock().push(Arc::downgrade(desk));
+    }
+
+    /// The desks of the other streams than that of `desk`, from the one after it on.
+    pub(super) fn siblings_of(&self, desk: &Arc<ScanDesk>) -> Vec<Arc<ScanDesk>> {
+        let desks = self.inner.desks.lock();
+        let own = (desks.iter())
+            .position(|other| std::ptr::eq(other.as_ptr(), Arc::as_ptr(desk)))
+            .unwrap_or(0);
+        let (before, after) = desks.split_at(own);
+        (after.iter().skip(1).chain(before))
+            .filter_map(Weak::upgrade)
+            .collect()
     }
 
     /// The files of `config` in the order its streams take them from a

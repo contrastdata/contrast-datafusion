@@ -28,7 +28,7 @@ use crate::bloom_filter_probe::{bloom_columns, load_probed, load_whole};
 use crate::byte_strings::ByteStrings;
 use crate::decoder_projection::{BatchFilters, DecoderProjection};
 use crate::metrics::{ByteProgress, RowFilterSkippedFullyMatchedMetric};
-use crate::page_filter::PagePruningAccessPlanFilter;
+use crate::page_filter::{PagePruningAccessPlanFilter, selected_row_count};
 use crate::prefetch_plan::{LateReads, PrefetchPlan};
 use crate::push_decoder::{
     DecoderBuilderConfig, InitialDecoderState, PushDecoderStreamState, RgPlanEntry,
@@ -1001,6 +1001,8 @@ impl ParquetOpenState {
 struct ParquetStreamMorsel {
     stream: BoxStream<'static, Result<RecordBatch>>,
     rows_before_lookahead: usize,
+    /// The rows that pruning left to read.
+    max_rows: usize,
 }
 
 impl fmt::Debug for ParquetStreamMorsel {
@@ -1013,6 +1015,10 @@ impl fmt::Debug for ParquetStreamMorsel {
 impl Morsel for ParquetStreamMorsel {
     fn rows_before_lookahead(&self) -> usize {
         self.rows_before_lookahead
+    }
+
+    fn max_rows(&self) -> Option<usize> {
+        Some(self.max_rows)
     }
 
     fn into_stream(self: Box<Self>) -> BoxStream<'static, Result<RecordBatch>> {
@@ -2471,8 +2477,10 @@ impl RowGroupsPrunedParquetOpen {
             return Ok(ParquetStreamMorsel {
                 stream: futures::stream::empty().boxed(),
                 rows_before_lookahead: 0,
+                max_rows: 0,
             });
         }
+        let max_rows = selected_row_count(&access_plan, rg_metadata);
 
         // Prepare access plans, then apply row-group ordering tweaks per
         // run. Two composable steps:
@@ -2899,6 +2907,7 @@ impl RowGroupsPrunedParquetOpen {
         Ok(ParquetStreamMorsel {
             stream,
             rows_before_lookahead,
+            max_rows,
         })
     }
 }

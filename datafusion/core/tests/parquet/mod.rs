@@ -46,6 +46,7 @@ mod page_pruning;
 mod row_group_pruning;
 mod schema;
 mod schema_coercion;
+mod shared_batches;
 mod string_in_list_pruning;
 mod utils;
 

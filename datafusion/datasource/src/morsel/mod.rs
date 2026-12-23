@@ -42,6 +42,13 @@ pub trait Morsel: Send + Debug {
         0
     }
 
+    /// At most how many rows this morsel yields, if it knows: what is left of
+    /// it once row groups and pages are pruned. Idle streams of the scan help
+    /// to read a morsel of many rows.
+    fn max_rows(&self) -> Option<usize> {
+        None
+    }
+
     /// Consume this morsel and produce a stream of [`RecordBatch`]es for processing.
     ///
     /// Note: This may do CPU work to decode already-loaded data, but should not

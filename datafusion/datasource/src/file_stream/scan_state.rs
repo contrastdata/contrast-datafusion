@@ -13,6 +13,7 @@ use datafusion_physical_plan::metrics::ScopedTimerGuard;
 use futures::stream::BoxStream;
 use futures::{FutureExt as _, StreamExt as _};
 
+use super::desk::{MIN_SHARED_COST, MIN_SHARED_ROWS, Shareable};
 use super::work_source::{Wait, WorkSource};
 use super::{FileStreamMetrics, OnError};
 use datafusion_common::instant::Instant;
@@ -96,6 +97,9 @@ pub(super) struct ScanState {
     /// The cost of the file whose last morsel the active reader reads, which is finished once
     /// the reader ends.
     reader_finishes: Option<u64>,
+    /// At most how many rows the active reader still yields: `usize::MAX` if its morsel does not
+    /// tell and its file is large.
+    reader_rows: usize,
     /// Metrics for the active scan queues.
     metrics: FileStreamMetrics,
 }
@@ -116,6 +120,8 @@ struct FilePlanning {
     has_data: bool,
     /// The file's scan cost, until the work source is told that it is finished.
     cost: u64,
+    /// Whether the file's scan cost is worth sharing its batches with siblings.
+    large: bool,
 }
 
 impl FilePlanning {
@@ -123,6 +129,7 @@ impl FilePlanning {
         Self {
             ready_planners: VecDeque::from([planner]),
             cost,
+            large: cost >= MIN_SHARED_COST,
             ..Default::default()
         }
     }
@@ -133,6 +140,24 @@ impl FilePlanning {
             cost,
             ..Default::default()
         }
+    }
+
+    /// At most how many rows `morsel` of this file yields, `usize::MAX` if it does not tell and
+    /// the file is large.
+    fn rows_of(&self, morsel: &dyn Morsel) -> usize {
+        let unknown = if self.large { usize::MAX } else { 0 };
+        morsel.max_rows().unwrap_or(unknown)
+    }
+
+    /// Whether enough is left to read of the file for siblings to help, by its size until
+    /// planning tells the rows.
+    fn worth_sharing(&self) -> bool {
+        self.error.is_none()
+            && ((self.large && !self.is_planned())
+                || self
+                    .morsels
+                    .iter()
+                    .any(|morsel| self.rows_of(morsel.as_ref()) >= MIN_SHARED_ROWS))
     }
 
     /// Whether planning has finished: nothing is left but morsels to read.
@@ -173,6 +198,7 @@ impl ScanState {
             reader: None,
             rows_before_lookahead: 0,
             reader_finishes: None,
+            reader_rows: 0,
             metrics,
         }
     }
@@ -367,6 +393,10 @@ impl ScanState {
                     self.metrics.time_scanning_total.stop();
                     self.rows_before_lookahead =
                         self.rows_before_lookahead.saturating_sub(batch.num_rows());
+                    if self.reader_rows != usize::MAX {
+                        self.reader_rows =
+                            self.reader_rows.saturating_sub(batch.num_rows());
+                    }
                     // Apply any remaining row limit.
                     let (batch, finished) = match &mut self.remain {
                         Some(remain) => {
@@ -456,6 +486,7 @@ impl ScanState {
             self.metrics.time_scanning_until_data.start();
             self.metrics.time_scanning_total.start();
             self.rows_before_lookahead = morsel.rows_before_lookahead();
+            self.reader_rows = file.rows_of(morsel.as_ref());
             self.reader = Some(morsel.into_stream());
             // Having waited as long as a remote read takes for the file, the stream plans
             // twice as many ahead, at most the morselizer's files ahead, as a TCP sender
@@ -491,9 +522,21 @@ impl ScanState {
     /// Tells the work source that the file whose last morsel the ended reader read is finished.
     fn finish_reader(&mut self) {
         self.rows_before_lookahead = 0;
+        self.reader_rows = 0;
         if let Some(cost) = self.reader_finishes.take() {
             self.work_source.finished(cost);
         }
+    }
+}
+
+impl Shareable for Box<ScanState> {
+    fn worth_sharing(&self) -> bool {
+        self.reader_rows >= MIN_SHARED_ROWS
+            || self.files.iter().any(FilePlanning::worth_sharing)
+    }
+
+    fn may_grow(&self) -> bool {
+        self.work_source.has_queued()
     }
 }
 

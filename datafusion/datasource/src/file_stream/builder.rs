@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use crate::file_scan_config::FileScanConfig;
 use crate::file_stream::scan_state::ScanState;
+use crate::file_stream::shared_scan::SharedScan;
 use crate::file_stream::work_source::{SharedWorkSource, WorkSource};
 use crate::morsel::{FileOpenerMorselizer, Morselizer};
 use datafusion_common::{Result, internal_err};
@@ -129,6 +130,9 @@ impl<'a> FileStreamBuilder<'a> {
                 "FileStreamBuilder invalid partition index: {partition}"
             );
         };
+        let shares_batches = shared_work_source
+            .clone()
+            .filter(|source| config.limit.is_none() && source.shares_batches());
         let work_source = match shared_work_source {
             Some(shared) => WorkSource::Shared(shared),
             None => WorkSource::Local(file_group.into_inner().into()),
@@ -147,7 +151,12 @@ impl<'a> FileStreamBuilder<'a> {
 
         Ok(FileStream {
             projected_schema,
-            state: FileStreamState::Scan { scan_state },
+            state: match shares_batches {
+                Some(source) => FileStreamState::Shared {
+                    scan: SharedScan::new(scan_state, source),
+                },
+                None => FileStreamState::Scan { scan_state },
+            },
             baseline_metrics: BaselineMetrics::new(metrics, partition),
         })
     }

@@ -1139,6 +1139,15 @@ config_namespace! {
         /// runtime reassignment occurs.
         pub enable_file_stream_work_stealing: bool, default = true
 
+        /// When `true` (the default), a file scan partition that finds no file
+        /// left to read takes batches of the large files its siblings still
+        /// read, so that what consumes the scan runs on every partition to its
+        /// end, even if one file or row group holds most of the rows. Each file
+        /// is still read by one reader, once. Applies to scans whose partitions
+        /// share files by `enable_file_stream_work_stealing` and that have no
+        /// limit.
+        pub enable_file_stream_batch_sharing: bool, default = true
+
         /// Maximum number of files a file scan partition plans ahead of the file it
         /// reads. It plans one file ahead until planning prunes a file. Set to 0 to
         /// disable planning ahead.

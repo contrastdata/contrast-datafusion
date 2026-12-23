@@ -9,8 +9,10 @@
 //! compliant with the `SendableRecordBatchStream` trait.
 
 mod builder;
+mod desk;
 mod metrics;
 mod scan_state;
+mod shared_scan;
 pub(crate) mod work_source;
 
 use std::pin::Pin;
@@ -31,6 +33,7 @@ use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 
 use self::scan_state::{ScanAndReturn, ScanState};
+use self::shared_scan::SharedScan;
 
 pub use builder::FileStreamBuilder;
 pub use metrics::{FileStreamMetrics, StartableTime};
@@ -70,6 +73,7 @@ impl FileStream {
     pub fn with_on_error(mut self, on_error: OnError) -> Self {
         match &mut self.state {
             FileStreamState::Scan { scan_state } => scan_state.set_on_error(on_error),
+            FileStreamState::Shared { scan } => scan.set_on_error(on_error),
             FileStreamState::Error | FileStreamState::Done => {
                 // no effect as there are no more files to process
             }
@@ -94,6 +98,15 @@ impl FileStream {
                         }
                         ScanAndReturn::Return(result) => return result,
                     }
+                }
+                FileStreamState::Shared { scan } => {
+                    let result = scan.poll_next(cx);
+                    match &result {
+                        Poll::Ready(None) => self.state = FileStreamState::Done,
+                        Poll::Ready(Some(Err(_))) => self.state = FileStreamState::Error,
+                        Poll::Ready(Some(Ok(_))) | Poll::Pending => {}
+                    }
+                    return result;
                 }
                 FileStreamState::Error | FileStreamState::Done => {
                     return Poll::Ready(None);
@@ -150,6 +163,11 @@ enum FileStreamState {
     Scan {
         /// The ready queues and active reader for the current file.
         scan_state: Box<ScanState>,
+    },
+    /// As [`FileStreamState::Scan`], with siblings that help each other.
+    Shared {
+        /// The stream's scan and those of its siblings.
+        scan: SharedScan,
     },
     /// Encountered an error
     Error,

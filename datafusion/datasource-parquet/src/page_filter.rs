@@ -591,7 +591,7 @@ fn limit_pruned_plan(
     None
 }
 
-fn selected_row_count(
+pub(crate) fn selected_row_count(
     access_plan: &ParquetAccessPlan,
     groups: &[RowGroupMetaData],
 ) -> usize {
