@@ -1495,6 +1495,95 @@ async fn reducing_partials_can_outgrow_the_cache_despite_a_shape_hint() -> Resul
 }
 
 #[test]
+fn partial_probe_budgets_for_growth_and_duplicate_rows() {
+    use super::{FALLBACK_BYTES, InputEstimate};
+
+    let estimate = |groups| InputEstimate {
+        rows: 24_000_000,
+        groups,
+        many_groups: true,
+    };
+    let repeated = estimate(Some(100_000));
+    let limit = 192 << 20;
+    let probe = repeated.probe_budget(6, 48, limit, true);
+    // Staging the whole input would rule out a table that fits even
+    // when every task sees all groups and they resize together.
+    assert_eq!(probe.staging, 0);
+    assert_eq!(probe.reducing, 2 * FALLBACK_BYTES);
+    for budget in [
+        repeated.probe_budget(6, 48, limit / 2, true),
+        repeated.probe_budget(12, 48, limit, true),
+        repeated.probe_budget(6, 80, limit, true),
+        repeated.probe_budget(6, 48, limit, false),
+    ] {
+        assert_eq!(budget.reducing, 0);
+    }
+    for groups in [None, Some(0), Some(usize::MAX)] {
+        let budget = estimate(groups).probe_budget(6, 48, usize::MAX, true);
+        assert_eq!(budget.reducing, 0);
+        assert_eq!(budget.staging, FALLBACK_BYTES);
+    }
+
+    // The duplicate bytes must pay for growth.
+    let sparse = InputEstimate {
+        rows: 1_200_000,
+        ..repeated
+    };
+    let budget = sparse.probe_budget(6, 48, limit, true);
+    assert_eq!(budget.reducing, 0);
+    assert_eq!(budget.staging, (limit / 2 - 1_200_000 * 48) / 6);
+}
+
+#[test]
+fn partial_probe_checks_all_tasks_without_holding_their_memory() {
+    use super::Phase1Start::{Partial, Partition};
+    use datafusion_execution::memory_pool::{MemoryConsumer, MemoryPool};
+    let budget = super::ProbeBudget {
+        staging: 0,
+        reducing: 400,
+    };
+    for refuse_optional in [false, true] {
+        let pool = Arc::new(ReclaimingPool {
+            at: usize::MAX,
+            refuse_optional,
+            ..Default::default()
+        });
+        let reservation = MemoryConsumer::new("FusedAggregate")
+            .register(&(Arc::clone(&pool) as Arc<dyn MemoryPool>));
+        reservation.grow(10);
+        assert_eq!(
+            budget.admit(4, &reservation),
+            if refuse_optional {
+                Partition
+            } else {
+                Partial(Some(400))
+            }
+        );
+        assert_eq!(pool.optional.load(Ordering::Relaxed), 1);
+        assert_eq!(pool.largest_optional.load(Ordering::Relaxed), 1600);
+        assert_eq!(pool.reserved(), 10);
+
+        // Without a larger probe, zero still means to leave at the cache.
+        let ordinary = super::ProbeBudget::default();
+        assert_eq!(ordinary.admit(4, &reservation), Partial(Some(0)));
+        assert_eq!(pool.optional.load(Ordering::Relaxed), 1);
+
+        // A safe staging allowance survives a refusal.
+        let staged = super::ProbeBudget {
+            staging: 100,
+            ..budget
+        };
+        assert_eq!(
+            staged.admit(4, &reservation),
+            Partial(Some(if refuse_optional { 100 } else { 400 }))
+        );
+        assert_eq!(pool.reserved(), 10);
+        drop(reservation);
+        assert_eq!(pool.reserved(), 0);
+    }
+}
+
+#[test]
 fn partial_probe_rechecks_reduction_and_projected_memory() -> Result<()> {
     use super::{After, Own};
 
@@ -1554,8 +1643,8 @@ fn fused_sizing_keeps_both_key_layouts_aligned() -> Result<()> {
     assert!(small.subs() > large.subs());
     // The same input can probe a larger partial only where staging
     // all its rows still leaves room for the table.
-    assert_eq!(small.probe_bytes, 0);
-    assert_eq!(large.probe_bytes, super::FALLBACK_BYTES);
+    assert_eq!(small.probe.staging, 0);
+    assert_eq!(large.probe.staging, super::FALLBACK_BYTES);
     for fused in [large, small] {
         let nulls = fused.nulls.as_ref().unwrap();
         assert_eq!(nulls.subs(), fused.subs());
