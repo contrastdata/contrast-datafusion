@@ -1497,26 +1497,39 @@ async fn reducing_partials_can_outgrow_the_cache_despite_a_shape_hint() -> Resul
 #[tokio::test]
 async fn tasks_that_reduced_too_little_begin_past_their_table_the_next_time() -> Result<()>
 {
-    // 4 tasks draw their rows from 100,000 keys. Their tables outgrow the cache while new
-    // groups become rarer, so all stay to the end.
-    let types = [DataType::UInt64];
+    // 4 tasks draw their rows from about 117,000 keys, or 130,000 of numbers alone. Their
+    // tables outgrow the cache while new groups become rarer, so all stay to the end, where
+    // 200,000 rows a task have a group in fewer than 11 of 20 rows, and 135,000 in more.
+    // No other test has keys of these types: a plan of the same shape whose tasks left is a
+    // hint for the first run of others. So the rows that begin past come after those of the
+    // same types that do not.
     let ctx = context(session(8192, Some(&Tuning::default())));
-    // 250,000 rows a task have about 92,000 groups, 130,000 rows about 73,000. The first
-    // comes first: once tasks left, their plan's shape is a hint for the first run of others.
-    for (rows, begin_past) in [(1_000_000, false), (520_000, true)] {
-        let case = null_keys(&types, rows, 100_000, u32::MAX)?;
-        let expected = one_row_at_a_time(&case)?;
-        let plan = case.plan()?;
-        let ran = run(&plan, &ctx).await?;
-        assert_eq!(batches_to_sort_string(&ran.batches.concat()), expected);
-        // All but the rows that tried the table of phase 1.
-        let own = rows_of(&plan, "fused_own_rows");
-        assert!(own > rows * 8 / 10, "{own}");
-
-        let plan = case.plan()?;
-        let ran = run(&plan, &ctx).await?;
-        assert_eq!(batches_to_sort_string(&ran.batches.concat()), expected);
-        assert_eq!(rows_of(&plan, "fused_own_rows") == 0, begin_past, "{rows}");
+    for (key, rows, begin_past) in [
+        (DataType::Utf8View, 800_000, false),
+        (DataType::Utf8View, 540_000, true),
+        (DataType::UInt64, 540_000, false),
+    ] {
+        let case = null_keys(&[key, DataType::Date32], rows, 360, u32::MAX)?;
+        let mut groups = vec![];
+        for again in [false, true] {
+            let plan = case.plan()?;
+            let outputs = plan.properties().output_partitioning().partition_count();
+            // Tests of the answers cover both paths. Here `run` would sort all the groups.
+            let streams = (0..outputs)
+                .map(|partition| plan.execute(partition, Arc::clone(&ctx)))
+                .collect::<Result<Vec<_>>>()?;
+            let batches = try_join_all(streams.into_iter().map(collect)).await?;
+            groups.push(batches.iter().flatten().map(RecordBatch::num_rows).sum());
+            let own = rows_of(&plan, "fused_own_rows");
+            if again && begin_past {
+                assert_eq!(own, 0, "of {rows}");
+            } else {
+                // All but the rows that tried the table of phase 1.
+                assert!(own > rows * 8 / 10, "{own} of {rows}");
+            }
+        }
+        let groups: [usize; 2] = groups.try_into().expect("two runs");
+        assert_eq!(groups[0], groups[1]);
     }
     Ok(())
 }

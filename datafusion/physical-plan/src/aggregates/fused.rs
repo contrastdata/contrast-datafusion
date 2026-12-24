@@ -2917,12 +2917,13 @@ impl Own {
     }
 
     /// Whether the task, which stayed to the end, would have done better in the table of
-    /// phase 1: its table outgrew the cache, and it reduced the rows by less than half.
-    /// Only the end of the input tells: when the table outgrows the cache, the rows to come
-    /// may still find their groups there.
+    /// phase 1, if its keys have strings: its table outgrew the cache, and the rows had more
+    /// than 11 groups for 20 rows. Only the end of the input tells: when the table outgrows
+    /// the cache, the rows to come may still find their groups there. Keys of numbers alone
+    /// cost the partial aggregation less, and may lose where tasks share no groups.
     fn should_have_left(&self) -> bool {
         let groups = self.table.building_group_count();
-        groups > 2 * CACHED_GROUPS && groups * 2 >= self.rows
+        groups > 2 * CACHED_GROUPS && groups * 20 >= self.rows * 11
     }
 
     /// Aggregates a batch, and says what the task does next.
@@ -3544,8 +3545,12 @@ impl<const K: usize> Phase1<K> {
     /// Ends the input: a task still in the partial aggregation of the plan leaves it.
     fn end(&mut self) -> Result<()> {
         if self.began_own {
-            self.shared
-                .ended_own(self.own.as_ref().is_none_or(Own::should_have_left));
+            let strings = self.plan.string_count > 0;
+            self.shared.ended_own(
+                self.own
+                    .as_ref()
+                    .is_none_or(|own| strings && own.should_have_left()),
+            );
         }
         if let Some(own) = &self.own
             && !self.fallback
