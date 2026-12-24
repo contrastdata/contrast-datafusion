@@ -442,7 +442,6 @@ impl RepartitionExecState {
         &mut self,
         input: &Arc<dyn ExecutionPlan>,
         metrics: &ExecutionPlanMetricsSet,
-        output_partitions: usize,
         ctx: &Arc<TaskContext>,
     ) -> Result<()> {
         if !matches!(self, RepartitionExecState::NotInitialized) {
@@ -453,7 +452,7 @@ impl RepartitionExecState {
         let mut streams_and_metrics = Vec::with_capacity(num_input_partitions);
 
         for i in 0..num_input_partitions {
-            let metrics = RepartitionMetrics::new(i, output_partitions, metrics);
+            let metrics = RepartitionMetrics::new(i, metrics);
 
             let timer = metrics.fetch_time.timer();
             let stream = input.execute(i, Arc::clone(ctx))?;
@@ -479,12 +478,7 @@ impl RepartitionExecState {
     ) -> Result<&mut ConsumingInputStreamsState> {
         let streams_and_metrics = match self {
             RepartitionExecState::NotInitialized => {
-                self.ensure_input_streams_initialized(
-                    input,
-                    metrics,
-                    partitioning.partition_count(),
-                    context,
-                )?;
+                self.ensure_input_streams_initialized(input, metrics, context)?;
                 let RepartitionExecState::InputStreamsInitialized(value) = self else {
                     // This cannot happen, as ensure_input_streams_initialized() was just called,
                     // but the compiler does not know.
@@ -1654,16 +1648,14 @@ struct RepartitionMetrics {
     repartition_time: metrics::Time,
     /// Time in nanos for sending resulting batches to channels.
     ///
-    /// One metric per output partition.
-    send_time: Vec<metrics::Time>,
+    /// One metric for all output partitions: with one for each, an exchange
+    /// between as many inputs and outputs as there are cores registers their
+    /// square before its first row moves.
+    send_time: metrics::Time,
 }
 
 impl RepartitionMetrics {
-    pub fn new(
-        input_partition: usize,
-        num_output_partitions: usize,
-        metrics: &ExecutionPlanMetricsSet,
-    ) -> Self {
+    pub fn new(input_partition: usize, metrics: &ExecutionPlanMetricsSet) -> Self {
         // Time in nanos to execute child operator and fetch batches
         let fetch_time =
             MetricBuilder::new(metrics).subset_time("fetch_time", input_partition);
@@ -1673,15 +1665,8 @@ impl RepartitionMetrics {
             MetricBuilder::new(metrics).subset_time("repartition_time", input_partition);
 
         // Time in nanos for sending resulting batches to channels
-        let send_time = (0..num_output_partitions)
-            .map(|output_partition| {
-                let label =
-                    metrics::Label::new("outputPartition", output_partition.to_string());
-                MetricBuilder::new(metrics)
-                    .with_label(label)
-                    .subset_time("send_time", input_partition)
-            })
-            .collect();
+        let send_time =
+            MetricBuilder::new(metrics).subset_time("send_time", input_partition);
 
         Self {
             fetch_time,
@@ -1895,12 +1880,7 @@ impl ExecutionPlan for RepartitionExec {
 
         let state = Arc::clone(&self.state);
         if let Some(mut state) = state.try_lock() {
-            state.ensure_input_streams_initialized(
-                &input,
-                &metrics,
-                partitioning.partition_count(),
-                &context,
-            )?;
+            state.ensure_input_streams_initialized(&input, &metrics, &context)?;
         }
 
         let num_input_partitions = input.output_partitioning().partition_count();
@@ -2461,7 +2441,7 @@ impl RepartitionExec {
             for res in partitioner.partition_iter(batch)? {
                 let (partition, batch) = res?;
 
-                let timer = metrics.send_time[partition].timer();
+                let timer = metrics.send_time.timer();
                 // if there is still a receiver, send to it
                 if let Some(output_channel) = output_channels.get_mut(&partition) {
                     output_channel.coalesce(batch, &mut coalesced)?;
@@ -3114,6 +3094,24 @@ mod tests {
             assert_eq!(total_rows_per_partition, partition[0].num_rows());
         }
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_input_times_its_sends_once_for_all_outputs() -> Result<()> {
+        let schema = test_schema(false);
+        let partitions = vec![create_vec_batches(5); 3];
+        let input = TestMemoryExec::try_new_exec(&partitions, Arc::clone(&schema), None)?;
+        let exec = RepartitionExec::try_new(input, Partitioning::RoundRobinBatch(7))?;
+        let ctx = Arc::new(TaskContext::default());
+        for output in 0..7 {
+            crate::common::collect(exec.execute(output, Arc::clone(&ctx))?).await?;
+        }
+        let metrics = exec.metrics().unwrap();
+        for name in ["fetch_time", "repartition_time", "send_time"] {
+            let timers = metrics.iter().filter(|m| m.value().name() == name);
+            assert_eq!(timers.count(), partitions.len(), "{name}");
+        }
         Ok(())
     }
 
