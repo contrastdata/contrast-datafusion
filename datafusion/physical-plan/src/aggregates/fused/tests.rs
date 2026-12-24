@@ -20,6 +20,7 @@ use datafusion_common::test_util::batches_to_sort_string;
 use datafusion_common::{
     DataFusionError, Result, exec_datafusion_err, internal_datafusion_err,
 };
+use datafusion_common_runtime::SpawnedTask;
 use datafusion_execution::TaskContext;
 use datafusion_execution::config::SessionConfig;
 use datafusion_execution::memory_pool::FairSpillPool;
@@ -1400,21 +1401,26 @@ async fn unique_multi_string_keys_stay_fused_on_repeat() -> Result<()> {
 }
 
 #[tokio::test]
-async fn tasks_of_few_rows_are_judged_together() -> Result<()> {
+async fn tasks_whose_tables_stay_in_the_cache_are_judged_together() -> Result<()> {
     // Keys of types no other test groups by, so that no other plan is of the same shape.
     let strings = [DataType::Utf8, DataType::UInt32, DataType::Utf8View];
     let numbers = [DataType::UInt32, DataType::UInt64];
-    for types in [&strings[..], &numbers] {
-        // Four tasks of 10,000 rows, or of 1,000: with a group in most rows, or a few groups.
-        // The number of rows tells the plans apart.
-        for (rows, groups, past) in [
+    // The values of a key with which 40,000 rows make 31,500 groups, and 20,000.
+    for (types, many, some) in [(&strings[..], 51, 29), (&numbers, 283, 157)] {
+        // The rows of four tasks, which tell the plans apart.
+        for (rows, values, past) in [
+            // A group in most rows, too few rows for a task to see that.
             (40_000, 1 << 14, true),
+            // Nearly four groups in five rows of a task, in a table that stays in the cache.
+            (160_000, many, true),
+            // A group in every other row, which the table is worth.
+            (164_000, some, false),
+            // A few groups.
             (44_000, 3, false),
             // Too few rows of all tasks to go by.
             (4_000, 1 << 14, false),
         ] {
-            let case = null_keys(types, rows, groups, u32::MAX)?;
-            assert!(rows / 4 < OWN_FIRST_ROWS);
+            let case = null_keys(types, rows, values, u32::MAX)?;
             let expected = one_row_at_a_time(&case)?;
             for run_of_plan in 0..3 {
                 let plan = case.plan()?;
@@ -1423,11 +1429,12 @@ async fn tasks_of_few_rows_are_judged_together() -> Result<()> {
                 assert_eq!(batches_to_sort_string(&ran.batches.concat()), expected);
                 // The plan of a few groups of several strings runs as planned from then on.
                 let declined = types.len() == 3 && !past && run_of_plan > 0;
-                assert_eq!(ran.fused, !declined, "{types:?} {rows} {groups}");
+                assert_eq!(ran.fused, !declined, "{types:?} {rows} {values}");
                 if ran.fused {
                     let own = rows_of(&plan, "fused_own_rows");
                     let begins_past = past && run_of_plan > 0;
-                    assert_eq!(own, if begins_past { 0 } else { rows });
+                    let expected = if begins_past { 0 } else { rows };
+                    assert_eq!(own, expected, "{types:?} {rows} {values}");
                 }
             }
         }
@@ -1438,21 +1445,21 @@ async fn tasks_of_few_rows_are_judged_together() -> Result<()> {
 #[test]
 fn most_tasks_decide_where_the_next_run_begins() {
     use super::EndedOwn;
-    let ended = |left, stayed, few, few_rows, few_groups| EndedOwn {
+    let ended = |left, stayed, cached, cached_rows, cached_groups| EndedOwn {
         left,
         stayed,
-        few,
-        few_rows,
-        few_groups,
+        cached,
+        cached_rows,
+        cached_groups,
     };
     for (ended, most_left) in [
         // Nothing to go by.
         (ended(0, 0, 0, 0, 0), None),
         (ended(2, 1, 0, 0, 0), Some(true)),
         (ended(1, 1, 0, 0, 0), Some(false)),
-        // Tasks of few rows, with many groups and with few.
-        (ended(0, 1, 2, 40_000, 10_000), Some(true)),
-        (ended(0, 1, 2, 40_000, 9_999), Some(false)),
+        // Tables that stayed in the cache, with many groups and with few.
+        (ended(0, 1, 2, 40_000, 30_000), Some(true)),
+        (ended(0, 1, 2, 40_000, 29_999), Some(false)),
         (ended(0, 2, 2, 40_000, 40_000), Some(false)),
         (ended(1, 0, 2, 40_000, 100), Some(false)),
         // Too few rows even together.
@@ -2168,6 +2175,286 @@ async fn time_small() -> Result<()> {
             own * 1e6,
             fused * 1e6
         );
+    }
+    Ok(())
+}
+
+/// A pool without a limit that keeps the most bytes it held.
+#[derive(Debug, Default)]
+struct PeakPool {
+    held: AtomicUsize,
+    peak: AtomicUsize,
+}
+
+impl std::fmt::Display for PeakPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PeakPool")
+    }
+}
+
+impl datafusion_execution::memory_pool::MemoryPool for PeakPool {
+    fn name(&self) -> &str {
+        "peak"
+    }
+
+    fn grow(
+        &self,
+        _reservation: &datafusion_execution::memory_pool::MemoryReservation,
+        additional: usize,
+    ) {
+        let held = self.held.fetch_add(additional, Ordering::Relaxed) + additional;
+        self.peak.fetch_max(held, Ordering::Relaxed);
+    }
+
+    fn shrink(
+        &self,
+        _reservation: &datafusion_execution::memory_pool::MemoryReservation,
+        shrink: usize,
+    ) {
+        self.held.fetch_sub(shrink, Ordering::Relaxed);
+    }
+
+    fn try_grow(
+        &self,
+        reservation: &datafusion_execution::memory_pool::MemoryReservation,
+        additional: usize,
+    ) -> Result<()> {
+        self.grow(reservation, additional);
+        Ok(())
+    }
+
+    fn reserved(&self) -> usize {
+        self.held.load(Ordering::Relaxed)
+    }
+}
+
+/// `tasks` input partitions of `rows` rows with `groups` groups each, the same in all of
+/// them where `recur`: each group once, the other rows spread over them, evenly or most of
+/// them over a few. Keys of strings are views of one buffer per value, as those of a
+/// dictionary page are.
+fn grouped_tasks(
+    keys: &str,
+    tasks: usize,
+    rows: usize,
+    groups: usize,
+    recur: bool,
+    skew: i32,
+) -> Result<Case> {
+    use arrow::compute::take;
+    let types = match keys {
+        "int" => vec![DataType::Int64],
+        "int+str" => vec![DataType::Int32, DataType::Utf8View],
+        "long" => vec![DataType::Utf8View],
+        "int+2long" => vec![DataType::Int32, DataType::Utf8View, DataType::Utf8View],
+        other => unreachable!("no keys {other}"),
+    };
+    let mut fields = types
+        .iter()
+        .enumerate()
+        .map(|(i, data_type)| Field::new(format!("k{i}"), data_type.clone(), true))
+        .collect::<Vec<_>>();
+    fields.push(Field::new("v_i32", DataType::Int32, true));
+    let schema: SchemaRef = Arc::new(Schema::new(fields));
+    // The keys of the groups of a task, whose numbers begin at `first`.
+    let keys_from = |first: usize| -> Vec<ArrayRef> {
+        let numbers = first..first + groups;
+        let mixed = |n: usize| (n as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let long = |n: usize, what: &str| {
+            let n = mixed(n);
+            format!(
+                "https://example.com/{what}/{:03}/{n:016x}?page={n:020}",
+                n % 997
+            )
+        };
+        types
+            .iter()
+            .enumerate()
+            .map(|(i, data_type)| match data_type {
+                DataType::Int64 => Arc::new(Int64Array::from_iter_values(
+                    numbers.clone().map(|n| mixed(n) as i64),
+                )) as ArrayRef,
+                // Beside strings: a few values, as those of a counter's number.
+                DataType::Int32 => Arc::new(Int32Array::from_iter_values(
+                    numbers.clone().map(|n| (mixed(n) >> 60) as i32),
+                )),
+                _ if keys == "int+str" => Arc::new(StringViewArray::from_iter_values(
+                    numbers.clone().map(|n| format!("phrase {n:x}")),
+                )),
+                _ => Arc::new(StringViewArray::from_iter_values(
+                    numbers.clone().map(|n| long(n, ["", "url", "referer"][i])),
+                )),
+            })
+            .collect()
+    };
+    let shared = keys_from(0);
+    let partitions = (0..tasks)
+        .map(|task| {
+            let of_task = match recur {
+                true => shared.clone(),
+                false => keys_from(task * groups),
+            };
+            let rng = &mut StdRng::seed_from_u64(task as u64);
+            let mut picked = (0..rows)
+                .map(|row| match row < groups {
+                    true => row as u32,
+                    false => (rng.random::<f64>().powi(skew) * groups as f64) as u32,
+                })
+                .collect::<Vec<_>>();
+            for i in (1..rows).rev() {
+                picked.swap(i, rng.random_range(0..=i));
+            }
+            picked
+                .chunks(8192)
+                .map(|chunk| {
+                    let picked = UInt32Array::from(chunk.to_vec());
+                    let mut columns = of_task
+                        .iter()
+                        .map(|keys| Ok(take(keys, &picked, None)?))
+                        .collect::<Result<Vec<_>>>()?;
+                    columns.push(Arc::new(Int32Array::from_iter_values(
+                        chunk.iter().map(|&n| n as i32),
+                    )));
+                    Ok(RecordBatch::try_new(Arc::clone(&schema), columns)?)
+                })
+                .collect::<Result<Vec<_>>>()
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let count = AggregateExprBuilder::new(count_udaf(), vec![lit(1i64)])
+        .schema(Arc::clone(&schema))
+        .alias("rows")
+        .build()?;
+    let mut aggregates = vec![Arc::new(count)];
+    if setting("FUSED_SUM", 0) != 0 {
+        let sum = cast(col("v_i32", &schema)?, &schema, DataType::Int64)?;
+        let avg = cast(col("v_i32", &schema)?, &schema, DataType::Float64)?;
+        for (function, argument, alias) in
+            [(sum_udaf(), sum, "sum"), (avg_udaf(), avg, "avg")]
+        {
+            let aggregate = AggregateExprBuilder::new(function, vec![argument])
+                .schema(Arc::clone(&schema))
+                .alias(alias)
+                .build()?;
+            aggregates.push(Arc::new(aggregate));
+        }
+    }
+    Ok(Case {
+        schema,
+        keys: types.len(),
+        partitions,
+        names: vec![],
+        aggregates,
+        hashed: (0..types.len()).collect(),
+        outputs: setting("FUSED_OUTPUTS", tasks),
+        batch_size: 8192,
+        tuning: Tuning::default(),
+        memory: None,
+        rows: tasks * rows,
+    })
+}
+
+/// The time, the memory and the rows of phase 2 of an aggregation whose tasks begin in the
+/// partial aggregation, past it, or that runs as planned, by the rows of a group in a task.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "a measurement"]
+async fn time_where_tasks_begin() -> Result<()> {
+    let list = |name: &str, default: &str| {
+        let list = std::env::var(name).unwrap_or_else(|_| default.to_owned());
+        list.split(',').map(str::to_owned).collect::<Vec<_>>()
+    };
+    let all_keys = list("FUSED_KEYS", "int,int+str,long,int+2long");
+    let all_rows = list("FUSED_ROWS", "10000,45000,200000");
+    let all_tasks = list("FUSED_TASKS", "8,192");
+    let reductions = list("FUSED_REDUCTIONS", "1.1,1.5,2,4,8,16");
+    let recurs = list("FUSED_RECUR", "0,1");
+    let skew = setting("FUSED_SKEW", 1);
+    let runs = setting("FUSED_RUNS", 0);
+    println!(
+        "keys tasks rows reduction recur arm median_ms min_ms peak_mb phase2_rows runs"
+    );
+    for keys in &all_keys {
+        for (tasks, rows, reduction, recur) in all_tasks.iter().flat_map(|tasks| {
+            let (rows, reductions, recurs) = (&all_rows, &reductions, &recurs);
+            rows.iter().flat_map(move |rows| {
+                reductions.iter().flat_map(move |reduction| {
+                    recurs
+                        .iter()
+                        .map(move |recur| (tasks, rows, reduction, recur))
+                })
+            })
+        }) {
+            let rows = rows.parse::<usize>().unwrap();
+            let tasks = tasks.parse::<usize>().unwrap().min(12_800_000 / rows);
+            let groups = (rows as f64 / reduction.parse::<f64>().unwrap()) as usize;
+            let case = grouped_tasks(keys, tasks, rows, groups, recur == "1", skew)?;
+            let begin = |own| Tuning {
+                own,
+                remembers: false,
+                priors: false,
+                ..Tuning::default()
+            };
+            let arms = [
+                ("partial", Some(begin(true))),
+                ("past", Some(begin(false))),
+                ("planned", None),
+            ];
+            let runs = match runs {
+                0 => (30_000_000 / case.rows).clamp(5, 41),
+                runs => runs,
+            };
+            let mut took = vec![vec![]; arms.len()];
+            let mut phase2 = [0; 3];
+            let mut peak = [0; 3];
+            let mut found = [0; 3];
+            for run in 0..=runs {
+                for i in 0..arms.len() {
+                    let arm = (run + i) % arms.len();
+                    let plan = case.plan()?;
+                    let pool = Arc::new(PeakPool::default());
+                    let runtime = RuntimeEnvBuilder::new()
+                        .with_memory_pool(Arc::clone(&pool) as _)
+                        .build_arc()?;
+                    let context = Arc::new(
+                        TaskContext::default()
+                            .with_session_config(session(8192, arms[arm].1.as_ref()))
+                            .with_runtime(runtime),
+                    );
+                    let started = Instant::now();
+                    let tasks = (0..case.outputs)
+                        .map(|partition| {
+                            let stream = plan.execute(partition, Arc::clone(&context))?;
+                            Ok(SpawnedTask::spawn(collect(stream)))
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    found[arm] = 0;
+                    for task in tasks {
+                        let batches = task.await.unwrap()?;
+                        found[arm] += batches.iter().map(|b| b.num_rows()).sum::<usize>();
+                    }
+                    if run > 0 {
+                        took[arm].push(started.elapsed().as_secs_f64() * 1e3);
+                    }
+                    peak[arm] = peak[arm].max(pool.peak.load(Ordering::Relaxed));
+                    phase2[arm] = match arms[arm].1 {
+                        Some(_) => rows_of(&plan, "fused_partitioned_rows"),
+                        None => plan.children()[0]
+                            .metrics()
+                            .and_then(|metrics| metrics.output_rows())
+                            .unwrap_or(0),
+                    };
+                }
+            }
+            assert!(found.iter().all(|&n| n == found[0]), "{found:?}");
+            for (arm, (name, _)) in arms.iter().enumerate() {
+                took[arm].sort_by(f64::total_cmp);
+                println!(
+                    "{keys} {tasks} {rows} {reduction} {recur} {name} {:.3} {:.3} {:.1} {} {runs}",
+                    took[arm][runs / 2],
+                    took[arm][0],
+                    peak[arm] as f64 / 1e6,
+                    phase2[arm],
+                );
+            }
+        }
     }
     Ok(())
 }

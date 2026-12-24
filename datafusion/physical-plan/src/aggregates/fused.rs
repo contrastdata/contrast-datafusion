@@ -1751,24 +1751,28 @@ struct Shared {
 struct EndedOwn {
     /// Those that left it.
     left: usize,
-    /// Those that stayed and saw enough rows to judge it.
+    /// Those that stayed although their table outgrew the cache, which has a task judge it.
     stayed: usize,
-    /// Those that stayed for want of rows: how many, their rows and their groups.
-    few: usize,
-    few_rows: usize,
-    few_groups: usize,
+    /// Those that stayed because it did not: how many, their rows and their groups.
+    cached: usize,
+    cached_rows: usize,
+    cached_groups: usize,
 }
 
 impl EndedOwn {
-    /// Whether most of the tasks that had rows left the partial aggregation or, where they
-    /// had too few to judge it, had better not begin in it: with many tasks each may see few
-    /// rows of many, and starts a table for groups that hardly recur in it. What those tasks
-    /// saw is judged together. `None` where no task had rows.
+    /// Whether most of the tasks that had rows left the partial aggregation or had better not
+    /// begin in it. A task judges its table once it outgrows the cache. With many tasks each may
+    /// end before that, with a table of groups that hardly recurred in it. What those tasks saw
+    /// is judged together. `None` where no task had rows.
     fn most_left(&self) -> Option<bool> {
-        let past = self.few_rows >= OWN_FIRST_ROWS
-            && self.few_groups * OWN_FEW_INVERSE >= self.few_rows;
-        let left = self.left + if past { self.few } else { 0 };
-        let tasks = self.left + self.stayed + self.few;
+        // At most four rows for three groups. Up to there, beginning past it took no longer in any
+        // case measured (`time_where_tasks_begin`), whatever the keys and the number of tasks.
+        // With three rows for two groups it took up to a fifth longer where many tasks give
+        // phase 2 millions of rows, and with two rows for one up to two fifths.
+        let past = self.cached_rows >= OWN_FIRST_ROWS
+            && 3 * self.cached_rows <= 4 * self.cached_groups;
+        let left = self.left + if past { self.cached } else { 0 };
+        let tasks = self.left + self.stayed + self.cached;
         (tasks > 0).then_some(2 * left > tasks)
     }
 }
@@ -1788,10 +1792,10 @@ impl Shared {
         match stayed {
             None => ended.left += 1,
             Some((0, _)) => {}
-            Some((rows, groups)) if rows < OWN_FIRST_ROWS => {
-                ended.few += 1;
-                ended.few_rows += rows;
-                ended.few_groups += groups;
+            Some((rows, groups)) if groups <= CACHED_GROUPS => {
+                ended.cached += 1;
+                ended.cached_rows += rows;
+                ended.cached_groups += groups;
             }
             Some(_) => ended.stayed += 1,
         }
@@ -2855,8 +2859,8 @@ fn state_ops<'a>(plan: &FusedPlan, states: &'a [Option<ArrayRef>]) -> Vec<Op<'a>
 ///
 /// Where most tasks of the last run of the same plan left, those of the next begin past it
 /// ([`Tuning::remembers`]): what a task aggregates before it leaves costs more than it
-/// would in the table of phase 1. So do they where most tasks had too few rows to judge by
-/// and those together had many groups ([`EndedOwn::most_left`]). Where the plan has not run, but the last run of one of its
+/// would in the table of phase 1. So do they where the tables of most tasks never outgrew the
+/// cache and together had many groups ([`EndedOwn::most_left`]). Where the plan has not run, but the last run of one of its
 /// shape left, or the statistics of the input put its groups well past the cache, a task
 /// continues past the cache only while the table reduces enough rows and fits
 /// its budget ([`Tuning::priors`]).
@@ -2901,11 +2905,6 @@ const OWN_TRY_ROWS: usize = 1 << 14;
 /// they start so many groups that it leaves: [`OWN_FIRST_PERMILLE`] in a thousand.
 const OWN_FIRST_ROWS: usize = 1 << 15;
 const OWN_FIRST_PERMILLE: usize = 950;
-
-/// The tasks of the next run begin past the partial aggregation of the plan where those of
-/// this one had fewer rows than [`OWN_FIRST_ROWS`] each and, together, a group in at least
-/// one of this many rows.
-const OWN_FEW_INVERSE: usize = 4;
 
 impl Own {
     /// The partial aggregation of partition `partition` of the input, where the tasks
