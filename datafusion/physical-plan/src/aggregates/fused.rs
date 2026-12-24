@@ -1749,7 +1749,8 @@ struct Shared {
 
 impl Shared {
     /// Records that a task that began in the partial aggregation of the plan ended, and
-    /// whether it left it: whether most did is what the next run of the plan goes by.
+    /// whether it left it or should have: whether most did is what the next run of the plan
+    /// goes by.
     fn ended_own(&self, left: bool) {
         let Some(partial) = &self.remember else {
             return;
@@ -2824,7 +2825,8 @@ fn state_ops<'a>(plan: &FusedPlan, states: &'a [Option<ArrayRef>]) -> Vec<Op<'a>
 ///
 /// Where most tasks of the last run of the same plan left, those of the next begin past it
 /// ([`Tuning::remembers`]): what a task aggregates before it leaves costs more than it
-/// would in the table of phase 1. Where the plan has not run, but the last run of one of its
+/// would in the table of phase 1. A task that stayed counts as one that left if its input
+/// turned out to have so many groups that it should have ([`Own::should_have_left`]). Where the plan has not run, but the last run of one of its
 /// shape left, or the statistics of the input put its groups well past the cache, a task
 /// continues past the cache only while the table reduces enough rows and fits
 /// its budget ([`Tuning::priors`]).
@@ -2912,6 +2914,15 @@ impl Own {
             rows: 0,
             probe_limit,
         }))
+    }
+
+    /// Whether the task, which stayed to the end, would have done better in the table of
+    /// phase 1: its table outgrew the cache, and it reduced the rows by less than half.
+    /// Only the end of the input tells: when the table outgrows the cache, the rows to come
+    /// may still find their groups there.
+    fn should_have_left(&self) -> bool {
+        let groups = self.table.building_group_count();
+        groups > 2 * CACHED_GROUPS && groups * 2 >= self.rows
     }
 
     /// Aggregates a batch, and says what the task does next.
@@ -3533,7 +3544,8 @@ impl<const K: usize> Phase1<K> {
     /// Ends the input: a task still in the partial aggregation of the plan leaves it.
     fn end(&mut self) -> Result<()> {
         if self.began_own {
-            self.shared.ended_own(self.own.is_none());
+            self.shared
+                .ended_own(self.own.as_ref().is_none_or(Own::should_have_left));
         }
         if let Some(own) = &self.own
             && !self.fallback

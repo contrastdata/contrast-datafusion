@@ -1494,6 +1494,33 @@ async fn reducing_partials_can_outgrow_the_cache_despite_a_shape_hint() -> Resul
     Ok(())
 }
 
+#[tokio::test]
+async fn tasks_that_reduced_too_little_begin_past_their_table_the_next_time() -> Result<()>
+{
+    // 4 tasks draw their rows from 100,000 keys. Their tables outgrow the cache while new
+    // groups become rarer, so all stay to the end.
+    let types = [DataType::UInt64];
+    let ctx = context(session(8192, Some(&Tuning::default())));
+    // 250,000 rows a task have about 92,000 groups, 130,000 rows about 73,000. The first
+    // comes first: once tasks left, their plan's shape is a hint for the first run of others.
+    for (rows, begin_past) in [(1_000_000, false), (520_000, true)] {
+        let case = null_keys(&types, rows, 100_000, u32::MAX)?;
+        let expected = one_row_at_a_time(&case)?;
+        let plan = case.plan()?;
+        let ran = run(&plan, &ctx).await?;
+        assert_eq!(batches_to_sort_string(&ran.batches.concat()), expected);
+        // All but the rows that tried the table of phase 1.
+        let own = rows_of(&plan, "fused_own_rows");
+        assert!(own > rows * 8 / 10, "{own}");
+
+        let plan = case.plan()?;
+        let ran = run(&plan, &ctx).await?;
+        assert_eq!(batches_to_sort_string(&ran.batches.concat()), expected);
+        assert_eq!(rows_of(&plan, "fused_own_rows") == 0, begin_past, "{rows}");
+    }
+    Ok(())
+}
+
 #[test]
 fn partial_probe_rechecks_reduction_and_projected_memory() -> Result<()> {
     use super::{After, Own};
