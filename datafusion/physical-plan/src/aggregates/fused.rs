@@ -788,7 +788,9 @@ pub(super) fn try_plan(agg: &AggregateExec, context: &TaskContext) -> Option<Fus
         && (strings > 1 || has_decimal)
         && extrema.is_empty()
         && partial.group_counts.fused_left(partial) == Some(false)
+        && *outputs < exp_keep_fused_outputs()
     {
+        log::debug!(target: "fused_judgement", "declined outputs={outputs} strings={strings}");
         return None;
     }
     let outputs = *outputs;
@@ -2870,6 +2872,30 @@ const OWN_TRY_ROWS: usize = 1 << 14;
 const OWN_FIRST_ROWS: usize = 1 << 15;
 const OWN_FIRST_PERMILLE: usize = 950;
 
+/// EXPERIMENT, never to be merged: a number from the environment, read once.
+fn exp_number(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(default)
+}
+
+/// EXPERIMENT: what [`OWN_FIRST_PERMILLE`] is.
+fn exp_first_permille() -> usize {
+    static VALUE: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+        exp_number("EXP_OWN_FIRST_PERMILLE", OWN_FIRST_PERMILLE)
+    });
+    *VALUE
+}
+
+/// EXPERIMENT: the output partitions from which on a plan stays fused although its tasks
+/// stayed in their partial tables.
+fn exp_keep_fused_outputs() -> usize {
+    static VALUE: std::sync::LazyLock<usize> =
+        std::sync::LazyLock::new(|| exp_number("EXP_KEEP_FUSED_OUTPUTS", usize::MAX));
+    *VALUE
+}
+
 impl Own {
     /// The partial aggregation of partition `partition` of the input, where the tasks
     /// begin in it.
@@ -2914,6 +2940,18 @@ impl Own {
         }))
     }
 
+    /// EXPERIMENT: `RUST_LOG=info,fused_judgement=debug` shows each judgement.
+    fn log(&self, at: &str, groups: usize, leaves: bool) {
+        log::debug!(
+            target: "fused_judgement",
+            "{at} task={} rows={} groups={groups} permille={} bytes={} leaves={leaves}",
+            self.partition,
+            self.rows,
+            groups * 1000 / self.rows.max(1),
+            self.table.memory_size(),
+        );
+    }
+
     /// Aggregates a batch, and says what the task does next.
     fn batch(&mut self, batch: &RecordBatch) -> Result<After> {
         let rows = batch.num_rows();
@@ -2922,11 +2960,12 @@ impl Own {
         let groups = self.table.building_group_count();
         let first = self.rows < OWN_FIRST_ROWS;
         self.rows += rows;
-        if first
-            && self.rows >= OWN_FIRST_ROWS
-            && groups * 1000 >= self.rows * OWN_FIRST_PERMILLE
-        {
-            return Ok(After::Leaves);
+        if first && self.rows >= OWN_FIRST_ROWS {
+            let leaves = groups * 1000 >= self.rows * exp_first_permille();
+            self.log("first", groups, leaves);
+            if leaves {
+                return Ok(After::Leaves);
+            }
         }
         // A prior lets us check the ordinary reduction threshold early.
         // A large table can still discard most of the input as duplicates.
@@ -2934,15 +2973,18 @@ impl Own {
         if let Some(skip) = &mut self.skip {
             skip.update_state_with_table(rows, groups - before, groups);
             if skip.should_skip() || (limit.is_some() && skip.exceeds_ratio()) {
+                self.log("skip", groups, true);
                 return Ok(After::Leaves);
             }
         }
         let grew = self.cache.grows();
         if self.cache.emits_after(rows, groups) {
+            self.log("cache", groups, true);
             return Ok(After::Leaves);
         }
         let size = self.table.memory_size_for_next_batch(rows);
         if limit.is_some_and(|bytes| size > bytes) {
+            self.log("bytes", groups, true);
             return Ok(After::Leaves);
         }
         let growth = size.saturating_sub(self.table.memory_size());
@@ -2951,7 +2993,10 @@ impl Own {
             .try_reserve_ahead(&self.reservation, size, growth)
         {
             Ok(()) => {}
-            Err(DataFusionError::ResourcesExhausted(_)) => return Ok(After::Leaves),
+            Err(DataFusionError::ResourcesExhausted(_)) => {
+                self.log("pool", groups, true);
+                return Ok(After::Leaves);
+            }
             Err(error) => return Err(error),
         }
         Ok(if !grew && self.cache.grows() && !self.tried {
@@ -3479,7 +3524,9 @@ impl<const K: usize> Phase1<K> {
             return Ok(());
         };
         own.tries = false;
-        if hits * OWN_HIT_INVERSE >= seen {
+        let leaves = hits * OWN_HIT_INVERSE >= seen;
+        own.log("tried", own.table.building_group_count(), leaves);
+        if leaves {
             return self.leave_own();
         }
         // The partial aggregation goes on. What the table holds waits in the partitions.
@@ -3534,6 +3581,16 @@ impl<const K: usize> Phase1<K> {
     fn end(&mut self) -> Result<()> {
         if self.began_own {
             self.shared.ended_own(self.own.is_none());
+        }
+        if let Some(own) = &self.own {
+            own.log("end", own.table.building_group_count(), false);
+        } else {
+            log::debug!(
+                target: "fused_judgement",
+                "past-end began_own={} rows={}",
+                self.began_own,
+                self.seen,
+            );
         }
         if let Some(own) = &self.own
             && !self.fallback
