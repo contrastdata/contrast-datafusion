@@ -1743,29 +1743,61 @@ struct Shared {
     /// they left it, if the run remembers that: the tasks that ended so far that did,
     /// and that did not.
     remember: Option<Arc<dyn ExecutionPlan>>,
-    own_left: AtomicUsize,
-    own_stayed: AtomicUsize,
+    ended_own: Mutex<EndedOwn>,
+}
+
+/// The tasks that began in the partial aggregation of the plan and ended so far.
+#[derive(Debug, Default)]
+struct EndedOwn {
+    /// Those that left it.
+    left: usize,
+    /// Those that stayed and saw enough rows to judge it.
+    stayed: usize,
+    /// Those that stayed for want of rows: how many, their rows and their groups.
+    few: usize,
+    few_rows: usize,
+    few_groups: usize,
+}
+
+impl EndedOwn {
+    /// Whether most of the tasks that had rows left the partial aggregation or, where they
+    /// had too few to judge it, had better not begin in it: with many tasks each may see few
+    /// rows of many, and starts a table for groups that hardly recur in it. What those tasks
+    /// saw is judged together. `None` where no task had rows.
+    fn most_left(&self) -> Option<bool> {
+        let past = self.few_rows >= OWN_FIRST_ROWS
+            && self.few_groups * OWN_FEW_INVERSE >= self.few_rows;
+        let left = self.left + if past { self.few } else { 0 };
+        let tasks = self.left + self.stayed + self.few;
+        (tasks > 0).then_some(2 * left > tasks)
+    }
 }
 
 impl Shared {
-    /// Records that a task that began in the partial aggregation of the plan ended, and
-    /// whether it left it: whether most did is what the next run of the plan goes by.
-    fn ended_own(&self, left: bool) {
+    /// Records that a task that began in the partial aggregation of the plan ended: `stayed`
+    /// is the rows and the groups it saw if it stayed to the end. Whether most did not is
+    /// what the next run of the plan goes by.
+    fn ended_own(&self, stayed: Option<(usize, usize)>) {
         let Some(partial) = &self.remember else {
             return;
         };
         let Some(agg) = partial.downcast_ref::<AggregateExec>() else {
             return;
         };
-        let (count, other) = if left {
-            (&self.own_left, &self.own_stayed)
-        } else {
-            (&self.own_stayed, &self.own_left)
-        };
-        let mine = count.fetch_add(1, Ordering::AcqRel) + 1;
-        let others = other.load(Ordering::Acquire);
-        let most_left = if left { mine > others } else { others > mine };
-        agg.group_counts.record_fused_left(agg, most_left);
+        let mut ended = self.ended_own.lock();
+        match stayed {
+            None => ended.left += 1,
+            Some((0, _)) => {}
+            Some((rows, groups)) if rows < OWN_FIRST_ROWS => {
+                ended.few += 1;
+                ended.few_rows += rows;
+                ended.few_groups += groups;
+            }
+            Some(_) => ended.stayed += 1,
+        }
+        if let Some(most_left) = ended.most_left() {
+            agg.group_counts.record_fused_left(agg, most_left);
+        }
     }
 
     fn request_spill(&self) -> bool {
@@ -2009,8 +2041,7 @@ impl Fused {
             receivers: Mutex::new(receivers.into_iter().map(Some).collect()),
             remember: (plan.begins_own && plan.tuning.remembers)
                 .then(|| Arc::clone(&plan.partial)),
-            own_left: AtomicUsize::new(0),
-            own_stayed: AtomicUsize::new(0),
+            ended_own: Mutex::default(),
         });
         // Where most tasks of the last run of the plan left the partial aggregation, the
         // tasks of this one begin past it.
@@ -2824,7 +2855,8 @@ fn state_ops<'a>(plan: &FusedPlan, states: &'a [Option<ArrayRef>]) -> Vec<Op<'a>
 ///
 /// Where most tasks of the last run of the same plan left, those of the next begin past it
 /// ([`Tuning::remembers`]): what a task aggregates before it leaves costs more than it
-/// would in the table of phase 1. Where the plan has not run, but the last run of one of its
+/// would in the table of phase 1. So do they where most tasks had too few rows to judge by
+/// and those together had many groups ([`EndedOwn::most_left`]). Where the plan has not run, but the last run of one of its
 /// shape left, or the statistics of the input put its groups well past the cache, a task
 /// continues past the cache only while the table reduces enough rows and fits
 /// its budget ([`Tuning::priors`]).
@@ -2869,6 +2901,11 @@ const OWN_TRY_ROWS: usize = 1 << 14;
 /// they start so many groups that it leaves: [`OWN_FIRST_PERMILLE`] in a thousand.
 const OWN_FIRST_ROWS: usize = 1 << 15;
 const OWN_FIRST_PERMILLE: usize = 950;
+
+/// The tasks of the next run begin past the partial aggregation of the plan where those of
+/// this one had fewer rows than [`OWN_FIRST_ROWS`] each and, together, a group in at least
+/// one of this many rows.
+const OWN_FEW_INVERSE: usize = 4;
 
 impl Own {
     /// The partial aggregation of partition `partition` of the input, where the tasks
@@ -3533,7 +3570,9 @@ impl<const K: usize> Phase1<K> {
     /// Ends the input: a task still in the partial aggregation of the plan leaves it.
     fn end(&mut self) -> Result<()> {
         if self.began_own {
-            self.shared.ended_own(self.own.is_none());
+            let own = self.own.as_ref();
+            self.shared
+                .ended_own(own.map(|own| (own.rows, own.table.building_group_count())));
         }
         if let Some(own) = &self.own
             && !self.fallback

@@ -1400,6 +1400,69 @@ async fn unique_multi_string_keys_stay_fused_on_repeat() -> Result<()> {
 }
 
 #[tokio::test]
+async fn tasks_of_few_rows_are_judged_together() -> Result<()> {
+    // Keys of types no other test groups by, so that no other plan is of the same shape.
+    let strings = [DataType::Utf8, DataType::UInt32, DataType::Utf8View];
+    let numbers = [DataType::UInt32, DataType::UInt64];
+    for types in [&strings[..], &numbers] {
+        // Four tasks of 10,000 rows, or of 1,000: with a group in most rows, or a few groups.
+        // The number of rows tells the plans apart.
+        for (rows, groups, past) in [
+            (40_000, 1 << 14, true),
+            (44_000, 3, false),
+            // Too few rows of all tasks to go by.
+            (4_000, 1 << 14, false),
+        ] {
+            let case = null_keys(types, rows, groups, u32::MAX)?;
+            assert!(rows / 4 < OWN_FIRST_ROWS);
+            let expected = one_row_at_a_time(&case)?;
+            for run_of_plan in 0..3 {
+                let plan = case.plan()?;
+                let ctx = context(session(8192, Some(&Tuning::default())));
+                let ran = run(&plan, &ctx).await?;
+                assert_eq!(batches_to_sort_string(&ran.batches.concat()), expected);
+                // The plan of a few groups of several strings runs as planned from then on.
+                let declined = types.len() == 3 && !past && run_of_plan > 0;
+                assert_eq!(ran.fused, !declined, "{types:?} {rows} {groups}");
+                if ran.fused {
+                    let own = rows_of(&plan, "fused_own_rows");
+                    let begins_past = past && run_of_plan > 0;
+                    assert_eq!(own, if begins_past { 0 } else { rows });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn most_tasks_decide_where_the_next_run_begins() {
+    use super::EndedOwn;
+    let ended = |left, stayed, few, few_rows, few_groups| EndedOwn {
+        left,
+        stayed,
+        few,
+        few_rows,
+        few_groups,
+    };
+    for (ended, most_left) in [
+        // Nothing to go by.
+        (ended(0, 0, 0, 0, 0), None),
+        (ended(2, 1, 0, 0, 0), Some(true)),
+        (ended(1, 1, 0, 0, 0), Some(false)),
+        // Tasks of few rows, with many groups and with few.
+        (ended(0, 1, 2, 40_000, 10_000), Some(true)),
+        (ended(0, 1, 2, 40_000, 9_999), Some(false)),
+        (ended(0, 2, 2, 40_000, 40_000), Some(false)),
+        (ended(1, 0, 2, 40_000, 100), Some(false)),
+        // Too few rows even together.
+        (ended(0, 0, 9, OWN_FIRST_ROWS - 1, 30_000), Some(false)),
+    ] {
+        assert_eq!(ended.most_left(), most_left, "{ended:?}");
+    }
+}
+
+#[tokio::test]
 async fn fused_runs_begin_where_the_last_ended_up() -> Result<()> {
     // Keys of types no other test groups by, so that no other plan is of the same shape.
     let types = [DataType::UInt32, DataType::Int16];
