@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 use arrow::array::{ArrayRef, BooleanArray};
 use datafusion_common::pruning::PruningStatistics;
 use datafusion_common::{Column, ScalarValue};
+use datafusion_physical_expr::utils::{Guarantee, LiteralGuarantee};
 use parquet::basic::Type;
 use parquet::bloom_filter::Sbbf;
 use parquet::schema::types::{ColumnDescPtr, ColumnDescriptor};
@@ -251,6 +252,29 @@ impl BloomFilterStatistics {
         })
     }
 
+    /// A Bloom filter can disprove an IN guarantee if every alternative is
+    /// absent. A possible match proves neither presence nor a NOT IN violation.
+    /// Missing filters and values we cannot encode leave the group in play.
+    pub(crate) fn rules_out(&self, guarantees: &[LiteralGuarantee]) -> bool {
+        guarantees.iter().any(|g| {
+            g.guarantee == Guarantee::In
+                && self.all_absent(&g.column, &g.literals) == Some(true)
+        })
+    }
+
+    fn all_absent<'a>(
+        &self,
+        column: &Column,
+        values: impl IntoIterator<Item = &'a ScalarValue>,
+    ) -> Option<bool> {
+        let bloom = self.column_sbbf.get(column.name.as_str())?;
+        Some(
+            values
+                .into_iter()
+                .all(|value| !Self::check_scalar(&bloom.filter, value, &bloom.column)),
+        )
+    }
+
     /// Helper function for checking if [`Sbbf`] filter contains [`ScalarValue`].
     ///
     /// In case the type of scalar is not supported, returns `true`, assuming that the
@@ -295,35 +319,8 @@ impl PruningStatistics for BloomFilterStatistics {
         column: &Column,
         values: &HashSet<ScalarValue>,
     ) -> Option<BooleanArray> {
-        let column_bloom_filter = self.column_sbbf.get(column.name.as_str())?;
-
-        // Bloom filters are probabilistic data structures that can return false
-        // positives (i.e. it might return true even if the value is not
-        // present) however, the bloom filter will return `false` if the value is
-        // definitely not present.
-
-        let known_not_present = values
-            .iter()
-            .map(|value| {
-                BloomFilterStatistics::check_scalar(
-                    &column_bloom_filter.filter,
-                    value,
-                    &column_bloom_filter.column,
-                )
-            })
-            // The row group doesn't contain any of the values if
-            // all the checks are false
-            .all(|v| !v);
-
-        let contains = if known_not_present {
-            Some(false)
-        } else {
-            // Given the bloom filter is probabilistic, we can't be sure that
-            // the row group actually contains the values. Return `None` to
-            // indicate this uncertainty
-            None
-        };
-
+        // The trait represents known absence as false and uncertainty as null.
+        let contains = self.all_absent(column, values)?.then_some(false);
         Some(BooleanArray::from(vec![contains]))
     }
 }
@@ -441,6 +438,24 @@ mod tests {
                 .row_group_indexes()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn test_row_group_bloom_filter_keeps_possible_matches() {
+        let field = col(r#""String""#);
+        let absent = lit("Hello_Not_Exists");
+        for expr in [
+            field.clone().not_eq(absent.clone()),
+            field
+                .clone()
+                .in_list(vec![absent.clone(), lit("Hello")], false),
+            field.clone().eq(absent).or(field.gt(lit("A"))),
+        ] {
+            BloomFilterTest::new_data_index_bloom_encoding_stats()
+                .with_expect_none_pruned()
+                .run(expr)
+                .await;
+        }
     }
 
     #[tokio::test]
