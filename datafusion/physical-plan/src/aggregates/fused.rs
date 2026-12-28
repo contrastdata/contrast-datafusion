@@ -499,6 +499,12 @@ fn key_layout(data_type: &DataType) -> Option<(usize, DataType)> {
     })
 }
 
+/// The output partitions from which on an aggregation by several strings stays fused although
+/// its tasks stay in their partial tables. Measured with 8 and 28 tasks of 10,000 and 45,000
+/// rows: with up to 16 outputs the ordinary operators took up to a quarter less time, with 64
+/// as long or up to 1.8 times as long, and with 192 from 1.2 to 2.8 times as long.
+const STRINGS_STAY_FUSED_OUTPUTS: usize = 48;
+
 /// The fused plan of `agg`, a final aggregation, if the session asks for fused aggregation
 /// and `agg` and what is below it are of the shape and the types it handles.
 pub(super) fn try_plan(agg: &AggregateExec, context: &TaskContext) -> Option<FusedPlan> {
@@ -782,10 +788,12 @@ pub(super) fn try_plan(agg: &AggregateExec, context: &TaskContext) -> Option<Fus
     // The states of groups with a null key column go to partitions of their own.
     let begins_own = cfg.own && cfg.preagg == Preagg::Auto && null_keys.is_some();
     // When the ordinary table kept the groups last time, routing wide
-    // states through phase two again saves little work.
+    // states through phase two again saves little work. With many outputs the
+    // exchange between the ordinary operators costs more than that: it cuts what
+    // each task has into a small batch for each of them.
     if begins_own
         && cfg.remembers
-        && (strings > 1 || has_decimal)
+        && (has_decimal || (strings > 1 && *outputs < STRINGS_STAY_FUSED_OUTPUTS))
         && extrema.is_empty()
         && partial.group_counts.fused_left(partial) == Some(false)
     {
