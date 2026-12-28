@@ -24,6 +24,7 @@ use datafusion_physical_expr_common::sort_expr::OrderingRequirements;
 use datafusion_physical_plan::execution_plan::{
     Boundedness, replace_children_if_necessary,
 };
+use datafusion_physical_plan::materialized_cte::MaterializedCteExec;
 use datafusion_physical_plan::projection::{
     ProjectionExec, make_with_child, update_expr, update_ordering_requirement,
 };
@@ -404,6 +405,11 @@ pub(crate) fn output_requirement_child(plan: &dyn ExecutionPlan) -> Option<usize
         // affect output ordering, so descend into child 0. Without this the
         // search stops here and loses the query's global ORDER BY.
         Some(0)
+    } else if plan.downcast_ref::<MaterializedCteExec>().is_some() {
+        // The output of `MaterializedCteExec` is the output of child 1 (the
+        // continuation). Child 0 is the body of the CTE, which only the scans
+        // in the continuation read.
+        Some(1)
     } else {
         None
     }

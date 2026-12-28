@@ -18,6 +18,9 @@ use datafusion_physical_expr_common::sort_expr::LexOrdering;
 use datafusion_physical_optimizer::PhysicalOptimizerRule;
 use datafusion_physical_optimizer::optimizer::PhysicalOptimizer;
 use datafusion_physical_optimizer::output_requirements::OutputRequirements;
+use datafusion_physical_plan::materialized_cte::{
+    MaterializedCteBuffer, MaterializedCteExec,
+};
 use datafusion_physical_plan::scalar_subquery::{ScalarSubqueryExec, ScalarSubqueryLink};
 use datafusion_physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion_physical_plan::{ExecutionPlan, collect, displayable, get_plan_string};
@@ -199,6 +202,24 @@ async fn scalar_subquery_root_preserves_global_ordering_end_to_end() {
 
 #[test]
 fn computed_projection_above_global_sort_keeps_one_output_partition() {
+    assert_one_output_partition_above_global_sort(|plan| plan);
+}
+
+#[test]
+fn materialized_cte_above_global_sort_keeps_one_output_partition() {
+    assert_one_output_partition_above_global_sort(|plan| {
+        let batch = record_batch!(("v", Int32, [42])).unwrap();
+        let schema = batch.schema();
+        let body =
+            MemorySourceConfig::try_new_exec(&[vec![batch]], schema, None).unwrap();
+        let buffer = Arc::new(MaterializedCteBuffer::new(1, "x"));
+        Arc::new(MaterializedCteExec::new(body, plan, buffer))
+    });
+}
+
+fn assert_one_output_partition_above_global_sort(
+    wrap: impl Fn(Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan>,
+) {
     use arrow::datatypes::DataType;
     use datafusion_physical_expr::expressions::{CastExpr, Column};
     use datafusion_physical_plan::ExecutionPlanProperties;
@@ -211,7 +232,7 @@ fn computed_projection_above_global_sort_keeps_one_output_partition() {
     let ordered = sort_exec([sort_expr("k", &schema)].into(), input);
     let expr = CastExpr::new(Arc::new(Column::new("k", 0)), DataType::Utf8, None);
     let mut plan =
-        projection_exec(vec![(Arc::new(expr), "text".into())], ordered).unwrap();
+        wrap(projection_exec(vec![(Arc::new(expr), "text".into())], ordered).unwrap());
     let mut config = ConfigOptions::new();
     config.execution.target_partitions = 4;
     config.execution.batch_size = ConfigNonZeroUsize::try_new(2).unwrap();

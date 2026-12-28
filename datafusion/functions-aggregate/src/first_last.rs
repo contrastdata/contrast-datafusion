@@ -10,7 +10,6 @@ use std::mem::size_of_val;
 use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, AsArray, BooleanArray, BooleanBufferBuilder};
-use arrow::buffer::BooleanBuffer;
 use arrow::compute::{self, LexicographicalComparator, SortColumn, SortOptions};
 use arrow::datatypes::{
     DataType, Date32Type, Date64Type, Decimal32Type, Decimal64Type, Decimal128Type,
@@ -21,7 +20,7 @@ use arrow::datatypes::{
     UInt16Type, UInt32Type, UInt64Type,
 };
 use datafusion_common::cast::as_boolean_array;
-use datafusion_common::utils::{compare_rows, extract_row_at_idx_to_buf, get_row_at_idx};
+use datafusion_common::utils::{compare_rows, get_row_at_idx};
 use datafusion_common::{
     DataFusionError, Result, ScalarValue, arrow_datafusion_err, internal_err,
     not_impl_err,
@@ -40,7 +39,9 @@ use datafusion_physical_expr_common::sort_expr::LexOrdering;
 
 mod state;
 
-use state::{BytesValueState, GenericValueState, PrimitiveValueState, ValueState};
+use state::{
+    BytesValueState, GenericValueState, PrimitiveValueState, ValueState, value_state,
+};
 
 create_func!(FirstValue, first_value_udaf);
 create_func!(LastValue, last_value_udaf);
@@ -380,19 +381,12 @@ impl AggregateUDFImpl for FirstValue {
 struct FirstLastGroupsAccumulator<S: ValueState> {
     // ================ state ===========
     state: S,
-    // Stores ordering values, of the aggregator requirement corresponding to first value
-    // of the aggregator.
-    // The `orderings` are stored row-wise, meaning that `orderings[group_idx]`
-    // represents the ordering values corresponding to the `group_idx`-th group.
-    orderings: Vec<Vec<ScalarValue>>,
+    // The ordering values of each group's current first/last row, one state for
+    // each expression of `ordering_req`.
+    orderings: Vec<Box<dyn ValueState>>,
     // At the beginning, `is_sets[group_idx]` is false, which means `first` is not seen yet.
     // Once we see the first value, we set the `is_sets[group_idx]` flag
     is_sets: BooleanBufferBuilder,
-    // size of `self.orderings`
-    // Calculating the memory usage of `self.orderings` using `ScalarValue::size_of_vec` is quite costly.
-    // Therefore, we cache it and compute `size_of` only after each update
-    // to avoid calling `ScalarValue::size_of_vec` by Self.size.
-    size_of_orderings: usize,
 
     // Index into this batch's winners, or usize::MAX for an untouched group.
     batch_positions: Vec<usize>,
@@ -404,8 +398,6 @@ struct FirstLastGroupsAccumulator<S: ValueState> {
     // true: take first element in an aggregation group according to the requested ordering.
     // false: take last element in an aggregation group according to the requested ordering.
     pick_first_in_group: bool,
-    // derived from `ordering_req`.
-    sort_options: Vec<SortOptions>,
     // Ignore null values.
     ignore_nulls: bool,
     // When `true` (set through `with_beneficial_ordering` by the
@@ -413,7 +405,6 @@ struct FirstLastGroupsAccumulator<S: ValueState> {
     // proven that every group's rows already arrive in `ordering_req` order,
     // and `update_batch` takes the comparison-free fast path.
     is_input_pre_ordered: bool,
-    default_orderings: Vec<ScalarValue>,
 }
 
 impl<S: ValueState> FirstLastGroupsAccumulator<S> {
@@ -425,127 +416,74 @@ impl<S: ValueState> FirstLastGroupsAccumulator<S> {
         pick_first_in_group: bool,
         is_input_pre_ordered: bool,
     ) -> Result<Self> {
-        let default_orderings = ordering_dtypes
+        let orderings = ordering_dtypes
             .iter()
-            .map(ScalarValue::try_from)
+            .map(value_state)
             .collect::<Result<_>>()?;
-
-        let sort_options = get_sort_options(&ordering_req);
 
         Ok(Self {
             ordering_req,
-            sort_options,
             ignore_nulls,
-            default_orderings,
             state,
-            orderings: Vec::new(),
+            orderings,
             is_sets: BooleanBufferBuilder::new(0),
-            size_of_orderings: 0,
             batch_positions: Vec::new(),
             pick_first_in_group,
             is_input_pre_ordered,
         })
     }
 
+    /// Whether row `idx`, ordered by `orderings`, replaces the group's current one.
     fn should_update_state(
         &self,
         group_idx: usize,
-        new_ordering_values: &[ScalarValue],
+        orderings: &[ArrayRef],
+        idx: usize,
     ) -> Result<bool> {
         if !self.is_sets.get_bit(group_idx) {
             return Ok(true);
         }
 
-        debug_assert_eq!(new_ordering_values.len(), self.ordering_req.len());
-        let current_ordering = &self.orderings[group_idx];
-        compare_rows(current_ordering, new_ordering_values, &self.sort_options).map(|x| {
-            if self.pick_first_in_group {
-                x.is_gt()
-            } else {
-                x.is_lt()
-            }
-        })
-    }
-
-    fn take_orderings(&mut self, emit_to: EmitTo) -> Vec<Vec<ScalarValue>> {
-        let result = emit_to.take_needed(&mut self.orderings);
-
-        match emit_to {
-            EmitTo::All => self.size_of_orderings = 0,
-            EmitTo::First(_) => {
-                self.size_of_orderings -=
-                    result.iter().map(ScalarValue::size_of_vec).sum::<usize>()
+        for ((current, ordering), req) in self
+            .orderings
+            .iter()
+            .zip(orderings)
+            .zip(self.ordering_req.iter())
+        {
+            let order = current.compare(group_idx, ordering, idx, req.options)?;
+            if order.is_ne() {
+                return Ok(order.is_gt() == self.pick_first_in_group);
             }
         }
-
-        result
+        Ok(false)
     }
 
     fn resize_states(&mut self, new_size: usize) {
         self.state.resize(new_size);
-
-        if self.orderings.len() < new_size {
-            let current_len = self.orderings.len();
-
-            self.orderings
-                .resize(new_size, self.default_orderings.clone());
-
-            self.size_of_orderings += (new_size - current_len)
-                * ScalarValue::size_of_vec(
-                    // Note: In some cases (such as in the unit test below)
-                    // ScalarValue::size_of_vec(&self.default_orderings) != ScalarValue::size_of_vec(&self.default_orderings.clone())
-                    // This may be caused by the different vec.capacity() values?
-                    self.orderings.last().unwrap(),
-                );
+        for orderings in &mut self.orderings {
+            orderings.resize(new_size);
         }
-
         self.is_sets.resize(new_size);
-
         self.batch_positions.resize(new_size, usize::MAX);
     }
 
     fn update_state(
         &mut self,
         group_idx: usize,
-        orderings: &mut Vec<ScalarValue>,
+        orderings: &[ArrayRef],
         array: &ArrayRef,
         idx: usize,
     ) -> Result<()> {
         self.state.update(group_idx, array, idx)?;
         self.is_sets.set_bit(group_idx, true);
 
-        debug_assert_eq!(orderings.len(), self.ordering_req.len());
-        let old_size = ScalarValue::size_of_vec(&self.orderings[group_idx]);
-        self.orderings[group_idx].clear();
-        // A nested ordering scalar can be a slice of the entire input batch.
-        // Keep only the winning row before charging its buffers to this group.
-        self.orderings[group_idx].extend(orderings.drain(..).map(ScalarValue::compacted));
-        let new_size = ScalarValue::size_of_vec(&self.orderings[group_idx]);
-        self.size_of_orderings = self.size_of_orderings - old_size + new_size;
+        debug_assert_eq!(orderings.len(), self.orderings.len());
+        for (current, ordering) in self.orderings.iter_mut().zip(orderings) {
+            current.update(group_idx, ordering, idx)?;
+        }
         Ok(())
     }
 
-    fn take_state(
-        &mut self,
-        emit_to: EmitTo,
-    ) -> Result<(ArrayRef, Vec<Vec<ScalarValue>>, BooleanBuffer)> {
-        emit_to.take_needed(&mut self.batch_positions);
-
-        Ok((
-            self.state.take(emit_to)?,
-            self.take_orderings(emit_to),
-            state::take_need(&mut self.is_sets, emit_to),
-        ))
-    }
-
-    // should be used in test only
-    #[cfg(test)]
-    fn compute_size_of_orderings(&self) -> usize {
-        self.orderings
-            .iter()
-            .map(ScalarValue::size_of_vec)
-            .sum::<usize>()
-    }
     /// Returns a vector of tuples `(group_idx, idx_in_val)` representing the index of the
     /// minimum value in `orderings` for each group, using lexicographical comparison.
     /// Values are filtered using `opt_filter` and `is_set_arr` if provided.
@@ -627,7 +565,7 @@ impl<S: ValueState> FirstLastGroupsAccumulator<S> {
     /// - across batches, a later batch's winner always beats an earlier one
     ///   for LAST_VALUE, and never does for FIRST_VALUE.
     ///
-    /// No lexicographic comparator is built and `compare_rows` never runs.
+    /// No lexicographic comparator is built and no state is compared.
     /// The winner's ordering values are still materialized into
     /// `self.orderings`: partial state must carry them, because the final
     /// aggregation stage merges states coming from different partitions whose
@@ -681,14 +619,8 @@ impl<S: ValueState> FirstLastGroupsAccumulator<S> {
             self.batch_positions[group_idx] = usize::MAX;
         }
 
-        let mut ordering_buf = Vec::with_capacity(self.ordering_req.len());
         for (group_idx, idx) in winners {
-            extract_row_at_idx_to_buf(
-                &values_and_order_cols[1..],
-                idx,
-                &mut ordering_buf,
-            )?;
-            self.update_state(group_idx, &mut ordering_buf, vals, idx)?;
+            self.update_state(group_idx, &values_and_order_cols[1..], vals, idx)?;
         }
 
         Ok(())
@@ -715,13 +647,12 @@ impl<S: ValueState + 'static> GroupsAccumulator for FirstLastGroupsAccumulator<S
         }
 
         let vals = &values_and_order_cols[0];
+        let orderings = &values_and_order_cols[1..];
 
-        let mut ordering_buf = Vec::with_capacity(self.ordering_req.len());
-
-        // The overhead of calling `extract_row_at_idx_to_buf` is somewhat high, so we need to minimize its calls as much as possible.
+        // Only the best row of each group in this batch is compared with its state.
         for (group_idx, idx) in self
             .get_filtered_extreme_of_each_group(
-                &values_and_order_cols[1..],
+                orderings,
                 group_indices,
                 opt_filter,
                 vals,
@@ -729,14 +660,8 @@ impl<S: ValueState + 'static> GroupsAccumulator for FirstLastGroupsAccumulator<S
             )?
             .into_iter()
         {
-            extract_row_at_idx_to_buf(
-                &values_and_order_cols[1..],
-                idx,
-                &mut ordering_buf,
-            )?;
-
-            if self.should_update_state(group_idx, &ordering_buf)? {
-                self.update_state(group_idx, &mut ordering_buf, vals, idx)?;
+            if self.should_update_state(group_idx, orderings, idx)? {
+                self.update_state(group_idx, orderings, vals, idx)?;
             }
         }
 
@@ -744,40 +669,23 @@ impl<S: ValueState + 'static> GroupsAccumulator for FirstLastGroupsAccumulator<S
     }
 
     fn evaluate(&mut self, emit_to: EmitTo) -> Result<ArrayRef> {
-        Ok(self.take_state(emit_to)?.0)
+        emit_to.take_needed(&mut self.batch_positions);
+        for orderings in &mut self.orderings {
+            orderings.discard(emit_to)?;
+        }
+        state::take_need(&mut self.is_sets, emit_to);
+        self.state.take(emit_to)
     }
 
     fn state(&mut self, emit_to: EmitTo) -> Result<Vec<ArrayRef>> {
-        let (val_arr, orderings, is_sets) = self.take_state(emit_to)?;
-        let mut result = Vec::with_capacity(self.ordering_req.len() + 2);
+        emit_to.take_needed(&mut self.batch_positions);
 
-        result.push(val_arr);
-
-        let ordering_cols = {
-            let mut ordering_cols = Vec::with_capacity(self.ordering_req.len());
-            for _ in 0..self.ordering_req.len() {
-                ordering_cols.push(Vec::with_capacity(orderings.len()));
-            }
-            for row in orderings.into_iter() {
-                debug_assert_eq!(row.len(), self.ordering_req.len());
-                for (col_idx, ordering) in row.into_iter().enumerate() {
-                    ordering_cols[col_idx].push(ordering);
-                }
-            }
-
-            ordering_cols
-        };
-        for ordering_col in ordering_cols {
-            // Concatenating one-row nested values preserves each winner's view
-            // buffer. Pack them once before the next stage slices this batch.
-            let ordering = ScalarValue::iter_to_array(ordering_col)?;
-            result.push(if ordering.data_type().is_nested() {
-                ScalarValue::compact_view_buffers(ordering)
-            } else {
-                ordering
-            });
+        let mut result = Vec::with_capacity(self.orderings.len() + 2);
+        result.push(self.state.take(emit_to)?);
+        for orderings in &mut self.orderings {
+            result.push(orderings.take(emit_to)?);
         }
-
+        let is_sets = state::take_need(&mut self.is_sets, emit_to);
         result.push(Arc::new(BooleanArray::new(is_sets, None)));
 
         Ok(result)
@@ -791,8 +699,6 @@ impl<S: ValueState + 'static> GroupsAccumulator for FirstLastGroupsAccumulator<S
     ) -> Result<()> {
         self.resize_states(total_num_groups);
 
-        let mut ordering_buf = Vec::with_capacity(self.ordering_req.len());
-
         let Some((is_set_arr, val_and_order_cols)) = values.split_last() else {
             return internal_err!("Empty row in FIRST_VALUE");
         };
@@ -800,9 +706,9 @@ impl<S: ValueState + 'static> GroupsAccumulator for FirstLastGroupsAccumulator<S
         let is_set_arr = as_boolean_array(is_set_arr)?;
 
         let vals = &values[0];
-        // The overhead of calling `extract_row_at_idx_to_buf` is somewhat high, so we need to minimize its calls as much as possible.
+        let orderings = &val_and_order_cols[1..];
         let groups = self.get_filtered_extreme_of_each_group(
-            &val_and_order_cols[1..],
+            orderings,
             group_indices,
             None,
             vals,
@@ -810,10 +716,8 @@ impl<S: ValueState + 'static> GroupsAccumulator for FirstLastGroupsAccumulator<S
         )?;
 
         for (group_idx, idx) in groups.into_iter() {
-            extract_row_at_idx_to_buf(&val_and_order_cols[1..], idx, &mut ordering_buf)?;
-
-            if self.should_update_state(group_idx, &ordering_buf)? {
-                self.update_state(group_idx, &mut ordering_buf, vals, idx)?;
+            if self.should_update_state(group_idx, orderings, idx)? {
+                self.update_state(group_idx, orderings, vals, idx)?;
             }
         }
 
@@ -823,7 +727,7 @@ impl<S: ValueState + 'static> GroupsAccumulator for FirstLastGroupsAccumulator<S
     fn size(&self) -> usize {
         self.state.size()
             + self.is_sets.capacity() / 8 // capacity is in bits, so convert to bytes
-            + self.size_of_orderings
+            + self.orderings.iter().map(|o| size_of_val(o) + o.size()).sum::<usize>()
             + self.batch_positions.capacity() * size_of::<usize>()
     }
 
@@ -1535,7 +1439,7 @@ mod tests {
 
     use arrow::{
         array::{BooleanArray, Int64Array, ListArray, PrimitiveArray, StringArray},
-        buffer::NullBuffer,
+        buffer::{BooleanBuffer, NullBuffer},
         compute::SortOptions,
         datatypes::Schema,
     };
@@ -1703,10 +1607,6 @@ mod tests {
             Some(&BooleanArray::from(vec![true, true, false, true])),
             3,
         )?;
-        assert_eq!(
-            group_acc.size_of_orderings,
-            group_acc.compute_size_of_orderings()
-        );
 
         let state = group_acc.state(EmitTo::All)?;
 
@@ -1717,17 +1617,7 @@ mod tests {
         ];
         assert_eq!(state, expected_state);
 
-        assert_eq!(
-            group_acc.size_of_orderings,
-            group_acc.compute_size_of_orderings()
-        );
-
         group_acc.merge_batch(&state, &[0, 1, 2], 3)?;
-
-        assert_eq!(
-            group_acc.size_of_orderings,
-            group_acc.compute_size_of_orderings()
-        );
 
         val_with_orderings.clear();
         val_with_orderings.push(Arc::new(Int64Array::from(vec![6, 6])));
@@ -1746,16 +1636,11 @@ mod tests {
 
         assert_eq!(eval_result, &expect);
 
-        assert_eq!(
-            group_acc.size_of_orderings,
-            group_acc.compute_size_of_orderings()
-        );
-
         Ok(())
     }
 
     #[test]
-    fn test_group_acc_size_of_ordering() -> Result<()> {
+    fn test_group_acc_size_after_emit() -> Result<()> {
         let schema = Arc::new(Schema::new(vec![
             Field::new("a", DataType::Int64, true),
             Field::new("b", DataType::Int64, true),
@@ -1790,6 +1675,7 @@ mod tests {
             val_with_orderings
         };
 
+        let size_without_groups = group_acc.size();
         for _ in 0..10 {
             group_acc.update_batch(
                 &val_with_orderings,
@@ -1797,40 +1683,17 @@ mod tests {
                 Some(&BooleanArray::from(vec![true, true, false, true])),
                 100,
             )?;
-            assert_eq!(
-                group_acc.size_of_orderings,
-                group_acc.compute_size_of_orderings()
-            );
 
             group_acc.state(EmitTo::First(2))?;
-            assert_eq!(
-                group_acc.size_of_orderings,
-                group_acc.compute_size_of_orderings()
-            );
 
             let s = group_acc.state(EmitTo::All)?;
-            assert_eq!(
-                group_acc.size_of_orderings,
-                group_acc.compute_size_of_orderings()
-            );
 
             group_acc.merge_batch(&s, &Vec::from_iter(0..s[0].len()), 100)?;
-            assert_eq!(
-                group_acc.size_of_orderings,
-                group_acc.compute_size_of_orderings()
-            );
 
             group_acc.evaluate(EmitTo::First(2))?;
-            assert_eq!(
-                group_acc.size_of_orderings,
-                group_acc.compute_size_of_orderings()
-            );
 
             group_acc.evaluate(EmitTo::All)?;
-            assert_eq!(
-                group_acc.size_of_orderings,
-                group_acc.compute_size_of_orderings()
-            );
+            assert_eq!(group_acc.size(), size_without_groups);
         }
 
         Ok(())

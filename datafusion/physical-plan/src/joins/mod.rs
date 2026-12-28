@@ -40,6 +40,7 @@ mod piecewise_merge_join;
 mod probe_completion;
 #[cfg(feature = "proto")]
 mod proto;
+mod range_index;
 mod sort_merge_join;
 mod stream_join_utils;
 mod symmetric_hash_join;
