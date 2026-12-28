@@ -26,8 +26,9 @@ use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Arc;
 
-use arrow::array::RecordBatch;
+use arrow::array::{BooleanArray, RecordBatch};
 use arrow::datatypes::SchemaRef;
+use arrow::error::ArrowError;
 use bytes::Bytes;
 use datafusion_common_runtime::SpawnedTask;
 use futures::StreamExt;
@@ -57,13 +58,13 @@ use datafusion_pruning::{PruningPredicate, PruningPredicateBuilder};
 
 use crate::ParquetFileMetrics;
 use crate::ParquetFilePrefetch;
+use crate::ScanStop;
 use crate::decoder_projection::DecoderProjection;
 use crate::metrics::{ByteProgress, RowFilterSkippedFullyMatchedMetric};
 use crate::opener::condition::RecordingPredicate;
 use crate::prefetch_plan::PrefetchPlan;
 use crate::row_filter::{
     PrebuiltRowFilterCandidate, prebuild_row_filter_candidates, predicates_from_prebuilt,
-    row_filter_from_prebuilt,
 };
 use crate::row_group_filter::RowGroupPruningStatistics;
 
@@ -340,6 +341,9 @@ pub(crate) struct PushDecoderStreamState {
     pub(crate) ahead: Option<Ahead>,
     /// What the stream prefetches beyond the ranges the decoder asks for.
     pub(crate) prefetch_plan: Option<PrefetchPlan>,
+    /// Ends the scan once nothing needs its rows: what coalesces its batches
+    /// polls it until enough rows pass the filters evaluated after decoding.
+    pub(crate) stop: Option<Arc<dyn ScanStop>>,
 }
 
 /// What the decoder returned for the next row group, ahead of reading it.
@@ -386,6 +390,8 @@ pub(crate) struct RowFilterContext {
     /// A predicate that every row filter evaluates after the first candidates,
     /// the number given, also where the candidates are skipped.
     pub(crate) recording: Option<(usize, RecordingPredicate)>,
+    /// Ends the evaluation of a row filter once nothing needs the scan's rows.
+    pub(crate) stop: Option<Arc<dyn ScanStop>>,
 }
 
 impl RowFilterContext {
@@ -411,6 +417,7 @@ impl RowFilterContext {
                 file_metrics,
                 max_predicate_cache_size,
                 recording: None,
+                stop: None,
             }),
             Ok(None) => None,
             Err(e) => {
@@ -454,6 +461,7 @@ impl RowFilterContext {
             file_metrics,
             max_predicate_cache_size,
             recording: Some((position, recording)),
+            stop: None,
         })
     }
 
@@ -472,19 +480,25 @@ impl RowFilterContext {
     /// Infallible by construction: [`Self::try_new`] only produces a context
     /// when the prebuilt candidate list is non-empty.
     pub(crate) fn build_row_filter(&self) -> RowFilter {
-        let Some((position, recording)) = &self.recording else {
-            return row_filter_from_prebuilt(
-                self.prebuilt.as_slice(),
-                self.reorder_predicates,
-                &self.file_metrics,
-            );
-        };
         let mut predicates = predicates_from_prebuilt(
             self.prebuilt.as_slice(),
             self.reorder_predicates,
             &self.file_metrics,
         );
-        predicates.insert(*position, Box::new(recording.clone()));
+        if let Some((position, recording)) = &self.recording {
+            predicates.insert(*position, Box::new(recording.clone()));
+        }
+        if let Some(stop) = &self.stop {
+            predicates = predicates
+                .into_iter()
+                .map(|predicate| {
+                    Box::new(StoppingPredicate {
+                        predicate,
+                        stop: Arc::clone(stop),
+                    }) as Box<dyn ArrowPredicate>
+                })
+                .collect();
+        }
         RowFilter::new(predicates)
     }
 
@@ -499,6 +513,34 @@ impl RowFilterContext {
                 })
                 .collect(),
         )
+    }
+}
+
+/// A row filter's predicate that fails once nothing needs the scan's rows: the
+/// decoder evaluates every predicate on a whole row group between two yields.
+struct StoppingPredicate {
+    predicate: Box<dyn ArrowPredicate>,
+    stop: Arc<dyn ScanStop>,
+}
+
+/// The error of a scan that ends as nothing needs its rows any more.
+fn stopped() -> DataFusionError {
+    DataFusionError::Execution("the scan was stopped".to_string())
+}
+
+impl ArrowPredicate for StoppingPredicate {
+    fn projection(&self) -> &ProjectionMask {
+        self.predicate.projection()
+    }
+
+    fn evaluate(
+        &mut self,
+        batch: RecordBatch,
+    ) -> std::result::Result<BooleanArray, ArrowError> {
+        if self.stop.is_stopped() {
+            return Err(ArrowError::ExternalError(Box::new(stopped())));
+        }
+        self.predicate.evaluate(batch)
     }
 }
 
@@ -673,6 +715,10 @@ impl PushDecoderStreamState {
         let elapsed_compute = self.baseline_metrics.elapsed_compute().clone();
         let mut timer = elapsed_compute.timer();
         loop {
+            if self.stop.as_ref().is_some_and(|stop| stop.is_stopped()) {
+                return Some((Err(stopped()), self));
+            }
+
             // Step 1: drain a batch from the active reader if any.
             if let Some(reader) = self.active_reader.as_mut() {
                 match reader.next() {
