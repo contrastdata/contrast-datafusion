@@ -5,8 +5,8 @@
 //! [`NestedLoopJoinExec`]: joins without equijoin (equality predicates).
 
 use std::fmt::Formatter;
-use std::ops::{BitOr, ControlFlow};
-use std::sync::Arc;
+use std::ops::{BitOr, ControlFlow, Range};
+use std::sync::{Arc, OnceLock};
 use std::task::Poll;
 
 use super::utils::{
@@ -22,6 +22,7 @@ use crate::filter_pushdown::{
 use crate::joins::SharedBitmapBuilder;
 use crate::joins::logical_batch::{BatchRow, LogicalBatch, RowIndices};
 use crate::joins::probe_completion::{Completion, ProbeCompletion};
+use crate::joins::range_index::{LeftKeys, RangeBounds, RangeIndex};
 use crate::joins::utils::{
     BuildProbeJoinMetrics, ColumnIndex, JoinFilter, OnceAsync, OnceFut,
     boolean_mask_from_filter, build_join_schema, check_join_is_valid,
@@ -1233,6 +1234,10 @@ impl EmbeddedProjection for NestedLoopJoinExec {
     }
 }
 
+/// Left rows from which on each right batch is ordered to find the rows that can match by
+/// binary search. That costs about as much as testing a few dozen left rows against it.
+const MIN_LEFT_ROWS_FOR_RANGES: usize = 1024;
+
 /// Left (build-side) data
 pub(crate) struct JoinLeftData {
     /// Build-side rows. See [`LogicalBatch`] for details on this layout
@@ -1243,8 +1248,9 @@ pub(crate) struct JoinLeftData {
     /// Memory reservation for tracking batch and bitmap
     /// Cleared on `JoinLeftData` drop
     /// reservation is cleared on Drop
-    #[expect(dead_code)]
     reservation: MemoryReservation,
+    /// See [`Self::range_keys`]
+    range_keys: OnceLock<Option<LeftKeys>>,
 }
 
 impl JoinLeftData {
@@ -1257,7 +1263,28 @@ impl JoinLeftData {
             batch,
             visited,
             reservation,
+            range_keys: OnceLock::new(),
         }
+    }
+
+    /// The keys of the bounds that the join filter sets, computed for the first right batch
+    /// and shared by all partitions, which pass equal `bounds`. `None` if the left side is
+    /// too small for them to pay, their types have no keys or the memory does not suffice.
+    fn range_keys(&self, bounds: &RangeBounds) -> Option<&LeftKeys> {
+        if self.batch.num_rows() < MIN_LEFT_ROWS_FOR_RANGES {
+            return None;
+        }
+        self.range_keys
+            .get_or_init(|| {
+                let size = LeftKeys::size(bounds, &self.batch);
+                self.reservation.try_grow(size).ok()?;
+                let keys = LeftKeys::try_new(bounds, &self.batch);
+                if keys.is_none() {
+                    self.reservation.shrink(size);
+                }
+                keys
+            })
+            .as_ref()
     }
 
     pub(crate) fn batch(&self) -> &LogicalBatch {
@@ -2273,6 +2300,11 @@ pub(crate) struct NestedLoopJoinStream {
     current_right_batch_matched: Option<BooleanArray>,
     /// Candidate pruning for right semi/anti joins in the current left chunk.
     right_existence_probe: Option<RightExistenceProbe>,
+    /// The bounds that the filter sets on the right row, for other joins than those.
+    range_bounds: Option<RangeBounds>,
+    /// The rows of `current_right_batch`, which is in its order, by those bounds.
+    /// `None` if every pair of rows has to be tested.
+    range_index: Option<RangeIndex>,
 
     /// Memory-limited spill fallback state. See [`SpillState`] for details.
     spill_state: SpillState,
@@ -2655,6 +2687,10 @@ impl NestedLoopJoinStream {
         spill_state: SpillState,
         fetch: Option<usize>,
     ) -> Self {
+        let range_bounds = filter
+            .as_ref()
+            .filter(|_| !is_right_existence_join(join_type))
+            .and_then(RangeBounds::from_filter);
         Self {
             output_schema: Arc::clone(&schema),
             join_filter: filter,
@@ -2671,6 +2707,8 @@ impl NestedLoopJoinStream {
             current_right_batch: None,
             current_right_batch_matched: None,
             right_existence_probe: None,
+            range_bounds,
+            range_index: None,
             state: NLJState::BufferingLeft,
             left_probe_idx: 0,
             left_emit_idx: 0,
@@ -2999,7 +3037,10 @@ impl NestedLoopJoinStream {
                     return ControlFlow::Continue(());
                 }
 
-                self.current_right_batch = Some(right_batch);
+                match self.index_right_batch(right_batch) {
+                    Ok(right_batch) => self.current_right_batch = Some(right_batch),
+                    Err(e) => return ControlFlow::Break(Poll::Ready(Some(Err(e)))),
+                }
 
                 // Prepare right bitmap
                 if self.should_track_unmatched_right
@@ -3031,6 +3072,34 @@ impl NestedLoopJoinStream {
                 ControlFlow::Continue(())
             }
         }
+    }
+
+    /// Orders `right_batch` by the bounds of the filter and sets `range_index`, if the join
+    /// has such bounds and is large enough for that to pay.
+    fn index_right_batch(&mut self, right_batch: RecordBatch) -> Result<RecordBatch> {
+        self.range_index = None;
+        // In memory-limited mode the matches of a right batch are merged over the left
+        // chunks by the position of its rows, which must then not depend on the chunk
+        if self.is_memory_limited() {
+            return Ok(right_batch);
+        }
+        let (Some(bounds), Some(left_data)) =
+            (&self.range_bounds, &self.buffered_left_data)
+        else {
+            return Ok(right_batch);
+        };
+        let Some(left_keys) = left_data.range_keys(bounds) else {
+            return Ok(right_batch);
+        };
+        let reservation = left_data.reservation.new_empty();
+        let index = RangeIndex::try_new(bounds, left_keys, &right_batch, reservation)?;
+        Ok(match index {
+            Some((ordered, index)) => {
+                self.range_index = Some(index);
+                ordered
+            }
+            None => right_batch,
+        })
     }
 
     /// Handle ProbeRight state - process current probe batch
@@ -3482,6 +3551,11 @@ impl NestedLoopJoinStream {
             return Ok(false);
         }
 
+        if self.range_index.is_some() {
+            self.process_range_candidates(&left_data, &right_batch)?;
+            return Ok(true);
+        }
+
         // ========
         // Join (l_row x right_batch)
         // and push the result into output_buffer
@@ -3532,7 +3606,7 @@ impl NestedLoopJoinStream {
 
         let l_idx = self.left_probe_idx;
         let joined_batch =
-            self.process_single_left_row_join(&left_data, &right_batch, l_idx)?;
+            self.process_single_left_row_join(&left_data, &right_batch, l_idx, None)?;
 
         if let Some(batch) = joined_batch {
             self.push_output(batch)?;
@@ -3545,6 +3619,73 @@ impl NestedLoopJoinStream {
 
         // Return true to continue probing
         Ok(true)
+    }
+
+    /// Joins the next left rows with those rows of the right batch that `range_index` finds
+    /// for them, and advances the left cursor. The candidates of several left rows are
+    /// tested together, up to about `batch_size` pairs, unless one left row has many.
+    fn process_range_candidates(
+        &mut self,
+        left_data: &JoinLeftData,
+        right_batch: &RecordBatch,
+    ) -> Result<()> {
+        let (Some(index), Some(Some(left_keys))) =
+            (&self.range_index, left_data.range_keys.get())
+        else {
+            return internal_err!("The left keys of a range index should be available");
+        };
+        // Reading the rows of one long range in place costs less than copying them
+        let long_range = (self.batch_size / 8).max(1);
+        let num_left_rows = left_data.batch().num_rows();
+        let mut left_rows = vec![];
+        let mut right_rows = vec![];
+        let mut in_place = None;
+        let mut left_row = self.left_probe_idx;
+        while right_rows.len() < self.batch_size {
+            if self.all_matched.is_some() {
+                left_row = left_data.visited.next_unvisited(left_row);
+            }
+            if left_row >= num_left_rows {
+                break;
+            }
+            let candidates = index.candidates(left_keys, left_row);
+            if candidates.len() >= long_range {
+                if left_rows.is_empty() {
+                    in_place = Some((left_row, candidates));
+                    left_row += 1;
+                }
+                break;
+            }
+            left_rows.extend(std::iter::repeat_n(left_row, candidates.len()));
+            right_rows.extend(candidates.map(|row| row as u32));
+            left_row += 1;
+        }
+        self.left_probe_idx = left_row;
+
+        let joined_batch = if let Some((left_row, candidates)) = in_place {
+            self.process_single_left_row_join(
+                left_data,
+                right_batch,
+                left_row,
+                Some(candidates),
+            )?
+        } else if left_rows.is_empty() {
+            None
+        } else {
+            let left_indices =
+                left_data.batch().row_indices(left_rows.iter().copied())?;
+            self.process_pairs(
+                left_data,
+                right_batch,
+                &left_indices,
+                &UInt32Array::from(right_rows),
+                |pair| left_rows[pair],
+            )?
+        };
+        if let Some(batch) = joined_batch {
+            self.push_output(batch)?;
+        }
+        Ok(())
     }
 
     /// Process [l_start_index, l_start_index + l_count) JOIN right_batch
@@ -3583,19 +3724,44 @@ impl NestedLoopJoinStream {
             "The length or cartesian product should be (left_size * right_size)",
         );
 
+        self.process_pairs(
+            left_data,
+            right_batch,
+            &left_indices,
+            &right_indices,
+            |pair| l_start_index + pair / right_rows,
+        )
+    }
+
+    /// Joins the pairs of rows that `left_indices` and `right_indices` name. `left_row` has
+    /// the row in the left buffer for each pair.
+    ///
+    /// Side Effect: If the join type requires, left or right side matched bitmap
+    /// will be set for matched indices.
+    fn process_pairs(
+        &mut self,
+        left_data: &JoinLeftData,
+        right_batch: &RecordBatch,
+        left_indices: &RowIndices,
+        right_indices: &UInt32Array,
+        left_row: impl Fn(usize) -> usize,
+    ) -> Result<Option<RecordBatch>> {
+        let left_batch = left_data.batch();
+        let right_rows = right_batch.num_rows();
+
         // Evaluate the join filter (if any) over an intermediate batch built
         // using the filter's own schema/column indices.
         let bitmap_combined = if let Some(filter) = &self.join_filter {
             apply_filter_to_indices(
-                left_data.batch(),
+                left_batch,
                 right_batch,
-                &left_indices,
-                &right_indices,
+                left_indices,
+                right_indices,
                 filter,
             )?
         } else {
             // No filter: all pairs match
-            BooleanArray::new(BooleanBuffer::new_set(total_rows), None)
+            BooleanArray::new(BooleanBuffer::new_set(right_indices.len()), None)
         };
 
         // Update the global left or right bitmap for matched indices
@@ -3605,18 +3771,14 @@ impl NestedLoopJoinStream {
         debug_assert_eq!(bitmap_combined.null_count(), 0);
         let matches = bitmap_combined.values();
         if need_produce_result_in_final(self.join_type) && bitmap_combined.has_true() {
-            left_data.visited.mark(
-                matches
-                    .set_indices()
-                    .map(|i| l_start_index + i / right_rows),
-            );
+            left_data.visited.mark(matches.set_indices().map(left_row));
         }
 
         if self.should_track_unmatched_right {
             let mut local_right_bitmap = BooleanBufferBuilder::new(right_rows);
             local_right_bitmap.append_n(right_rows, false);
             for i in matches.set_indices() {
-                local_right_bitmap.set_bit(i % right_rows, true);
+                local_right_bitmap.set_bit(right_indices.value(i) as usize, true);
             }
             // Remember to put it back after update
             let global_right_bitmap =
@@ -3653,10 +3815,10 @@ impl NestedLoopJoinStream {
             Vec::with_capacity(self.output_schema.fields().len());
         for column_index in &self.column_indices {
             let array = if column_index.side == JoinSide::Left {
-                left_batch.take_column(column_index.index, &left_indices)?
+                left_batch.take_column(column_index.index, left_indices)?
             } else {
                 let col = right_batch.column(column_index.index);
-                take(col.as_ref(), &right_indices, None)?
+                take(col.as_ref(), right_indices, None)?
             };
             out_columns.push(array);
         }
@@ -3666,7 +3828,8 @@ impl NestedLoopJoinStream {
         Ok(Some(filtered))
     }
 
-    /// Process a single left row join with the current right batch.
+    /// Process a single left row join with the current right batch, or with the rows
+    /// `candidates` of it, if only those can match.
     /// Returns a RecordBatch containing the join results (None if empty)
     ///
     /// Side Effect: If the join type requires, left or right side matched bitmap
@@ -3676,7 +3839,11 @@ impl NestedLoopJoinStream {
         left_data: &JoinLeftData,
         right_batch: &RecordBatch,
         l_index: usize,
+        candidates: Option<Range<usize>>,
     ) -> Result<Option<RecordBatch>> {
+        let all_right_rows = right_batch.num_rows();
+        let candidates = candidates.unwrap_or(0..all_right_rows);
+        let right_batch = &right_batch.slice(candidates.start, candidates.len());
         let right_row_count = right_batch.num_rows();
         if right_row_count == 0 {
             return Ok(None);
@@ -3689,7 +3856,16 @@ impl NestedLoopJoinStream {
             BooleanArray::new(BooleanBuffer::new_set(right_row_count), None)
         };
 
-        self.update_matched_bitmap(l_index, &cur_right_bitmap)?;
+        if self.should_track_unmatched_right && right_row_count < all_right_rows {
+            let mut matched = BooleanBufferBuilder::new(all_right_rows);
+            matched.append_n(candidates.start, false);
+            matched.append_buffer(cur_right_bitmap.values());
+            matched.append_n(all_right_rows - candidates.end, false);
+            let matched = BooleanArray::new(matched.finish(), None);
+            self.update_matched_bitmap(l_index, &matched)?;
+        } else {
+            self.update_matched_bitmap(l_index, &cur_right_bitmap)?;
+        }
 
         // For the following join types: here we only have to set the left/right
         // bitmap, and no need to output result
@@ -4385,6 +4561,7 @@ pub(crate) mod tests {
         common, expressions::Column, repartition::RepartitionExec, test::build_table_i32,
     };
 
+    use arrow::array::Int32Array;
     use arrow::compute::SortOptions;
     use arrow::datatypes::{DataType, Field};
     use bytes::Bytes;
@@ -5122,6 +5299,157 @@ pub(crate) mod tests {
         // limit max size of intermediate batch used in nlj to 1
         let cfg = base.session_config().clone().with_batch_size(batch_size);
         Arc::new(base.with_session_config(cfg))
+    }
+
+    /// A filter whose comparisons are found by binary search gives the same rows as one that
+    /// says the same without comparisons at its top level.
+    #[rstest]
+    #[tokio::test]
+    async fn range_candidates_are_the_rows_that_match(
+        #[values(
+            JoinType::Inner,
+            JoinType::Left,
+            JoinType::Right,
+            JoinType::Full,
+            JoinType::LeftSemi,
+            JoinType::LeftAnti,
+            JoinType::LeftMark,
+            JoinType::RightSemi,
+            JoinType::RightAnti
+        )]
+        join_type: JoinType,
+        // Ranges of few rows, tested together, and of many, tested in place
+        #[values(20, 4000)] length: i32,
+        #[values(64, 1024)] batch_size: usize,
+    ) -> Result<()> {
+        let table = |names: [&str; 3], rows: i32, seed: i32| {
+            let schema = Arc::new(Schema::new(
+                names
+                    .map(|name| Field::new(name, DataType::Int32, true))
+                    .to_vec(),
+            ));
+            // Scattered starts and lengths, some of them NULL, and the row number
+            let low = move |row: i32| (row * 7919 + seed) % 5000;
+            let high = move |row: i32| low(row) + (row * 31 + seed) % length;
+            let column = |value: &dyn Fn(i32) -> i32, null_every: i32| {
+                let value = |row| (row % null_every != 3).then(|| value(row));
+                Arc::new(Int32Array::from_iter((0..rows).map(value))) as Arc<dyn Array>
+            };
+            let columns = vec![
+                column(&low, 97),
+                column(&high, 89),
+                column(&|row| row, i32::MAX),
+            ];
+            let batch = RecordBatch::try_new(Arc::clone(&schema), columns).unwrap();
+            let batches = (0..batch.num_rows())
+                .step_by(500)
+                .map(|start| batch.slice(start, 500.min(batch.num_rows() - start)))
+                .collect::<Vec<_>>();
+            TestMemoryExec::try_new_exec(&[batches], schema, None).unwrap()
+        };
+        let side = |side, index| ColumnIndex { index, side };
+        // left.low, left.high, right.low, right.high
+        let columns = vec![
+            side(JoinSide::Left, 0),
+            side(JoinSide::Left, 1),
+            side(JoinSide::Right, 0),
+            side(JoinSide::Right, 1),
+        ];
+        let schema = Arc::new(Schema::new(
+            ["ll", "lh", "rl", "rh"]
+                .map(|name| Field::new(name, DataType::Int32, true))
+                .to_vec(),
+        ));
+        let column = |index: usize| -> Arc<dyn PhysicalExpr> {
+            Arc::new(Column::new(schema.field(index).name(), index))
+        };
+        let binary = |left, op, right| {
+            Arc::new(BinaryExpr::new(left, op, right)) as Arc<dyn PhysicalExpr>
+        };
+        let shifted = || {
+            let ten = Arc::new(Literal::new(ScalarValue::Int32(Some(10))));
+            binary(column(1), Operator::Plus, ten)
+        };
+        use Operator::{Gt, GtEq, Lt, LtEq};
+        // Each comparison with its negation
+        let filters = [
+            // The right row starts within the left one
+            vec![
+                (column(0), LtEq, column(2), Gt),
+                (column(1), Gt, column(2), LtEq),
+            ],
+            // The left row starts within the right one
+            vec![
+                (column(2), LtEq, column(0), Gt),
+                (column(3), GtEq, column(0), Lt),
+            ],
+            // They overlap, or almost
+            vec![
+                (column(2), Lt, shifted(), GtEq),
+                (column(0), Lt, column(3), GtEq),
+            ],
+            // One bound only
+            vec![(column(3), Lt, column(0), GtEq)],
+            vec![(column(1), LtEq, column(2), Gt)],
+        ];
+        for comparisons in filters {
+            let mut results = vec![];
+            for negated in [false, true] {
+                let expression = comparisons
+                    .iter()
+                    .cloned()
+                    .map(|(left, op, right, opposite)| {
+                        if !negated {
+                            return binary(left, op, right);
+                        }
+                        let opposite = binary(left, opposite, right);
+                        datafusion_physical_expr::expressions::not(opposite).unwrap()
+                    })
+                    .reduce(|left, right| binary(left, Operator::And, right))
+                    .unwrap();
+                let filter =
+                    JoinFilter::new(expression, columns.clone(), Arc::clone(&schema));
+                assert_eq!(RangeBounds::from_filter(&filter).is_some(), !negated);
+                let (_, batches, _) = multi_partitioned_join_collect(
+                    table(["l0", "l1", "l2"], 1500, 1),
+                    table(["r0", "r1", "r2"], 1100, 13),
+                    &join_type,
+                    Some(filter),
+                    new_task_ctx(batch_size),
+                )
+                .await?;
+                let mut rows = batches
+                    .iter()
+                    .flat_map(|batch| {
+                        let columns = batch
+                            .columns()
+                            .iter()
+                            .map(|column| {
+                                arrow::compute::cast(column, &DataType::Int32).unwrap()
+                            })
+                            .collect::<Vec<_>>();
+                        (0..batch.num_rows())
+                            .map(|row| {
+                                columns
+                                    .iter()
+                                    .map(|column| {
+                                        let column = column
+                                            .as_any()
+                                            .downcast_ref::<Int32Array>()
+                                            .unwrap();
+                                        column.is_valid(row).then(|| column.value(row))
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .collect::<Vec<_>>();
+                rows.sort_unstable();
+                results.push(rows);
+            }
+            assert!(results[0] == results[1], "{join_type} {comparisons:?}");
+        }
+        Ok(())
     }
 
     #[rstest]
@@ -7237,8 +7565,8 @@ pub(crate) mod tests {
     /// Left and right tables of the given values, the right one in batches of
     /// 10, and the filter `a1 <= a2`.
     fn fetch_tables(
-        left: std::ops::Range<i32>,
-        right: std::ops::Range<i32>,
+        left: Range<i32>,
+        right: Range<i32>,
     ) -> (Arc<dyn ExecutionPlan>, Arc<dyn ExecutionPlan>, JoinFilter) {
         let left = left.collect::<Vec<_>>();
         let left = build_table(("a1", &left), ("b1", &left), ("c1", &left), None, vec![]);

@@ -36,7 +36,7 @@ use futures::future::try_join_all;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
-use super::{OWN_FIRST_ROWS, Preagg, Tuning};
+use super::{OWN_FIRST_ROWS, Preagg, STRINGS_STAY_FUSED_OUTPUTS, Tuning};
 use crate::ExecutionPlan;
 use crate::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
 use crate::common::collect;
@@ -1384,6 +1384,35 @@ async fn reducing_multi_string_partials_avoid_repacking_on_repeat() -> Result<()
 }
 
 #[tokio::test]
+async fn reducing_multi_string_partials_stay_fused_with_many_outputs() -> Result<()> {
+    // Keys of types no other test groups by, so that no other plan is of the same shape.
+    let types = [DataType::Utf8View, DataType::UInt16, DataType::Utf8];
+    let mut case = null_keys(&types, 20_000, 3, 5)?;
+    let ctx = context(session(8192, Some(&Tuning::default())));
+    // What the first run leaves is known to the others, as they have the same partial
+    // aggregation.
+    for (outputs, fused) in [
+        (4, true),
+        (4, false),
+        (STRINGS_STAY_FUSED_OUTPUTS - 1, false),
+        (STRINGS_STAY_FUSED_OUTPUTS, true),
+        (STRINGS_STAY_FUSED_OUTPUTS, true),
+    ] {
+        case.outputs = outputs;
+        let expected = run(&case.plan()?, &context(session(8192, None))).await?;
+        let plan = case.plan()?;
+        let ran = run(&plan, &ctx).await?;
+        assert_eq!(ran.fused, fused, "{outputs}");
+        assert_eq!(ran.partitions, expected.partitions);
+        if fused {
+            // Its tasks stay in their partial tables.
+            assert_eq!(rows_of(&plan, "fused_own_rows"), case.rows);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn unique_multi_string_keys_stay_fused_on_repeat() -> Result<()> {
     let types = [DataType::LargeUtf8, DataType::Utf8View];
     let case = null_keys(&types, 160_000, 1 << 30, u32::MAX)?;
@@ -2356,6 +2385,9 @@ async fn fused_decimal_remembers_a_reducing_partial_table() -> Result<()> {
     assert!(first.fused);
     assert!(!second.fused);
     assert_eq!(first.partitions, second.partitions);
+    // Unlike keys of several strings, with any number of outputs.
+    case.outputs = STRINGS_STAY_FUSED_OUTPUTS;
+    assert!(!run(&case.plan()?, &ctx).await?.fused);
     Ok(())
 }
 
