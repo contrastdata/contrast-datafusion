@@ -106,6 +106,11 @@ impl LogicalBatch {
         self.offsets[self.offsets.len() - 1]
     }
 
+    /// The underlying batches, in row order.
+    pub(crate) fn segments(&self) -> &[RecordBatch] {
+        &self.segments
+    }
+
     /// Returns the underlying batches, in row order.
     pub(crate) fn into_batches(self) -> Vec<RecordBatch> {
         self.segments

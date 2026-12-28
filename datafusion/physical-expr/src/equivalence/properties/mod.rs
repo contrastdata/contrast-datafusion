@@ -284,6 +284,30 @@ impl EquivalenceProperties {
         }
     }
 
+    /// Whether `other` holds the same properties in the same form, so that
+    /// anything derived from one could have been derived from the other.
+    ///
+    /// Like [`EquivalenceGroup::has_same_classes`], this is not semantic
+    /// equality, which is why it is not `PartialEq`: it compares by position,
+    /// and can return `false` for properties that say the same thing in another
+    /// order. It never returns `true` for properties that differ, so a caller
+    /// can use it to skip work, never to conclude that two inputs differ.
+    pub fn is_identical(&self, other: &Self) -> bool {
+        let Self {
+            eq_group,
+            oeq_class,
+            oeq_cache,
+            constraints,
+            schema,
+        } = self;
+        (Arc::ptr_eq(schema, &other.schema) || schema == &other.schema)
+            && oeq_class == &other.oeq_class
+            // `leading_map` indexes `normal_cls` and says nothing more.
+            && oeq_cache.normal_cls == other.oeq_cache.normal_cls
+            && constraints == &other.constraints
+            && eq_group.is_identical(&other.eq_group)
+    }
+
     /// Returns the associated schema.
     pub fn schema(&self) -> &SchemaRef {
         &self.schema
@@ -1646,6 +1670,7 @@ mod tests {
     use crate::expressions::col;
 
     use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion_common::ScalarValue;
 
     /// Renames `a`, `b`, `c` and `d` so the projection is non-trivial while
     /// still carrying every ordering and the `a = c` class across.
@@ -1677,6 +1702,69 @@ mod tests {
             Field::new("c1", DataType::Int32, true),
             Field::new("d1", DataType::Int32, true),
         ]))
+    }
+
+    #[test]
+    fn identical_properties_agree_in_every_part() -> Result<()> {
+        let schema = renamed_schema();
+        let [a, b, c] = ["a1", "b1", "c1"].map(|name| col(name, &schema).unwrap());
+        let asc = |expr: &Arc<dyn PhysicalExpr>| {
+            [PhysicalSortExpr::new_default(Arc::clone(expr))]
+        };
+        let base = || EquivalenceProperties::new(renamed_schema());
+        let equal = |left: &Arc<dyn PhysicalExpr>, right: &Arc<dyn PhysicalExpr>| {
+            let mut properties = base();
+            properties
+                .add_equal_conditions(Arc::clone(left), Arc::clone(right))
+                .unwrap();
+            properties
+        };
+        let ordered = |exprs: [&Arc<dyn PhysicalExpr>; 2]| {
+            EquivalenceProperties::new_with_orderings(renamed_schema(), exprs.map(asc))
+        };
+        let constant = |across: AcrossPartitions| {
+            let mut properties = base();
+            properties
+                .add_constants([ConstExpr::new(Arc::clone(&a), across)])
+                .unwrap();
+            properties
+        };
+        let one = || AcrossPartitions::Uniform(Some(ScalarValue::Int32(Some(1))));
+
+        // Built apart, so nothing is shared.
+        assert!(base().is_identical(&base()));
+        assert!(equal(&a, &b).is_identical(&equal(&a, &b)));
+        assert!(ordered([&a, &b]).is_identical(&ordered([&a, &b])));
+        assert!(constant(one()).is_identical(&constant(one())));
+
+        let metadata =
+            std::collections::HashMap::from([("k".to_string(), "v".to_string())]);
+        let with_metadata = Schema::clone(&schema).with_metadata(metadata);
+        for (left, right) in [
+            (base(), EquivalenceProperties::new(Arc::new(with_metadata))),
+            (base(), equal(&a, &b)),
+            (equal(&a, &c), equal(&a, &b)),
+            (base(), ordered([&a, &b])),
+            (ordered([&b, &a]), ordered([&a, &b])),
+            (base(), constant(one())),
+            (constant(AcrossPartitions::Heterogeneous), constant(one())),
+            (
+                base(),
+                base().with_constraints(Constraints::new_unverified(vec![
+                    Constraint::PrimaryKey(vec![0]),
+                ])),
+            ),
+        ] {
+            assert!(!left.is_identical(&right), "{left} and {right}");
+            assert!(!right.is_identical(&left), "{right} and {left}");
+        }
+
+        // The same class with another canonical expression normalizes `a1` and
+        // `b1` to something else, although the classes are equal as sets.
+        let (ab, ba) = (equal(&a, &b), equal(&b, &a));
+        assert!(ab.eq_group().has_same_classes(ba.eq_group()));
+        assert!(!ab.is_identical(&ba));
+        Ok(())
     }
 
     #[test]

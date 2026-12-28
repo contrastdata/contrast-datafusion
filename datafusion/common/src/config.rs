@@ -2719,6 +2719,17 @@ pub trait ExtensionOptions: Send + Sync + fmt::Debug + 'static {
 
     /// Returns the [`ConfigEntry`] stored in this [`ExtensionOptions`]
     fn entries(&self) -> Vec<ConfigEntry>;
+
+    /// Returns the [`ConfigEntry`] of `key`, written as [`Self::entries`]
+    /// writes it, if there is one.
+    ///
+    /// For code that reads one option without knowing the type that holds it.
+    /// [`Self::entries`] formats the value of every option, so an
+    /// implementation should find the one directly, as those that
+    /// [`extensions_options!`](crate::extensions_options) creates do.
+    fn entry(&self, key: &str) -> Option<ConfigEntry> {
+        self.entries().into_iter().find(|entry| entry.key == key)
+    }
 }
 
 /// A type-safe container for [`ConfigExtension`]
@@ -3076,6 +3087,55 @@ macro_rules! extensions_options {
                 // We can just pass empty strings here.
                 $crate::config::ConfigField::visit(self, &mut v, "", "");
                 v.0
+            }
+
+            fn entry(&self, key: &str) -> Option<$crate::config::ConfigEntry> {
+                struct Finder<'a> {
+                    key: &'a str,
+                    found: Option<$crate::config::ConfigEntry>,
+                }
+
+                impl $crate::config::Visit for Finder<'_> {
+                    fn some<V: std::fmt::Display>(
+                        &mut self,
+                        key: &str,
+                        value: V,
+                        description: &'static str,
+                    ) {
+                        if key == self.key {
+                            self.found = Some($crate::config::ConfigEntry {
+                                key: key.to_string(),
+                                value: Some(value.to_string()),
+                                description,
+                            })
+                        }
+                    }
+
+                    fn none(&mut self, key: &str, description: &'static str) {
+                        if key == self.key {
+                            self.found = Some($crate::config::ConfigEntry {
+                                key: key.to_string(),
+                                value: None,
+                                description,
+                            })
+                        }
+                    }
+                }
+
+                let mut finder = Finder { key, found: None };
+                // Only the field that the key starts with can hold it.
+                match key.split_once('.').map_or(key, |(field, _)| field) {
+                    $(
+                        stringify!($field_name) => $crate::config::ConfigField::visit(
+                            &self.$field_name,
+                            &mut finder,
+                            stringify!($field_name),
+                            concat!($($d),*).trim(),
+                        ),
+                    )*
+                    _ => {}
+                }
+                finder.found
             }
         }
 
@@ -4588,6 +4648,67 @@ mod tests {
 
     impl ConfigExtension for TestExtensionConfig {
         const PREFIX: &'static str = "test";
+    }
+
+    config_namespace! {
+        /// Options nested in others.
+        pub struct NestedTestOptions {
+            /// Whether it is on.
+            pub enabled: bool, default = true
+
+            /// A limit, if any.
+            pub limit: Option<usize>, default = None
+        }
+    }
+
+    extensions_options! {
+        /// Options that the macro implements.
+        pub struct MacroTestOptions {
+            pub nested: NestedTestOptions, default = NestedTestOptions::default()
+
+            /// A count.
+            pub count: usize, default = 3
+        }
+    }
+
+    /// `entry` finds each entry of `entries` as it is there, and no other.
+    #[test]
+    fn extension_entry_matches_entries() {
+        let assert_matches = |options: &dyn ExtensionOptions, expected_len: usize| {
+            let entries = options.entries();
+            assert_eq!(entries.len(), expected_len);
+            for entry in entries {
+                let found = options.entry(&entry.key).expect("an entry of the key");
+                assert_eq!(found.key, entry.key);
+                assert_eq!(found.value, entry.value);
+                assert_eq!(found.description, entry.description);
+            }
+            for key in [
+                "",
+                "nested",
+                "nested.",
+                "nested.other",
+                "enabled",
+                "count.x",
+            ] {
+                assert!(options.entry(key).is_none(), "{key}");
+            }
+        };
+        let mut options = MacroTestOptions::default();
+        assert_matches(&options, 3);
+        ExtensionOptions::set(&mut options, "nested.enabled", "false").unwrap();
+        ExtensionOptions::set(&mut options, "nested.limit", "7").unwrap();
+        ExtensionOptions::set(&mut options, "count", "4").unwrap();
+        assert_matches(&options, 3);
+        let value = |key: &str| options.entry(key).unwrap().value.unwrap();
+        assert_eq!(value("nested.enabled"), "false");
+        assert_eq!(value("nested.limit"), "7");
+        assert_eq!(value("count"), "4");
+
+        // The default implementation, which searches `entries`.
+        let mut options = TestExtensionConfig::default();
+        ExtensionOptions::set(&mut options, "test.key", "value").unwrap();
+        assert_matches(&options, 1);
     }
 
     #[test]
