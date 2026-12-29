@@ -5,6 +5,7 @@
 //! Accumulator module contains the trait definition for aggregation function's accumulators.
 
 use arrow::array::ArrayRef;
+use arrow::datatypes::DataType;
 use datafusion_common::{Result, ScalarValue, instant::Instant, internal_err};
 use std::fmt::Debug;
 use std::sync::Arc;
@@ -125,6 +126,19 @@ pub trait Accumulator: Send + Sync + Debug + std::any::Any {
     /// and `update_batch` adds each of the input values to the
     /// running sum.
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()>;
+
+    /// Whether [`Self::update_batch`] also takes values of type `from` in place of the
+    /// same values cast to the type of the aggregate's argument.
+    ///
+    /// `SUM(x)` of a 16-bit column is planned as `SUM(CAST(x AS BIGINT))`. An
+    /// accumulator that widens values as it reads them saves the caller from writing
+    /// them out converted. The result has to be the one the cast values give, so return
+    /// true only for types whose every value the cast can convert.
+    ///
+    /// This is asked only of accumulators with one argument.
+    fn accepts_uncast(&self, _from: &DataType) -> bool {
+        false
+    }
 
     /// Returns an optional metric timed once per grouped adapter input batch.
     ///

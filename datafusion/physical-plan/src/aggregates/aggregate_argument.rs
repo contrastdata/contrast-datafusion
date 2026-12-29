@@ -8,9 +8,11 @@ use std::sync::Arc;
 
 use crate::PhysicalExpr;
 use arrow::array::{ArrayRef, BooleanArray};
+use arrow::datatypes::Schema;
 use arrow::record_batch::RecordBatch;
 use datafusion_common::{Result, ScalarValue};
-use datafusion_physical_expr::expressions::Literal;
+use datafusion_expr::Accumulator;
+use datafusion_physical_expr::expressions::{CastExpr, Literal};
 
 /// Largest literal array, in bytes, that an [`AggregateArgument`] keeps for
 /// later batches.
@@ -45,6 +47,21 @@ impl AggregateArgument {
             .downcast_ref::<Literal>()
             .map(|literal| LiteralArray::new(literal.value().clone()));
         Self { expr, literal }
+    }
+
+    /// Drops the cast this argument ends in if `accumulator`, which takes only this
+    /// argument, reads the values before it just as well. `schema` is that of the batches.
+    pub(in crate::aggregates) fn leave_cast_to(
+        &mut self,
+        accumulator: &dyn Accumulator,
+        schema: &Schema,
+    ) -> Result<()> {
+        if let Some(cast) = self.expr.downcast_ref::<CastExpr>()
+            && accumulator.accepts_uncast(&cast.expr().data_type(schema)?)
+        {
+            *self = Self::new(Arc::clone(cast.expr()));
+        }
+        Ok(())
     }
 
     pub(in crate::aggregates) fn expr(&self) -> &Arc<dyn PhysicalExpr> {
