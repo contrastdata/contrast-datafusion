@@ -8,8 +8,7 @@ use crate::planner::{ContextProvider, PlannerContext, SqlToRel};
 
 use arrow::datatypes::{Schema, SchemaRef};
 use datafusion_common::{
-    Result, TableReference, not_impl_err, plan_err,
-    tree_node::TreeNodeRecursion,
+    Result, TableReference, not_impl_err, plan_err, tree_node::TreeNodeRecursion,
 };
 use datafusion_expr::{
     LogicalPlan, LogicalPlanBuilder, MaterializedCte, MaterializedCteId,
