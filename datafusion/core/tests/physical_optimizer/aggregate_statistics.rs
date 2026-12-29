@@ -449,8 +449,14 @@ async fn an_aggregation_returns_no_strings_that_are_only_counted() -> Result<()>
             "SELECT count(s) FILTER (WHERE s > 'b') FROM (SELECT DISTINCT s FROM t)",
             false,
         ),
+        // The filter is applied before the strings are grouped.
         (
             "SELECT count(s) FROM (SELECT DISTINCT s FROM t) WHERE length(s) > 12",
+            true,
+        ),
+        (
+            "SELECT count(s) FROM (SELECT s, count(*) AS n FROM t GROUP BY s) \
+             WHERE length(s) > n - 40",
             false,
         ),
         ("SELECT s, count(s) FROM t GROUP BY s ORDER BY s", false),
