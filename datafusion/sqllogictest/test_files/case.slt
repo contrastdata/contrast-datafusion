@@ -1016,3 +1016,26 @@ FROM (VALUES ('abc')) t(s);
 
 statement ok
 DROP VIEW guarded_cast;
+
+# A branch that a NULL `a` cannot reach, where the other operand of the comparison has
+# no value while planning. The logical and the physical plan of the aggregation must
+# agree that the CASE is not NULL.
+statement ok
+CREATE TABLE case_unknown_operand AS VALUES (1, 2), (3, 2), (NULL, 2), (1, NULL);
+
+query I rowsort
+SELECT DISTINCT CASE WHEN column1 < column2 THEN column1 ELSE 0 END
+FROM case_unknown_operand;
+----
+0
+1
+
+query I rowsort
+SELECT DISTINCT CASE WHEN column1 > (SELECT avg(column2) FROM case_unknown_operand) THEN column1 ELSE 0 END
+FROM case_unknown_operand;
+----
+0
+3
+
+statement ok
+DROP TABLE case_unknown_operand;

@@ -7,7 +7,7 @@ mod literal_lookup_table;
 use super::{Column, Literal};
 use crate::expressions::{
     BinaryExpr, CastExpr, InListExpr, IsNotNullExpr, IsNullExpr, LambdaVariable,
-    NegativeExpr, NotExpr, lit, try_cast,
+    LikeExpr, NegativeExpr, NotExpr, lit, try_cast,
 };
 use crate::{PhysicalExpr, ScalarFunctionExpr};
 use arrow::array::*;
@@ -1977,23 +1977,66 @@ fn evaluate_predicate(predicate: &Arc<dyn PhysicalExpr>) -> Result<NullableInter
     Ok(result.cast_to(&DataType::Boolean)?.into())
 }
 
+/// Replaces `expr_to_replace` in `expr` by NULL, and then every expression that is
+/// NULL because one of its inputs is.
+///
+/// The second step is what makes `a < b` with a NULL `a` a constant although the value
+/// of `b` is not known here: `b` can be a column, or a scalar subquery that has yet to
+/// run, neither of which [`evaluate_predicate`] can evaluate.
 fn replace_with_null(
     expr: &Arc<dyn PhysicalExpr>,
     expr_to_replace: &dyn PhysicalExpr,
     input_schema: &Schema,
 ) -> Result<Arc<dyn PhysicalExpr>, DataFusionError> {
+    let null_of = |e: &Arc<dyn PhysicalExpr>| -> Result<_> {
+        let data_type = e.data_type(input_schema)?;
+        Ok(Transformed::yes(lit(ScalarValue::try_new_null(
+            &data_type,
+        )?)))
+    };
     let with_null = Arc::clone(expr)
         .transform_down(|e| {
             if e.as_ref().dyn_eq(expr_to_replace) {
-                let data_type = e.data_type(input_schema)?;
-                let null_literal = lit(ScalarValue::try_new_null(&data_type)?);
-                Ok(Transformed::yes(null_literal))
+                null_of(&e)
+            } else {
+                Ok(Transformed::no(e))
+            }
+        })?
+        .data;
+    let with_null = with_null
+        .transform_up(|e| {
+            let is_null = is_null_if_any_child_null(e.as_ref())
+                && e.children().into_iter().any(|child| {
+                    child
+                        .downcast_ref::<Literal>()
+                        .is_some_and(|literal| literal.value().is_null())
+                });
+            if is_null {
+                null_of(&e)
             } else {
                 Ok(Transformed::no(e))
             }
         })?
         .data;
     Ok(with_null)
+}
+
+/// Returns whether `expr` is NULL whenever one of its children is.
+///
+/// Keep this in sync with the logical-plan equivalent, `is_null` of
+/// `datafusion/expr/src/predicate_bounds.rs`: a CASE that only the logical planner
+/// proves not to be NULL fails the schema check of an aggregation above it.
+fn is_null_if_any_child_null(expr: &dyn PhysicalExpr) -> bool {
+    if let Some(expr) = expr.downcast_ref::<BinaryExpr>() {
+        expr.op().returns_null_on_null()
+    } else if let Some(expr) = expr.downcast_ref::<ScalarFunctionExpr>() {
+        expr.fun().is_strict()
+    } else {
+        expr.is::<CastExpr>()
+            || expr.is::<LikeExpr>()
+            || expr.is::<NegativeExpr>()
+            || expr.is::<NotExpr>()
+    }
 }
 
 /// Returns the innermost [`PhysicalExpr`] that is provably null if `expr` is null.
@@ -3512,6 +3555,67 @@ mod tests {
         )?;
         let result = expr.evaluate(&batch)?.into_array(batch.num_rows())?;
         assert_eq!(result.null_count() > 0, nullable);
+        Ok(())
+    }
+
+    /// The nullability of `CASE WHEN predicate THEN a ELSE 0 END` for predicates whose
+    /// other operand has no value while planning, against the evaluated values and
+    /// against the nullability that the logical expression has.
+    #[test]
+    fn test_case_expression_nullability_with_unknown_operands() -> Result<()> {
+        use datafusion_common::DFSchema;
+        use datafusion_expr::{Expr, ExprSchemable, cast, col, lit};
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Int32, true),
+        ]));
+        let df_schema = DFSchema::try_from(Arc::clone(&schema))?;
+        let values = [None, Some(-1), Some(1), Some(2)];
+        let (a, b): (Vec<_>, Vec<_>) =
+            values.into_iter().cartesian_product(values).unzip();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int32Array::from(a)), Arc::new(Int32Array::from(b))],
+        )?;
+        let less = || col("a").lt(col("b"));
+        let text = |name| cast(col(name), DataType::Utf8);
+        let cases: Vec<(Expr, bool)> = vec![
+            (less(), false),
+            (col("b").eq(col("a")), false),
+            ((col("a") + lit(1)).gt(col("b")), false),
+            (
+                cast(col("a"), DataType::Int64).lt(cast(col("b"), DataType::Int64)),
+                false,
+            ),
+            ((-col("a")).lt(col("b")), false),
+            (text("a").like(text("b")), false),
+            (text("b").not_like(text("a")), false),
+            (Expr::Not(Box::new(less())), false),
+            (less().is_true(), false),
+            ((col("a") + col("b")).is_not_null(), false),
+            (less().and(col("b").gt(lit(0))), false),
+            (less().or(col("a").eq(col("b"))), false),
+            // These hold for some rows where `a` is NULL.
+            (less().or(col("b").gt(lit(0))), true),
+            (less().is_not_true(), true),
+            (less().is_null(), true),
+            ((col("a") + col("b")).is_null(), true),
+            (col("b").gt(lit(0)), true),
+        ];
+        for (predicate, nullable) in cases {
+            let logical = datafusion_expr::when(predicate, col("a")).otherwise(lit(0))?;
+            let expr = crate::create_physical_expr(
+                &logical,
+                &df_schema,
+                &datafusion_expr::execution_props::ExecutionProps::new(),
+                &datafusion_expr::physical_planning_context::PhysicalPlanningContext::default(),
+            )?;
+            assert_eq!(logical.nullable(&df_schema)?, nullable, "{logical}");
+            assert_eq!(expr.nullable(&schema)?, nullable, "{logical}");
+            let result = expr.evaluate(&batch)?.into_array(batch.num_rows())?;
+            assert_eq!(result.null_count() > 0, nullable, "{logical}");
+        }
         Ok(())
     }
 
