@@ -106,7 +106,7 @@ fn tell_apart(
         return None;
     }
     let nulls = nulls.filter(|nulls| nulls.null_count() > 0);
-    if views.len() <= usize::from(u16::MAX) {
+    if u16::try_from(views.len()).is_ok() {
         TABLE.with_borrow_mut(|table| table.tell_apart(views, nulls, each))
     } else {
         ViewTable::<u32>::default().tell_apart(views, nulls, each)
