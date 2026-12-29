@@ -20,6 +20,8 @@
 //!   another out, to the buffer of its partition. That suits keys that recur soon after
 //!   they came. Where the table reduces little, rows go to their partitions directly, as
 //!   raw rows: the key and the arguments, packed, which is less to write than their states.
+//!   Where rows are counted by one string key and share the strings of their batch, each
+//!   string of a batch is hashed, looked up and sent on once, with its count.
 //! - A group's partition is the output partition the exchange would send it to (so the output
 //!   is hash partitioned as the plan says), split again by bits of the hash of its key. The
 //!   number of destinations depends on the estimated input size and memory pool.
@@ -47,6 +49,7 @@
 //! optional shortcut for large partitions needs the pool's approval in advance.
 
 use std::collections::{BinaryHeap, HashMap};
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
@@ -63,6 +66,7 @@ use arrow::datatypes::{
 use datafusion_common::hash_utils::create_hashes;
 use datafusion_common::instant::Instant;
 use datafusion_common::utils::memory::estimate_memory_size;
+use datafusion_common::utils::repeated_views::RepeatedViews;
 use datafusion_common::{DataFusionError, Result, exec_datafusion_err, exec_err};
 use datafusion_common_runtime::SpawnedTask;
 use datafusion_execution::memory_pool::{
@@ -3656,15 +3660,36 @@ impl<const K: usize> Phase1<K> {
     ) -> Result<()> {
         // A loop of the rows that asks whether to skip each costs one without.
         if skip.is_some() {
-            self.rows_skipping::<true, false>(groups, args, raw, skip, states)
+            self.rows_skipping::<true, false>(groups, args, raw, skip, states, None)
         } else if !states
             && self.plan.string_count == 1
             && self.plan.aggs.len() == 1
             && self.plan.aggs[0].kind == Kind::CountStar
         {
-            self.rows_skipping::<false, true>(groups, args, raw, None, states)
+            if let [group] = groups
+                && let Some((distinct, counts)) = counted_views(group)
+            {
+                // Rows merged here found their group as those that hit the table do, but
+                // say nothing of what looking up the others is worth.
+                let merged = group.len() - distinct.len();
+                if self.bypass_left > 0 {
+                    self.bypassed(merged, 0);
+                } else {
+                    self.window_rows += merged;
+                    self.window_hits += merged;
+                }
+                return self.rows_skipping::<false, true>(
+                    &[distinct],
+                    args,
+                    raw,
+                    None,
+                    states,
+                    Some(&counts),
+                );
+            }
+            self.rows_skipping::<false, true>(groups, args, raw, None, states, None)
         } else {
-            self.rows_skipping::<false, false>(groups, args, raw, None, states)
+            self.rows_skipping::<false, false>(groups, args, raw, None, states, None)
         }
     }
 
@@ -3673,6 +3698,7 @@ impl<const K: usize> Phase1<K> {
     /// one string key (possibly alongside fixed keys) and one COUNT(*).
     /// Its two string words and one count have fixed offsets, so table
     /// probes and updates need neither a dynamic stride nor an op loop.
+    /// Only then may each row stand for several, as many as `counts` says.
     fn rows_skipping<const SKIPS: bool, const COUNT_ONE_STRING: bool>(
         &mut self,
         groups: &[ArrayRef],
@@ -3680,9 +3706,16 @@ impl<const K: usize> Phase1<K> {
         raw: Option<&RawPlan>,
         skip: Option<Skip>,
         states: bool,
+        counts: Option<&[u64]>,
     ) -> Result<()> {
+        debug_assert!(COUNT_ONE_STRING || counts.is_none());
         let plan = Arc::clone(&self.plan);
         let rows = groups[0].len();
+        // The rows of the input that a run of rows stands for.
+        let counted = |run: Range<usize>| match counts {
+            Some(counts) if COUNT_ONE_STRING => counts[run].iter().sum(),
+            _ => run.len() as u64,
+        };
         let key_data = groups
             .iter()
             .map(|array| array.to_data())
@@ -3886,7 +3919,7 @@ impl<const K: usize> Phase1<K> {
                             self.arena.copy_keys(text, row.add(K), string_count);
                         }
                         for word in kw..stride {
-                            row.add(word).write((end - i) as u64);
+                            row.add(word).write(counted(lo + i..lo + end));
                         }
                     }
                     passed += 1;
@@ -4016,7 +4049,7 @@ impl<const K: usize> Phase1<K> {
                     };
                     hits += end - i - 1;
                     if COUNT_ONE_STRING {
-                        *state += (end - i) as u64;
+                        *state += counted(lo + i..lo + end);
                     } else {
                         apply_run(&ops, foff, state, lo + i, end - i);
                     }
@@ -4631,6 +4664,20 @@ impl<const K: usize> Phase1<K> {
         }
         self.over
     }
+}
+
+/// The distinct views of a string key column without nulls and the rows of each, if enough of
+/// them repeat: a view that repeats is hashed, looked up and sent on once for the batch.
+fn counted_views(group: &ArrayRef) -> Option<(ArrayRef, Vec<u64>)> {
+    if group.data_type() != &DataType::Utf8View || group.null_count() > 0 {
+        return None;
+    }
+    let repeated = RepeatedViews::try_new(group.as_string_view())?;
+    let mut counts = vec![0; repeated.values().len()];
+    for code in repeated.codes() {
+        counts[usize::from(*code)] += 1;
+    }
+    Some((Arc::new(repeated.values().clone()), counts))
 }
 
 /// The rows of a batch that one of the two phases 1 of a task leaves to the other: those
