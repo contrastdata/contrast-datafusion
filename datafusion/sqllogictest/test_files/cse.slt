@@ -276,6 +276,50 @@ ORDER BY 1;
 0 3
 2 1
 
+# A condition on a scalar subquery, which has not run when the CASE is planned, is NULL
+# where the column is.
+query I
+SELECT DISTINCT CASE WHEN a < (SELECT avg(b) + 1 FROM cse_nullable_case) THEN a ELSE 0 END AS v
+FROM cse_nullable_case
+ORDER BY v;
+----
+0
+1
+2
+
+query II
+SELECT CASE WHEN a BETWEEN (SELECT min(b) FROM cse_nullable_case) AND b THEN a ELSE 0 END AS v,
+       count(*)
+FROM cse_nullable_case
+GROUP BY v
+ORDER BY v;
+----
+0 3
+1 1
+2 1
+3 1
+
+# So is a condition on two columns.
+query II
+SELECT CASE WHEN a + b > 3 THEN a ELSE 0 END AS v, count(DISTINCT b)
+FROM cse_nullable_case
+GROUP BY v
+ORDER BY v;
+----
+0 2
+2 1
+3 1
+
+query I
+SELECT DISTINCT CASE WHEN (a = b) IS TRUE THEN a ELSE 0 END AS v
+FROM cse_nullable_case
+ORDER BY v;
+----
+0
+1
+2
+3
+
 # Only conditionally evaluated expressions
 query TT
 EXPLAIN SELECT
