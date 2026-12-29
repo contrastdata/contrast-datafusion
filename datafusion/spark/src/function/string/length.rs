@@ -14,7 +14,6 @@ use datafusion_expr::{
     Volatility,
 };
 use datafusion_functions::utils::make_scalar_function;
-use datafusion_physical_expr_common::distinct_views::evaluate_distinct;
 use std::sync::Arc;
 
 /// Spark-compatible `length` expression
@@ -95,18 +94,7 @@ fn spark_length(args: &[ArrayRef]) -> datafusion_common::Result<ArrayRef> {
     match args[0].data_type() {
         DataType::Utf8 => offset_character_length(args[0].as_string::<i32>()),
         DataType::LargeUtf8 => offset_character_length(args[0].as_string::<i64>()),
-        DataType::Utf8View => {
-            let array = args[0].as_string_view();
-            // A string within its view takes no longer to count than to recognize.
-            if !array.data_buffers().is_empty()
-                && let Some(lengths) = evaluate_distinct(array, |distinct| {
-                    view_character_length(distinct.as_string_view())
-                })?
-            {
-                return Ok(lengths);
-            }
-            view_character_length(array)
-        }
+        DataType::Utf8View => view_character_length(args[0].as_string_view()),
         DataType::Binary => {
             let binary_array = args[0].as_binary::<i32>();
             byte_length::<_>(&binary_array)
@@ -514,34 +502,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![Some(5), None, Some(35)]
         );
-        Ok(())
-    }
-
-    #[test]
-    fn rows_that_share_a_view_get_its_length() -> Result<()> {
-        let strings = StringViewArray::from_iter((0..500).map(|i| match i % 4 {
-            0 => None,
-            1 => Some(format!("é{i}")),
-            _ => Some(format!("a value longer than twelve bytes, é{i}")),
-        }));
-        let rows = (0..8000).map(|row| (row * 7 % 500) as u32);
-        let rows = arrow::array::UInt32Array::from_iter_values(rows);
-        let array = arrow::compute::take(&strings, &rows, None)?;
-        assert!(evaluate_distinct(&array, Ok)?.is_some());
-        let expected = array
-            .as_string_view()
-            .iter()
-            .map(|value| value.map(|value| value.chars().count() as i32))
-            .collect::<Int32Array>();
-        // All of it, and a part with too few repeats.
-        for array in [array.slice(3, 7000), array.slice(0, 500)] {
-            let at = if array.len() == 7000 { 3 } else { 0 };
-            let lengths = spark_length(&[Arc::clone(&array)])?;
-            assert_eq!(
-                lengths.as_primitive::<Int32Type>(),
-                &expected.slice(at, array.len())
-            );
-        }
         Ok(())
     }
 
