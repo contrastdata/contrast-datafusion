@@ -10,13 +10,20 @@
 //! Parquet column decoded from dictionary pages gives every row of a value the
 //! view of its dictionary entry, so the distinct views of such a batch are its
 //! dictionary.
+//!
+//! A cache that hands the same array to one query after the other can have its views
+//! [remember](remember_distinct) which rows are equal, so that only the first that asks
+//! compares them.
 
+use std::any::Any;
 use std::cell::RefCell;
 use std::hint::select_unpredictable;
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use arrow::array::{Array, ArrayRef, AsArray, UInt32Array};
-use arrow::buffer::NullBuffer;
+use arrow::buffer::{Buffer, NullBuffer, ScalarBuffer};
 use arrow::compute::take;
 use arrow::datatypes::DataType;
 use datafusion_common::Result;
@@ -94,9 +101,9 @@ pub fn distinct_view_counts(
 /// first occur. Returns the first row of each value, or none if too few rows repeat one;
 /// `each` may then have been called for some of them.
 fn tell_apart(
-    views: &[u128],
+    views: &ScalarBuffer<u128>,
     nulls: Option<&NullBuffer>,
-    each: impl FnMut(usize, usize),
+    mut each: impl FnMut(usize, usize),
 ) -> Option<Vec<u32>> {
     thread_local! {
         /// Kept, so that a batch of the usual size asks for no memory.
@@ -106,10 +113,105 @@ fn tell_apart(
         return None;
     }
     let nulls = nulls.filter(|nulls| nulls.null_count() > 0);
+    if nulls.is_none()
+        && let Some(kept) = KeptViews::of(views)
+    {
+        if let Some(distinct) = kept.distinct.get() {
+            let Distinct { keys, rows } = distinct.as_ref()?;
+            for (row, key) in keys.iter().enumerate() {
+                each(row, usize::from(*key));
+            }
+            return Some(rows.to_vec());
+        }
+        let mut keys = Vec::with_capacity(views.len());
+        let rows = TABLE.with_borrow_mut(|table| {
+            table.tell_apart(views, None, |row, key| {
+                keys.push(key as u16);
+                each(row, key);
+            })
+        });
+        kept.remember(rows.as_ref().map(|rows| (keys.as_slice(), rows.as_slice())));
+        return rows;
+    }
     if u16::try_from(views.len()).is_ok() {
         TABLE.with_borrow_mut(|table| table.tell_apart(views, nulls, each))
     } else {
         ViewTable::<u32>::default().tell_apart(views, nulls, each)
+    }
+}
+
+/// Runs a function that allocates or frees memory which outlives the query that needs it.
+pub type SharedScope = fn(&mut dyn FnMut());
+
+/// The same `views`, which from now on remember which of them are equal once a query has
+/// told them apart. That takes up to [`remembered_bytes`], in memory allocated and freed
+/// within `scope`. They forget it with the last array of them; a slice doesn't know it.
+pub fn remember_distinct(
+    views: ScalarBuffer<u128>,
+    scope: SharedScope,
+) -> ScalarBuffer<u128> {
+    let len = views.len();
+    if len < 2 || u16::try_from(len).is_err() {
+        return views;
+    }
+    let views = views.into_inner();
+    let (start, bytes) = (NonNull::from(views.as_slice()).cast(), views.len());
+    let kept = Arc::new(KeptViews {
+        views,
+        distinct: OnceLock::new(),
+        scope,
+    });
+    // SAFETY: the buffer that `kept` owns keeps these bytes where they are.
+    let views = unsafe { Buffer::from_custom_allocation(start, bytes, kept) };
+    ScalarBuffer::new(views, 0, len)
+}
+
+/// The most bytes that [`remember_distinct`] adds to an array of `rows` rows.
+pub fn remembered_bytes(rows: usize) -> usize {
+    rows * size_of::<u16>() + rows * 3 / 4 * size_of::<u32>()
+}
+
+/// The owner of a buffer of views that remember which of them are equal.
+struct KeptViews {
+    views: Buffer,
+    /// Set by the first query that asks: `None` if too few rows repeat one.
+    distinct: OnceLock<Option<Distinct>>,
+    scope: SharedScope,
+}
+
+/// What [`tell_apart`] found.
+struct Distinct {
+    /// For each row, the key of its value.
+    keys: Box<[u16]>,
+    /// The first row of each value.
+    rows: Box<[u32]>,
+}
+
+impl KeptViews {
+    /// The owner of `views`, if they are all of its.
+    fn of(views: &ScalarBuffer<u128>) -> Option<&Self> {
+        let views = views.inner();
+        let owner: &dyn Any = views.owner()?;
+        owner.downcast_ref::<Self>().filter(|kept| {
+            kept.views.as_ptr() == views.as_ptr() && kept.views.len() == views.len()
+        })
+    }
+
+    /// Keeps the keys and the first rows, if no other query has.
+    fn remember(&self, found: Option<(&[u16], &[u32])>) {
+        (self.scope)(&mut || {
+            let distinct = found.map(|(keys, rows)| Distinct {
+                keys: keys.into(),
+                rows: rows.into(),
+            });
+            let _ = self.distinct.set(distinct);
+        });
+    }
+}
+
+impl Drop for KeptViews {
+    fn drop(&mut self) {
+        (self.scope)(&mut || drop(self.distinct.take()));
     }
 }
 
@@ -509,6 +611,68 @@ mod tests {
                 assert_eq!(values_by_row(&distinct), rows.collect::<Vec<_>>());
             }
         }
+    }
+
+    #[test]
+    fn views_remember_which_are_equal() {
+        thread_local! {
+            static IN_SCOPE: RefCell<usize> = const { RefCell::new(0) };
+        }
+        let scope: SharedScope = |allocates| {
+            IN_SCOPE.with_borrow_mut(|times| *times += 1);
+            allocates();
+        };
+        let dictionary = StringViewArray::from_iter_values(
+            (0..1000).map(|i| format!("the value {i}, too long to be inlined")),
+        );
+        let rows = |values: u32| {
+            let keys = UInt32Array::from_iter_values((0..8192).map(|i| i * 7 % values));
+            let array = take(&dictionary, &keys, None).unwrap();
+            array.as_string_view().clone()
+        };
+        let remembering = |array: &StringViewArray, nulls: Option<NullBuffer>| {
+            let (views, buffers, _) = array.clone().into_parts();
+            StringViewArray::new(remember_distinct(views, scope), buffers, nulls)
+        };
+        let plain = rows(1000);
+        let kept = remembering(&plain, None);
+        assert_eq!(kept, plain);
+
+        let expected = distinct_views(&plain).unwrap().unwrap();
+        let mut expected_counts = vec![];
+        let values = distinct_view_counts(&plain, &mut expected_counts).unwrap();
+        for times in 0..3 {
+            let distinct = distinct_views(&kept).unwrap().unwrap();
+            assert_eq!(distinct.keys, expected.keys);
+            assert_eq!(&distinct.values, &expected.values);
+            let mut counts = vec![];
+            let kept = distinct_view_counts(&kept, &mut counts).unwrap();
+            assert_eq!(kept, values);
+            assert_eq!(counts, expected_counts);
+            // Only the first of all these compared the views.
+            assert_eq!(IN_SCOPE.with_borrow(|times| *times), 1, "{times}");
+        }
+        // A slice and rows of which some are null have other keys.
+        let sliced = distinct_views(&kept.slice(5, 3000)).unwrap().unwrap();
+        assert_eq!(
+            values_by_row(&sliced),
+            plain.slice(5, 3000).iter().collect::<Vec<_>>()
+        );
+        let nulls = NullBuffer::from_iter((0..8192).map(|row| row % 3 != 0));
+        let nulled = remembering(&plain, Some(nulls));
+        let distinct = distinct_views(&nulled).unwrap().unwrap();
+        assert_eq!(values_by_row(&distinct), nulled.iter().collect::<Vec<_>>());
+        assert_eq!(IN_SCOPE.with_borrow(|times| *times), 1);
+        drop((kept, nulled));
+        assert_eq!(IN_SCOPE.with_borrow(|times| *times), 3);
+
+        // That there are too many is remembered as well.
+        let apart = StringViewArray::from_iter_values((0..8192).map(|i| i.to_string()));
+        let kept = remembering(&apart, None);
+        for _ in 0..2 {
+            assert!(distinct_views(&kept).unwrap().is_none());
+        }
+        assert_eq!(IN_SCOPE.with_borrow(|times| *times), 4);
     }
 
     #[test]
