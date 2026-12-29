@@ -14,7 +14,7 @@ use std::hash::Hash;
 use std::sync::Arc;
 
 use arrow::array::{Array, BooleanArray};
-use arrow::buffer::BooleanBuffer;
+use arrow::buffer::{BooleanBuffer, Buffer};
 use arrow::datatypes::{DataType, Schema};
 use arrow::record_batch::RecordBatch;
 use datafusion_common::Result;
@@ -98,10 +98,12 @@ impl JoinBloomFilter {
         }
     }
 
+    #[inline(always)]
     fn block(&self, hash: u64) -> usize {
         (((hash >> 32) * self.blocks.len() as u64) >> 32) as usize
     }
 
+    #[inline(always)]
     fn mask(hash: u64) -> [u32; 8] {
         let key = hash as u32;
         SALT.map(|salt| 1 << (key.wrapping_mul(salt) >> 27))
@@ -118,23 +120,61 @@ impl JoinBloomFilter {
     /// Whether each of `hashes` may be in the filter. A filter larger than the
     /// cache prefetches the blocks of rows ahead, so that their memory accesses
     /// overlap.
+    ///
+    /// A check shifts eight words by as many distances, for which x86-64 has an
+    /// instruction only from AVX2 on. Without it, a check takes several times as
+    /// long, so this looks for it at run time.
     pub fn contains_each(&self, hashes: &[u64]) -> BooleanBuffer {
-        if self.size() <= IN_CACHE_BYTES {
-            return BooleanBuffer::collect_bool(hashes.len(), |row| {
-                self.contains(hashes[row])
-            });
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY: the CPU has AVX2, all that the function requires.
+            return unsafe { self.contains_each_avx2(hashes) };
         }
-        BooleanBuffer::collect_bool(hashes.len(), |row| {
-            if let Some(&ahead) = hashes.get(row + PREFETCH_ROWS) {
-                crate::common::prefetch(&self.blocks[self.block(ahead)]);
+        self.check_each(hashes)
+    }
+
+    /// [`Self::check_each`], compiled for AVX2.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    fn contains_each_avx2(&self, hashes: &[u64]) -> BooleanBuffer {
+        self.check_each(hashes)
+    }
+
+    /// Always inlined, down to the check of one hash, so that it is compiled for
+    /// the CPU features of its caller. `BooleanBuffer::collect_bool` may not be.
+    #[inline(always)]
+    fn check_each(&self, hashes: &[u64]) -> BooleanBuffer {
+        let words = if self.size() <= IN_CACHE_BYTES {
+            self.check_words::<false>(hashes)
+        } else {
+            self.check_words::<true>(hashes)
+        };
+        BooleanBuffer::new(Buffer::from_vec(words), 0, hashes.len())
+    }
+
+    /// The checks of `hashes`, 64 to a word.
+    #[inline(always)]
+    fn check_words<const PREFETCH: bool>(&self, hashes: &[u64]) -> Vec<u64> {
+        let mut words = Vec::with_capacity(hashes.len().div_ceil(64));
+        for (chunk, rows) in hashes.chunks(64).enumerate() {
+            let mut word = 0;
+            for (bit, &hash) in rows.iter().enumerate() {
+                if PREFETCH
+                    && let Some(&ahead) = hashes.get(chunk * 64 + bit + PREFETCH_ROWS)
+                {
+                    crate::common::prefetch(&self.blocks[self.block(ahead)]);
+                }
+                word |= u64::from(self.contains(hash)) << bit;
             }
-            self.contains(hashes[row])
-        })
+            words.push(word.to_le());
+        }
+        words
     }
 
     /// Whether `hash` may be in the filter. It checks every word without a
     /// branch: the filters worth checking reject most keys, on which an early
     /// exit would mispredict.
+    #[inline(always)]
     pub fn contains(&self, hash: u64) -> bool {
         let block = &self.blocks[self.block(hash)].0;
         let mask = Self::mask(hash);
@@ -382,6 +422,26 @@ mod tests {
             (0..hashes.len()).all(|row| each.value(row) == bloom.contains(hashes[row]))
         );
         assert!((0..keys).all(|row| each.value(row)));
+    }
+
+    /// Every way of checking a batch gives what checking its rows gives, for
+    /// filters with and without prefetches and batches that end within a word.
+    #[test]
+    fn test_bloom_contains_each_matches_contains() {
+        for keys in [1, 1_000, 1_000_000] {
+            let mut bloom = JoinBloomFilter::with_keys(keys);
+            let hashes = join_hashes(&[Arc::new(Int64Array::from_iter_values(
+                0..2 * keys as i64 + 200,
+            ))]);
+            hashes[..keys].iter().for_each(|&hash| bloom.insert(hash));
+            for rows in [0, 1, 63, 64, 65, 127, 200, hashes.len()] {
+                let hashes = &hashes[hashes.len() - rows..];
+                let expected =
+                    BooleanBuffer::from_iter(hashes.iter().map(|&h| bloom.contains(h)));
+                assert_eq!(bloom.contains_each(hashes), expected);
+                assert_eq!(bloom.check_each(hashes), expected);
+            }
+        }
     }
 
     #[test]
