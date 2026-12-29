@@ -419,7 +419,7 @@ async fn an_aggregation_returns_no_strings_that_are_only_counted() -> Result<()>
         ),
         (
             "s",
-            Arc::new(arrow::array::StringArray::from_iter((0..8192).map(text))) as _,
+            Arc::new(StringArray::from_iter((0..8192).map(text))) as _,
         ),
     ])?;
     let table = Arc::new(MemTable::try_new(batch.schema(), vec![vec![batch]; 4])?);
