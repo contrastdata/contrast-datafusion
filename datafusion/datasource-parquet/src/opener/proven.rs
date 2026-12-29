@@ -7,7 +7,6 @@
 //! of a file's row groups, or some of the pages of a row group, may have bounds narrower than
 //! those of the whole file, which prove conjuncts the file's do not.
 
-use std::ops::Range;
 use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, UInt64Array};
@@ -19,6 +18,7 @@ use datafusion_common::{ColumnStatistics, ScalarValue, Statistics};
 use datafusion_physical_expr::expressions::{DynamicFilterTracking, Literal};
 use datafusion_physical_expr::utils::{collect_columns, split_conjunction};
 use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
+use parquet::arrow::arrow_reader::RowSelection;
 use parquet::arrow::arrow_reader::statistics::StatisticsConverter;
 use parquet::file::metadata::ParquetMetaData;
 
@@ -120,35 +120,30 @@ fn read_bounds(
     columns: &[usize],
 ) -> Statistics {
     let mut statistics = Statistics::new_unknown(schema);
-    let read = access_plan
+    let read: Vec<ReadRows> = access_plan
         .inner()
         .iter()
         .enumerate()
-        .filter_map(|(index, access)| {
-            let row_group = metadata.row_groups().get(index)?;
-            let rows = usize::try_from(row_group.num_rows()).ok()?;
-            let ranges: Vec<Range<usize>> = match access {
+        .filter_map(|(row_group, access)| {
+            let rows =
+                usize::try_from(metadata.row_groups().get(row_group)?.num_rows()).ok()?;
+            let selection = match access {
                 RowGroupAccess::Skip => return None,
-                RowGroupAccess::Scan => std::iter::once(0..rows).collect(),
+                RowGroupAccess::Scan => None,
                 RowGroupAccess::Selection(selection) => {
-                    let mut start = 0;
-                    let mut ranges = vec![];
-                    for selector in selection.iter() {
-                        if !selector.skip {
-                            ranges.push(start..start + selector.row_count);
-                        }
-                        start += selector.row_count;
-                    }
-                    ranges
+                    Some(selection).filter(|selection| selection.row_count() != rows)
                 }
             };
-            Some((index, rows, ranges))
-        });
-    let read: Vec<_> = read.collect();
+            Some(ReadRows {
+                row_group,
+                rows,
+                selection,
+            })
+        })
+        .collect();
     statistics.num_rows = Precision::Exact(
         read.iter()
-            .flat_map(|(_, _, ranges)| ranges)
-            .map(Range::len)
+            .map(|read| read.selection.map_or(read.rows, RowSelection::row_count))
             .sum(),
     );
     for &column in columns {
@@ -159,13 +154,22 @@ fn read_bounds(
     statistics
 }
 
-/// The bounds and null count of `column` of `schema` over the `read` row groups of the file
-/// with `metadata`, each with its number of rows and the ranges of them read.
+/// The rows read of a row group.
+struct ReadRows<'a> {
+    row_group: usize,
+    /// The number of rows of the row group.
+    rows: usize,
+    /// Those read, or `None` if all are.
+    selection: Option<&'a RowSelection>,
+}
+
+/// The bounds and null count of `column` of `schema` over the rows `read` of row groups of the
+/// file with `metadata`.
 fn column_bounds(
     metadata: &ParquetMetaData,
     schema: &SchemaRef,
     column: usize,
-    read: &[(usize, usize, Vec<Range<usize>>)],
+    read: &[ReadRows],
 ) -> Option<ColumnStatistics> {
     let field = schema.fields().get(column)?;
     let converter = StatisticsConverter::try_new(
@@ -186,17 +190,22 @@ fn column_bounds(
         return None;
     }
     let mut bounds = Bounds::default();
-    for (row_group, rows, ranges) in read {
-        let whole = matches!(ranges.as_slice(), [range] if *range == (0..*rows));
-        let pages = metadata
-            .page_index()
-            .filter(|page_index| !whole && page_index.is_complete())
-            .and_then(|page_index| {
+    for ReadRows {
+        row_group,
+        rows,
+        selection,
+    } in read
+    {
+        let pages = selection
+            .zip(metadata.page_index())
+            .filter(|(_, page_index)| page_index.is_complete())
+            .and_then(|(selection, page_index)| {
                 let page_index = page_index.as_ref();
                 let locations =
                     page_index.offset_index(*row_group, leaf)?.page_locations();
                 let row_groups = [row_group];
                 Some((
+                    selection,
                     locations,
                     converter.data_page_mins(page_index, row_groups).ok()?,
                     converter.data_page_maxes(page_index, row_groups).ok()?,
@@ -206,19 +215,25 @@ fn column_bounds(
                 ))
             });
         match pages {
-            Some((locations, mins, maxes, nulls)) => {
+            Some((selection, locations, mins, maxes, nulls)) => {
+                // The pages that hold rows read, in order, by the bytes they start at.
+                let mut selected =
+                    selection.scan_ranges(locations).into_iter().peekable();
                 for (page, location) in locations.iter().enumerate() {
+                    let offset = u64::try_from(location.offset).ok()?;
+                    if selected.next_if(|bytes| bytes.start == offset).is_none() {
+                        continue;
+                    }
                     let first = usize::try_from(location.first_row_index).ok()?;
                     let end = match locations.get(page + 1) {
                         Some(next) => usize::try_from(next.first_row_index).ok()?,
                         None => *rows,
                     };
-                    if ranges
-                        .iter()
-                        .any(|range| range.start < end && first < range.end)
-                    {
-                        bounds.add(&mins, &maxes, &nulls, page, end - first)?;
-                    }
+                    bounds.add(&mins, &maxes, &nulls, page, end - first)?;
+                }
+                // A page read whose bounds were not added would leave them too narrow.
+                if selected.next().is_some() {
+                    return None;
                 }
             }
             None => {
@@ -344,8 +359,8 @@ mod tests {
     use parquet::file::properties::{EnabledStatistics, WriterProperties};
 
     use super::{unproven_in_rows, unproven_under};
-    use crate::ParquetAccessPlan;
     use crate::adaptive_row_filter::ConjunctProofs;
+    use crate::{ParquetAccessPlan, RowGroupAccess};
 
     fn schema() -> SchemaRef {
         Arc::new(Schema::new(vec![
@@ -631,7 +646,8 @@ mod tests {
     }
 
     /// The conjuncts of `predicate` that an opening of the file with `metadata` by `plan`
-    /// evaluates, with `proofs`, as displayed.
+    /// evaluates, with `proofs`, as displayed. The same whether the rows read are given as runs or
+    /// as a mask.
     fn kept_in_rows(
         predicate: &Arc<dyn PhysicalExpr>,
         proofs: &ConjunctProofs,
@@ -640,10 +656,21 @@ mod tests {
     ) -> Vec<String> {
         let conjuncts: Vec<_> =
             split_conjunction(predicate).into_iter().cloned().collect();
-        unproven_in_rows(&conjuncts, predicate, proofs, plan, metadata, schema)
-            .iter()
-            .map(ToString::to_string)
-            .collect()
+        let kept = |plan: &ParquetAccessPlan| -> Vec<String> {
+            unproven_in_rows(&conjuncts, predicate, proofs, plan, metadata, schema)
+                .iter()
+                .map(ToString::to_string)
+                .collect()
+        };
+        let runs = kept(plan);
+        let masks = plan.inner().iter().map(|access| match access {
+            RowGroupAccess::Selection(rows) => {
+                RowGroupAccess::Selection(rows.clone().force_mask())
+            }
+            other => other.clone(),
+        });
+        assert_eq!(kept(&ParquetAccessPlan::new(masks.collect())), runs);
+        runs
     }
 
     fn on(file: &(ParquetMetaData, SchemaRef), name: &str) -> Arc<dyn PhysicalExpr> {
