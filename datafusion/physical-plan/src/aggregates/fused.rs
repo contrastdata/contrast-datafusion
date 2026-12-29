@@ -5296,7 +5296,7 @@ unsafe fn build(
         let nulls = valid
             .filter(|valid: &Vec<bool>| valid.iter().any(|valid| !valid))
             .map(NullBuffer::from);
-        let array = if col.string && counted >> i & 1 != 0 {
+        let array = if col.string && (counted >> i) & 1 != 0 {
             empty_strings(&col.data_type, n, nulls)
         } else {
             array(values, nulls, &col.data_type)?

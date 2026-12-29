@@ -80,6 +80,8 @@ impl AggregateExec {
     /// anything for, or the aggregation has the hint.
     pub fn with_counted_keys(&self, keys: impl Fn(usize) -> bool) -> Option<Self> {
         if self.mode != AggregateMode::FinalPartitioned
+            || !self.input.is::<RepartitionExec>()
+            || self.group_clustering_mode != GroupClusteringMode::None
             || self.group_by().has_grouping_set()
             || self.limit_options().is_some()
         {
@@ -92,7 +94,7 @@ impl AggregateExec {
                     DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
                 ) && keys(*key)
             })
-            .fold(0u32, |counted, key| counted | 1 << key);
+            .fold(0u32, |counted, key| counted | (1 << key));
         (counted & !self.counted_keys != 0).then(|| {
             let mut aggregate = self.clone();
             aggregate.counted_keys |= counted;
@@ -102,7 +104,7 @@ impl AggregateExec {
 
     pub(super) fn counted_key_names(&self) -> Vec<&str> {
         (0..self.group_by().num_group_exprs().min(32))
-            .filter(|key| self.counted_keys >> key & 1 != 0)
+            .filter(|key| (self.counted_keys >> key) & 1 != 0)
             .map(|key| self.schema.field(key).name().as_str())
             .collect()
     }
