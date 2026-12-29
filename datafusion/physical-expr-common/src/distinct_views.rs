@@ -29,6 +29,15 @@ use datafusion_common::Result;
 const SAMPLE_ROWS: usize = 1024;
 const SAMPLE_REPEATS: usize = 16;
 
+/// The most distinct views that [`count_few`] counts by comparing every row
+/// with each, which up to there takes less time than looking each row up.
+const FEW_VIEWS: usize = 4;
+
+/// The rows that [`count_few`] compares with one view after another: enough to
+/// compare several at once, few enough that an array of more views is given up
+/// at little cost.
+const FEW_VIEWS_ROWS: usize = 256;
+
 /// The rows of a byte view array by their distinct views.
 #[derive(Debug)]
 pub struct DistinctViews {
@@ -81,6 +90,12 @@ pub fn distinct_view_counts(
         DataType::BinaryView => array.as_binary_view().views(),
         _ => return Ok(None),
     };
+    if array.null_count() == 0
+        && views.len() >= SAMPLE_ROWS
+        && let Some(rows) = count_few(views, counts)
+    {
+        return Ok(Some(take(array, &UInt32Array::from(rows), None)?));
+    }
     counts.resize(views.len(), 0);
     let Some(rows) = tell_apart(views, array.nulls(), |_, key| counts[key] += 1) else {
         counts.clear();
@@ -88,6 +103,54 @@ pub fn distinct_view_counts(
     };
     counts.truncate(rows.len());
     Ok(Some(take(array, &UInt32Array::from(rows), None)?))
+}
+
+/// Writes the rows of each distinct view of `views` to the empty `counts`, and returns the first
+/// row of each, both in the order they first occur; none, with `counts` empty, if there are more
+/// than [`FEW_VIEWS`].
+fn count_few(views: &[u128], counts: &mut Vec<i64>) -> Option<Vec<u32>> {
+    let mut held = [0; FEW_VIEWS];
+    let mut held_counts = [0; FEW_VIEWS];
+    let mut rows = Vec::with_capacity(FEW_VIEWS);
+    for (chunk_index, chunk) in views.chunks(FEW_VIEWS_ROWS).enumerate() {
+        let mut counted = 0;
+        let mut compared = 0;
+        loop {
+            for (view, count) in held[compared..rows.len()]
+                .iter()
+                .zip(&mut held_counts[compared..])
+            {
+                let equal = count_equal(chunk, *view);
+                *count += equal as i64;
+                counted += equal;
+            }
+            compared = rows.len();
+            if counted == chunk.len() {
+                break;
+            }
+            let new = chunk
+                .iter()
+                .position(|view| !held[..compared].contains(view))?;
+            *held.get_mut(compared)? = chunk[new];
+            rows.push((chunk_index * FEW_VIEWS_ROWS + new) as u32);
+        }
+    }
+    counts.extend_from_slice(&held_counts[..rows.len()]);
+    Some(rows)
+}
+
+/// The number of `views` equal to `view`, compared by halves: a 128-bit comparison is not
+/// done on several views at once.
+fn count_equal(views: &[u128], view: u128) -> usize {
+    let halves = |view: u128| (view as u64, (view >> 64) as u64);
+    let (low, high) = halves(view);
+    views
+        .iter()
+        .map(|&other| {
+            let (other_low, other_high) = halves(other);
+            u64::from((other_low ^ low) | (other_high ^ high) == 0)
+        })
+        .sum::<u64>() as usize
 }
 
 /// Calls `each` with every row and the key of its value: the values are numbered as they
@@ -356,6 +419,54 @@ mod tests {
             }
             assert_eq!(actual, expected);
             assert_eq!(values.len(), expected.len());
+        }
+    }
+
+    #[test]
+    fn few_views_are_counted_in_the_order_they_occur() {
+        // Values that first occur in one chunk, at its ends, in later ones and in the last
+        // row, up to one more than are compared.
+        let last = SAMPLE_ROWS + 100;
+        for firsts in [
+            &[0][..],
+            &[0, 1],
+            &[0, FEW_VIEWS_ROWS - 1, FEW_VIEWS_ROWS],
+            &[0, 5, 6, last],
+            &[0, 1, 2, 700, last],
+        ] {
+            let value = |row: usize| {
+                let known = firsts.iter().filter(|&&first| first <= row).count();
+                match firsts.iter().position(|&first| first == row) {
+                    Some(new) => new,
+                    None => (row * 7) % known,
+                }
+            };
+            let keys = (0..=last).map(value).collect::<Vec<_>>();
+            // The second and third differ in one half of their views alone.
+            let names = ["", "abcdefgh1234", "abcdefgh1235", "abcdefgg1235", "x"];
+            let array =
+                StringViewArray::from_iter_values(keys.iter().map(|&key| names[key]));
+            let mut few = vec![];
+            let rows = count_few(array.views(), &mut few);
+            assert_eq!(rows.is_some(), firsts.len() <= FEW_VIEWS, "{firsts:?}");
+            let mut counts = vec![7];
+            let values = distinct_view_counts(&array, &mut counts).unwrap().unwrap();
+            let expected = (0..firsts.len())
+                .map(|key| keys.iter().filter(|&&other| other == key).count() as i64)
+                .collect::<Vec<_>>();
+            assert_eq!(counts, expected, "{firsts:?}");
+            assert_eq!(
+                values.as_string_view().iter().flatten().collect::<Vec<_>>(),
+                names[..firsts.len()]
+            );
+            match rows {
+                Some(rows) => {
+                    assert_eq!(few, expected);
+                    let firsts = firsts.iter().map(|&row| row as u32);
+                    assert_eq!(rows, firsts.collect::<Vec<_>>());
+                }
+                None => assert!(few.is_empty()),
+            }
         }
     }
 
