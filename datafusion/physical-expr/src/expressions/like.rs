@@ -8,6 +8,7 @@ use arrow::array::{Array, ArrayRef, AsArray, BooleanArray, StringArrayType};
 use arrow::buffer::BooleanBuffer;
 use arrow::datatypes::{DataType, Schema};
 use arrow::record_batch::RecordBatch;
+use datafusion_common::utils::repeated_views::evaluate_repeated;
 use datafusion_common::{Result, assert_or_internal_err};
 use datafusion_expr::{ColumnarValue, Operator};
 use datafusion_physical_expr_common::datum::apply_cmp;
@@ -176,6 +177,22 @@ impl LikeExpr {
         &self.pattern
     }
 
+    /// Whether each value of `lhs` matches the pattern `rhs`, or does not if negated.
+    fn matches(&self, lhs: &ColumnarValue, rhs: &ColumnarValue) -> Result<ColumnarValue> {
+        if let (Some(segments), ColumnarValue::Array(array)) = (&self.segments, lhs)
+            && let Some(result) = segments.evaluate(array, self.negated)
+        {
+            return Ok(ColumnarValue::Array(Arc::new(result)));
+        }
+        let op = match (self.negated, self.case_insensitive) {
+            (false, false) => Operator::LikeMatch,
+            (false, true) => Operator::ILikeMatch,
+            (true, false) => Operator::NotLikeMatch,
+            (true, true) => Operator::NotILikeMatch,
+        };
+        apply_cmp(op, lhs, rhs)
+    }
+
     /// Operator name
     fn op_name(&self) -> &str {
         match (self.negated, self.case_insensitive) {
@@ -218,18 +235,18 @@ impl PhysicalExpr for LikeExpr {
 
     fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
         let lhs = self.expr.evaluate(batch)?;
-        if let (Some(segments), ColumnarValue::Array(array)) = (&self.segments, &lhs)
-            && let Some(result) = segments.evaluate(array, self.negated)
-        {
-            return Ok(ColumnarValue::Array(Arc::new(result)));
-        }
         let rhs = self.pattern.evaluate(batch)?;
-        match (self.negated, self.case_insensitive) {
-            (false, false) => apply_cmp(Operator::LikeMatch, &lhs, &rhs),
-            (false, true) => apply_cmp(Operator::ILikeMatch, &lhs, &rhs),
-            (true, false) => apply_cmp(Operator::NotLikeMatch, &lhs, &rhs),
-            (true, true) => apply_cmp(Operator::NotILikeMatch, &lhs, &rhs),
+        if let (ColumnarValue::Array(array), ColumnarValue::Scalar(_)) = (&lhs, &rhs) {
+            let repeated = evaluate_repeated(array, |distinct| {
+                let rows = distinct.len();
+                self.matches(&ColumnarValue::Array(distinct), &rhs)?
+                    .into_array(rows)
+            })?;
+            if let Some(repeated) = repeated {
+                return Ok(ColumnarValue::Array(repeated));
+            }
         }
+        self.matches(&lhs, &rhs)
     }
 
     fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> {
@@ -427,6 +444,62 @@ mod test {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_views_match_as_plain_strings_do() -> Result<()> {
+        let values = [
+            Some("https://example.com/a/special/page?requests=1"),
+            Some("https://example.com/an/ordinary/page"),
+            Some(""),
+            None,
+            Some("special"),
+        ];
+        let rows =
+            UInt32Array::from_iter_values((0..4096).map(|row| (row * 3 + row / 7) % 5));
+        let views =
+            arrow::compute::take(&StringViewArray::from(values.to_vec()), &rows, None)?;
+        let plain =
+            arrow::compute::take(&StringArray::from(values.to_vec()), &rows, None)?;
+        let matches = |array: &ArrayRef, pattern: &str, negated, case_insensitive| {
+            let schema =
+                Schema::new(vec![Field::new("a", array.data_type().clone(), true)]);
+            let expr = LikeExpr::new(
+                negated,
+                case_insensitive,
+                col("a", &schema)?,
+                lit(ScalarValue::try_from_string(
+                    pattern.to_string(),
+                    array.data_type(),
+                )?),
+            );
+            let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::clone(array)])?;
+            expr.evaluate(&batch)?.into_array(batch.num_rows())
+        };
+        for pattern in [
+            "%special%",
+            "%SPECIAL%",
+            "%special%requests%",
+            "s_ecial",
+            "",
+        ] {
+            for negated in [false, true] {
+                for case_insensitive in [false, true] {
+                    assert_eq!(
+                        matches(&views, pattern, negated, case_insensitive)?.as_ref(),
+                        matches(&plain, pattern, negated, case_insensitive)?.as_ref(),
+                        "{pattern} {negated} {case_insensitive}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn patterns_of_one_segment_or_with_wildcards_for_a_character_have_no_segments()
+    -> Result<()> {
         for pattern in ["%special%", "special%", "%special", "special", "a_b%c", "%"] {
             assert!(LikeSegments::try_new(pattern).is_none(), "{pattern}");
         }

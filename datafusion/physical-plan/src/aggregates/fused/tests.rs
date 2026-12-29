@@ -1943,6 +1943,64 @@ async fn string_counts_across_chunks() -> Result<()> {
     Ok(())
 }
 
+/// Rows that share the string of their key are merged before they are hashed, whether they go
+/// to the table or straight to their partitions. A batch with nulls is not merged.
+#[tokio::test]
+async fn string_counts_merge_the_views_of_a_batch() -> Result<()> {
+    const ROWS: usize = 8192;
+    const STRINGS: usize = 600;
+    let strings = StringViewArray::from_iter_values((0..STRINGS).map(|i| match i % 3 {
+        0 => format!("{i}"),
+        1 => format!("a string of some length that ends in {i}"),
+        // The same bytes elsewhere: another view of the string before.
+        _ => format!("a string of some length that ends in {}", i - 1),
+    }));
+    let field = Field::new("k", DataType::Utf8View, true);
+    let schema = Arc::new(Schema::new(vec![field]));
+    let batch = |nulls: bool, seed: usize| {
+        let rows = UInt32Array::from_iter((0..ROWS).map(|row| {
+            (!nulls || row % 5 != 0).then_some(((row * 7 + seed) % STRINGS) as u32)
+        }));
+        let keys = arrow::compute::take(&strings, &rows, None)?;
+        Ok::<_, DataFusionError>(RecordBatch::try_new(Arc::clone(&schema), vec![keys])?)
+    };
+    let batches = vec![
+        vec![batch(false, 0)?, batch(true, 1)?],
+        vec![batch(false, 2)?.slice(100, 5000), batch(false, 3)?],
+    ];
+    let merged = vec![vec![batch(false, 0)?], vec![batch(false, 2)?]];
+    let make_plan = |batches: &[Vec<RecordBatch>]| {
+        let input: Arc<dyn ExecutionPlan> =
+            TestMemoryExec::try_new_exec(batches, Arc::clone(&schema), None)?;
+        let count = AggregateExprBuilder::new(count_udaf(), vec![lit(1i64)])
+            .schema(Arc::clone(&schema))
+            .alias("rows")
+            .build()?;
+        plan_over(input, 1, &[Arc::new(count)], &[0], 3)
+    };
+    for (batches, sent) in [(&batches, None), (&merged, Some(2 * STRINGS))] {
+        let expected = run(&make_plan(batches)?, &context(session(ROWS, None))).await?;
+        for preagg in [Preagg::Always, Preagg::Never, Preagg::Auto] {
+            let tuning = Tuning {
+                own: false,
+                local_bytes: 8192,
+                preagg,
+                ..Default::default()
+            };
+            let ctx = context(session(ROWS, Some(&tuning)));
+            let plan = make_plan(batches)?;
+            let ran = run(&plan, &ctx).await?;
+            assert!(ran.fused);
+            assert_eq!(ran.partitions, expected.partitions);
+            if let (Preagg::Never, Some(sent)) = (preagg, sent) {
+                assert_eq!(rows_of(&plan, "fused_passed_rows"), sent);
+            }
+            assert_eq!(ctx.memory_pool().reserved(), 0);
+        }
+    }
+    Ok(())
+}
+
 /// COUNT(*) and COUNT(v) can both use the run length until a batch has
 /// a null in v. The choice is per batch, even within one input partition.
 #[tokio::test]
