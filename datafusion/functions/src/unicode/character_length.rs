@@ -17,6 +17,7 @@ use datafusion_expr::{
     ScalarUDFImpl, Signature, TypeSignatureClass, Volatility,
 };
 use datafusion_macros::user_doc;
+use datafusion_physical_expr_common::distinct_views::evaluate_distinct;
 use std::sync::Arc;
 
 #[user_doc(
@@ -108,8 +109,13 @@ fn character_length(args: &[ArrayRef]) -> Result<ArrayRef> {
             character_length_general::<Int64Type, _>(&string_array)
         }
         DataType::Utf8View => {
-            let string_array = args[0].as_string_view();
-            character_length_general::<Int32Type, _>(&string_array)
+            let lengths = |array: &ArrayRef| {
+                character_length_general::<Int32Type, _>(&array.as_string_view())
+            };
+            match evaluate_distinct(&args[0], |distinct| lengths(&distinct))? {
+                Some(lengths) => Ok(lengths),
+                None => lengths(&args[0]),
+            }
         }
         DataType::Dictionary(_, _) => {
             let dictionary = args[0].as_any_dictionary();

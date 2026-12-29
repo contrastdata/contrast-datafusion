@@ -1943,6 +1943,64 @@ async fn string_counts_across_chunks() -> Result<()> {
     Ok(())
 }
 
+/// Rows that share the string of their key are merged before they are hashed, whether they go
+/// to the table or straight to their partitions. A batch with nulls is not merged.
+#[tokio::test]
+async fn string_counts_merge_the_views_of_a_batch() -> Result<()> {
+    const ROWS: usize = 8192;
+    const STRINGS: usize = 600;
+    let strings = StringViewArray::from_iter_values((0..STRINGS).map(|i| match i % 3 {
+        0 => format!("{i}"),
+        1 => format!("a string of some length that ends in {i}"),
+        // The same bytes elsewhere: another view of the string before.
+        _ => format!("a string of some length that ends in {}", i - 1),
+    }));
+    let field = Field::new("k", DataType::Utf8View, true);
+    let schema = Arc::new(Schema::new(vec![field]));
+    let batch = |nulls: bool, seed: usize| {
+        let rows = UInt32Array::from_iter((0..ROWS).map(|row| {
+            (!nulls || row % 5 != 0).then_some(((row * 7 + seed) % STRINGS) as u32)
+        }));
+        let keys = arrow::compute::take(&strings, &rows, None)?;
+        Ok::<_, DataFusionError>(RecordBatch::try_new(Arc::clone(&schema), vec![keys])?)
+    };
+    let batches = vec![
+        vec![batch(false, 0)?, batch(true, 1)?],
+        vec![batch(false, 2)?.slice(100, 5000), batch(false, 3)?],
+    ];
+    let merged = vec![vec![batch(false, 0)?], vec![batch(false, 2)?]];
+    let make_plan = |batches: &[Vec<RecordBatch>]| {
+        let input: Arc<dyn ExecutionPlan> =
+            TestMemoryExec::try_new_exec(batches, Arc::clone(&schema), None)?;
+        let count = AggregateExprBuilder::new(count_udaf(), vec![lit(1i64)])
+            .schema(Arc::clone(&schema))
+            .alias("rows")
+            .build()?;
+        plan_over(input, 1, &[Arc::new(count)], &[0], 3)
+    };
+    for (batches, sent) in [(&batches, None), (&merged, Some(2 * STRINGS))] {
+        let expected = run(&make_plan(batches)?, &context(session(ROWS, None))).await?;
+        for preagg in [Preagg::Always, Preagg::Never, Preagg::Auto] {
+            let tuning = Tuning {
+                own: false,
+                local_bytes: 8192,
+                preagg,
+                ..Default::default()
+            };
+            let ctx = context(session(ROWS, Some(&tuning)));
+            let plan = make_plan(batches)?;
+            let ran = run(&plan, &ctx).await?;
+            assert!(ran.fused);
+            assert_eq!(ran.partitions, expected.partitions);
+            if let (Preagg::Never, Some(sent)) = (preagg, sent) {
+                assert_eq!(rows_of(&plan, "fused_passed_rows"), sent);
+            }
+            assert_eq!(ctx.memory_pool().reserved(), 0);
+        }
+    }
+    Ok(())
+}
+
 /// COUNT(*) and COUNT(v) can both use the run length until a batch has
 /// a null in v. The choice is per batch, even within one input partition.
 #[tokio::test]
@@ -2747,6 +2805,7 @@ fn fused_topk_passes_tied_runs_and_resumes_pruning() {
         },
         best: Default::default(),
         probe_ties: false,
+        skipped: 0,
         pruned: Default::default(),
         _reservation: MemoryConsumer::new("test")
             .register(TaskContext::default().memory_pool()),
@@ -2770,13 +2829,13 @@ fn fused_topk_passes_tied_runs_and_resumes_pruning() {
     assert!(calls.get() < BUILD_ROWS);
     assert_eq!(tied.len(), BUILD_ROWS);
     assert_eq!(&tied[1..3], &[1, 20]);
-    assert_eq!(bound.pruned.value(), 0);
+    assert_eq!(bound.skipped, 0);
 
     let mut next = vec![11; BUILD_ROWS];
     next[1] = 3;
     bound.retain(&mut next, rank);
     assert_eq!(next, [3]);
-    assert_eq!(bound.pruned.value(), BUILD_ROWS - 1);
+    assert_eq!(bound.skipped, BUILD_ROWS - 1);
     assert!(!bound.probe_ties);
 
     // Without secondary keys an equal rank can be discarded.
@@ -2787,6 +2846,121 @@ fn fused_topk_passes_tied_runs_and_resumes_pruning() {
     assert!(equal.is_empty());
 }
 
+/// Long strings that differ but have one hash, length and start are told apart, and only the
+/// counts of groups that hold one string reach the bound.
+#[test]
+fn strings_of_one_hash_are_told_apart_where_it_matters() -> Result<()> {
+    use super::{BUILD_ROWS, PartBuf, Partition, Phase2, TopKHint};
+    use arrow::array::AsArray;
+    use arrow::datatypes::Int64Type;
+    use datafusion_execution::memory_pool::MemoryConsumer;
+    use std::collections::HashMap;
+
+    const FETCH: usize = 5;
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "k",
+        DataType::Utf8View,
+        false,
+    )]));
+    let input = TestMemoryExec::try_new_exec(&[vec![]], Arc::clone(&schema), None)?;
+    let count = AggregateExprBuilder::new(count_udaf(), vec![lit(1i64)])
+        .schema(schema)
+        .alias("rows")
+        .build()?;
+    let mut agg = (*plan_over(input, 1, &[Arc::new(count)], &[0], 1)?).clone();
+    agg.set_fused_topk(TopKHint {
+        index: 0,
+        fetch: FETCH,
+        options: arrow::compute::SortOptions::new(true, false),
+        keep_ties: false,
+    });
+    let context = context(session(BUILD_ROWS, Some(&Tuning::default())));
+    let plan = Arc::new(super::try_plan(&agg, &context).unwrap());
+    let texts = (0..3000)
+        .map(|i| match i % 7 {
+            0 => format!("{i}"),
+            _ => format!("a string of some length that ends in {i:04}"),
+        })
+        .collect::<Vec<_>>();
+    let held = MemoryConsumer::new("test").register(context.memory_pool());
+
+    // The first strings of a part have large counts. With few hashes, many share one.
+    for (hashes, agree) in [(u64::MAX, true), (255, false), (1, false)] {
+        let rng = &mut StdRng::seed_from_u64(hashes);
+        let mut phase2 = Phase2::for_output(Arc::clone(&plan), &held);
+        assert!(phase2.alike);
+        let (mut batches, mut all) = (vec![], HashMap::new());
+        let mut told_apart = false;
+        for part in 0..4 {
+            let strings = &texts[part * 750..][..750];
+            let mut states = vec![];
+            for _ in 0..3 {
+                let mut buf = PartBuf::default();
+                for _ in 0..2 {
+                    let mut block = vec![];
+                    for _ in 0..1000 {
+                        let index = rng.random_range(0..strings.len());
+                        let text = &strings[index];
+                        let count = if index < 9 {
+                            rng.random_range(1..500)
+                        } else {
+                            rng.random_range(1..4)
+                        };
+                        *all.entry(text.as_str()).or_insert(0) += count as i64;
+                        let view = unsafe { super::make_view(text.as_ptr(), text.len()) };
+                        let (first, mut second) = super::view_words(view);
+                        if text.len() > super::INLINE_BYTES {
+                            second = text.as_ptr() as u64;
+                        }
+                        let hash = super::mix((part * 750 + index) as u64 & hashes);
+                        block.extend([hash, first, second, count]);
+                    }
+                    buf.rows += 1000;
+                    buf.full.push(block);
+                }
+                states.push(buf);
+            }
+            assert_eq!(plan.stride(), 4);
+            let words = |part: &Partition| {
+                let blocks = part.states.iter().flat_map(|buf| &buf.full);
+                blocks.flatten().copied().collect::<Vec<_>>()
+            };
+            let mut states = Partition::new(states, vec![]);
+            let before = words(&states);
+            // A bound of its own: this must not change the one below.
+            let mut trial = Phase2::for_output(Arc::clone(&plan), &held);
+            if !trial.aggregate_alike::<1>(&mut states)? {
+                told_apart = true;
+                assert!(trial.topk.as_ref().unwrap().best.is_empty());
+                assert_eq!(trial.topk.as_ref().unwrap().skipped, 0);
+            } else {
+                trial.take_apart::<1>(&states);
+            }
+            assert_eq!(words(&states), before);
+            phase2.reduce(states, BUILD_ROWS, &mut batches)?;
+        }
+        assert_eq!(told_apart, !agree);
+        phase2.flush(BUILD_ROWS, &mut batches)?;
+        let mut counts = vec![];
+        for batch in &batches {
+            let texts = batch.column(0).as_string_view();
+            for (text, count) in texts
+                .iter()
+                .zip(batch.column(1).as_primitive::<Int64Type>())
+            {
+                assert_eq!(all[text.unwrap()], count.unwrap(), "{hashes}");
+                counts.push(count.unwrap());
+            }
+        }
+        assert!(counts.len() < all.len());
+        let mut expected = all.into_values().collect::<Vec<_>>();
+        expected.sort_unstable_by(|a, b| b.cmp(a));
+        counts.sort_unstable_by(|a, b| b.cmp(a));
+        assert_eq!(counts[..FETCH], expected[..FETCH], "{hashes}");
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fused_topk_prunes_only_completed_groups() -> Result<()> {
     use arrow::compute::{
@@ -2794,13 +2968,17 @@ async fn fused_topk_prunes_only_completed_groups() -> Result<()> {
     };
     use datafusion_physical_expr::{LexOrdering, PhysicalSortExpr};
 
-    for spill in [false, true] {
-        let mut case = if spill {
+    // With counts alone, long strings are compared only in the groups that are left.
+    for (spill, counts) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut case = if spill || counts {
             null_keys(&[DataType::Utf8View, DataType::Int64], 50_000, 400, 5)?
         } else {
             simple(32_000, 1 << 32)?
         };
         case.aggregates.remove(3);
+        if counts {
+            case.aggregates.truncate(2);
+        }
         case.tuning.own = false;
         case.tuning.preagg = Preagg::Never;
         case.tuning.partition_bits = 0;
@@ -2816,6 +2994,9 @@ async fn fused_topk_prunes_only_completed_groups() -> Result<()> {
             ("sum", false, true),
             ("max", true, true),
         ] {
+            if schema.index_of(name).is_err() {
+                continue;
+            }
             let fetch = 17;
             let order = LexOrdering::from([
                 PhysicalSortExpr::new(
@@ -2852,7 +3033,7 @@ async fn fused_topk_prunes_only_completed_groups() -> Result<()> {
             assert_eq!(
                 winners(&actual)?,
                 winners(&expected)?,
-                "{name}, spill={spill}"
+                "{name}, spill={spill}, counts={counts}"
             );
             let skipped = rows_of(&plan, "fused_topk_pruned");
             assert_eq!(actual.num_rows() + skipped, expected.num_rows());
@@ -2862,7 +3043,8 @@ async fn fused_topk_prunes_only_completed_groups() -> Result<()> {
                 assert_eq!(context.runtime_env().disk_manager.used_disk_space(), 0);
             } else {
                 assert!(rows_of(&plan, "fused_passed_rows") > 0);
-                assert!(super::try_plan(&plan, &context).unwrap().raw.is_some());
+                let raw = super::try_plan(&plan, &context).unwrap().raw;
+                assert_eq!(raw.is_some(), !counts);
             }
             assert_eq!(context.memory_pool().reserved(), 0);
         }
