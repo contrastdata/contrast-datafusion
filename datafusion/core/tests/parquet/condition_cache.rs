@@ -13,7 +13,9 @@ use arrow::array::{Int64Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
 use datafusion::config::ConfigOptions;
 use datafusion::execution::cache::cache_manager::CacheManagerConfig;
-use datafusion::execution::cache::condition_cache::{ConditionCache, GRANULE_ROWS};
+use datafusion::execution::cache::condition_cache::{
+    ConditionCache, GRANULE_ROWS, PART_ROWS,
+};
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::physical_plan::{ExecutionPlan, collect};
 use datafusion::prelude::{ParquetReadOptions, SessionConfig, SessionContext};
@@ -121,10 +123,24 @@ async fn condition_cache_skips_granules_the_filter_matched_no_row_of() {
     let sql = format!("SELECT a FROM t WHERE a % {} < 5", 8 * GRANULE_ROWS);
     assert_eq!(run(&ctx, &sql).await, (10, 0));
     assert_eq!(cache.len(), 1);
-    assert_eq!(run(&ctx, &sql).await, (10, 8 * GRANULE_ROWS));
+    // Only the parts of the granules that hold them are read again.
+    let skipped = 10 * GRANULE_ROWS - 2 * PART_ROWS;
+    assert_eq!(run(&ctx, &sql).await, (10, skipped));
     // A limit reads only what it needs, and the entry still serves it.
     let (rows, _) = run(&ctx, &format!("{sql} LIMIT 3")).await;
     assert_eq!(rows, 3);
+}
+
+#[tokio::test]
+async fn condition_cache_skips_whole_granules_where_parts_save_little() {
+    let dir = TempDir::new().unwrap();
+    let cache = Arc::new(ConditionCache::new(1 << 20));
+    let ctx = context(&dir, 10, 4, &cache).await;
+    // Half of the rows of the first and ninth granules.
+    let half = GRANULE_ROWS / 2;
+    let sql = format!("SELECT a FROM t WHERE a % {} < {half}", 8 * GRANULE_ROWS);
+    assert_eq!(run(&ctx, &sql).await, (2 * half, 0));
+    assert_eq!(run(&ctx, &sql).await, (2 * half, 8 * GRANULE_ROWS));
 }
 
 /// The values of the rows of `sql`.
