@@ -1944,9 +1944,10 @@ async fn string_counts_across_chunks() -> Result<()> {
 }
 
 /// Rows that share the string of their key are merged before they are hashed, whether they go
-/// to the table or straight to their partitions. A batch with nulls is not merged.
+/// to the table or straight to their partitions, and whether they are counted or only told
+/// apart. A batch with nulls is not merged.
 #[tokio::test]
-async fn string_counts_merge_the_views_of_a_batch() -> Result<()> {
+async fn string_groups_merge_the_views_of_a_batch() -> Result<()> {
     const ROWS: usize = 8192;
     const STRINGS: usize = 600;
     let strings = StringViewArray::from_iter_values((0..STRINGS).map(|i| match i % 3 {
@@ -1969,17 +1970,28 @@ async fn string_counts_merge_the_views_of_a_batch() -> Result<()> {
         vec![batch(false, 2)?.slice(100, 5000), batch(false, 3)?],
     ];
     let merged = vec![vec![batch(false, 0)?], vec![batch(false, 2)?]];
-    let make_plan = |batches: &[Vec<RecordBatch>]| {
+    let make_plan = |batches: &[Vec<RecordBatch>], counted: bool| {
         let input: Arc<dyn ExecutionPlan> =
             TestMemoryExec::try_new_exec(batches, Arc::clone(&schema), None)?;
         let count = AggregateExprBuilder::new(count_udaf(), vec![lit(1i64)])
             .schema(Arc::clone(&schema))
             .alias("rows")
             .build()?;
-        plan_over(input, 1, &[Arc::new(count)], &[0], 3)
+        let aggs = if counted {
+            vec![Arc::new(count)]
+        } else {
+            vec![]
+        };
+        plan_over(input, 1, &aggs, &[0], 3)
     };
-    for (batches, sent) in [(&batches, None), (&merged, Some(2 * STRINGS))] {
-        let expected = run(&make_plan(batches)?, &context(session(ROWS, None))).await?;
+    for (batches, sent, counted) in [
+        (&batches, None, true),
+        (&merged, Some(2 * STRINGS), true),
+        (&batches, None, false),
+        (&merged, Some(2 * STRINGS), false),
+    ] {
+        let expected =
+            run(&make_plan(batches, counted)?, &context(session(ROWS, None))).await?;
         for preagg in [Preagg::Always, Preagg::Never, Preagg::Auto] {
             let tuning = Tuning {
                 own: false,
@@ -1988,7 +2000,7 @@ async fn string_counts_merge_the_views_of_a_batch() -> Result<()> {
                 ..Default::default()
             };
             let ctx = context(session(ROWS, Some(&tuning)));
-            let plan = make_plan(batches)?;
+            let plan = make_plan(batches, counted)?;
             let ran = run(&plan, &ctx).await?;
             assert!(ran.fused);
             assert_eq!(ran.partitions, expected.partitions);

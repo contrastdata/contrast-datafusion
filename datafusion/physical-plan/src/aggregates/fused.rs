@@ -20,8 +20,9 @@
 //!   another out, to the buffer of its partition. That suits keys that recur soon after
 //!   they came. Where the table reduces little, rows go to their partitions directly, as
 //!   raw rows: the key and the arguments, packed, which is less to write than their states.
-//!   Where rows are counted by one string key and share the strings of their batch, each
-//!   string of a batch is hashed, looked up and sent on once, with its count.
+//!   Where rows are grouped by one string key, and counted or only told apart, and share
+//!   the strings of their batch, each string of a batch is hashed, looked up and sent on
+//!   once, with its count.
 //! - A group's partition is the output partition the exchange would send it to (so the output
 //!   is hash partitioned as the plan says), split again by bits of the hash of its key. The
 //!   number of destinations depends on the estimated input size and memory pool.
@@ -3678,38 +3679,42 @@ impl<const K: usize> Phase1<K> {
     ) -> Result<()> {
         // A loop of the rows that asks whether to skip each costs one without.
         if skip.is_some() {
-            self.rows_skipping::<true, false>(groups, args, raw, skip, states, None)
-        } else if !states
-            && self.plan.string_count == 1
-            && self.plan.aggs.len() == 1
-            && self.plan.aggs[0].kind == Kind::CountStar
-        {
-            // A view that repeats is hashed, looked up and sent on once for the batch.
-            let mut counts = vec![];
-            if let [group] = groups
-                && group.null_count() == 0
-                && let Some(distinct) = distinct_view_counts(group, &mut counts)?
-            {
+            return self
+                .rows_skipping::<true, false>(groups, args, raw, skip, states, None);
+        }
+        let aggs = self.plan.aggs.as_slice();
+        let counts_rows = matches!(aggs, [agg] if agg.kind == Kind::CountStar);
+        if states || self.plan.string_count != 1 || !(counts_rows || aggs.is_empty()) {
+            return self
+                .rows_skipping::<false, false>(groups, args, raw, None, states, None);
+        }
+        // A view that repeats is hashed, looked up and sent on once for the batch.
+        let mut counts = vec![];
+        let distinct = match groups {
+            [group] if group.null_count() == 0 => {
+                distinct_view_counts(group, &mut counts)?
+            }
+            _ => None,
+        };
+        let (groups, counts) = match &distinct {
+            Some(distinct) => {
                 // Rows merged here found their group as those that hit the table do, but
                 // say nothing of what looking up the others is worth.
-                let merged = group.len() - distinct.len();
+                let merged = groups[0].len() - distinct.len();
                 if self.bypass_left > 0 {
                     self.bypassed(merged, 0);
                 } else {
                     self.window_rows += merged;
                     self.window_hits += merged;
                 }
-                return self.rows_skipping::<false, true>(
-                    &[distinct],
-                    args,
-                    raw,
-                    None,
-                    states,
-                    Some(&counts),
-                );
+                (std::slice::from_ref(distinct), Some(counts.as_slice()))
             }
-            self.rows_skipping::<false, true>(groups, args, raw, None, states, None)
+            None => (groups, None),
+        };
+        if counts_rows {
+            self.rows_skipping::<false, true>(groups, args, raw, None, states, counts)
         } else {
+            // Without aggregates only the groups matter, not how many rows each has.
             self.rows_skipping::<false, false>(groups, args, raw, None, states, None)
         }
     }
