@@ -928,6 +928,8 @@ pub struct AggregateExec {
     /// The fused aggregation this final aggregation runs as, if it does: see [`fused`].
     fused: PlanFused,
     fused_topk: Option<fused::TopKHint>,
+    /// The grouping keys, as bits, whose values nothing reads: see [`Self::with_counted_keys`].
+    counted_keys: u32,
     /// A partial aggregation over grouping sets that the grouping set cascade runs: the
     /// partial aggregation of its root set, built once for its partitions: see
     /// [`Self::grouping_set_cascade_root`].
@@ -1316,6 +1318,7 @@ impl AggregateExec {
             final_counterpart: Default::default(),
             fused: Default::default(),
             fused_topk: None,
+            counted_keys: 0,
             cascade_root: Default::default(),
             states_merged_again: false,
             keeps_aggregating: false,
@@ -2308,6 +2311,10 @@ impl DisplayAs for AggregateExec {
                 if self.keeps_aggregating {
                     write!(f, ", keeps_aggregating=true")?;
                 }
+                if self.counted_keys != 0 {
+                    let keys = self.counted_key_names().join(", ");
+                    write!(f, ", counted_keys=[{keys}]")?;
+                }
             }
             DisplayFormatType::TreeRender => {
                 let format_expr_with_alias =
@@ -2426,6 +2433,7 @@ impl ExecutionPlan for AggregateExec {
             final_counterpart: _,
             fused: _,
             fused_topk,
+            counted_keys,
             cascade_root: _,
             // How many rows a partial aggregation reduces, not what they stand for.
             states_merged_again: _,
@@ -2466,6 +2474,8 @@ impl ExecutionPlan for AggregateExec {
                 } else {
                     state.write_u8(0);
                 }
+                // The other keys are the only ones whose values it returns.
+                state.write_hash(counted_keys);
                 write_group_by(state, group_by)?;
                 state.write_usize(aggr_expr.len());
                 for aggregate in aggr_expr.iter() {
@@ -2684,6 +2694,7 @@ impl ExecutionPlan for AggregateExec {
                 }
                 me.dynamic_filter.clone_from(&self.dynamic_filter);
                 me.fused_topk = self.fused_topk;
+                me.counted_keys = self.counted_keys;
                 me.keeps_aggregating = self.keeps_aggregating;
                 Ok(Arc::new(me))
             }
@@ -2932,6 +2943,8 @@ impl ExecutionPlan for AggregateExec {
             final_counterpart: _,
             fused: _,
             fused_topk,
+            // A plan without it returns the values too.
+            counted_keys: _,
             cascade_root: _,
             states_merged_again: _,
             keeps_aggregating,

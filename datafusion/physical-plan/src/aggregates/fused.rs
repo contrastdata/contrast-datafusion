@@ -360,6 +360,8 @@ pub(super) struct FusedPlan {
     hash_cols: Vec<usize>,
     aggs: Vec<Agg>,
     topk: Option<(TopKHint, Count)>,
+    /// The keys, as bits, of whose values the results need only which are null.
+    counted_keys: u32,
     /// State words, the flags word included.
     w: usize,
     /// The state word of the flags, if any aggregate needs one.
@@ -844,6 +846,7 @@ pub(super) fn try_plan(agg: &AggregateExec, context: &TaskContext) -> Option<Fus
         hash_cols,
         aggs,
         topk,
+        counted_keys: agg.counted_keys,
         w,
         flags_off,
         outputs,
@@ -5049,6 +5052,27 @@ unsafe fn build_strings(
     }))
 }
 
+/// `n` empty strings, for a key of which only the nulls are read.
+fn empty_strings(data_type: &DataType, n: usize, nulls: Option<NullBuffer>) -> ArrayRef {
+    match data_type {
+        DataType::Utf8 => Arc::new(arrow::array::StringArray::new(
+            OffsetBuffer::new_zeroed(n),
+            Buffer::default(),
+            nulls,
+        )),
+        DataType::LargeUtf8 => Arc::new(arrow::array::LargeStringArray::new(
+            OffsetBuffer::new_zeroed(n),
+            Buffer::default(),
+            nulls,
+        )),
+        _ => Arc::new(arrow::array::StringViewArray::new(
+            vec![0u128; n].into(),
+            Vec::<Buffer>::new(),
+            nulls,
+        )),
+    }
+}
+
 /// A batch of the groups whose rows `[key][state]` are at the addresses `rows`; `masks` says
 /// which key columns of each are null.
 ///
@@ -5230,6 +5254,7 @@ unsafe fn build(
         }
     }
 
+    let counted = if state { 0 } else { plan.counted_keys };
     let array = |values: Values,
                  nulls: Option<NullBuffer>,
                  data_type: &DataType|
@@ -5271,7 +5296,11 @@ unsafe fn build(
         let nulls = valid
             .filter(|valid: &Vec<bool>| valid.iter().any(|valid| !valid))
             .map(NullBuffer::from);
-        let array = array(values, nulls, &col.data_type)?;
+        let array = if col.string && counted >> i & 1 != 0 {
+            empty_strings(&col.data_type, n, nulls)
+        } else {
+            array(values, nulls, &col.data_type)?
+        };
         columns.push(if col.natural == col.data_type {
             array
         } else {
