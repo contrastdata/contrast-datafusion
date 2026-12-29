@@ -30,6 +30,18 @@ use crate::cache::lru_queue::LruQueue;
 /// decoded batch holds by default, and ClickHouse's index granularity.
 pub const GRANULE_ROWS: usize = 8192;
 
+/// Experiment only: the rows of a granule, from `EXP_GRANULE_ROWS`.
+pub fn granule_rows() -> usize {
+    static ROWS: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+        std::env::var("EXP_GRANULE_ROWS")
+            .ok()
+            .and_then(|rows| rows.parse().ok())
+            .filter(|&rows| rows > 0)
+            .unwrap_or(GRANULE_ROWS)
+    });
+    *ROWS
+}
+
 /// A file and a filter, as a [`ConditionCache`] knows them.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ConditionKey {
@@ -135,7 +147,7 @@ impl ConditionEntry {
 
 /// The number of granules of `rows` rows.
 pub fn granules(rows: usize) -> usize {
-    rows.div_ceil(GRANULE_ROWS)
+    rows.div_ceil(granule_rows())
 }
 
 struct State {

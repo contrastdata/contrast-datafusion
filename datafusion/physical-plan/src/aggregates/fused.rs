@@ -77,7 +77,9 @@ use datafusion_functions_aggregate_common::accumulator::DecimalSumState;
 use datafusion_physical_expr::aggregate::AggregateFunctionExpr;
 use datafusion_physical_expr::expressions::{CastExpr, Column, Literal};
 use datafusion_physical_expr::{Partitioning, PhysicalExpr};
-use datafusion_physical_expr_common::distinct_views::distinct_view_counts;
+use datafusion_physical_expr_common::distinct_views::{
+    distinct_view_counts, distinct_views,
+};
 use futures::StreamExt;
 use futures::future::BoxFuture;
 use parking_lot::Mutex;
@@ -100,6 +102,13 @@ use crate::repartition::{REPARTITION_RANDOM_STATE, RepartitionExec};
 use crate::statistics::{StatisticsArgs, StatisticsContext};
 use crate::stream::RecordBatchStreamAdapter;
 use crate::{ExecutionPlan, ExecutionPlanProperties, SendableRecordBatchStream};
+
+fn exp_distinct_once() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var("EXP_DISTINCT_ONCE").is_ok_and(|v| v == "1")
+    });
+    *ON
+}
 
 /// Whether phase 1 aggregates rows before it partitions them.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -3676,6 +3685,31 @@ impl<const K: usize> Phase1<K> {
         skip: Option<Skip>,
         states: bool,
     ) -> Result<()> {
+        // Experiment only: without aggregates a value that repeats in a batch says nothing.
+        if skip.is_none()
+            && self.plan.aggs.is_empty()
+            && self.plan.string_count == 1
+            && exp_distinct_once()
+            && let [group] = groups
+            && group.null_count() == 0
+            && let Some(distinct) = distinct_views(group)?
+        {
+            let merged = group.len() - distinct.values.len();
+            if self.bypass_left > 0 {
+                self.bypassed(merged, 0);
+            } else {
+                self.window_rows += merged;
+                self.window_hits += merged;
+            }
+            return self.rows_skipping::<false, false>(
+                &[distinct.values],
+                args,
+                raw,
+                None,
+                states,
+                None,
+            );
+        }
         // A loop of the rows that asks whether to skip each costs one without.
         if skip.is_some() {
             self.rows_skipping::<true, false>(groups, args, raw, skip, states, None)

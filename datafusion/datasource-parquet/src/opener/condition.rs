@@ -41,7 +41,7 @@ use datafusion_common::Result;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_datasource::PartitionedFile;
 use datafusion_execution::cache::condition_cache::{
-    ConditionEntry, GRANULE_ROWS, granules,
+    ConditionEntry, granule_rows, granules,
 };
 use datafusion_physical_expr::ScalarFunctionExpr;
 use datafusion_physical_expr::expressions::DynamicFilterPhysicalExpr;
@@ -168,7 +168,7 @@ pub(super) fn condition_hashes(
     salts.sort_unstable();
     let top_k = scan.filter(|_| !salts.is_empty() && !unsalted).map(|scan| {
         let mut hasher = DefaultHasher::new();
-        GRANULE_ROWS.hash(&mut hasher);
+        granule_rows().hash(&mut hasher);
         fixed.hash(&mut hasher);
         salts.hash(&mut hasher);
         scan.hash(&mut hasher);
@@ -176,7 +176,7 @@ pub(super) fn condition_hashes(
     });
     let fixed = (!fixed.is_empty()).then(|| {
         let mut hasher = DefaultHasher::new();
-        GRANULE_ROWS.hash(&mut hasher);
+        granule_rows().hash(&mut hasher);
         fixed.hash(&mut hasher);
         hasher.finish()
     });
@@ -333,7 +333,7 @@ fn selected_rows(access: &RowGroupAccess, rows: usize) -> usize {
 fn granule_selection(unmatched: &[u64], rows: usize) -> RowSelection {
     let selectors = (0..granules(rows))
         .map(|granule| {
-            let len = GRANULE_ROWS.min(rows - granule * GRANULE_ROWS);
+            let len = granule_rows().min(rows - granule * granule_rows());
             if is_set(unmatched, granule) {
                 RowSelector::skip(len)
             } else {
@@ -371,8 +371,8 @@ fn read_granules(access: &RowGroupAccess, rows: usize) -> Vec<u64> {
                     let end = row + selector.row_count;
                     let mut start = row;
                     while start < end {
-                        let granule = start / GRANULE_ROWS;
-                        let granule_end = ((granule + 1) * GRANULE_ROWS).min(end);
+                        let granule = start / granule_rows();
+                        let granule_end = ((granule + 1) * granule_rows()).min(end);
                         read[granule] += granule_end - start;
                         start = granule_end;
                     }
@@ -380,7 +380,7 @@ fn read_granules(access: &RowGroupAccess, rows: usize) -> Vec<u64> {
                 row += selector.row_count;
             }
             for (granule, &read) in read.iter().enumerate() {
-                if read == GRANULE_ROWS.min(rows - granule * GRANULE_ROWS) {
+                if read == granule_rows().min(rows - granule * granule_rows()) {
                     set(&mut bits, granule);
                 }
             }
@@ -480,7 +480,7 @@ impl ConditionRecorder {
                 .partition_point(|&start| start <= row)
                 .saturating_sub(1);
             let start = self.row_group_starts[group];
-            let granule = (row - start) as usize / GRANULE_ROWS;
+            let granule = (row - start) as usize / granule_rows();
             set(&mut matched[group], granule);
             // The rows after it of the same granule, which mostly come next;
             // the last granule of a row group may end before the others do.
@@ -489,8 +489,8 @@ impl ConditionRecorder {
                 .get(group + 1)
                 .copied()
                 .unwrap_or(i64::MAX);
-            let first = start + (granule * GRANULE_ROWS) as i64;
-            let granule_rows = first..(first + GRANULE_ROWS as i64).min(end);
+            let first = start + (granule * granule_rows()) as i64;
+            let granule_rows = first..(first + granule_rows() as i64).min(end);
             i += 1 + rows[i + 1..]
                 .iter()
                 .take_while(|row| granule_rows.contains(row))
@@ -607,6 +607,7 @@ impl Stream for RecordingStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datafusion_execution::cache::condition_cache::GRANULE_ROWS;
 
     #[test]
     fn granules_read_in_full() {
