@@ -21,6 +21,9 @@ use arrow::{
 use datafusion_expr::DistinctHandling;
 use datafusion_expr::{EmitTo, GroupSelection, GroupsAccumulator};
 use datafusion_functions_aggregate_common::aggregate::groups_accumulator::accumulate::accumulate_multiple;
+use datafusion_functions_aggregate_common::sliding::{
+    MergeableAccumulator, MergingAccumulator,
+};
 use log::debug;
 
 use crate::covariance::CovarianceAccumulator;
@@ -102,6 +105,18 @@ impl AggregateUDFImpl for Correlation {
         Ok(Box::new(CorrelationAccumulator::try_new()?))
     }
 
+    fn create_sliding_accumulator(
+        &self,
+        acc_args: AccumulatorArgs,
+    ) -> Result<Box<dyn Accumulator>> {
+        if acc_args.is_distinct {
+            return self.accumulator(acc_args);
+        }
+        Ok(Box::new(MergingAccumulator::new(
+            CorrelationAccumulator::try_new()?,
+        )))
+    }
+
     fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
         let name = args.name;
         Ok(vec![
@@ -150,7 +165,7 @@ impl AggregateUDFImpl for Correlation {
 }
 
 /// An accumulator to compute correlation
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct CorrelationAccumulator {
     covar: CovarianceAccumulator,
     stddev1: StddevAccumulator,
@@ -165,6 +180,14 @@ impl CorrelationAccumulator {
             stddev1: StddevAccumulator::try_new(StatsType::Population)?,
             stddev2: StddevAccumulator::try_new(StatsType::Population)?,
         })
+    }
+}
+
+impl MergeableAccumulator for CorrelationAccumulator {
+    fn merge_from(&mut self, other: &Self) {
+        self.covar.merge_from(&other.covar);
+        self.stddev1.merge_from(&other.stddev1);
+        self.stddev2.merge_from(&other.stddev2);
     }
 }
 

@@ -25,6 +25,7 @@ pub mod merge_arrays;
 pub mod min_max;
 pub mod noop_accumulator;
 pub mod order;
+pub mod sliding;
 pub mod stats;
 pub mod tdigest;
 pub mod utils;

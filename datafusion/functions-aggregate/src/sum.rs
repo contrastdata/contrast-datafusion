@@ -34,6 +34,7 @@ use datafusion_expr::{
 use datafusion_functions_aggregate_common::accumulator::DecimalSumState;
 use datafusion_functions_aggregate_common::aggregate::groups_accumulator::prim_op::PrimitiveGroupsAccumulator;
 use datafusion_functions_aggregate_common::aggregate::sum_distinct::DistinctSumAccumulator;
+use datafusion_functions_aggregate_common::sliding::SlidingFloatSum;
 use datafusion_macros::user_doc;
 use datafusion_physical_expr::expressions::{CastExpr, Column};
 use std::mem::{size_of, size_of_val};
@@ -323,7 +324,9 @@ impl AggregateUDFImpl for Sum {
                 ),
             }
         } else {
-            // non‐distinct path: existing sliding sum
+            if args.return_field.data_type() == &DataType::Float64 {
+                return Ok(Box::<SlidingFloatSumAccumulator>::default());
+            }
             macro_rules! helper {
                 ($t:ty, $dt:expr) => {
                     Ok(Box::new(SlidingSumAccumulator::<$t>::new($dt.clone())))
@@ -575,6 +578,48 @@ impl<T: ArrowNumericType> Accumulator for SlidingSumAccumulator<T> {
 
     fn supports_retract_batch(&self) -> bool {
         true
+    }
+}
+
+/// [`SlidingSumAccumulator`] of floating-point values, whose subtraction is not exact.
+#[derive(Debug, Default)]
+struct SlidingFloatSumAccumulator {
+    sum: SlidingFloatSum,
+}
+
+impl Accumulator for SlidingFloatSumAccumulator {
+    fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        for value in values[0].as_primitive::<Float64Type>().iter().flatten() {
+            self.sum.add(value);
+        }
+        Ok(())
+    }
+
+    fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        for value in values[0].as_primitive::<Float64Type>().iter().flatten() {
+            self.sum.subtract(value);
+        }
+        Ok(())
+    }
+
+    fn supports_retract_batch(&self) -> bool {
+        true
+    }
+
+    fn evaluate(&mut self) -> Result<ScalarValue> {
+        Ok(ScalarValue::Float64(self.sum.value()))
+    }
+
+    fn size(&self) -> usize {
+        size_of_val(self)
+    }
+
+    fn state(&mut self) -> Result<Vec<ScalarValue>> {
+        Ok(vec![self.evaluate()?])
+    }
+
+    fn merge_batch(&mut self, _states: &[ArrayRef]) -> Result<()> {
+        internal_err!("the aggregate of a window frame has no states to merge")
     }
 }
 

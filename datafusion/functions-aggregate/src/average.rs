@@ -41,6 +41,7 @@ use datafusion_functions_aggregate_common::aggregate::groups_accumulator::lanes:
 use datafusion_functions_aggregate_common::aggregate::groups_accumulator::nulls::{
     filtered_null_mask, set_nulls,
 };
+use datafusion_functions_aggregate_common::sliding::SlidingFloatSum;
 use datafusion_functions_aggregate_common::utils::DecimalAverager;
 use datafusion_macros::user_doc;
 use log::debug;
@@ -340,6 +341,16 @@ impl AggregateUDFImpl for Avg {
                 }
             }
         }
+    }
+
+    fn create_sliding_accumulator(
+        &self,
+        acc_args: AccumulatorArgs,
+    ) -> Result<Box<dyn Accumulator>> {
+        if !acc_args.is_distinct && acc_args.return_type() == &DataType::Float64 {
+            return Ok(Box::<SlidingFloatAvgAccumulator>::default());
+        }
+        self.accumulator(acc_args)
     }
 
     fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
@@ -678,6 +689,55 @@ impl Accumulator for AvgAccumulator {
 
     fn supports_retract_batch(&self) -> bool {
         true
+    }
+}
+
+/// [`AvgAccumulator`] for frames that rows leave: floating-point subtraction is not exact.
+#[derive(Debug, Default)]
+struct SlidingFloatAvgAccumulator {
+    sum: SlidingFloatSum,
+}
+
+impl Accumulator for SlidingFloatAvgAccumulator {
+    fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        for value in values[0].as_primitive::<Float64Type>().iter().flatten() {
+            self.sum.add(value);
+        }
+        Ok(())
+    }
+
+    fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        for value in values[0].as_primitive::<Float64Type>().iter().flatten() {
+            self.sum.subtract(value);
+        }
+        Ok(())
+    }
+
+    fn supports_retract_batch(&self) -> bool {
+        true
+    }
+
+    fn evaluate(&mut self) -> Result<ScalarValue> {
+        let count = self.sum.count() as f64;
+        Ok(ScalarValue::Float64(
+            self.sum.value().map(|sum| sum / count),
+        ))
+    }
+
+    fn size(&self) -> usize {
+        size_of_val(self)
+    }
+
+    fn state(&mut self) -> Result<Vec<ScalarValue>> {
+        let count = (self.sum.count() > 0).then(|| self.sum.count());
+        Ok(vec![
+            ScalarValue::UInt64(count),
+            ScalarValue::Float64(self.sum.value()),
+        ])
+    }
+
+    fn merge_batch(&mut self, _states: &[ArrayRef]) -> Result<()> {
+        internal_err!("the aggregate of a window frame has no states to merge")
     }
 }
 

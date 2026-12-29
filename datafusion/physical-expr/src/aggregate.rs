@@ -32,7 +32,7 @@ use arrow::compute::SortOptions;
 use arrow::datatypes::{DataType, FieldRef, Schema, SchemaRef};
 use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::{
-    DFSchema, Result, ScalarValue, assert_or_internal_err, internal_err, not_impl_err,
+    DFSchema, Result, ScalarValue, assert_or_internal_err, internal_err,
 };
 use datafusion_expr::execution_props::ExecutionProps;
 use datafusion_expr::expr::{
@@ -47,6 +47,7 @@ use datafusion_functions_aggregate_common::accumulator::{
     AccumulatorArgs, StateFieldsArgs,
 };
 use datafusion_functions_aggregate_common::order::AggregateOrderSensitivity;
+use datafusion_functions_aggregate_common::sliding::RecomputingAccumulator;
 use datafusion_physical_expr_common::fingerprint::{Fingerprinter, NoFingerprint};
 use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
 use datafusion_physical_expr_common::sort_expr::{LexOrdering, PhysicalSortExpr};
@@ -944,54 +945,14 @@ impl AggregateFunctionExpr {
 
         let accumulator = self.fun.create_sliding_accumulator(args)?;
 
-        // Accumulators that have window frame startings different
-        // than `UNBOUNDED PRECEDING`, such as `1 PRECEDING`, need to
-        // implement retract_batch method in order to run correctly
-        // currently in DataFusion.
-        //
-        // If this `retract_batches` is not present, there is no way
-        // to calculate result correctly. For example, the query
-        //
-        // ```sql
-        // SELECT
-        //  SUM(a) OVER(ORDER BY a ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS sum_a
-        // FROM
-        //  t
-        // ```
-        //
-        // 1. First sum value will be the sum of rows between `[0, 1)`,
-        //
-        // 2. Second sum value will be the sum of rows between `[0, 2)`
-        //
-        // 3. Third sum value will be the sum of rows between `[1, 3)`, etc.
-        //
-        // Since the accumulator keeps the running sum:
-        //
-        // 1. First sum we add to the state sum value between `[0, 1)`
-        //
-        // 2. Second sum we add to the state sum value between `[1, 2)`
-        // (`[0, 1)` is already in the state sum, hence running sum will
-        // cover `[0, 2)` range)
-        //
-        // 3. Third sum we add to the state sum value between `[2, 3)`
-        // (`[0, 2)` is already in the state sum).  Also we need to
-        // retract values between `[0, 1)` by this way we can obtain sum
-        // between [1, 3) which is indeed the appropriate range.
-        //
-        // When we use `UNBOUNDED PRECEDING` in the query starting
-        // index will always be 0 for the desired range, and hence the
-        // `retract_batch` method will not be called. In this case
-        // having retract_batch is not a requirement.
-        //
-        // This approach is a bit different than window function
-        // approach. In window function (when they use a window frame)
-        // they get all the desired range during evaluation.
+        // The rows between the starts of two frames, such as those of `1 PRECEDING`, leave the
+        // accumulator through `retract_batch`. One without it aggregates each frame anew.
+        // Frames that start at `UNBOUNDED PRECEDING` only gain rows and do not come here.
         if !accumulator.supports_retract_batch() {
-            return not_impl_err!(
-                "Aggregate can not be used as a sliding accumulator because \
-                     `retract_batch` is not implemented: {}",
-                self.name
-            );
+            let aggregate = self.clone();
+            return Ok(Box::new(RecomputingAccumulator::new(move || {
+                aggregate.create_accumulator()
+            })));
         }
         Ok(accumulator)
     }
@@ -1284,6 +1245,7 @@ mod tests {
 
     use arrow::datatypes::Field;
     use datafusion_common::metadata::FieldMetadata;
+    use datafusion_common::not_impl_err;
     use datafusion_expr::{
         AggregateUDFImpl, Signature, Volatility, col, test::function_stub::sum,
     };

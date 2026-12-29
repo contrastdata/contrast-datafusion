@@ -107,6 +107,10 @@ name = "sliding_max"
 harness = false
 
 [[bench]]
+name = "sliding_float"
+harness = false
+
+[[bench]]
 name = "variance"
 harness = false
 
