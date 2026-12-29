@@ -552,7 +552,12 @@ impl PushDecoderStreamState {
     /// when the per-row filter installed for the first planned row group does not suit
     /// the row group the decoder will actually read first, which the boundary toggle
     /// in [`Self::transition`] has to fix before any data is pushed.
-    pub(crate) fn start_first_fetch(&mut self) -> Result<()> {
+    ///
+    /// The decoder needs no data for a filter whose column's decoded batches are cached,
+    /// and would evaluate it right away. With `filter_may_change`, as for a TopK whose
+    /// other files are still being read, that is left to the stream: the bound is tighter
+    /// by then, and the scan reads the other columns of fewer row groups.
+    pub(crate) fn start_first_fetch(&mut self, filter_may_change: bool) -> Result<()> {
         if self.row_group_pruner.is_some()
             || tokio::runtime::Handle::try_current().is_err()
         {
@@ -569,7 +574,16 @@ impl PushDecoderStreamState {
             }
         }
         let decoder = self.decoder.as_mut().expect("decoder present");
-        match decoder.try_next_reader()? {
+        let first = if filter_may_change && self.filter_installed {
+            let ranges = decoder.next_request()?;
+            if ranges.is_empty() {
+                return Ok(());
+            }
+            DecodeResult::NeedsData(ranges)
+        } else {
+            decoder.try_next_reader()?
+        };
+        match first {
             DecodeResult::NeedsData(ranges) => {
                 let prefetched = self
                     .prefetch

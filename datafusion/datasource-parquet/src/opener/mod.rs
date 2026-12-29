@@ -2774,6 +2774,12 @@ impl RowGroupsPrunedParquetOpen {
                 }
                 _ => None,
             };
+        let filter_may_change = prepared.predicate.as_ref().is_some_and(|predicate| {
+            matches!(
+                DynamicFilterTracking::classify(predicate),
+                DynamicFilterTracking::Watching(_)
+            )
+        });
         let row_groups_pruned_dynamic = prepared
             .file_metrics
             .row_groups_pruned_dynamic_filter
@@ -2835,7 +2841,7 @@ impl RowGroupsPrunedParquetOpen {
             prefetch_plan,
             stop: prepared.parquet_file_reader_factory.scan_stop(),
         };
-        stream.start_first_fetch()?;
+        stream.start_first_fetch(filter_may_change)?;
         let mut stream = stream.into_stream();
         if coalesce {
             stream = coalesce_batches(stream, batch_size, prepared.limit);
@@ -3250,7 +3256,7 @@ mod test {
         ParquetFileReaderFactory, ParquetFileSchemaProvider, ParquetRowSelection,
         RowGroupAccess,
     };
-    use arrow::array::{Array, AsArray, RecordBatch, record_batch};
+    use arrow::array::{Array, ArrayRef, AsArray, RecordBatch, record_batch};
     use arrow::buffer::BooleanBuffer;
     use arrow::datatypes::{DataType, Field, Int32Type, Schema, SchemaRef};
     use bytes::{BufMut, Bytes, BytesMut};
@@ -3295,6 +3301,7 @@ mod test {
         ColumnChunkMetaData, FileMetaData, KeyValue, ParquetMetaData,
         ParquetMetaDataReader,
     };
+    use parquet::file::page_cache::{ArrayCache, BatchKey, PageCache};
     use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
     use parquet::file::writer::SerializedFileWriter;
     use parquet::schema::parser::parse_message_type;
@@ -5741,6 +5748,112 @@ mod test {
                 // The row filter reads the whole row group before the first batch.
                 assert!(if filtered { read == 0 } else { read < rows });
             }
+        }
+    }
+
+    /// The decoded batches of a file, all that a scan offers.
+    #[derive(Debug, Default)]
+    struct KeptBatches(std::sync::Mutex<HashMap<BatchKey, ArrayRef>>);
+
+    impl ArrayCache for KeptBatches {
+        fn get(&self, key: &BatchKey) -> Option<ArrayRef> {
+            self.0.lock().unwrap().get(key).cloned()
+        }
+
+        fn offer(&self, key: &BatchKey, batch: &ArrayRef) {
+            self.0.lock().unwrap().insert(*key, Arc::clone(batch));
+        }
+    }
+
+    /// A page cache of nothing but decoded batches.
+    #[derive(Debug)]
+    struct BatchesOnly(Arc<KeptBatches>);
+
+    impl PageCache for BatchesOnly {
+        fn get(&self, _offset: u64) -> Option<Bytes> {
+            None
+        }
+
+        fn offer(&self, _offset: u64, _page: &Bytes) {}
+
+        fn arrays(&self) -> Option<Arc<dyn ArrayCache>> {
+            Some(Arc::clone(&self.0) as _)
+        }
+    }
+
+    /// A [`RecordingReaderFactory`] whose scans keep decoded batches.
+    #[derive(Debug)]
+    struct KeepingReaderFactory {
+        inner: RecordingReaderFactory,
+        kept: Arc<KeptBatches>,
+    }
+
+    impl ParquetFileReaderFactory for KeepingReaderFactory {
+        fn create_reader(
+            &self,
+            partition_index: usize,
+            partitioned_file: PartitionedFile,
+            metadata_size_hint: Option<usize>,
+            metrics: &ExecutionPlanMetricsSet,
+        ) -> Result<Box<dyn AsyncFileReader + Send>> {
+            self.inner.create_reader(
+                partition_index,
+                partitioned_file,
+                metadata_size_hint,
+                metrics,
+            )
+        }
+
+        fn page_cache(&self, _file: &PartitionedFile) -> Option<Arc<dyn PageCache>> {
+            Some(Arc::new(BatchesOnly(Arc::clone(&self.kept))))
+        }
+    }
+
+    /// A file that is opened ahead is filtered by the bound a TopK has when the
+    /// scan reaches the file, also if the filter's column is at hand already.
+    #[tokio::test]
+    async fn test_a_file_opened_ahead_is_filtered_by_the_latest_bound() {
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let a: Vec<_> = (0..100).map(Some).collect();
+        let batch = record_batch!(("a", Int32, a.clone()), ("b", Int32, a)).unwrap();
+        let schema = batch.schema();
+        let size =
+            write_parquet_batches(Arc::clone(&store), "test.parquet", vec![batch], None)
+                .await;
+        let file = PartitionedFile::new("test.parquet".to_string(), size as u64);
+        let kept = Arc::new(KeptBatches::default());
+        let accesses = Arc::new(std::sync::Mutex::new(vec![]));
+        for column_at_hand in [false, true] {
+            let filter = Arc::new(DynamicFilterPhysicalExpr::new(
+                vec![logical2physical(&col("a"), &schema)],
+                logical2physical(&lit(true), &schema),
+            ));
+            let opener = ParquetMorselizerBuilder::new()
+                .with_store(Arc::clone(&store))
+                .with_schema(Arc::clone(&schema))
+                .with_projection_indices(&[1])
+                .with_parquet_file_reader_factory(Arc::new(KeepingReaderFactory {
+                    inner: RecordingReaderFactory {
+                        inner: DefaultParquetFileReaderFactory::new(Arc::clone(&store)),
+                        accesses: Arc::clone(&accesses),
+                        reach: Default::default(),
+                    },
+                    kept: Arc::clone(&kept),
+                }))
+                .with_predicate(Arc::clone(&filter) as _)
+                .with_pushdown_filters(true)
+                .build();
+            accesses.lock().unwrap().clear();
+            let stream = open_file(&opener, file.clone()).await.unwrap();
+            // No row passes, which the file's statistics cannot tell.
+            let none = (col("a") % lit(8)).lt(lit(0));
+            filter.update(logical2physical(&none, &schema)).unwrap();
+            let batches: Vec<_> = stream.try_collect().await.unwrap();
+            assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+            // At most `a` is read, and `b` never.
+            let accesses = accesses.lock().unwrap();
+            assert_eq!(accesses.len(), usize::from(!column_at_hand), "{accesses:?}");
+            assert!(!kept.0.lock().unwrap().is_empty());
         }
     }
 
