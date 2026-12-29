@@ -5793,7 +5793,9 @@ impl Phase2 {
 
     fn for_output(plan: Arc<FusedPlan>, held: &MemoryReservation) -> Self {
         let topk = TopKBound::try_new(&plan, held);
+        // Raw rows, which `take_apart` knows nothing of, are for keys without strings.
         let alike = plan.string_count != 0
+            && plan.raw.is_none()
             && topk.as_ref().is_some_and(|topk| topk.grows(&plan))
             && plan
                 .aggs
