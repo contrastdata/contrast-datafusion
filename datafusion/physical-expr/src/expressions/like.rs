@@ -4,8 +4,11 @@
 
 use crate::PhysicalExpr;
 use crate::expressions::Literal;
-use arrow::array::{Array, ArrayRef, AsArray, BooleanArray, StringArrayType};
-use arrow::buffer::BooleanBuffer;
+use arrow::array::{
+    Array, ArrayRef, AsArray, BooleanArray, ByteView, MAX_INLINE_VIEW_LEN,
+    StringArrayType,
+};
+use arrow::buffer::{BooleanBuffer, Buffer};
 use arrow::datatypes::{DataType, Schema};
 use arrow::record_batch::RecordBatch;
 use datafusion_common::utils::repeated_views::evaluate_repeated;
@@ -26,6 +29,83 @@ pub struct LikeExpr {
     pattern: Arc<dyn PhysicalExpr>,
     /// The segments of a literal pattern that match by substring search.
     segments: Option<LikeSegments>,
+    /// The string that a literal pattern looks for anywhere in a value.
+    contains: Option<Contains>,
+}
+
+/// A case-sensitive `LIKE` pattern of one literal segment between two `%`.
+#[derive(Debug)]
+struct Contains(Finder<'static>);
+
+impl PartialEq for Contains {
+    fn eq(&self, _other: &Self) -> bool {
+        // The pattern it is derived from is compared.
+        true
+    }
+}
+
+impl Eq for Contains {}
+
+impl Contains {
+    fn try_new(pattern: &str) -> Option<Self> {
+        let segment = pattern.strip_prefix('%')?.strip_suffix('%')?;
+        (!segment.is_empty() && !segment.contains(['%', '_', '\\']))
+            .then(|| Self(Finder::new(segment).into_owned()))
+    }
+
+    /// Whether each of `views` contains the segment, found by one search of all the bytes of
+    /// `buffers`: strings that share their bytes are searched once, and where the segment is
+    /// rare, as it is in most batches, hardly any string is looked at. `None` where that may
+    /// cost more than a search of each string: if the buffers hold much besides the strings,
+    /// as after a filter, or if many strings match.
+    fn evaluate(&self, views: &[u128], buffers: &[Buffer]) -> Option<BooleanBuffer> {
+        const INLINE: usize = MAX_INLINE_VIEW_LEN as usize;
+        let length = |view: u128| view as u32 as usize;
+        let needle = self.0.needle().len();
+        let used = views
+            .iter()
+            .map(|view| length(*view))
+            .filter(|length| *length > INLINE)
+            .sum::<usize>();
+        if buffers.iter().map(Buffer::len).sum::<usize>() > used + used / 8 {
+            return None;
+        }
+        // Where the segment starts in each buffer.
+        let mut most = views.len() / 8;
+        let mut hits = Vec::with_capacity(buffers.len());
+        for buffer in buffers {
+            let mut starts: Vec<usize> = vec![];
+            let mut from = 0;
+            while let Some(position) = self.0.find(&buffer[from..]) {
+                most = most.checked_sub(1)?;
+                starts.push(from + position);
+                // One hit can hide another that overlaps it and lies in the next string.
+                from += position + 1;
+            }
+            hits.push(starts);
+        }
+        if needle > INLINE && hits.iter().all(Vec::is_empty) {
+            return Some(BooleanBuffer::new_unset(views.len()));
+        }
+        Some(BooleanBuffer::collect_bool(views.len(), |row| {
+            let view = views[row];
+            let length = length(view);
+            if length < needle {
+                false
+            } else if length <= INLINE {
+                self.0.find(&view.to_le_bytes()[4..4 + length]).is_some()
+            } else {
+                let view = ByteView::from(view);
+                let start = view.offset as usize;
+                let hits = &hits[view.buffer_index as usize];
+                // The hit has to end in the string, too.
+                !hits.is_empty()
+                    && hits
+                        .get(hits.partition_point(|hit| *hit < start))
+                        .is_some_and(|hit| hit + needle <= start + length)
+            }
+        }))
+    }
 }
 
 /// A case-sensitive `LIKE` pattern of at least two literal segments between
@@ -143,17 +223,19 @@ impl LikeExpr {
         expr: Arc<dyn PhysicalExpr>,
         pattern: Arc<dyn PhysicalExpr>,
     ) -> Self {
-        let segments = pattern
+        let literal = pattern
             .downcast_ref::<Literal>()
             .filter(|_| !case_insensitive)
-            .and_then(|literal| literal.value().try_as_str().flatten())
-            .and_then(LikeSegments::try_new);
+            .and_then(|literal| literal.value().try_as_str().flatten());
+        let segments = literal.and_then(LikeSegments::try_new);
+        let contains = literal.and_then(Contains::try_new);
         Self {
             negated,
             case_insensitive,
             expr,
             pattern,
             segments,
+            contains,
         }
     }
 
@@ -219,6 +301,7 @@ impl PhysicalExpr for LikeExpr {
             pattern: _,
             // What a literal pattern compiles to.
             segments: _,
+            contains: _,
         } = self;
         state.write_bool(*negated);
         state.write_bool(*case_insensitive);
@@ -235,6 +318,14 @@ impl PhysicalExpr for LikeExpr {
 
     fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
         let lhs = self.expr.evaluate(batch)?;
+        if let (Some(contains), ColumnarValue::Array(array)) = (&self.contains, &lhs)
+            && let Some(array) = array.as_string_view_opt()
+            && let Some(found) = contains.evaluate(array.views(), array.data_buffers())
+        {
+            let found = if self.negated { !&found } else { found };
+            let result = BooleanArray::new(found, array.nulls().cloned());
+            return Ok(ColumnarValue::Array(Arc::new(result)));
+        }
         let rhs = self.pattern.evaluate(batch)?;
         if let (ColumnarValue::Array(array), ColumnarValue::Scalar(_)) = (&lhs, &rhs) {
             let repeated = evaluate_repeated(array, |distinct| {
@@ -284,6 +375,7 @@ impl PhysicalExpr for LikeExpr {
             expr,
             pattern,
             segments: _, // Derived from the pattern.
+            contains: _, // Likewise.
         } = self;
 
         Ok(Some(protobuf::PhysicalExprNode {
@@ -443,6 +535,82 @@ mod test {
                     assert_eq!(found.as_ref(), expected.as_ref(), "{pattern} {negated}");
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_search_of_the_buffers_finds_what_one_of_each_string_does() -> Result<()> {
+        // Letters so few that segments overlap, and cross from one string to the next.
+        let mut state = 1u64;
+        let mut text = |length: usize| {
+            let letters = (0..length).map(|_| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                ['a', 'a', 'b'][(state >> 40) as usize % 3]
+            });
+            letters.collect::<String>()
+        };
+        let strings = (0..500).map(|i| text(i * 7 % 31)).collect::<Vec<_>>();
+        let rows = (0..3000).map(|row| (row * 11 + row / 9) % strings.len());
+        let of = |row: usize| (row % 13 != 0).then(|| strings[row].as_str());
+        let plain = StringArray::from_iter(rows.clone().map(of));
+        // Strings back to back in two buffers, each once, though rows share them.
+        let mut buffers = [vec![], vec![]];
+        let views = strings.iter().enumerate().map(|(i, string)| {
+            let buffer = &mut buffers[i / 300];
+            let offset = buffer.len() as u32;
+            if string.len() > 12 {
+                buffer.extend_from_slice(string.as_bytes());
+            }
+            make_view(string.as_bytes(), (i / 300) as u32, offset)
+        });
+        let views = views.collect::<Vec<_>>();
+        let shared = StringViewArray::try_new(
+            rows.clone().map(|row| views[row]).collect(),
+            buffers.map(Buffer::from).to_vec(),
+            Some(rows.clone().map(|row| row % 13 != 0).collect()),
+        )?;
+        let mut searched = 0;
+        for segment in ["aaaaaaaa", "abaabaab", "aaaaaaaaaaaab", "absent", "a"] {
+            let pattern = format!("%{segment}%");
+            let contains = Contains::try_new(&pattern).expect("one segment");
+            let found = contains.evaluate(shared.views(), shared.data_buffers());
+            searched += usize::from(found.is_some());
+            for negated in [false, true] {
+                let evaluate = |array: ArrayRef, literal: ScalarValue| {
+                    let field = Field::new("a", array.data_type().clone(), true);
+                    let schema = Arc::new(Schema::new(vec![field]));
+                    let expr =
+                        LikeExpr::new(negated, false, col("a", &schema)?, lit(literal));
+                    let rows = array.len();
+                    let batch = RecordBatch::try_new(schema, vec![array])?;
+                    expr.evaluate(&batch)?.into_array(rows)
+                };
+                assert_eq!(
+                    evaluate(
+                        Arc::new(shared.clone()),
+                        ScalarValue::Utf8View(Some(pattern.clone()))
+                    )?
+                    .as_ref(),
+                    evaluate(
+                        Arc::new(plain.clone()),
+                        ScalarValue::Utf8(Some(pattern.clone()))
+                    )?
+                    .as_ref(),
+                    "{pattern} {negated}"
+                );
+            }
+        }
+        // All but the segment that nearly every string has.
+        assert_eq!(searched, 4);
+        // Not where the buffers hold much that no row reads.
+        let few = shared.slice(0, 100);
+        let contains = Contains::try_new("%absent%").expect("one segment");
+        assert!(contains.evaluate(few.views(), few.data_buffers()).is_none());
+        for pattern in ["%", "%%", "a%", "%a", "%a_b%", "%a%b%", "%a\\%b%"] {
+            assert!(Contains::try_new(pattern).is_none(), "{pattern}");
         }
         Ok(())
     }
