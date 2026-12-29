@@ -467,6 +467,7 @@ impl RowGroupAccessPlanFilter {
         row_group_bloom_filters: &[BloomFilterStatistics],
     ) -> bool {
         let mut pruned = false;
+        let mut bounds_may_match = false;
         // scoped timer updates on drop
         let _timer_guard = metrics.bloom_filter_eval_time.timer();
 
@@ -490,15 +491,24 @@ impl RowGroupAccessPlanFilter {
                 continue;
             }
 
-            // Can this group be pruned?
-            let prune_group = match predicate.prune(stats) {
-                Ok(values) => !values[0],
-                Err(e) => {
-                    log::debug!(
-                        "Error evaluating row group predicate on bloom filter: {e}"
-                    );
-                    metrics.predicate_evaluation_errors.add(1);
-                    continue;
+            // Bloom statistics supply only membership. Once a group survives,
+            // the bounds predicate has accepted an all-unknown batch, identical
+            // for every group. Only membership can rule out subsequent groups.
+            let prune_group = if bounds_may_match {
+                stats.rules_out(predicate.literal_guarantees())
+            } else {
+                match predicate.prune(stats) {
+                    Ok(values) => {
+                        bounds_may_match = values[0];
+                        !values[0]
+                    }
+                    Err(e) => {
+                        log::debug!(
+                            "Error evaluating row group predicate on bloom filter: {e}"
+                        );
+                        metrics.predicate_evaluation_errors.add(1);
+                        continue;
+                    }
                 }
             };
 
@@ -2015,8 +2025,13 @@ mod tests {
             .build(expr)
             .unwrap();
 
-        // Row group 0 has no bloom filter; row group 1 has a bloom filter
-        // whose values do not include 15, so it can be pruned.
+        // Group 0 may match, group 1 lacks a filter and group 2 rules out 15.
+        // Reusing the bounds result must still check group 2's membership.
+        let mut present = Sbbf::new_with_ndv_fpp(10, 0.01).unwrap();
+        present.insert(&15_i32);
+        let mut possible_match = BloomFilterStatistics::new();
+        possible_match.insert("c1", present, int32_column("c1"));
+
         let mut sbbf = Sbbf::new_with_ndv_fpp(10, 0.01).unwrap();
         sbbf.insert(&1_i32);
         sbbf.insert(&2_i32);
@@ -2024,18 +2039,20 @@ mod tests {
         with_bloom_filter.insert("c1", sbbf, int32_column("c1"));
 
         let metrics = parquet_file_metrics();
-        let mut row_groups = RowGroupAccessPlanFilter::new(ParquetAccessPlan::new_all(2));
+        let mut row_groups = RowGroupAccessPlanFilter::new(ParquetAccessPlan::new_all(3));
         row_groups.prune_by_bloom_filters(
             &pruning_predicate,
             &metrics,
-            &[BloomFilterStatistics::new(), with_bloom_filter],
+            &[
+                possible_match,
+                BloomFilterStatistics::new(),
+                with_bloom_filter,
+            ],
         );
 
-        // The bloom-filter-less row group is kept without evaluation while
-        // the row group with a bloom filter is still evaluated and pruned.
-        assert_pruned(row_groups, ExpectedPruning::Some(vec![0]));
+        assert_pruned(row_groups, ExpectedPruning::Some(vec![0, 1]));
         assert_eq!(metrics.row_groups_pruned_bloom_filter.pruned(), 1);
-        assert_eq!(metrics.row_groups_pruned_bloom_filter.matched(), 0);
+        assert_eq!(metrics.row_groups_pruned_bloom_filter.matched(), 1);
     }
 
     #[test]
