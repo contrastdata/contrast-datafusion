@@ -14,9 +14,9 @@
 //! granules of [`GRANULE_ROWS`] rows without a match would, and otherwise only
 //! those: see [`ConditionEntry::skippable`]. An entry only ever says that rows
 //! can be skipped: a part it does not name may or may not match, so an entry
-//! that a scan has filled in part, or not at all, is never wrong. Data files do not change once written, so
-//! entries are not invalidated; one whose file is gone is evicted as the
-//! least recently used.
+//! that a scan has filled in part, or not at all, is never wrong. Data files do
+//! not change once written, so entries are not invalidated; one whose file is
+//! gone is evicted as the least recently used.
 
 use std::fmt::{self, Debug, Formatter};
 use std::mem::size_of;
@@ -126,7 +126,7 @@ impl ConditionEntry {
 
     /// The parts of `row_group` that a scan should skip, one bit per part, if
     /// there are any: those that no row of satisfies the filter, if they leave
-    /// the scan at most one in [`LEAST_GAIN`] of the rows that it would read by
+    /// the scan at most one in `LEAST_GAIN` of the rows that it would read by
     /// skipping whole granules only; otherwise the parts of those granules.
     pub fn skippable(&self, row_group: usize) -> Option<Vec<u64>> {
         let parts = self.row_groups.get(row_group)?.lock();
