@@ -8,8 +8,7 @@ use crate::planner::{ContextProvider, PlannerContext, SqlToRel};
 
 use arrow::datatypes::{Schema, SchemaRef};
 use datafusion_common::{
-    Result, TableReference, not_impl_err, plan_err,
-    tree_node::{TreeNode, TreeNodeRecursion},
+    Result, TableReference, not_impl_err, plan_err, tree_node::TreeNodeRecursion,
 };
 use datafusion_expr::{
     LogicalPlan, LogicalPlanBuilder, MaterializedCte, MaterializedCteId,
@@ -257,12 +256,13 @@ fn nullable_schema(schema: &Schema) -> SchemaRef {
     ))
 }
 
+/// Whether `plan`, or a subquery in it, reads the work table.
 fn has_work_table_reference(
     plan: &LogicalPlan,
     work_table_source: &Arc<dyn TableSource>,
 ) -> bool {
     let mut has_reference = false;
-    plan.apply(|node| {
+    plan.apply_with_subqueries(|node| {
         if let LogicalPlan::TableScan(scan) = node
             && Arc::ptr_eq(&scan.source, work_table_source)
         {

@@ -63,9 +63,9 @@ use datafusion_common::format::{
 };
 use datafusion_common::scalar::ScalarStructBuilder;
 use datafusion_common::{
-    Column, Constraints, DFSchema, DFSchemaRef, DataFusionError, Result, ScalarValue,
-    SplitPoint, TableReference, internal_datafusion_err, internal_err, not_impl_err,
-    plan_err,
+    Column, Constraints, DFSchema, DFSchemaRef, DataFusionError, RecursionLimits, Result,
+    ScalarValue, SplitPoint, TableReference, internal_datafusion_err, internal_err,
+    not_impl_err, plan_err,
 };
 use datafusion_execution::TaskContext;
 use datafusion_expr::dml::CopyTo;
@@ -82,9 +82,9 @@ use datafusion_expr::logical_plan::{
 use datafusion_expr::{
     Accumulator, AggregateUDF, ColumnarValue, DmlStatement, ExprFunctionExt,
     ExprSchemable, HigherOrderUDF, LimitEffect, Literal, LogicalPlan, LogicalPlanBuilder,
-    Operator, PartitionEvaluator, RangePartitioning, Repartition, ScalarUDF, Signature,
-    TryCast, Volatility, WindowFrame, WindowFrameBound, WindowFrameUnits,
-    WindowFunctionDefinition, WindowUDF, WindowUDFImpl, WriteOp,
+    Operator, PartitionEvaluator, RangePartitioning, RecursiveQuery, Repartition,
+    ScalarUDF, Signature, TryCast, Volatility, WindowFrame, WindowFrameBound,
+    WindowFrameUnits, WindowFunctionDefinition, WindowUDF, WindowUDFImpl, WriteOp,
 };
 use datafusion_functions_aggregate::average::avg_udaf;
 use datafusion_functions_aggregate::expr_fn::{
@@ -3612,6 +3612,27 @@ async fn roundtrip_recursive_query() {
         format!("{}", pretty_format_batches(&output).unwrap()),
         format!("{}", pretty_format_batches(&output_round_trip).unwrap())
     );
+}
+
+#[tokio::test]
+async fn roundtrip_recursive_query_limits() -> Result<()> {
+    let limits = RecursionLimits {
+        levels: Some(100),
+        rows: None,
+    };
+    let ctx = SessionContext::new();
+    let term = Arc::new(ctx.sql("SELECT 1 AS n").await?.logical_plan().clone());
+    let query = RecursiveQuery::try_new("t".to_string(), Arc::clone(&term), term, false)?
+        .with_limits(limits);
+    let plan = LogicalPlan::RecursiveQuery(query);
+    let bytes = logical_plan_to_bytes(&plan)?;
+    let LogicalPlan::RecursiveQuery(query) =
+        logical_plan_from_bytes(&bytes, &ctx.task_ctx())?
+    else {
+        return internal_err!("expected a recursive query");
+    };
+    assert_eq!(query.limits, limits);
+    Ok(())
 }
 
 #[tokio::test]

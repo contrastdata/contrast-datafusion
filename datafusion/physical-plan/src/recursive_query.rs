@@ -27,7 +27,8 @@ use arrow::record_batch::RecordBatch;
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion_common::{
-    Result, exec_datafusion_err, internal_datafusion_err, not_impl_err,
+    DataFusionError, RecursionLimits, Result, exec_datafusion_err,
+    internal_datafusion_err,
 };
 use datafusion_execution::TaskContext;
 use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
@@ -48,9 +49,10 @@ use futures::{Stream, StreamExt, ready};
 /// iteration will be available in a "working table" (not a real table,
 /// can be only accessed using a continuance operation).
 ///
-/// Note that there won't be any limit or checks applied to detect
-/// an infinite recursion, so it is up to the planner to ensure that
-/// it won't happen.
+/// The recursive term may refer to the working table more than once.
+///
+/// A recursion that never ends runs until one of its [`RecursionLimits`]
+/// is reached or no more rows are read. There are no limits by default.
 #[derive(Debug, Clone)]
 pub struct RecursiveQueryExec {
     /// Name of the query handler
@@ -63,6 +65,10 @@ pub struct RecursiveQueryExec {
     recursive_term: Arc<dyn ExecutionPlan>,
     /// Distinction
     is_distinct: bool,
+    /// How far the recursion may go before the query fails
+    limits: RecursionLimits,
+    /// The number of rows after which the query ends
+    fetch: Option<usize>,
     /// Execution metrics
     metrics: ExecutionPlanMetricsSet,
     /// Cache holding plan properties like equivalences, output partitioning etc.
@@ -90,10 +96,24 @@ impl RecursiveQueryExec {
             static_term,
             recursive_term,
             is_distinct,
+            limits: RecursionLimits::default(),
+            fetch: None,
             work_table,
             metrics: ExecutionPlanMetricsSet::new(),
             cache: Arc::new(cache),
         })
+    }
+
+    /// Returns this query with `limits` on its recursion
+    pub fn with_limits(mut self, limits: RecursionLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// Returns this query ending after `fetch` rows
+    pub fn with_fetch(mut self, fetch: Option<usize>) -> Self {
+        self.fetch = fetch;
+        self
     }
 
     /// Ref to name
@@ -114,6 +134,11 @@ impl RecursiveQueryExec {
     /// is distinct
     pub fn is_distinct(&self) -> bool {
         self.is_distinct
+    }
+
+    /// How far the recursion may go before the query fails
+    pub fn limits(&self) -> RecursionLimits {
+        self.limits
     }
 
     /// This function creates the cache object that stores the plan properties such as schema, equivalence properties, ordering, partitioning, etc.
@@ -182,7 +207,7 @@ impl ExecutionPlan for RecursiveQueryExec {
             Arc::clone(&children[1]),
             self.is_distinct,
         )
-        .map(|e| Arc::new(e) as _)
+        .map(|e| Arc::new(e.with_limits(self.limits).with_fetch(self.fetch)) as _)
     }
 
     fn with_new_children(
@@ -215,8 +240,18 @@ impl ExecutionPlan for RecursiveQueryExec {
             Arc::clone(&self.recursive_term),
             static_stream,
             self.is_distinct,
+            self.limits,
+            self.fetch,
             baseline_metrics,
         )?))
+    }
+
+    fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
+        Some(Arc::new(self.clone().with_fetch(limit)))
+    }
+
+    fn fetch(&self) -> Option<usize> {
+        self.fetch
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -234,9 +269,13 @@ impl DisplayAs for RecursiveQueryExec {
             DisplayFormatType::Default | DisplayFormatType::Verbose => {
                 write!(
                     f,
-                    "RecursiveQueryExec: name={}, is_distinct={}",
-                    self.name, self.is_distinct
-                )
+                    "RecursiveQueryExec: name={}, is_distinct={}{}",
+                    self.name, self.is_distinct, self.limits
+                )?;
+                match self.fetch {
+                    Some(fetch) => write!(f, ", fetch={fetch}"),
+                    None => Ok(()),
+                }
             }
             DisplayFormatType::TreeRender => {
                 // TODO: collect info
@@ -285,18 +324,29 @@ struct RecursiveQueryStream {
     reservation: MemoryReservation,
     /// If the distinct flag is set, then we use this hash table to remove duplicates from result and work tables
     distinct_deduplicator: Option<DistinctDeduplicator>,
+    /// How far the recursion may go before the query fails
+    limits: RecursionLimits,
+    /// The number of rows after which the query ends
+    fetch: Option<usize>,
+    /// The level whose rows are being read: 0 for the static term
+    level: usize,
+    /// The number of rows of all levels so far
+    rows: usize,
     /// Metrics.
     baseline_metrics: BaselineMetrics,
 }
 
 impl RecursiveQueryStream {
     /// Create a new recursive query stream
+    #[expect(clippy::too_many_arguments)]
     fn new(
         task_context: Arc<TaskContext>,
         work_table: Arc<WorkTable>,
         recursive_term: Arc<dyn ExecutionPlan>,
         static_stream: SendableRecordBatchStream,
         is_distinct: bool,
+        limits: RecursionLimits,
+        fetch: Option<usize>,
         baseline_metrics: BaselineMetrics,
     ) -> Result<Self> {
         let schema = static_stream.schema();
@@ -315,6 +365,10 @@ impl RecursiveQueryStream {
             buffer: vec![],
             reservation,
             distinct_deduplicator,
+            limits,
+            fetch,
+            level: 0,
+            rows: 0,
             baseline_metrics,
         })
     }
@@ -332,12 +386,51 @@ impl RecursiveQueryStream {
             batch = deduplicator.deduplicate(&batch)?;
         }
 
+        if batch.num_rows() > 0 {
+            if let Err(e) = self.limits.check_level(self.level) {
+                return self.fail(e);
+            }
+            self.rows += batch.num_rows();
+            match self.fetch {
+                Some(fetch) if self.rows >= fetch => {
+                    // No other row is read, so the recursion ends here.
+                    let end = batch.num_rows() - (self.rows - fetch);
+                    let batch = batch.slice(0, end);
+                    self.finish();
+                    (&batch).record_output(&baseline_metrics);
+                    return Poll::Ready(Some(Ok(batch)));
+                }
+                Some(_) => {}
+                None => {
+                    if let Err(e) = self.limits.check_rows(self.rows) {
+                        return self.fail(e);
+                    }
+                }
+            }
+        }
+
         if let Err(e) = self.reservation.try_grow(batch.get_array_memory_size()) {
             return Poll::Ready(Some(Err(e)));
         }
         self.buffer.push(batch.clone());
         (&batch).record_output(&baseline_metrics);
         Poll::Ready(Some(Ok(batch)))
+    }
+
+    /// End the query, dropping the plans and rows that it holds.
+    fn finish(&mut self) {
+        self.static_stream = None;
+        self.recursive_stream = None;
+        self.work_table.clear();
+        self.buffer.clear();
+        self.reservation.free();
+        self.distinct_deduplicator = None;
+    }
+
+    /// End the query with an error.
+    fn fail(&mut self, error: DataFusionError) -> Poll<Option<Result<RecordBatch>>> {
+        self.finish();
+        Poll::Ready(Some(Err(error)))
     }
 
     /// Start polling for the next iteration, will be called either after the static term
@@ -353,8 +446,10 @@ impl RecursiveQueryStream {
             .fold(0, |acc, batch| acc + batch.num_rows());
 
         if total_length == 0 {
+            self.finish();
             return Poll::Ready(None);
         }
+        self.level += 1;
 
         // Update the work table with the current buffer
         let reserved_batches = ReservedBatches::new(
@@ -374,26 +469,32 @@ impl RecursiveQueryStream {
     }
 }
 
+/// Has each reference to the working table in `plan` read `work_table`.
 fn assign_work_table(
     plan: Arc<dyn ExecutionPlan>,
     work_table: &Arc<WorkTable>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
-    let mut work_table_refs = 0;
     plan.transform_down(|plan| {
         if let Some(new_plan) =
             plan.with_new_state(Arc::clone(work_table) as Arc<dyn Any + Send + Sync>)
         {
-            if work_table_refs > 0 {
-                not_impl_err!(
-                    "Multiple recursive references to the same CTE are not supported"
-                )
-            } else {
-                work_table_refs += 1;
-                Ok(Transformed::yes(new_plan))
-            }
-        } else {
-            Ok(Transformed::no(plan))
+            return Ok(Transformed::yes(new_plan));
         }
+        // The recursive term of a nested query of the same name refers to the
+        // nested query, whose static term may still refer to this one.
+        if let Some(nested) = plan.downcast_ref::<RecursiveQueryExec>()
+            && nested.name == work_table.name()
+        {
+            let static_term =
+                assign_work_table(Arc::clone(&nested.static_term), work_table)?;
+            let recursive_term = Arc::clone(&nested.recursive_term);
+            let nested = plan.replace_children(
+                vec![static_term, recursive_term],
+                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+            )?;
+            return Ok(Transformed::new(nested, true, TreeNodeRecursion::Jump));
+        }
+        Ok(Transformed::no(plan))
     })
     .data()
 }
@@ -507,10 +608,18 @@ fn new_groups_mask(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::common::collect;
     use crate::empty::EmptyExec;
     use crate::projection::ProjectionExec;
+    use crate::test::TestMemoryExec;
+    use crate::union::UnionExec;
+    use crate::work_table::WorkTableExec;
 
-    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::array::{ArrayRef, AsArray, Int32Array};
+    use arrow::datatypes::{DataType, Field, Int32Type, Schema};
+    use datafusion_common::assert_contains;
+    use datafusion_expr::Operator;
+    use datafusion_physical_expr::expressions::{binary, col, lit};
 
     fn empty_exec(fields: Vec<Field>) -> Arc<dyn ExecutionPlan> {
         Arc::new(EmptyExec::new(Arc::new(Schema::new(fields))))
@@ -563,6 +672,141 @@ mod tests {
         assert!(exec.schema().field(0).is_nullable());
         assert!(exec.static_term().schema().field(0).is_nullable());
         assert!(exec.recursive_term().schema().field(0).is_nullable());
+        Ok(())
+    }
+
+    fn one() -> Result<Arc<dyn ExecutionPlan>> {
+        let values: ArrayRef = Arc::new(Int32Array::from(vec![1]));
+        let batch = RecordBatch::try_from_iter(vec![("n", values)])?;
+        Ok(TestMemoryExec::try_new_exec(
+            &[vec![batch.clone()]],
+            batch.schema(),
+            None,
+        )?)
+    }
+
+    /// The previous iteration's rows of the query `name`, plus `step`.
+    fn add_to_previous(
+        name: &str,
+        step: i32,
+        schema: &SchemaRef,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let table = WorkTableExec::new(name.to_string(), Arc::clone(schema), None)?;
+        let sum = binary(col("n", schema)?, Operator::Plus, lit(step), schema)?;
+        Ok(Arc::new(ProjectionExec::try_new(
+            vec![(sum, "n".to_string())],
+            Arc::new(table),
+        )?))
+    }
+
+    /// A query that returns 1, 2, 3 and so on, and never ends by itself.
+    fn endless(name: &str) -> Result<RecursiveQueryExec> {
+        let first = one()?;
+        let schema = first.schema();
+        let next = add_to_previous(name, 1, &schema)?;
+        RecursiveQueryExec::try_new(name.to_string(), schema, first, next, false)
+    }
+
+    async fn run(plan: RecursiveQueryExec) -> Result<Vec<i32>> {
+        let context = Arc::new(TaskContext::default());
+        let stream = plan.execute(0, Arc::clone(&context))?;
+        let batches = collect(stream).await?;
+        assert_eq!(context.memory_pool().reserved(), 0);
+        Ok(batches
+            .iter()
+            .flat_map(|batch| batch.column(0).as_primitive::<Int32Type>().values().iter())
+            .copied()
+            .collect())
+    }
+
+    #[tokio::test]
+    async fn a_recursion_that_does_not_end_fails_at_its_limits() -> Result<()> {
+        let levels = RecursionLimits {
+            levels: Some(3),
+            rows: None,
+        };
+        let rows = RecursionLimits {
+            levels: None,
+            rows: Some(3),
+        };
+        let error = run(endless("t")?.with_limits(levels)).await.unwrap_err();
+        assert_contains!(error.to_string(), "Recursion level limit 3 reached");
+        let error = run(endless("t")?.with_limits(rows)).await.unwrap_err();
+        assert_contains!(error.to_string(), "Recursion row limit 3 reached");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_fetch_ends_the_recursion() -> Result<()> {
+        let limits = RecursionLimits {
+            levels: Some(5),
+            rows: Some(2),
+        };
+        let plan = || Ok::<_, DataFusionError>(endless("t")?.with_limits(limits));
+        assert_eq!(run(plan()?.with_fetch(Some(4))).await?, [1, 2, 3, 4]);
+        assert_eq!(run(plan()?.with_fetch(Some(5))).await?, [1, 2, 3, 4, 5]);
+        // The sixth row would be of a level over the limit.
+        let error = run(plan()?.with_fetch(Some(6))).await.unwrap_err();
+        assert_contains!(error.to_string(), "Recursion level limit 5 reached");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn new_children_keep_the_limits_and_fetch() -> Result<()> {
+        let limits = RecursionLimits {
+            levels: Some(7),
+            rows: Some(9),
+        };
+        let plan: Arc<dyn ExecutionPlan> =
+            Arc::new(endless("t")?.with_limits(limits).with_fetch(Some(2)));
+        let plan = reset_plan_states(plan)?;
+        let plan = plan.downcast_ref::<RecursiveQueryExec>().unwrap();
+        assert_eq!(plan.limits(), limits);
+        assert_eq!(plan.fetch(), Some(2));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn each_reference_reads_the_previous_iteration() -> Result<()> {
+        let first = one()?;
+        let schema = first.schema();
+        let next = UnionExec::try_new(vec![
+            add_to_previous("t", 1, &schema)?,
+            add_to_previous("t", 10, &schema)?,
+        ])?;
+        let next = Arc::new(crate::coalesce_partitions::CoalescePartitionsExec::new(
+            next,
+        ));
+        let plan =
+            RecursiveQueryExec::try_new("t".to_string(), schema, first, next, false)?;
+        let mut rows = run(plan.with_fetch(Some(7))).await?;
+        rows.sort_unstable();
+        assert_eq!(rows, [1, 2, 3, 11, 12, 12, 21]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_nested_query_of_the_same_name_reads_its_own_rows() -> Result<()> {
+        // The nested query starts at the previous row of the outer one plus
+        // 10, and returns two rows: the second refers to the nested query.
+        let first = one()?;
+        let schema = first.schema();
+        let nested = RecursiveQueryExec::try_new(
+            "t".to_string(),
+            Arc::clone(&schema),
+            add_to_previous("t", 10, &schema)?,
+            add_to_previous("t", 100, &schema)?,
+            false,
+        )?
+        .with_fetch(Some(2));
+        let plan = RecursiveQueryExec::try_new(
+            "t".to_string(),
+            schema,
+            first,
+            Arc::new(nested),
+            false,
+        )?;
+        assert_eq!(run(plan.with_fetch(Some(3))).await?, [1, 11, 111]);
         Ok(())
     }
 }

@@ -349,6 +349,7 @@ impl TreeNode for LogicalPlan {
                 static_term,
                 recursive_term,
                 is_distinct,
+                limits,
                 schema,
             }) => (static_term, recursive_term).map_elements(f)?.update_data(
                 |(static_term, recursive_term)| {
@@ -360,6 +361,7 @@ impl TreeNode for LogicalPlan {
                         static_term,
                         recursive_term,
                         is_distinct,
+                        limits,
                         schema,
                     })
                 },

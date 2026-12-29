@@ -26431,6 +26431,12 @@ impl serde::Serialize for RecursiveQueryNode {
         if self.is_distinct {
             len += 1;
         }
+        if self.max_levels.is_some() {
+            len += 1;
+        }
+        if self.max_rows.is_some() {
+            len += 1;
+        }
         let mut struct_ser = serializer.serialize_struct("datafusion.RecursiveQueryNode", len)?;
         if !self.name.is_empty() {
             struct_ser.serialize_field("name", &self.name)?;
@@ -26443,6 +26449,16 @@ impl serde::Serialize for RecursiveQueryNode {
         }
         if self.is_distinct {
             struct_ser.serialize_field("isDistinct", &self.is_distinct)?;
+        }
+        if let Some(v) = self.max_levels.as_ref() {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("maxLevels", ToString::to_string(&v).as_str())?;
+        }
+        if let Some(v) = self.max_rows.as_ref() {
+            #[allow(clippy::needless_borrow)]
+            #[allow(clippy::needless_borrows_for_generic_args)]
+            struct_ser.serialize_field("maxRows", ToString::to_string(&v).as_str())?;
         }
         struct_ser.end()
     }
@@ -26461,6 +26477,10 @@ impl<'de> serde::Deserialize<'de> for RecursiveQueryNode {
             "recursiveTerm",
             "is_distinct",
             "isDistinct",
+            "max_levels",
+            "maxLevels",
+            "max_rows",
+            "maxRows",
         ];
 
         #[allow(clippy::enum_variant_names)]
@@ -26469,6 +26489,8 @@ impl<'de> serde::Deserialize<'de> for RecursiveQueryNode {
             StaticTerm,
             RecursiveTerm,
             IsDistinct,
+            MaxLevels,
+            MaxRows,
         }
         impl<'de> serde::Deserialize<'de> for GeneratedField {
             fn deserialize<D>(deserializer: D) -> std::result::Result<GeneratedField, D::Error>
@@ -26494,6 +26516,8 @@ impl<'de> serde::Deserialize<'de> for RecursiveQueryNode {
                             "staticTerm" | "static_term" => Ok(GeneratedField::StaticTerm),
                             "recursiveTerm" | "recursive_term" => Ok(GeneratedField::RecursiveTerm),
                             "isDistinct" | "is_distinct" => Ok(GeneratedField::IsDistinct),
+                            "maxLevels" | "max_levels" => Ok(GeneratedField::MaxLevels),
+                            "maxRows" | "max_rows" => Ok(GeneratedField::MaxRows),
                             _ => Err(serde::de::Error::unknown_field(value, FIELDS)),
                         }
                     }
@@ -26517,6 +26541,8 @@ impl<'de> serde::Deserialize<'de> for RecursiveQueryNode {
                 let mut static_term__ = None;
                 let mut recursive_term__ = None;
                 let mut is_distinct__ = None;
+                let mut max_levels__ = None;
+                let mut max_rows__ = None;
                 while let Some(k) = map_.next_key()? {
                     match k {
                         GeneratedField::Name => {
@@ -26543,6 +26569,22 @@ impl<'de> serde::Deserialize<'de> for RecursiveQueryNode {
                             }
                             is_distinct__ = Some(map_.next_value()?);
                         }
+                        GeneratedField::MaxLevels => {
+                            if max_levels__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("maxLevels"));
+                            }
+                            max_levels__ = 
+                                map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
+                            ;
+                        }
+                        GeneratedField::MaxRows => {
+                            if max_rows__.is_some() {
+                                return Err(serde::de::Error::duplicate_field("maxRows"));
+                            }
+                            max_rows__ = 
+                                map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
+                            ;
+                        }
                     }
                 }
                 Ok(RecursiveQueryNode {
@@ -26550,6 +26592,8 @@ impl<'de> serde::Deserialize<'de> for RecursiveQueryNode {
                     static_term: static_term__,
                     recursive_term: recursive_term__,
                     is_distinct: is_distinct__.unwrap_or_default(),
+                    max_levels: max_levels__,
+                    max_rows: max_rows__,
                 })
             }
         }

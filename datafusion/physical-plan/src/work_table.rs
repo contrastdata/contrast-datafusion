@@ -9,7 +9,6 @@ use std::sync::{Arc, Mutex};
 
 use crate::coop::cooperative;
 use crate::execution_plan::{Boundedness, EmissionType, SchedulingType};
-use crate::memory::MemoryStream;
 use crate::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use crate::{
     ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties,
@@ -17,8 +16,9 @@ use crate::{
 };
 
 use crate::statistics::StatisticsArgs;
+use crate::stream::RecordBatchStreamAdapter;
 use arrow::datatypes::SchemaRef;
-use arrow::record_batch::RecordBatch;
+use arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::{Result, assert_eq_or_internal_err, internal_datafusion_err};
 use datafusion_execution::TaskContext;
@@ -29,14 +29,15 @@ use datafusion_physical_expr::{EquivalenceProperties, Partitioning, PhysicalExpr
 #[derive(Debug)]
 pub(super) struct ReservedBatches {
     batches: Vec<RecordBatch>,
-    reservation: MemoryReservation,
+    /// Holds the memory of the batches until they are dropped.
+    _reservation: MemoryReservation,
 }
 
 impl ReservedBatches {
     pub(super) fn new(batches: Vec<RecordBatch>, reservation: MemoryReservation) -> Self {
         ReservedBatches {
             batches,
-            reservation,
+            _reservation: reservation,
         }
     }
 }
@@ -46,7 +47,7 @@ impl ReservedBatches {
 /// This table serves as a mirror or buffer between each iteration of a recursive query.
 #[derive(Debug)]
 pub struct WorkTable {
-    batches: Mutex<Option<ReservedBatches>>,
+    batches: Mutex<Option<Arc<ReservedBatches>>>,
     name: String,
 }
 
@@ -59,19 +60,30 @@ impl WorkTable {
         }
     }
 
-    /// Take the previously written batches from the work table.
-    /// This will be called by the [`WorkTableExec`] when it is executed.
-    fn take(&self) -> Result<ReservedBatches> {
+    /// The name of the recursive query that the table belongs to.
+    pub(super) fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The batches of the previous iteration. Each [`WorkTableExec`] that
+    /// refers to the table reads them when it is executed, so they stay in the
+    /// table until the iteration ends.
+    fn read(&self) -> Result<Arc<ReservedBatches>> {
         self.batches
             .lock()
             .unwrap()
-            .take()
+            .clone()
             .ok_or_else(|| internal_datafusion_err!("Unexpected empty work table"))
     }
 
     /// Update the results of a recursive query iteration to the work table.
     pub(super) fn update(&self, batches: ReservedBatches) {
-        self.batches.lock().unwrap().replace(batches);
+        self.batches.lock().unwrap().replace(Arc::new(batches));
+    }
+
+    /// Drop the results of the last iteration.
+    pub(super) fn clear(&self) {
+        self.batches.lock().unwrap().take();
     }
 }
 
@@ -211,22 +223,37 @@ impl ExecutionPlan for WorkTableExec {
             0,
             "WorkTableExec got an invalid partition {partition} (expected 0)"
         );
-        let ReservedBatches {
-            mut batches,
-            reservation,
-        } = self.work_table.take()?;
-        if let Some(projection) = &self.projection {
-            // We apply the projection
-            // TODO: it would be better to apply it as soon as possible and not only here
-            // TODO: an aggressive projection makes the memory reservation smaller, even if we do not edit it
-            batches = batches
-                .into_iter()
-                .map(|b| b.project(projection))
-                .collect::<Result<Vec<_>, _>>()?;
-        }
-
-        let stream = MemoryStream::try_new(batches, Arc::clone(&self.schema), None)?
-            .with_reservation(reservation);
+        let table = self.work_table.read()?;
+        let projection = self.projection.clone();
+        // The stream holds the table, and so the memory reservation of the
+        // batches, as long as it may return one of them.
+        // TODO: it would be better to apply the projection as soon as possible and not only here
+        // TODO: an aggressive projection makes the memory reservation smaller, even if we do not edit it
+        // The batches have the schema of the recursive query's output, whose
+        // fields may have other names or nullability than those of this scan.
+        let schema = Arc::clone(&self.schema);
+        let batches = (0..table.batches.len()).map(move |index| {
+            let batch = &table.batches[index];
+            let columns = match &projection {
+                Some(projection) => projection
+                    .iter()
+                    .map(|&column| Arc::clone(batch.column(column)))
+                    .collect(),
+                None => batch.columns().to_vec(),
+            };
+            let options =
+                RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
+            let batch = RecordBatch::try_new_with_options(
+                Arc::clone(&schema),
+                columns,
+                &options,
+            )?;
+            Ok(batch)
+        });
+        let stream = RecordBatchStreamAdapter::new(
+            Arc::clone(&self.schema),
+            futures::stream::iter(batches),
+        );
         Ok(Box::pin(cooperative(stream)))
     }
 
@@ -282,8 +309,8 @@ mod tests {
     #[test]
     fn test_work_table() {
         let work_table = WorkTable::new("test".into());
-        // Can't take from empty work_table
-        assert!(work_table.take().is_err());
+        // Can't read from empty work_table
+        assert!(work_table.read().is_err());
 
         let pool = Arc::new(UnboundedMemoryPool::default()) as _;
         let reservation = MemoryConsumer::new("test_work_table").register(&pool);
@@ -293,21 +320,20 @@ mod tests {
         let batch = RecordBatch::try_from_iter(vec![("col", array)]).unwrap();
         reservation.try_grow(100).unwrap();
         work_table.update(ReservedBatches::new(vec![batch.clone()], reservation));
-        // Take from work_table
-        let reserved_batches = work_table.take().unwrap();
-        assert_eq!(reserved_batches.batches, vec![batch.clone()]);
+        // Each reference to the work_table reads its batches
+        let first = work_table.read().unwrap();
+        let second = work_table.read().unwrap();
+        assert_eq!(first.batches, vec![batch.clone()]);
+        assert_eq!(second.batches, vec![batch]);
 
-        // Consume the batch by the MemoryStream
-        let memory_stream =
-            MemoryStream::try_new(reserved_batches.batches, batch.schema(), None)
-                .unwrap()
-                .with_reservation(reserved_batches.reservation);
-
-        // Should still be reserved
+        // Should still be reserved while a reader has them
+        work_table.clear();
+        assert!(work_table.read().is_err());
+        drop(first);
         assert_eq!(pool.reserved(), 100);
 
-        // The reservation should be freed after drop the memory_stream
-        drop(memory_stream);
+        // The reservation should be freed after the last reader
+        drop(second);
         assert_eq!(pool.reserved(), 0);
     }
 

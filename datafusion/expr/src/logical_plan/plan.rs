@@ -57,10 +57,11 @@ use datafusion_common::tree_node::{
 };
 use datafusion_common::{
     Column, Constraints, DFSchema, DFSchemaRef, DataFusionError, Dependency,
-    FunctionalDependence, FunctionalDependencies, NullEquality, ParamValues, Result,
-    ScalarValue, Spans, SplitPoint, TableReference, UnnestOptions,
-    aggregate_functional_dependencies, assert_eq_or_internal_err, assert_or_internal_err,
-    internal_err, plan_datafusion_err, plan_err, validate_range_split_points,
+    FunctionalDependence, FunctionalDependencies, NullEquality, ParamValues,
+    RecursionLimits, Result, ScalarValue, Spans, SplitPoint, TableReference,
+    UnnestOptions, aggregate_functional_dependencies, assert_eq_or_internal_err,
+    assert_or_internal_err, internal_err, plan_datafusion_err, plan_err,
+    validate_range_split_points,
 };
 use itertools::Itertools as _;
 
@@ -860,9 +861,10 @@ impl LogicalPlan {
                 static_term,
                 recursive_term,
                 is_distinct,
+                limits,
                 schema: _,
             }) => RecursiveQuery::try_new(name, static_term, recursive_term, is_distinct)
-                .map(LogicalPlan::RecursiveQuery),
+                .map(|query| LogicalPlan::RecursiveQuery(query.with_limits(limits))),
             LogicalPlan::Analyze(_) => Ok(self),
             LogicalPlan::Explain(_) => Ok(self),
             LogicalPlan::TableScan(_) => Ok(self),
@@ -1285,7 +1287,10 @@ impl LogicalPlan {
                 Ok(LogicalPlan::Distinct(distinct))
             }
             LogicalPlan::RecursiveQuery(RecursiveQuery {
-                name, is_distinct, ..
+                name,
+                is_distinct,
+                limits,
+                ..
             }) => {
                 self.assert_no_expressions(expr)?;
                 let (static_term, recursive_term) = self.only_two_inputs(inputs)?;
@@ -1295,7 +1300,7 @@ impl LogicalPlan {
                     Arc::new(recursive_term),
                     *is_distinct,
                 )
-                .map(LogicalPlan::RecursiveQuery)
+                .map(|query| LogicalPlan::RecursiveQuery(query.with_limits(*limits)))
             }
             LogicalPlan::Analyze(a) => {
                 self.assert_no_expressions(expr)?;
@@ -2184,9 +2189,11 @@ impl LogicalPlan {
                         write!(f, "EmptyRelation: rows={rows}")
                     }
                     LogicalPlan::RecursiveQuery(RecursiveQuery {
-                        is_distinct, ..
+                        is_distinct,
+                        limits,
+                        ..
                     }) => {
-                        write!(f, "RecursiveQuery: is_distinct={is_distinct}")
+                        write!(f, "RecursiveQuery: is_distinct={is_distinct}{limits}")
                     }
                     LogicalPlan::Values(Values { values, .. }) => {
                         let str_values: Vec<_> = values
@@ -2650,6 +2657,8 @@ pub struct RecursiveQuery {
     /// Should the output of the recursive term be deduplicated (`UNION`) or
     /// not (`UNION ALL`).
     pub is_distinct: bool,
+    /// How far the recursion may go before the query fails.
+    pub limits: RecursionLimits,
     /// Schema exposed to parent plans after reconciling the static and recursive terms.
     pub schema: DFSchemaRef,
 }
@@ -2661,9 +2670,8 @@ impl PartialOrd for RecursiveQuery {
                 match self.static_term.partial_cmp(&other.static_term) {
                     Some(Ordering::Equal) => {
                         match self.recursive_term.partial_cmp(&other.recursive_term) {
-                            Some(Ordering::Equal) => {
-                                self.is_distinct.partial_cmp(&other.is_distinct)
-                            }
+                            Some(Ordering::Equal) => (self.is_distinct, self.limits)
+                                .partial_cmp(&(other.is_distinct, other.limits)),
                             cmp => cmp,
                         }
                     }
@@ -2693,8 +2701,15 @@ impl RecursiveQuery {
             static_term,
             recursive_term,
             is_distinct,
+            limits: RecursionLimits::default(),
             schema,
         })
+    }
+
+    /// Returns this query with `limits` on its recursion.
+    pub fn with_limits(mut self, limits: RecursionLimits) -> Self {
+        self.limits = limits;
+        self
     }
 }
 
