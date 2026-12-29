@@ -704,7 +704,10 @@ impl ExecutionPlan for FilterExec {
         state.write_hash(fetch);
         Ok(match fetch {
             Some(_) => NodeFingerprint::AnyValid,
-            None => NodeFingerprint::Deterministic,
+            None => {
+                state.maps_rows();
+                NodeFingerprint::Deterministic
+            }
         })
     }
 

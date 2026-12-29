@@ -127,6 +127,14 @@ pub struct Fingerprinter {
     no_order: bool,
     /// Whether what is being written reads a value that is not known yet.
     pending: bool,
+    /// Whether what is being written returns states that are groups alone.
+    repeated_groups: bool,
+    /// Whether what is being written makes its rows of single rows of its
+    /// inputs.
+    maps_rows: bool,
+    /// The inputs of what is being written of which it reads which rows they
+    /// hold, not how many times.
+    repeats_ignored: Vec<usize>,
 }
 
 impl Fingerprinter {
@@ -144,6 +152,9 @@ impl Fingerprinter {
             any_valid_states: false,
             no_order: false,
             pending: false,
+            repeated_groups: false,
+            maps_rows: false,
+            repeats_ignored: vec![],
         }
     }
 
@@ -158,6 +169,9 @@ impl Fingerprinter {
             any_valid_states: false,
             no_order: false,
             pending: false,
+            repeated_groups: false,
+            maps_rows: false,
+            repeats_ignored: vec![],
         }
     }
 
@@ -373,6 +387,47 @@ impl Fingerprinter {
     /// Whether what is being written reads a value that is not known yet.
     pub fn is_pending(&self) -> bool {
         self.pending
+    }
+
+    /// Records that the states that the plan node being written returns are
+    /// the groups alone, of an aggregation that computes no aggregates: which
+    /// groups there are follows from the rows that went in, and only how many
+    /// times each is returned changes from one run to the next. A node that
+    /// [ignores](Self::ignore_repeats) that finishes them as well.
+    pub fn repeated_groups(&mut self) {
+        self.repeated_groups = true;
+    }
+
+    /// Whether the plan node being written said that its states are groups
+    /// alone.
+    pub fn has_repeated_groups(&self) -> bool {
+        self.repeated_groups
+    }
+
+    /// Records that the plan node being written makes each of its rows of one
+    /// row of its input, or of one of each, as a filter, a projection and a
+    /// join do: if its inputs hold the same rows as in another run, some of
+    /// them another number of times, so does its result.
+    pub fn maps_rows(&mut self) {
+        self.maps_rows = true;
+    }
+
+    /// Whether the plan node being written said that it maps single rows.
+    pub fn has_maps_rows(&self) -> bool {
+        self.maps_rows
+    }
+
+    /// Records that the rows of the plan node being written do not depend on
+    /// how many times its input at `input` holds a row, only on which rows it
+    /// holds: the side of a semi join that filters the other, say.
+    pub fn ignore_repeats(&mut self, input: usize) {
+        self.repeats_ignored.push(input);
+    }
+
+    /// Whether the plan node being written said that it ignores how many
+    /// times its input at `input` holds a row.
+    pub fn ignores_repeats(&self, input: usize) -> bool {
+        self.repeats_ignored.contains(&input)
     }
 
     /// The fingerprint of everything written.
