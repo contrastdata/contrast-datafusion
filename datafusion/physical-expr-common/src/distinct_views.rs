@@ -117,7 +117,7 @@ fn tell_apart(
         && let Some(kept) = KeptViews::of(views)
     {
         if let Some(distinct) = kept.distinct.get() {
-            let Distinct { keys, rows } = distinct.as_ref()?;
+            let Distinct { keys, rows, .. } = distinct.as_ref()?;
             for (row, key) in keys.iter().enumerate() {
                 each(row, usize::from(*key));
             }
@@ -168,7 +168,38 @@ pub fn remember_distinct(
 
 /// The most bytes that [`remember_distinct`] adds to an array of `rows` rows.
 pub fn remembered_bytes(rows: usize) -> usize {
-    rows * size_of::<u16>() + rows * 3 / 4 * size_of::<u32>()
+    let distinct = rows * 3 / 4;
+    rows * size_of::<u16>() + distinct * (size_of::<u32>() + size_of::<u64>())
+}
+
+/// Copies to `hashes` those of the [`distinct_views`] of `array` that it was made to
+/// [remember](remember_distinct_hashes) with this `seed`; returns whether it has any.
+pub fn remembered_distinct_hashes(
+    array: &dyn Array,
+    seed: u64,
+    hashes: &mut Vec<u64>,
+) -> bool {
+    let kept = KeptViews::of_array(array).and_then(|(_, distinct)| distinct.hashes.get());
+    match kept {
+        Some((of_seed, kept)) if *of_seed == seed => {
+            hashes.clear();
+            hashes.extend_from_slice(kept);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Has `array` remember the `hashes` of its [`distinct_views`], if it was made to
+/// [remember](remember_distinct) those. They must depend only on the values and `seed`.
+pub fn remember_distinct_hashes(array: &dyn Array, seed: u64, hashes: &[u64]) {
+    if let Some((kept, distinct)) = KeptViews::of_array(array)
+        && hashes.len() == distinct.rows.len()
+    {
+        (kept.scope)(&mut || {
+            let _ = distinct.hashes.set((seed, hashes.into()));
+        });
+    }
 }
 
 /// The owner of a buffer of views that remember which of them are equal.
@@ -185,6 +216,8 @@ struct Distinct {
     keys: Box<[u16]>,
     /// The first row of each value.
     rows: Box<[u32]>,
+    /// A hash of each value, and the seed of the hashes.
+    hashes: OnceLock<(u64, Box<[u64]>)>,
 }
 
 impl KeptViews {
@@ -197,12 +230,27 @@ impl KeptViews {
         })
     }
 
+    /// The owner of the views of `array` and what it remembers of them, if `array` has no
+    /// nulls, which it does not know of.
+    fn of_array(array: &dyn Array) -> Option<(&Self, &Distinct)> {
+        if array.null_count() > 0 {
+            return None;
+        }
+        let kept = Self::of(match array.data_type() {
+            DataType::Utf8View => array.as_string_view().views(),
+            DataType::BinaryView => array.as_binary_view().views(),
+            _ => return None,
+        })?;
+        Some((kept, kept.distinct.get()?.as_ref()?))
+    }
+
     /// Keeps the keys and the first rows, if no other query has.
     fn remember(&self, found: Option<(&[u16], &[u32])>) {
         (self.scope)(&mut || {
             let distinct = found.map(|(keys, rows)| Distinct {
                 keys: keys.into(),
                 rows: rows.into(),
+                hashes: OnceLock::new(),
             });
             let _ = self.distinct.set(distinct);
         });
@@ -652,6 +700,21 @@ mod tests {
             // Only the first of all these compared the views.
             assert_eq!(IN_SCOPE.with_borrow(|times| *times), 1, "{times}");
         }
+        let hashes: Vec<u64> = (0..1000).collect();
+        let mut found = vec![7];
+        assert!(!remembered_distinct_hashes(&kept, 1, &mut found));
+        remember_distinct_hashes(&kept, 1, &hashes[1..]);
+        assert!(!remembered_distinct_hashes(&kept, 1, &mut found));
+        remember_distinct_hashes(&kept, 1, &hashes);
+        assert!(remembered_distinct_hashes(&kept, 1, &mut found));
+        assert_eq!(found, hashes);
+        for (array, seed) in [(&kept, 2), (&plain, 1), (&kept.slice(0, 1000), 1)] {
+            assert!(!remembered_distinct_hashes(array, seed, &mut found));
+        }
+        assert_eq!(
+            IN_SCOPE.with_borrow_mut(|times| std::mem::replace(times, 1)),
+            2
+        );
         // A slice and rows of which some are null have other keys.
         let sliced = distinct_views(&kept.slice(5, 3000)).unwrap().unwrap();
         assert_eq!(

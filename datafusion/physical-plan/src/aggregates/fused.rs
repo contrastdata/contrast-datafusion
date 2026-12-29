@@ -78,7 +78,9 @@ use datafusion_functions_aggregate_common::accumulator::DecimalSumState;
 use datafusion_physical_expr::aggregate::AggregateFunctionExpr;
 use datafusion_physical_expr::expressions::{CastExpr, Column, Literal};
 use datafusion_physical_expr::{Partitioning, PhysicalExpr};
-use datafusion_physical_expr_common::distinct_views::distinct_view_counts;
+use datafusion_physical_expr_common::distinct_views::{
+    distinct_view_counts, remember_distinct_hashes, remembered_distinct_hashes,
+};
 use futures::StreamExt;
 use futures::future::BoxFuture;
 use parking_lot::Mutex;
@@ -3187,6 +3189,9 @@ struct Phase1<const K: usize> {
     /// The bytes of the arena reserved.
     arena_reserved: usize,
     exchange_hashes: Vec<u64>,
+    /// The key column whose distinct values the next hashes are of, if it is not hashed
+    /// itself: it can remember them.
+    distinct_of: Option<ArrayRef>,
     /// The rows of a chunk that go straight to their partitions, and those partitions.
     scratch: Vec<u64>,
     scratch_parts: Vec<u32>,
@@ -3264,6 +3269,7 @@ impl<const K: usize> Phase1<K> {
             arena: Arena::default(),
             arena_reserved: 0,
             exchange_hashes: vec![],
+            distinct_of: None,
             scratch: vec![0; CHUNK * stride],
             scratch_parts: vec![0; CHUNK],
             bypass_left: if plan.tuning.preagg == Preagg::Never {
@@ -3696,6 +3702,7 @@ impl<const K: usize> Phase1<K> {
             }
             _ => None,
         };
+        self.distinct_of = distinct.as_ref().map(|_| Arc::clone(&groups[0]));
         let (groups, counts) = match &distinct {
             Some(distinct) => {
                 // Rows merged here found their group as those that hit the table do, but
@@ -4155,6 +4162,13 @@ impl<const K: usize> Phase1<K> {
 
     /// Makes the hashes for the exchange of the rows of a batch, of its key columns.
     fn hash(&mut self, groups: &[ArrayRef]) -> Result<()> {
+        let seed = REPARTITION_RANDOM_STATE.seed();
+        let distinct_of = self.distinct_of.take();
+        if let Some(array) = &distinct_of
+            && remembered_distinct_hashes(array, seed, &mut self.exchange_hashes)
+        {
+            return Ok(());
+        }
         self.exchange_hashes.clear();
         self.exchange_hashes.resize(groups[0].len(), 0);
         create_hashes(
@@ -4162,6 +4176,9 @@ impl<const K: usize> Phase1<K> {
             REPARTITION_RANDOM_STATE.random_state(),
             &mut self.exchange_hashes,
         )?;
+        if let Some(array) = &distinct_of {
+            remember_distinct_hashes(array, seed, &self.exchange_hashes);
+        }
         Ok(())
     }
 
