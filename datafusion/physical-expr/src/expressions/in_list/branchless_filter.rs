@@ -58,7 +58,7 @@
 use std::mem::size_of;
 
 use arrow::array::{Array, ArrayRef, AsArray, BooleanArray, PrimitiveArray};
-use arrow::buffer::{BooleanBuffer, ScalarBuffer};
+use arrow::buffer::{BooleanBuffer, Buffer, ScalarBuffer};
 use arrow::datatypes::*;
 use arrow::util::bit_iterator::BitIndexIterator;
 use datafusion_common::{Result, exec_datafusion_err, internal_datafusion_err};
@@ -299,11 +299,23 @@ where
     }
 }
 
-#[inline]
-#[expect(
-    clippy::needless_bitwise_bool,
-    reason = "the non-short-circuiting `|` is the point of this branchless kernel"
-)]
+/// The rows that [`check_values`] compares at a time, a word of the result.
+const WORD: usize = 64;
+
+/// The fewest list values for which looking for runs of equal rows pays.
+const RUNS_MIN_LIST_LEN: usize = 4;
+
+/// The most runs in a word of rows that are looked up one by one.
+const MAX_RUNS: u32 = 32;
+
+/// The words compared without looking for runs after one that has too many.
+const WORDS_WITHOUT_RUNS: usize = 7;
+
+/// Which of `input_values` are among `in_list_values`.
+///
+/// Equal values often follow each other, as the rows of one user do in a log.
+/// If the list is not very short, each run of them is looked up once, unless
+/// the rows hardly repeat.
 fn check_values<C, const N: usize>(
     in_list_values: &[C],
     input_values: &[C],
@@ -315,15 +327,108 @@ where
         .try_into()
         .expect("comparison length matches IN-list values");
 
-    BooleanBuffer::collect_bool(input_values.len(), |i| {
-        // SAFETY: `collect_bool` invokes this closure for indices in
-        // `0..input_values.len()`.
-        let input_value = unsafe { *input_values.get_unchecked(i) };
-        // `|` checks every list value; `||` would stop after the first match.
-        in_list_values
-            .iter()
-            .fold(false, |acc, &value| acc | (value == input_value))
-    })
+    let (words, rest) = input_values.as_chunks::<WORD>();
+    let mut result = Vec::with_capacity(input_values.len().div_ceil(WORD));
+    let mut without_runs = 0;
+    result.extend(words.iter().map(|rows| {
+        if N < RUNS_MIN_LIST_LEN {
+            return check_each(in_list_values, rows);
+        }
+        if without_runs > 0 {
+            without_runs -= 1;
+            return check_each(in_list_values, rows);
+        }
+        let starts = run_starts(rows);
+        if starts.count_ones() > MAX_RUNS {
+            without_runs = WORDS_WITHOUT_RUNS;
+            return check_each(in_list_values, rows);
+        }
+        check_runs(in_list_values, rows, starts)
+    }));
+    if !rest.is_empty() {
+        result.push(rest.iter().enumerate().fold(0, |word, (row, value)| {
+            word | (u64::from(is_listed(in_list_values, *value)) << row)
+        }));
+    }
+    BooleanBuffer::new(Buffer::from_vec(result), 0, input_values.len())
+}
+
+#[inline(always)]
+#[expect(
+    clippy::needless_bitwise_bool,
+    reason = "the non-short-circuiting `|` is the point of this branchless kernel"
+)]
+fn is_listed<C: Copy + PartialEq, const N: usize>(
+    in_list_values: &[C; N],
+    input_value: C,
+) -> bool {
+    // `|` checks every list value; `||` would stop after the first match.
+    in_list_values
+        .iter()
+        .fold(false, |acc, &value| acc | (value == input_value))
+}
+
+/// Packs the results of `predicate` for the rows of a word into its bits.
+///
+/// Without AVX2, whose shifts take a count for each lane, compilers vectorize
+/// this only if the shifted bits fit the lanes of the comparison's result: so
+/// pack 16 rows at a time.
+#[inline(always)]
+fn pack(predicate: impl Fn(usize) -> bool) -> u64 {
+    const GROUP: usize = if cfg!(target_feature = "avx2") {
+        WORD
+    } else {
+        16
+    };
+    if GROUP == WORD {
+        return (0..WORD).fold(0, |word, row| word | (u64::from(predicate(row)) << row));
+    }
+    let mut word = 0;
+    for group in 0..WORD / GROUP {
+        let mut bits = 0u16;
+        for row in 0..GROUP {
+            bits |= u16::from(predicate(group * GROUP + row)) << row;
+        }
+        word |= u64::from(bits) << (group * GROUP);
+    }
+    word
+}
+
+#[inline(always)]
+fn check_each<C: Copy + PartialEq, const N: usize>(
+    in_list_values: &[C; N],
+    rows: &[C; WORD],
+) -> u64 {
+    pack(|row| is_listed(in_list_values, rows[row]))
+}
+
+/// The rows that differ from the row before, and the first.
+#[inline(always)]
+fn run_starts<C: Copy + PartialEq>(rows: &[C; WORD]) -> u64 {
+    let mut before = *rows;
+    before[1..].copy_from_slice(&rows[..WORD - 1]);
+    pack(|row| rows[row] != before[row]) | 1
+}
+
+/// [`check_each`], with one lookup for each run that starts at a bit of `starts`.
+#[inline(always)]
+fn check_runs<C: Copy + PartialEq, const N: usize>(
+    in_list_values: &[C; N],
+    rows: &[C; WORD],
+    mut starts: u64,
+) -> u64 {
+    let mut word = 0;
+    while starts != 0 {
+        let start = starts.trailing_zeros();
+        starts &= starts - 1;
+        let mut run = u64::MAX << start;
+        if starts != 0 {
+            run &= !(u64::MAX << starts.trailing_zeros());
+        }
+        let listed = is_listed(in_list_values, rows[start as usize]);
+        word |= run & u64::from(listed).wrapping_neg();
+    }
+    word
 }
 
 fn branchless_values<T>(array: &PrimitiveArray<T>) -> ScalarBuffer<BranchlessNative<T>>
@@ -358,6 +463,47 @@ mod tests {
             BooleanArray::from(expected)
         );
         Ok(())
+    }
+
+    /// Every way to check a word of rows agrees with a plain lookup.
+    #[test]
+    fn check_values_agrees_for_runs_of_any_length() {
+        fn compare<const N: usize>(rows: &[u64]) {
+            let list: [u64; N] = std::array::from_fn(|i| 3 * i as u64);
+            let expected: BooleanBuffer =
+                rows.iter().map(|row| list.contains(row)).collect();
+            assert_eq!(check_values::<u64, N>(&list, rows), expected);
+        }
+        let mut random = 88172645463325252u64;
+        let mut next = move || {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            random
+        };
+        for run in [1, 2, 3, 12, 1000] {
+            // The second half repeats more than the first, or less.
+            for later in [1, 12] {
+                for len in [0, 1, 63, 64, 65, 128, 1000, 4096] {
+                    let mut value = 0;
+                    let rows: Vec<u64> = (0..len)
+                        .map(|row| {
+                            let run = if row < len / 2 { run } else { later };
+                            if row == 0 || next() % run == 0 {
+                                value = next() % 50;
+                            }
+                            value
+                        })
+                        .collect();
+                    compare::<0>(&rows);
+                    compare::<1>(&rows);
+                    compare::<3>(&rows);
+                    compare::<4>(&rows);
+                    compare::<10>(&rows);
+                    compare::<16>(&rows);
+                }
+            }
+        }
     }
 
     #[test]
