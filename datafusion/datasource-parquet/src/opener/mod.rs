@@ -4596,7 +4596,7 @@ mod test {
             (
                 "a",
                 Arc::new(arrow::array::Int32Array::from_iter_values(0..6 * granule))
-                    as arrow::array::ArrayRef,
+                    as ArrayRef,
             ),
             (
                 "b",
