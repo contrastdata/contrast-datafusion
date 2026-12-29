@@ -11,9 +11,12 @@
 //! view of its dictionary entry, so the distinct views of such a batch are its
 //! dictionary.
 
+use std::cell::RefCell;
+use std::hint::select_unpredictable;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use arrow::array::{Array, ArrayRef, AsArray, UInt32Array};
+use arrow::buffer::NullBuffer;
 use arrow::compute::take;
 use arrow::datatypes::DataType;
 use datafusion_common::Result;
@@ -44,47 +47,12 @@ pub fn distinct_views(array: &dyn Array) -> Result<Option<DistinctViews>> {
         DataType::BinaryView => array.as_binary_view().views(),
         _ => return Ok(None),
     };
-    if views.len() < 2 {
-        return Ok(None);
-    }
-    let mut table = ViewTable::new(views.len());
     let mut keys = vec![0u32; views.len()];
-    match array.nulls().filter(|nulls| nulls.null_count() > 0) {
-        None => {
-            // Rows of one value often come in runs.
-            let mut last_view = views[0];
-            let Some(mut last_key) = table.key(0, last_view) else {
-                return Ok(None);
-            };
-            for (row, (key, &view)) in keys.iter_mut().zip(views.iter()).enumerate() {
-                if view != last_view {
-                    let Some(view_key) = table.key(row, view) else {
-                        return Ok(None);
-                    };
-                    (last_view, last_key) = (view, view_key);
-                }
-                *key = last_key;
-            }
-        }
-        Some(nulls) => {
-            let mut null_key = None;
-            for (row, (key, &view)) in keys.iter_mut().zip(views.iter()).enumerate() {
-                let row_key = if nulls.is_valid(row) {
-                    table.key(row, view)
-                } else {
-                    null_key.or_else(|| {
-                        null_key = table.add(row, 0);
-                        null_key
-                    })
-                };
-                let Some(row_key) = row_key else {
-                    return Ok(None);
-                };
-                *key = row_key;
-            }
-        }
-    }
-    let values = take(array, &UInt32Array::from(table.rows), None)?;
+    let rows = tell_apart(views, array.nulls(), |row, key| keys[row] = key as u32);
+    let Some(rows) = rows else {
+        return Ok(None);
+    };
+    let values = take(array, &UInt32Array::from(rows), None)?;
     Ok(Some(DistinctViews { keys, values }))
 }
 
@@ -113,113 +81,161 @@ pub fn distinct_view_counts(
         DataType::BinaryView => array.as_binary_view().views(),
         _ => return Ok(None),
     };
-    if views.len() < 2 {
+    counts.resize(views.len(), 0);
+    let Some(rows) = tell_apart(views, array.nulls(), |_, key| counts[key] += 1) else {
+        counts.clear();
         return Ok(None);
+    };
+    counts.truncate(rows.len());
+    Ok(Some(take(array, &UInt32Array::from(rows), None)?))
+}
+
+/// Calls `each` with every row and the key of its value: the values are numbered as they
+/// first occur. Returns the first row of each value, or none if too few rows repeat one;
+/// `each` may then have been called for some of them.
+fn tell_apart(
+    views: &[u128],
+    nulls: Option<&NullBuffer>,
+    each: impl FnMut(usize, usize),
+) -> Option<Vec<u32>> {
+    thread_local! {
+        /// Kept, so that a batch of the usual size asks for no memory.
+        static TABLE: RefCell<ViewTable<u16>> = RefCell::default();
     }
-    let mut table = ViewTable::new(views.len());
-    let nulls = array.nulls().filter(|nulls| nulls.null_count() > 0);
-    let mut null_key = None;
-    let mut row = 0;
-    while row < views.len() {
-        let start = row;
-        let view = views[row];
-        let key = if nulls.is_some_and(|nulls| nulls.is_null(row)) {
-            null_key.or_else(|| {
-                null_key = table.add(row, 0);
-                null_key
-            })
-        } else {
-            table.key(row, view)
-        };
-        let Some(key) = key else {
-            return Ok(None);
-        };
-        row += 1;
-        if nulls.is_none() {
-            while row < views.len() && views[row] == view {
-                row += 1;
-            }
-        }
-        let count = (row - start) as i64;
-        if key as usize == counts.len() {
-            counts.push(count);
-        } else {
-            counts[key as usize] += count;
-        }
+    if views.len() < 2 {
+        return None;
     }
-    Ok(Some(take(array, &UInt32Array::from(table.rows), None)?))
+    let nulls = nulls.filter(|nulls| nulls.null_count() > 0);
+    if views.len() <= usize::from(u16::MAX) {
+        TABLE.with_borrow_mut(|table| table.tell_apart(views, nulls, each))
+    } else {
+        ViewTable::<u32>::default().tell_apart(views, nulls, each)
+    }
+}
+
+/// The key of a value in a slot of a [`ViewTable`], as narrow as the rows allow: the table
+/// of a batch of 8192 rows then fits the first level cache.
+trait Key: Copy + Eq {
+    /// That of no value.
+    const FREE: Self;
+    fn new(key: usize) -> Self;
+    fn index(self) -> usize;
+}
+
+impl Key for u16 {
+    const FREE: Self = Self::MAX;
+    fn new(key: usize) -> Self {
+        key as Self
+    }
+    fn index(self) -> usize {
+        usize::from(self)
+    }
+}
+
+impl Key for u32 {
+    const FREE: Self = Self::MAX;
+    fn new(key: usize) -> Self {
+        key as Self
+    }
+    fn index(self) -> usize {
+        self as usize
+    }
 }
 
 /// An open-addressed table from views to the keys of their values.
-struct ViewTable {
-    /// The key of the view of each slot, or `u32::MAX`.
-    slots: Vec<u32>,
-    shift: u32,
-    /// The view of each key; that of the nulls is in no slot.
+struct ViewTable<K> {
+    /// The key of the view of each slot, or that of none.
+    slots: Vec<K>,
+    /// The view of each key; that of the nulls is in no slot. Holds anything after the last.
     views: Vec<u128>,
-    /// One row of each value.
+    /// The first row of each key. Holds anything after the last.
     rows: Vec<u32>,
-    max_distinct: usize,
-    /// Whether the first `SAMPLE_ROWS` rows were judged.
-    sampled: bool,
 }
 
-impl ViewTable {
-    fn new(len: usize) -> Self {
-        // At most three in eight slots are taken.
-        let slots = (len * 2).next_power_of_two();
+impl<K> Default for ViewTable<K> {
+    fn default() -> Self {
         Self {
-            slots: vec![u32::MAX; slots],
-            shift: u64::BITS - slots.trailing_zeros(),
+            slots: vec![],
             views: vec![],
             rows: vec![],
-            max_distinct: len - len.div_ceil(4),
-            sampled: false,
         }
     }
+}
 
-    /// The slot where the search for `view` starts.
-    #[inline]
-    fn slot(&self, view: u128) -> usize {
-        let folded = (view as u64) ^ ((view >> 64) as u64).rotate_left(23);
-        let mixed = (folded ^ (folded >> 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        (mixed >> self.shift) as usize
-    }
+/// The slots of the table for `rows` rows, of which at most three in eight are taken where
+/// the views are not given up.
+fn slots_for(rows: usize) -> usize {
+    (rows * 2).next_power_of_two()
+}
 
-    /// The key of the value of `row`, whose view is `view`; none once there are
-    /// too many values.
-    #[inline]
-    fn key(&mut self, row: usize, view: u128) -> Option<u32> {
-        let mut slot = self.slot(view);
-        loop {
-            let key = self.slots[slot];
-            if key == u32::MAX {
-                let key = self.add(row, view)?;
-                self.slots[slot] = key;
-                return Some(key);
-            }
-            if self.views[key as usize] == view {
-                return Some(key);
-            }
-            slot = (slot + 1) & (self.slots.len() - 1);
+/// The slot, of `1 << (64 - shift)`, where the search for `view` starts.
+#[inline(always)]
+fn slot_of(view: u128, shift: u32) -> usize {
+    let folded = (view as u64) ^ ((view >> 64) as u64).rotate_left(23);
+    let mixed = (folded ^ (folded >> 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    (mixed >> shift) as usize
+}
+
+impl<K: Key> ViewTable<K> {
+    fn tell_apart(
+        &mut self,
+        views: &[u128],
+        nulls: Option<&NullBuffer>,
+        mut each: impl FnMut(usize, usize),
+    ) -> Option<Vec<u32>> {
+        let len = views.len();
+        let slots = slots_for(len);
+        let shift = u64::BITS - slots.trailing_zeros();
+        self.slots.clear();
+        self.slots.resize(slots, K::FREE);
+        if self.views.len() < len {
+            self.views.resize(len, 0);
+            self.rows.resize(len, 0);
         }
-    }
-
-    /// The key of a new value, that of `row`.
-    fn add(&mut self, row: usize, view: u128) -> Option<u32> {
-        let distinct = self.rows.len();
-        if row >= SAMPLE_ROWS && !self.sampled {
-            self.sampled = true;
-            if SAMPLE_ROWS.saturating_sub(distinct) * SAMPLE_REPEATS < SAMPLE_ROWS {
+        let table = &mut self.slots[..slots];
+        let (held, first) = (&mut self.views[..len], &mut self.rows[..len]);
+        let most = len - len.div_ceil(4);
+        let mut null_key = None;
+        // The values so far, fewer than the rows so far.
+        let mut distinct = 0;
+        for (block, views) in views.chunks(SAMPLE_ROWS).enumerate() {
+            let start = block * SAMPLE_ROWS;
+            for (row, &view) in (start..).zip(views) {
+                if nulls.is_some_and(|nulls| nulls.is_null(row)) {
+                    let key = *null_key.get_or_insert_with(|| {
+                        first[distinct] = row as u32;
+                        distinct += 1;
+                        distinct - 1
+                    });
+                    each(row, key);
+                    continue;
+                }
+                // Whether a view is new is as good as random, so nothing branches on it: a
+                // view is written as that of the next key, which a free slot stands for.
+                held[distinct] = view;
+                first[distinct] = row as u32;
+                let mut slot = slot_of(view, shift);
+                loop {
+                    let found = table[slot];
+                    let new = found == K::FREE;
+                    let key = select_unpredictable(new, distinct, found.index());
+                    if held[key] == view {
+                        table[slot] = K::new(key);
+                        distinct += usize::from(new);
+                        each(row, key);
+                        break;
+                    }
+                    slot = (slot + 1) & (slots - 1);
+                }
+            }
+            let sampled = block == 0 && len > SAMPLE_ROWS;
+            if distinct > most
+                || (sampled && (SAMPLE_ROWS - distinct) * SAMPLE_REPEATS < SAMPLE_ROWS)
+            {
                 return None;
             }
         }
-        if distinct == self.max_distinct {
-            return None;
-        }
-        self.views.push(view);
-        self.rows.push(row as u32);
-        Some(distinct as u32)
+        Some(first[..distinct].to_vec())
     }
 }
 
@@ -290,9 +306,10 @@ mod tests {
     fn compact_counts_preserve_nulls_runs_slices_and_slot_collisions() {
         use std::collections::HashMap;
 
-        let table = ViewTable::new(2048);
+        let slots_of_table = slots_for(2048);
+        let shift = u64::BITS - slots_of_table.trailing_zeros();
         let candidates = StringViewArray::from_iter_values(
-            (0..=table.slots.len()).map(|i| i.to_string()),
+            (0..=slots_of_table).map(|i| i.to_string()),
         );
         let mut slots = HashMap::new();
         let (a, b) = candidates
@@ -300,7 +317,7 @@ mod tests {
             .iter()
             .enumerate()
             .find_map(|(i, &view)| {
-                let previous = slots.insert(table.slot(view), i);
+                let previous = slots.insert(slot_of(view, shift), i);
                 previous.map(|previous| (previous, i))
             })
             .unwrap();
@@ -446,6 +463,52 @@ mod tests {
         });
         assert_eq!(&result.unwrap().unwrap(), &array);
         assert_eq!(evaluated, distinct.values.len());
+    }
+
+    #[test]
+    fn tables_of_all_sizes_tell_views_apart() {
+        // In turn, so that a table finds what a larger or smaller one left. The last ones
+        // have more rows than narrow keys can tell apart.
+        for len in [2, 8192, 100, 65_535, 1025, 65_536, 200_000, 8192] {
+            for nulls in [false, true] {
+                let mut state = len as u64;
+                let values = (0..len as u64)
+                    .map(|row| {
+                        state = state
+                            .wrapping_mul(6364136223846793005)
+                            .wrapping_add(1442695040888963407);
+                        let value = if len > 10_000 {
+                            row / 2
+                        } else {
+                            (state >> 33) % (len as u64).div_ceil(2)
+                        };
+                        (!nulls || value % 9 != 0).then(|| value.to_string())
+                    })
+                    .collect::<Vec<_>>();
+                let array = StringViewArray::from_iter(values.iter());
+                let mut expected = std::collections::HashMap::new();
+                for value in &values {
+                    *expected.entry(value.as_deref()).or_insert(0i64) += 1;
+                }
+                let mut counts = vec![];
+                let kept = distinct_view_counts(&array, &mut counts).unwrap();
+                if expected.len() * 4 > len * 3 {
+                    assert!(kept.is_none());
+                    assert!(distinct_views(&array).unwrap().is_none());
+                    continue;
+                }
+                let kept = kept.unwrap();
+                let actual = kept.as_string_view().iter().zip(counts);
+                assert_eq!(kept.len(), expected.len());
+                assert_eq!(
+                    actual.collect::<std::collections::HashMap<_, _>>(),
+                    expected
+                );
+                let distinct = distinct_views(&array).unwrap().unwrap();
+                let rows = values.iter().map(|value| value.as_deref());
+                assert_eq!(values_by_row(&distinct), rows.collect::<Vec<_>>());
+            }
+        }
     }
 
     #[test]
