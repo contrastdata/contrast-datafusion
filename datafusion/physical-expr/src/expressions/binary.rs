@@ -23,6 +23,7 @@ use arrow::compute::{SlicesIterator, cast, filter, filter_record_batch};
 use arrow::datatypes::*;
 use arrow::error::ArrowError;
 use datafusion_common::cast::as_boolean_array;
+use datafusion_common::float_semantics::{canonicalize_nans, canonicalize_scalar_nan};
 use datafusion_common::{Result, ScalarValue, internal_err, not_impl_err};
 
 use datafusion_expr::binary::BinaryTypeCoercer;
@@ -160,6 +161,73 @@ impl BinaryExpr {
             sort_properties
         } else {
             SortProperties::Unordered
+        }
+    }
+}
+
+/// Whether `op` computes numbers, which [`BinaryExpr::evaluate_arithmetic`] evaluates.
+fn is_arithmetic(op: Operator) -> bool {
+    matches!(
+        op,
+        Operator::Plus
+            | Operator::Minus
+            | Operator::Multiply
+            | Operator::Divide
+            | Operator::Modulo
+    )
+}
+
+impl BinaryExpr {
+    /// The value of an arithmetic expression, whose NaNs may have either sign. Its
+    /// operands' may too: arithmetic makes a NaN of any NaN, so that a whole tree of
+    /// it is checked for them once.
+    fn evaluate_arithmetic(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
+        use arrow::compute::kernels::numeric::*;
+
+        let operand = |expr: &Arc<dyn PhysicalExpr>| match expr.downcast_ref::<Self>() {
+            Some(expr) if is_arithmetic(expr.op) => expr.evaluate_arithmetic(batch),
+            _ => expr.evaluate(batch),
+        };
+        let lhs = operand(&self.left)?;
+        let rhs = operand(&self.right)?;
+        let left_data_type = lhs.data_type();
+        let right_data_type = rhs.data_type();
+
+        if matches!(
+            self.op,
+            Operator::Plus | Operator::Minus | Operator::Multiply
+        ) && let Some(result) = decimal::try_evaluate(self.op, &lhs, &rhs)?
+        {
+            return Ok(result);
+        }
+
+        match self.op {
+            // `time ± interval` returns a wrapped `time` (PostgreSQL/DuckDB
+            // semantics); arrow's arithmetic kernels don't implement it.
+            Operator::Plus
+                if is_time_plus_interval(&left_data_type, &right_data_type) =>
+            {
+                apply_time_interval(&lhs, &rhs, false)
+            }
+            Operator::Minus
+                if is_time_minus_interval(&left_data_type, &right_data_type) =>
+            {
+                apply_time_interval(&lhs, &rhs, true)
+            }
+            Operator::Plus if self.fail_on_overflow => apply(&lhs, &rhs, add),
+            Operator::Plus => apply(&lhs, &rhs, add_wrapping),
+            // Special case: Date - Date returns Int64 (days difference)
+            // This aligns with PostgreSQL, DuckDB, and MySQL behavior
+            Operator::Minus if is_date_minus_date(&left_data_type, &right_data_type) => {
+                apply_date_subtraction(&lhs, &rhs)
+            }
+            Operator::Minus if self.fail_on_overflow => apply(&lhs, &rhs, sub),
+            Operator::Minus => apply(&lhs, &rhs, sub_wrapping),
+            Operator::Multiply if self.fail_on_overflow => apply(&lhs, &rhs, mul),
+            Operator::Multiply => apply(&lhs, &rhs, mul_wrapping),
+            Operator::Divide => apply(&lhs, &rhs, div),
+            Operator::Modulo => apply(&lhs, &rhs, rem),
+            op => internal_err!("{op} is not an arithmetic operator"),
         }
     }
 }
@@ -560,10 +628,20 @@ impl PhysicalExpr for BinaryExpr {
     }
 
     fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
-        use arrow::compute::kernels::numeric::*;
-
         if self.op == Operator::And {
             return self.evaluate_conjunction(batch);
+        }
+        if is_arithmetic(self.op) {
+            // `inf - inf` and the like return a NaN with the sign bit set on x86, which
+            // would sort first.
+            return Ok(match self.evaluate_arithmetic(batch)? {
+                ColumnarValue::Array(array) => {
+                    ColumnarValue::Array(canonicalize_nans(array))
+                }
+                ColumnarValue::Scalar(scalar) => {
+                    ColumnarValue::Scalar(canonicalize_scalar_nan(scalar))
+                }
+            });
         }
 
         // Evaluate left-hand side expression.
@@ -639,41 +717,7 @@ impl PhysicalExpr for BinaryExpr {
         let schema = batch.schema();
         let input_schema = schema.as_ref();
 
-        if matches!(
-            self.op,
-            Operator::Plus | Operator::Minus | Operator::Multiply
-        ) && let Some(result) = decimal::try_evaluate(self.op, &lhs, &rhs)?
-        {
-            return Ok(result);
-        }
-
         match self.op {
-            // `time ± interval` returns a wrapped `time` (PostgreSQL/DuckDB
-            // semantics); arrow's arithmetic kernels don't implement it.
-            Operator::Plus
-                if is_time_plus_interval(&left_data_type, &right_data_type) =>
-            {
-                return apply_time_interval(&lhs, &rhs, false);
-            }
-            Operator::Minus
-                if is_time_minus_interval(&left_data_type, &right_data_type) =>
-            {
-                return apply_time_interval(&lhs, &rhs, true);
-            }
-            Operator::Plus if self.fail_on_overflow => return apply(&lhs, &rhs, add),
-            Operator::Plus => return apply(&lhs, &rhs, add_wrapping),
-            // Special case: Date - Date returns Int64 (days difference)
-            // This aligns with PostgreSQL, DuckDB, and MySQL behavior
-            Operator::Minus if is_date_minus_date(&left_data_type, &right_data_type) => {
-                return apply_date_subtraction(&lhs, &rhs);
-            }
-            Operator::Minus if self.fail_on_overflow => return apply(&lhs, &rhs, sub),
-            Operator::Minus => return apply(&lhs, &rhs, sub_wrapping),
-            Operator::Multiply if self.fail_on_overflow => return apply(&lhs, &rhs, mul),
-            Operator::Multiply => return apply(&lhs, &rhs, mul_wrapping),
-            Operator::Divide => return apply(&lhs, &rhs, div),
-            Operator::Modulo => return apply(&lhs, &rhs, rem),
-
             Operator::Eq
             | Operator::NotEq
             | Operator::Lt

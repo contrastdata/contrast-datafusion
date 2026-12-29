@@ -13,6 +13,7 @@ use arrow::{
     datatypes::{DataType, TimeUnit},
     util::pretty::pretty_format_columns,
 };
+use datafusion_common::float_semantics::{canonicalize_nans, canonicalize_scalar_nan};
 use datafusion_common::internal_datafusion_err;
 use datafusion_common::{
     Result, ScalarValue,
@@ -287,11 +288,17 @@ impl ColumnarValue {
         match self {
             ColumnarValue::Array(array) => {
                 let casted = cast_array_by_name(array, cast_type, &cast_options)?;
-                Ok(ColumnarValue::Array(casted))
+                Ok(ColumnarValue::Array(if array.data_type().is_string() {
+                    // The text `-NaN`; a cast from a number makes no NaN.
+                    canonicalize_nans(casted)
+                } else {
+                    casted
+                }))
             }
-            ColumnarValue::Scalar(scalar) => Ok(ColumnarValue::Scalar(
-                scalar.cast_to_with_options(cast_type, &cast_options)?,
-            )),
+            ColumnarValue::Scalar(scalar) => {
+                let casted = scalar.cast_to_with_options(cast_type, &cast_options)?;
+                Ok(ColumnarValue::Scalar(canonicalize_scalar_nan(casted)))
+            }
         }
     }
 }

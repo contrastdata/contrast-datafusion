@@ -30,8 +30,8 @@ use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore};
 use parquet::DecodeResult;
 use parquet::arrow::arrow_reader::statistics::StatisticsConverter;
-use parquet::arrow::parquet_to_arrow_schema;
-use parquet::basic::{ColumnOrder, SortOrder, Type as PhysicalType};
+use parquet::arrow::{ProjectionMask, parquet_to_arrow_schema};
+use parquet::basic::{ColumnOrder, LogicalType, SortOrder, Type as PhysicalType};
 use parquet::file::metadata::{
     PageIndexPolicy, ParquetMetaData, ParquetMetaDataPushDecoder, ParquetMetaDataReader,
     RowGroupMetaData, SortingColumn,
@@ -104,6 +104,30 @@ pub(crate) fn has_untrusted_byte_array_stats<'a>(
                     })
                 }))
     })
+}
+
+/// Whether the columns of a file that `mask` reads may hold NaNs: floats in a row group
+/// whose footer does not count zero of them. The reader returns the bits in the file, which
+/// another engine may have written, so a scan has to make their NaNs canonical.
+///
+/// See [`canonicalize_batch_nans`](datafusion_common::float_semantics::canonicalize_batch_nans).
+pub(crate) fn may_hold_nans(metadata: &ParquetMetaData, mask: &ProjectionMask) -> bool {
+    let schema = metadata.file_metadata().schema_descr();
+    (0..schema.num_columns())
+        .filter(|&leaf| mask.leaf_included(leaf))
+        .filter(|&leaf| {
+            let column = schema.column(leaf);
+            matches!(
+                column.physical_type(),
+                PhysicalType::FLOAT | PhysicalType::DOUBLE
+            ) || column.logical_type_ref() == Some(&LogicalType::Float16)
+        })
+        .any(|leaf| {
+            metadata.row_groups().iter().any(|row_group| {
+                let statistics = row_group.column(leaf).statistics();
+                statistics.and_then(|s| s.nan_count_opt()) != Some(0)
+            })
+        })
 }
 
 /// Handles fetching Parquet file schema, metadata and statistics
@@ -831,6 +855,18 @@ fn summarize_column_statistics(
             ParquetStatistics::max_is_exact,
             || Ok(stats_converter.row_group_is_max_value_exact(row_groups_metadata)?),
         )?;
+        // The maximum leaves out NaNs, which are above every number.
+        if parquet_index.is_some()
+            && logical_file_schema
+                .field(logical_schema_index)
+                .data_type()
+                .is_floating()
+            && let Some(is_exact @ true) =
+                &mut accumulators.is_max_value_exact[logical_schema_index]
+        {
+            let nan_counts = stats_converter.row_group_nan_counts(row_groups_metadata)?;
+            *is_exact = nan_counts.iter().all(|count| count == Some(0));
+        }
     }
 
     if accumulators.min_accs[logical_schema_index].is_some() {
@@ -1879,6 +1915,59 @@ mod tests {
                 result.column_statistics[2].distinct_count,
                 Precision::Inexact(100)
             );
+        }
+
+        #[test]
+        fn test_float_max_is_exact_only_without_nans() {
+            use parquet::file::statistics::ValueStatistics;
+
+            let field = SchemaType::primitive_type_builder("f", PhysicalType::DOUBLE)
+                .build()
+                .unwrap();
+            let schema = SchemaType::group_type_builder("schema")
+                .with_fields(vec![Arc::new(field)])
+                .build()
+                .unwrap();
+            let schema_descr = Arc::new(SchemaDescriptor::new(Arc::new(schema)));
+            let arrow_schema =
+                Schema::new(vec![Field::new("f", DataType::Float64, true)]);
+            let statistics = |nan_counts: [Option<u64>; 2]| {
+                let groups = nan_counts.map(|count| {
+                    let bounds =
+                        ValueStatistics::new(Some(1.0), Some(3.0), None, Some(0), false)
+                            .with_nan_count(count);
+                    create_row_group_with_stats(
+                        &schema_descr,
+                        vec![Some(ParquetStatistics::Double(bounds))],
+                        5,
+                    )
+                });
+                let metadata =
+                    create_parquet_metadata(Arc::clone(&schema_descr), groups.to_vec());
+                let column = DFParquetMetadata::statistics_from_parquet_metadata(
+                    &metadata,
+                    &Arc::new(arrow_schema.clone()),
+                )
+                .unwrap()
+                .column_statistics
+                .remove(0);
+                assert!(!may_hold_nans(
+                    &metadata,
+                    &ProjectionMask::none(schema_descr.num_columns())
+                ));
+                (column, may_hold_nans(&metadata, &ProjectionMask::all()))
+            };
+            let (min, max) = (ScalarValue::from(1.0), ScalarValue::from(3.0));
+            for (nan_counts, expected, may_hold) in [
+                ([Some(0), Some(0)], Precision::Exact(max.clone()), false),
+                ([Some(0), Some(2)], Precision::Inexact(max.clone()), true),
+                ([Some(0), None], Precision::Inexact(max), true),
+            ] {
+                let (column, nans) = statistics(nan_counts);
+                assert_eq!(nans, may_hold, "{nan_counts:?}");
+                assert_eq!(column.max_value, expected, "{nan_counts:?}");
+                assert_eq!(column.min_value, Precision::Exact(min.clone()));
+            }
         }
 
         #[test]

@@ -16,6 +16,7 @@ use arrow::{
     datatypes::{DataType, Schema},
     record_batch::RecordBatch,
 };
+use datafusion_common::float_semantics::{canonicalize_nans, canonicalize_scalar_nan};
 use datafusion_common::{Result, ScalarValue, internal_err, plan_err};
 use datafusion_expr::interval_arithmetic::Interval;
 use datafusion_expr::sort_properties::{ExprProperties, SortProperties};
@@ -84,11 +85,12 @@ impl PhysicalExpr for NegativeExpr {
         match self.arg.evaluate(batch)? {
             ColumnarValue::Array(array) => {
                 let result = neg_wrapping(array.as_ref())?;
-                Ok(ColumnarValue::Array(result))
+                // The negated NaN has the sign bit set, and would sort first.
+                Ok(ColumnarValue::Array(canonicalize_nans(result)))
             }
-            ColumnarValue::Scalar(scalar) => {
-                Ok(ColumnarValue::Scalar(scalar.arithmetic_negate()?))
-            }
+            ColumnarValue::Scalar(scalar) => Ok(ColumnarValue::Scalar(
+                canonicalize_scalar_nan(scalar.arithmetic_negate()?),
+            )),
         }
     }
 

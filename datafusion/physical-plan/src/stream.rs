@@ -16,7 +16,9 @@ use super::{ExecutionPlan, RecordBatchStream, SendableRecordBatchStream};
 use crate::displayable;
 use crate::spill::get_record_batch_memory_size;
 
-use arrow::{datatypes::SchemaRef, record_batch::RecordBatch};
+use arrow::datatypes::SchemaRef;
+use arrow::record_batch::{RecordBatch, RecordBatchOptions};
+use datafusion_common::float_semantics::canonicalize_nans;
 use datafusion_common::{Result, exec_err};
 use datafusion_common_runtime::JoinSet;
 use datafusion_execution::TaskContext;
@@ -482,6 +484,30 @@ where
     fn schema(&self) -> SchemaRef {
         Arc::clone(&self.schema)
     }
+}
+
+/// `stream` with the NaNs of its float columns from index `first` on made canonical,
+/// see [`canonicalize_nans`]: the results of aggregate and window functions.
+pub(crate) fn canonicalize_nans_after(
+    stream: SendableRecordBatchStream,
+    first: usize,
+) -> SendableRecordBatchStream {
+    let schema = stream.schema();
+    let computed = schema.fields().iter().skip(first);
+    if !computed.into_iter().any(|f| f.data_type().is_floating()) {
+        return stream;
+    }
+    let stream = stream.map(move |batch| {
+        let (schema, mut columns, rows) = batch?.into_parts();
+        for column in columns.iter_mut().skip(first) {
+            *column = canonicalize_nans(Arc::clone(column));
+        }
+        let options = RecordBatchOptions::new().with_row_count(Some(rows));
+        Ok(RecordBatch::try_new_with_options(
+            schema, columns, &options,
+        )?)
+    });
+    Box::pin(RecordBatchStreamAdapter::new(schema, stream))
 }
 
 /// `EmptyRecordBatchStream` can be used to create a [`RecordBatchStream`]

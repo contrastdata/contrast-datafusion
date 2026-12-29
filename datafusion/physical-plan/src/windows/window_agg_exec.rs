@@ -15,7 +15,7 @@ use super::utils::{create_schema, evaluate_complete_partitions};
 use crate::execution_plan::{CardinalityEffect, EmissionType};
 use crate::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
 use crate::statistics::{ChildStats, StatisticsArgs};
-use crate::stream::EmptyRecordBatchStream;
+use crate::stream::{EmptyRecordBatchStream, canonicalize_nans_after};
 use crate::windows::{
     calc_requirements, get_ordered_partition_by_indices, get_partition_by_sort_exprs,
     window_equivalence_properties,
@@ -357,7 +357,10 @@ impl ExecutionPlan for WindowAggExec {
             reservation,
         )?;
         stream.spill = spill;
-        Ok(Box::pin(stream))
+        Ok(canonicalize_nans_after(
+            Box::pin(stream),
+            self.input.schema().fields().len(),
+        ))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {

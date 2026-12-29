@@ -158,6 +158,7 @@ use crate::filter_pushdown::{
 use crate::fingerprint::{Fingerprinter, NoFingerprint, NodeFingerprint};
 use crate::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use crate::statistics::{ChildStats, StatisticsArgs};
+use crate::stream::canonicalize_nans_after;
 use crate::{ChildrenPropertiesMode, ReplaceChildrenOptions, validate_child_count};
 use crate::{
     DisplayFormatType, Distribution, ExecutionPlan, InputDistributionRequirements,
@@ -2765,8 +2766,15 @@ impl ExecutionPlan for AggregateExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
-        self.execute_typed(partition, &context)
-            .map(|stream| stream.into())
+        let stream = self.execute_typed(partition, &context)?.into();
+        Ok(match self.mode.output_mode() {
+            // `inf + -inf` in a sum and the like.
+            AggregateOutputMode::Final => {
+                canonicalize_nans_after(stream, self.group_by().num_output_exprs())
+            }
+            // The final stage does it.
+            AggregateOutputMode::Partial => stream,
+        })
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
