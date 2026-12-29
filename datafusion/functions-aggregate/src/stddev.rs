@@ -20,6 +20,9 @@ use datafusion_expr::{
     Accumulator, AggregateUDFImpl, Documentation, GroupSelection, GroupsAccumulator,
     Signature, Volatility,
 };
+use datafusion_functions_aggregate_common::sliding::{
+    MergeableAccumulator, MergingAccumulator,
+};
 use datafusion_functions_aggregate_common::stats::StatsType;
 use datafusion_macros::user_doc;
 
@@ -107,6 +110,18 @@ impl AggregateUDFImpl for Stddev {
             return not_impl_err!("STDDEV_POP(DISTINCT) aggregations are not available");
         }
         Ok(Box::new(StddevAccumulator::try_new(StatsType::Sample)?))
+    }
+
+    fn create_sliding_accumulator(
+        &self,
+        acc_args: AccumulatorArgs,
+    ) -> Result<Box<dyn Accumulator>> {
+        if acc_args.is_distinct {
+            return self.accumulator(acc_args);
+        }
+        Ok(Box::new(MergingAccumulator::new(
+            StddevAccumulator::try_new(StatsType::Sample)?,
+        )))
     }
 
     fn aliases(&self) -> &[String] {
@@ -217,6 +232,18 @@ impl AggregateUDFImpl for StddevPop {
         Ok(Box::new(StddevAccumulator::try_new(StatsType::Population)?))
     }
 
+    fn create_sliding_accumulator(
+        &self,
+        acc_args: AccumulatorArgs,
+    ) -> Result<Box<dyn Accumulator>> {
+        if acc_args.is_distinct {
+            return self.accumulator(acc_args);
+        }
+        Ok(Box::new(MergingAccumulator::new(
+            StddevAccumulator::try_new(StatsType::Population)?,
+        )))
+    }
+
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
         Ok(DataType::Float64)
     }
@@ -250,7 +277,7 @@ impl AggregateUDFImpl for StddevPop {
 }
 
 /// An accumulator to compute the average
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct StddevAccumulator {
     variance: VarianceAccumulator,
 }
@@ -265,6 +292,12 @@ impl StddevAccumulator {
 
     pub fn get_m2(&self) -> f64 {
         self.variance.get_m2()
+    }
+}
+
+impl MergeableAccumulator for StddevAccumulator {
+    fn merge_from(&mut self, other: &Self) {
+        self.variance.merge_from(&other.variance);
     }
 }
 

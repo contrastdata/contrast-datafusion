@@ -19,6 +19,9 @@ use datafusion_expr::{
     function::{AccumulatorArgs, StateFieldsArgs},
     utils::{AggregateOrderSensitivity, format_state_name},
 };
+use datafusion_functions_aggregate_common::sliding::{
+    MergeableAccumulator, MergingAccumulator,
+};
 use datafusion_functions_aggregate_common::utils::GenericDistinctBuffer;
 use datafusion_functions_aggregate_common::{
     aggregate::groups_accumulator::accumulate::accumulate, stats::StatsType,
@@ -117,6 +120,18 @@ impl AggregateUDFImpl for VarianceSample {
         }
 
         Ok(Box::new(VarianceAccumulator::try_new(StatsType::Sample)?))
+    }
+
+    fn create_sliding_accumulator(
+        &self,
+        acc_args: AccumulatorArgs,
+    ) -> Result<Box<dyn Accumulator>> {
+        if acc_args.is_distinct {
+            return self.accumulator(acc_args);
+        }
+        Ok(Box::new(MergingAccumulator::new(
+            VarianceAccumulator::try_new(StatsType::Sample)?,
+        )))
     }
 
     fn aliases(&self) -> &[String] {
@@ -226,6 +241,18 @@ impl AggregateUDFImpl for VariancePopulation {
         )?))
     }
 
+    fn create_sliding_accumulator(
+        &self,
+        acc_args: AccumulatorArgs,
+    ) -> Result<Box<dyn Accumulator>> {
+        if acc_args.is_distinct {
+            return self.accumulator(acc_args);
+        }
+        Ok(Box::new(MergingAccumulator::new(
+            VarianceAccumulator::try_new(StatsType::Population)?,
+        )))
+    }
+
     fn aliases(&self) -> &[String] {
         &self.aliases
     }
@@ -264,7 +291,7 @@ impl AggregateUDFImpl for VariancePopulation {
 /// Ling, Robert F. (1974). "Comparison of Several Algorithms for Computing Sample Means and Variances".
 /// Journal of the American Statistical Association. 69 (348): 859–866. doi:10.2307/2286154. JSTOR 2286154.
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct VarianceAccumulator {
     m2: f64,
     mean: f64,
@@ -342,6 +369,23 @@ fn retract(count: u64, mean: f64, m2: f64, value: f64) -> (u64, f64, f64) {
     let new_m2 = m2 - delta1 * delta2;
 
     (new_count, new_mean, new_m2)
+}
+
+impl MergeableAccumulator for VarianceAccumulator {
+    fn merge_from(&mut self, other: &Self) {
+        if self.count == 0 {
+            self.clone_from(other);
+        } else if other.count > 0 {
+            (self.count, self.mean, self.m2) = merge(
+                self.count,
+                self.mean,
+                self.m2,
+                other.count,
+                other.mean,
+                other.m2,
+            );
+        }
+    }
 }
 
 impl Accumulator for VarianceAccumulator {

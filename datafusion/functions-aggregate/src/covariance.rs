@@ -14,6 +14,9 @@ use datafusion_expr::{
     function::{AccumulatorArgs, StateFieldsArgs},
     utils::format_state_name,
 };
+use datafusion_functions_aggregate_common::sliding::{
+    MergeableAccumulator, MergingAccumulator,
+};
 use datafusion_functions_aggregate_common::stats::StatsType;
 use datafusion_macros::user_doc;
 use std::fmt::Debug;
@@ -112,6 +115,18 @@ impl AggregateUDFImpl for CovarianceSample {
         Ok(Box::new(CovarianceAccumulator::try_new(StatsType::Sample)?))
     }
 
+    fn create_sliding_accumulator(
+        &self,
+        acc_args: AccumulatorArgs,
+    ) -> Result<Box<dyn Accumulator>> {
+        if acc_args.is_distinct {
+            return self.accumulator(acc_args);
+        }
+        Ok(Box::new(MergingAccumulator::new(
+            CovarianceAccumulator::try_new(StatsType::Sample)?,
+        )))
+    }
+
     fn aliases(&self) -> &[String] {
         &self.aliases
     }
@@ -204,6 +219,18 @@ impl AggregateUDFImpl for CovariancePopulation {
         )?))
     }
 
+    fn create_sliding_accumulator(
+        &self,
+        acc_args: AccumulatorArgs,
+    ) -> Result<Box<dyn Accumulator>> {
+        if acc_args.is_distinct {
+            return self.accumulator(acc_args);
+        }
+        Ok(Box::new(MergingAccumulator::new(
+            CovarianceAccumulator::try_new(StatsType::Population)?,
+        )))
+    }
+
     fn documentation(&self) -> Option<&Documentation> {
         self.doc()
     }
@@ -229,7 +256,7 @@ impl AggregateUDFImpl for CovariancePopulation {
 /// Though it is not covered in the original paper but is based on the same idea, as a result the algorithm is online,
 /// parallelize and numerically stable.
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct CovarianceAccumulator {
     algo_const: f64,
     mean1: f64,
@@ -264,6 +291,32 @@ impl CovarianceAccumulator {
 
     pub fn get_algo_const(&self) -> f64 {
         self.algo_const
+    }
+
+    fn merge_state(&mut self, count: u64, mean1: f64, mean2: f64, algo_const: f64) {
+        let new_count = self.count + count;
+        let new_mean1 = self.mean1 * self.count as f64 / new_count as f64
+            + mean1 * count as f64 / new_count as f64;
+        let new_mean2 = self.mean2 * self.count as f64 / new_count as f64
+            + mean2 * count as f64 / new_count as f64;
+        let delta1 = self.mean1 - mean1;
+        let delta2 = self.mean2 - mean2;
+        self.algo_const = self.algo_const
+            + algo_const
+            + delta1 * delta2 * self.count as f64 * count as f64 / new_count as f64;
+        self.count = new_count;
+        self.mean1 = new_mean1;
+        self.mean2 = new_mean2;
+    }
+}
+
+impl MergeableAccumulator for CovarianceAccumulator {
+    fn merge_from(&mut self, other: &Self) {
+        if self.count == 0 {
+            self.clone_from(other);
+        } else if other.count > 0 {
+            self.merge_state(other.count, other.mean1, other.mean2, other.algo_const);
+        }
     }
 }
 
@@ -346,21 +399,7 @@ impl Accumulator for CovarianceAccumulator {
             if c == 0_u64 {
                 continue;
             }
-            let new_count = self.count + c;
-            let new_mean1 = self.mean1 * self.count as f64 / new_count as f64
-                + means1.value(i) * c as f64 / new_count as f64;
-            let new_mean2 = self.mean2 * self.count as f64 / new_count as f64
-                + means2.value(i) * c as f64 / new_count as f64;
-            let delta1 = self.mean1 - means1.value(i);
-            let delta2 = self.mean2 - means2.value(i);
-            let new_c = self.algo_const
-                + cs.value(i)
-                + delta1 * delta2 * self.count as f64 * c as f64 / new_count as f64;
-
-            self.count = new_count;
-            self.mean1 = new_mean1;
-            self.mean2 = new_mean2;
-            self.algo_const = new_c;
+            self.merge_state(c, means1.value(i), means2.value(i), cs.value(i));
         }
         Ok(())
     }

@@ -37,7 +37,7 @@ use datafusion::{
     prelude::SessionContext,
     scalar::ScalarValue,
 };
-use datafusion_common::{assert_contains, exec_datafusion_err};
+use datafusion_common::exec_datafusion_err;
 use datafusion_common::{cast::as_primitive_array, exec_err};
 
 use datafusion_expr::expr::WindowFunction;
@@ -142,20 +142,29 @@ async fn test_udaf_as_window_with_frame() {
     assert!(test_state.retract_batch());
 }
 
-/// Ensure that User defined aggregate used as a window function with a window
-/// frame, but that does not implement retract_batch, returns an error
+/// A user defined aggregate that does not implement retract_batch aggregates each
+/// window frame anew
 #[tokio::test]
 async fn test_udaf_as_window_with_frame_without_retract_batch() {
     let test_state = Arc::new(TestState::new().with_error_on_retract_batch());
 
-    let TestContext { ctx, test_state: _ } = TestContext::new_with_test_state(test_state);
+    let TestContext { ctx, test_state } = TestContext::new_with_test_state(test_state);
     let sql = "SELECT time_sum(time) OVER(ORDER BY time ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) as time_sum from t";
-    // Note if this query ever does start working
-    let err = execute(&ctx, sql).await.unwrap_err();
-    assert_contains!(
-        err.to_string(),
-        "This feature is not implemented: Aggregate can not be used as a sliding accumulator because `retract_batch` is not implemented: time_sum(t.time) ORDER BY [t.time ASC NULLS LAST] ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING"
-    );
+
+    let actual = execute(&ctx, sql).await.unwrap();
+
+    insta::assert_snapshot!(batches_to_string(&actual), @r"
+    +----------------------------+
+    | time_sum                   |
+    +----------------------------+
+    | 1970-01-01T00:00:00.000005 |
+    | 1970-01-01T00:00:00.000009 |
+    | 1970-01-01T00:00:00.000012 |
+    | 1970-01-01T00:00:00.000014 |
+    | 1970-01-01T00:00:00.000010 |
+    +----------------------------+
+    ");
+    assert!(!test_state.retract_batch());
 }
 
 /// Basic query for with a udaf returning a structure
