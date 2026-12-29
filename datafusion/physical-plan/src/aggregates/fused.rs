@@ -3682,15 +3682,9 @@ impl<const K: usize> Phase1<K> {
             return self
                 .rows_skipping::<true, false>(groups, args, raw, skip, states, None);
         }
-        let counts_rows = match self.plan.aggs.as_slice() {
-            [] => false,
-            [agg] if agg.kind == Kind::CountStar => true,
-            _ => {
-                return self
-                    .rows_skipping::<false, false>(groups, args, raw, None, states, None);
-            }
-        };
-        if states || self.plan.string_count != 1 {
+        let aggs = self.plan.aggs.as_slice();
+        let counts_rows = matches!(aggs, [agg] if agg.kind == Kind::CountStar);
+        if states || self.plan.string_count != 1 || !(counts_rows || aggs.is_empty()) {
             return self
                 .rows_skipping::<false, false>(groups, args, raw, None, states, None);
         }
