@@ -18,11 +18,13 @@ use arrow::compute::take;
 use arrow::datatypes::DataType;
 use datafusion_common::Result;
 
-/// The most slots of the table that finds equal views.
-const MAX_SLOTS: usize = 1 << 11;
-/// The first rows, of which more than half distinct give up early: batches
-/// decoded from plain pages are found out without looking at most rows.
-const PREFIX_ROWS: usize = 256;
+/// The rows after which an array is given up if fewer than one in
+/// [`SAMPLE_REPEATS`] of them repeats another, as in a batch decoded from
+/// plain pages. Fewer of these repeat than of all rows: of 8192 rows that hold
+/// 6144 values at random, one in four repeats one before it, but of the first
+/// 1024 only one in twelve.
+const SAMPLE_ROWS: usize = 1024;
+const SAMPLE_REPEATS: usize = 16;
 
 /// The rows of a byte view array by their distinct views.
 #[derive(Debug)]
@@ -34,9 +36,8 @@ pub struct DistinctViews {
 }
 
 /// The distinct views of `array`, a Utf8View or BinaryView array, if there are
-/// at most half as many as rows, and as many as the first `PREFIX_ROWS`;
-/// the null rows share one, a null in `values`.
-/// Views that a slot of the table shared may appear twice in `values`.
+/// at most three for every four rows; the null rows share one, a null in
+/// `values`.
 pub fn distinct_views(array: &dyn Array) -> Result<Option<DistinctViews>> {
     let views = match array.data_type() {
         DataType::Utf8View => array.as_string_view().views(),
@@ -72,7 +73,7 @@ pub fn distinct_views(array: &dyn Array) -> Result<Option<DistinctViews>> {
                     table.key(row, view)
                 } else {
                     null_key.or_else(|| {
-                        null_key = table.add(row);
+                        null_key = table.add(row, 0);
                         null_key
                     })
                 };
@@ -87,8 +88,21 @@ pub fn distinct_views(array: &dyn Array) -> Result<Option<DistinctViews>> {
     Ok(Some(DistinctViews { keys, values }))
 }
 
-/// Returns representative views and their row multiplicities without expanding row keys.
-/// Representatives can repeat when table slots collide; their counts remain disjoint.
+/// The result of `f` for each row of `array`, evaluated once for each of its
+/// [`distinct_views`]; `None` without them. What `f` returns for a value has
+/// to depend on nothing else.
+pub fn evaluate_distinct(
+    array: &dyn Array,
+    f: impl FnOnce(ArrayRef) -> Result<ArrayRef>,
+) -> Result<Option<ArrayRef>> {
+    let Some(DistinctViews { keys, values }) = distinct_views(array)? else {
+        return Ok(None);
+    };
+    let results = f(values)?;
+    Ok(Some(take(&results, &UInt32Array::from(keys), None)?))
+}
+
+/// Returns the distinct views and their row multiplicities without expanding row keys.
 pub fn distinct_view_counts(
     array: &dyn Array,
     counts: &mut Vec<i64>,
@@ -111,7 +125,7 @@ pub fn distinct_view_counts(
         let view = views[row];
         let key = if nulls.is_some_and(|nulls| nulls.is_null(row)) {
             null_key.or_else(|| {
-                null_key = table.add(row);
+                null_key = table.add(row, 0);
                 null_key
             })
         } else {
@@ -136,56 +150,76 @@ pub fn distinct_view_counts(
     Ok(Some(take(array, &UInt32Array::from(table.rows), None)?))
 }
 
-/// A direct-mapped table from views to the keys of their values.
+/// An open-addressed table from views to the keys of their values.
 struct ViewTable {
-    views: Vec<u128>,
-    keys: Vec<u32>,
+    /// The key of the view of each slot, or `u32::MAX`.
+    slots: Vec<u32>,
     shift: u32,
+    /// The view of each key; that of the nulls is in no slot.
+    views: Vec<u128>,
     /// One row of each value.
     rows: Vec<u32>,
     max_distinct: usize,
+    /// Whether the first `SAMPLE_ROWS` rows were judged.
+    sampled: bool,
 }
 
 impl ViewTable {
     fn new(len: usize) -> Self {
-        let slots = len.next_power_of_two().min(MAX_SLOTS);
+        // At most three in eight slots are taken.
+        let slots = (len * 2).next_power_of_two();
         Self {
-            views: vec![0; slots],
-            keys: vec![u32::MAX; slots],
+            slots: vec![u32::MAX; slots],
             shift: u64::BITS - slots.trailing_zeros(),
+            views: vec![],
             rows: vec![],
-            max_distinct: len / 2,
+            max_distinct: len - len.div_ceil(4),
+            sampled: false,
         }
+    }
+
+    /// The slot where the search for `view` starts.
+    #[inline]
+    fn slot(&self, view: u128) -> usize {
+        let folded = (view as u64) ^ ((view >> 64) as u64).rotate_left(23);
+        let mixed = (folded ^ (folded >> 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        (mixed >> self.shift) as usize
     }
 
     /// The key of the value of `row`, whose view is `view`; none once there are
     /// too many values.
     #[inline]
     fn key(&mut self, row: usize, view: u128) -> Option<u32> {
-        let folded = (view as u64) ^ ((view >> 64) as u64);
-        let slot = (folded.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> self.shift) as usize
-            & (self.keys.len() - 1);
-        if self.keys[slot] != u32::MAX && self.views[slot] == view {
-            return Some(self.keys[slot]);
+        let mut slot = self.slot(view);
+        loop {
+            let key = self.slots[slot];
+            if key == u32::MAX {
+                let key = self.add(row, view)?;
+                self.slots[slot] = key;
+                return Some(key);
+            }
+            if self.views[key as usize] == view {
+                return Some(key);
+            }
+            slot = (slot + 1) & (self.slots.len() - 1);
         }
-        let key = self.add(row)?;
-        self.views[slot] = view;
-        self.keys[slot] = key;
-        Some(key)
     }
 
     /// The key of a new value, that of `row`.
-    fn add(&mut self, row: usize) -> Option<u32> {
-        let max_distinct = if row < PREFIX_ROWS {
-            self.max_distinct.min(PREFIX_ROWS / 2)
-        } else {
-            self.max_distinct
-        };
-        if self.rows.len() == max_distinct {
+    fn add(&mut self, row: usize, view: u128) -> Option<u32> {
+        let distinct = self.rows.len();
+        if row >= SAMPLE_ROWS && !self.sampled {
+            self.sampled = true;
+            if SAMPLE_ROWS.saturating_sub(distinct) * SAMPLE_REPEATS < SAMPLE_ROWS {
+                return None;
+            }
+        }
+        if distinct == self.max_distinct {
             return None;
         }
+        self.views.push(view);
         self.rows.push(row as u32);
-        Some(self.rows.len() as u32 - 1)
+        Some(distinct as u32)
     }
 }
 
@@ -256,20 +290,18 @@ mod tests {
     fn compact_counts_preserve_nulls_runs_slices_and_slot_collisions() {
         use std::collections::HashMap;
 
-        let candidates =
-            StringViewArray::from_iter_values((0..MAX_SLOTS * 2).map(|i| i.to_string()));
         let table = ViewTable::new(2048);
+        let candidates = StringViewArray::from_iter_values(
+            (0..=table.slots.len()).map(|i| i.to_string()),
+        );
         let mut slots = HashMap::new();
         let (a, b) = candidates
             .views()
             .iter()
             .enumerate()
             .find_map(|(i, &view)| {
-                let folded = (view as u64) ^ ((view >> 64) as u64);
-                let slot = (folded.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> table.shift)
-                    as usize
-                    & (table.keys.len() - 1);
-                slots.insert(slot, i).map(|previous| (previous, i))
+                let previous = slots.insert(table.slot(view), i);
+                previous.map(|previous| (previous, i))
             })
             .unwrap();
         let collisions = StringViewArray::from_iter_values(
@@ -306,6 +338,7 @@ mod tests {
                 *actual.entry(value).or_insert(0i64) += count;
             }
             assert_eq!(actual, expected);
+            assert_eq!(values.len(), expected.len());
         }
     }
 
@@ -359,13 +392,13 @@ mod tests {
     #[test]
     fn mostly_distinct_or_other_arrays_have_none() {
         let distinct: ArrayRef = Arc::new(StringViewArray::from_iter_values(
-            (0..1000).map(|row| format!("value {}", row % 600)),
+            (0..1000).map(|row| format!("value {}", row % 800)),
         ));
         assert!(distinct_views(distinct.as_ref()).unwrap().is_none());
         // Distinct first rows give up, whatever the rows after them.
         let distinct_first: ArrayRef =
             Arc::new(StringViewArray::from_iter_values((0..10_000).map(|row| {
-                if row < 200 {
+                if row < 1100 {
                     format!("{row}")
                 } else {
                     String::new()
@@ -386,6 +419,33 @@ mod tests {
         );
         let other: ArrayRef = Arc::new(UInt32Array::from(vec![1, 1, 1]));
         assert!(distinct_views(other.as_ref()).unwrap().is_none());
+    }
+
+    #[test]
+    fn repeats_are_found_wherever_they_lie() {
+        let dictionary = StringViewArray::from_iter_values(
+            (0..3000).map(|i| format!("the value {i}, too long to be inlined")),
+        );
+        // Values at random over the whole batch, few of which repeat in the first rows.
+        let mut state = 1u64;
+        let keys = UInt32Array::from_iter_values((0..8192).map(|_| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 33) % 3000) as u32
+        }));
+        let array = take(&dictionary, &keys, None).unwrap();
+        let first = array.slice(0, SAMPLE_ROWS);
+        assert!(distinct_views(first.as_ref()).unwrap().is_none());
+        let distinct = distinct_views(array.as_ref()).unwrap().unwrap();
+        assert!((2500..=3000).contains(&distinct.values.len()));
+        let mut evaluated = 0;
+        let result = evaluate_distinct(array.as_ref(), |values| {
+            evaluated = values.len();
+            Ok(values)
+        });
+        assert_eq!(&result.unwrap().unwrap(), &array);
+        assert_eq!(evaluated, distinct.values.len());
     }
 
     #[test]

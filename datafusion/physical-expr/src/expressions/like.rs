@@ -11,10 +11,10 @@ use arrow::array::{
 use arrow::buffer::{BooleanBuffer, Buffer};
 use arrow::datatypes::{DataType, Schema};
 use arrow::record_batch::RecordBatch;
-use datafusion_common::utils::repeated_views::evaluate_repeated;
 use datafusion_common::{Result, assert_or_internal_err};
 use datafusion_expr::{ColumnarValue, Operator};
 use datafusion_physical_expr_common::datum::apply_cmp;
+use datafusion_physical_expr_common::distinct_views::evaluate_distinct;
 use datafusion_physical_expr_common::fingerprint::{Fingerprinter, NoFingerprint};
 use memchr::memmem::Finder;
 use std::hash::Hash;
@@ -328,7 +328,7 @@ impl PhysicalExpr for LikeExpr {
         }
         let rhs = self.pattern.evaluate(batch)?;
         if let (ColumnarValue::Array(array), ColumnarValue::Scalar(_)) = (&lhs, &rhs) {
-            let repeated = evaluate_repeated(array, |distinct| {
+            let repeated = evaluate_distinct(array, |distinct| {
                 let rows = distinct.len();
                 self.matches(&ColumnarValue::Array(distinct), &rhs)?
                     .into_array(rows)

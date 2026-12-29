@@ -66,7 +66,6 @@ use arrow::datatypes::{
 use datafusion_common::hash_utils::create_hashes;
 use datafusion_common::instant::Instant;
 use datafusion_common::utils::memory::estimate_memory_size;
-use datafusion_common::utils::repeated_views::RepeatedViews;
 use datafusion_common::{DataFusionError, Result, exec_datafusion_err, exec_err};
 use datafusion_common_runtime::SpawnedTask;
 use datafusion_execution::memory_pool::{
@@ -78,6 +77,7 @@ use datafusion_functions_aggregate_common::accumulator::DecimalSumState;
 use datafusion_physical_expr::aggregate::AggregateFunctionExpr;
 use datafusion_physical_expr::expressions::{CastExpr, Column, Literal};
 use datafusion_physical_expr::{Partitioning, PhysicalExpr};
+use datafusion_physical_expr_common::distinct_views::distinct_view_counts;
 use futures::StreamExt;
 use futures::future::BoxFuture;
 use parking_lot::Mutex;
@@ -3666,8 +3666,11 @@ impl<const K: usize> Phase1<K> {
             && self.plan.aggs.len() == 1
             && self.plan.aggs[0].kind == Kind::CountStar
         {
+            // A view that repeats is hashed, looked up and sent on once for the batch.
+            let mut counts = vec![];
             if let [group] = groups
-                && let Some((distinct, counts)) = counted_views(group)
+                && group.null_count() == 0
+                && let Some(distinct) = distinct_view_counts(group, &mut counts)?
             {
                 // Rows merged here found their group as those that hit the table do, but
                 // say nothing of what looking up the others is worth.
@@ -3706,14 +3709,14 @@ impl<const K: usize> Phase1<K> {
         raw: Option<&RawPlan>,
         skip: Option<Skip>,
         states: bool,
-        counts: Option<&[u64]>,
+        counts: Option<&[i64]>,
     ) -> Result<()> {
         debug_assert!(COUNT_ONE_STRING || counts.is_none());
         let plan = Arc::clone(&self.plan);
         let rows = groups[0].len();
         // The rows of the input that a run of rows stands for.
         let counted = |run: Range<usize>| match counts {
-            Some(counts) if COUNT_ONE_STRING => counts[run].iter().sum(),
+            Some(counts) if COUNT_ONE_STRING => counts[run].iter().sum::<i64>() as u64,
             _ => run.len() as u64,
         };
         let key_data = groups
@@ -4664,20 +4667,6 @@ impl<const K: usize> Phase1<K> {
         }
         self.over
     }
-}
-
-/// The distinct views of a string key column without nulls and the rows of each, if enough of
-/// them repeat: a view that repeats is hashed, looked up and sent on once for the batch.
-fn counted_views(group: &ArrayRef) -> Option<(ArrayRef, Vec<u64>)> {
-    if group.data_type() != &DataType::Utf8View || group.null_count() > 0 {
-        return None;
-    }
-    let repeated = RepeatedViews::try_new(group.as_string_view())?;
-    let mut counts = vec![0; repeated.values().len()];
-    for code in repeated.codes() {
-        counts[usize::from(*code)] += 1;
-    }
-    Some((Arc::new(repeated.values().clone()), counts))
 }
 
 /// The rows of a batch that one of the two phases 1 of a task leaves to the other: those
