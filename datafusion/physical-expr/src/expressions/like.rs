@@ -554,7 +554,7 @@ mod test {
         };
         let strings = (0..500).map(|i| text(i * 7 % 31)).collect::<Vec<_>>();
         let rows = (0..3000).map(|row| (row * 11 + row / 9) % strings.len());
-        let of = |row: usize| (row % 13 != 0).then(|| strings[row].as_str());
+        let of = |row: usize| (!row.is_multiple_of(13)).then(|| strings[row].as_str());
         let plain = StringArray::from_iter(rows.clone().map(of));
         // Strings back to back in two buffers, each once, though rows share them.
         let mut buffers = [vec![], vec![]];
@@ -570,7 +570,7 @@ mod test {
         let shared = StringViewArray::try_new(
             rows.clone().map(|row| views[row]).collect(),
             buffers.map(Buffer::from).to_vec(),
-            Some(rows.clone().map(|row| row % 13 != 0).collect()),
+            Some(rows.clone().map(|row| !row.is_multiple_of(13)).collect()),
         )?;
         let mut searched = 0;
         for segment in ["aaaaaaaa", "abaabaab", "aaaaaaaaaaaab", "absent", "a"] {
