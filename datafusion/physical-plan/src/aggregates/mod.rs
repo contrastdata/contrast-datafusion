@@ -2533,6 +2533,16 @@ impl ExecutionPlan for AggregateExec {
         {
             state.any_valid_states();
         }
+        // Without aggregates, the groups follow from which rows there are, and
+        // the states of each are the group itself.
+        if !any_valid
+            && matches!(kind, AggregateKind::General { aggr_expr, .. } if aggr_expr.is_empty())
+        {
+            state.ignore_repeats(0);
+            if matches!(mode, AggregateMode::Partial | AggregateMode::PartialReduce) {
+                state.repeated_groups();
+            }
+        }
         // The node aggregates rows, or the states of rows aggregated under
         // it; whether its input is in one partition or several is the layout
         // of its rows.

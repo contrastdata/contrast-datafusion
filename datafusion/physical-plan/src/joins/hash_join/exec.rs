@@ -3252,9 +3252,23 @@ impl ExecutionPlan for HashJoinExec {
             state.produce_dynamic(id);
         }
         state.write_hash(fetch);
+        // The side that only filters or marks the rows of the other does so
+        // by which rows it holds.
+        match join_type {
+            JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftMark => {
+                state.ignore_repeats(1);
+            }
+            JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark => {
+                state.ignore_repeats(0);
+            }
+            JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Full => {}
+        }
         Ok(match fetch {
             Some(_) => NodeFingerprint::AnyValid,
-            None => NodeFingerprint::Deterministic,
+            None => {
+                state.maps_rows();
+                NodeFingerprint::Deterministic
+            }
         })
     }
 

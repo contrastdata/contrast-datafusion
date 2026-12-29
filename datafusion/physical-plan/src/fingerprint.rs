@@ -188,6 +188,10 @@ struct Walked {
     /// makes one of several valid results: see
     /// [`Fingerprinter::any_valid_states`].
     any_valid_states: bool,
+    /// Whether the node returns states only in that the number of times it
+    /// returns each of its rows changes from one run to the next: see
+    /// [`Fingerprinter::repeated_groups`].
+    repeats: bool,
     /// Whether the node, or a node under it, returns its rows in no order
     /// that it keeps: see [`Fingerprinter::no_order`].
     no_order: bool,
@@ -320,11 +324,25 @@ fn walk_node(
         write_order_of_first_rows(plan, no_order, &mut state).map(|()| node)
     });
     let any_valid = inputs.iter().any(|input| input.any_valid);
-    let unfinished = inputs.iter().any(|input| input.partial);
+    let started = inputs.iter().any(|input| input.partial);
+    // The states whose only repeats the node ignores, it finishes.
+    let unfinished = inputs
+        .iter()
+        .enumerate()
+        .filter(|(index, input)| {
+            input.partial && !(input.repeats && state.ignores_repeats(*index))
+        })
+        .map(|(_, input)| *input)
+        .collect::<Vec<_>>();
+    // What it reads otherwise, it passes on only if it makes each of its rows
+    // of single rows.
+    let maps_rows =
+        state.has_maps_rows() || matches!(node, Ok(NodeFingerprint::Transparent));
+    let repeats_read = unfinished.iter().all(|input| input.repeats);
     let any_valid_states =
         state.has_any_valid_states() || inputs.iter().any(|input| input.any_valid_states);
     let (node, partial) = match node {
-        Ok(NodeFingerprint::Finishing { .. }) if !unfinished => (
+        Ok(NodeFingerprint::Finishing { .. }) if !started => (
             Err(NoFingerprint::new(format!(
                 "{} finishes an aggregation that no node under it starts",
                 plan.name()
@@ -340,8 +358,12 @@ fn walk_node(
         }
         Ok(NodeFingerprint::Partial) => (Ok(NodeFingerprint::Deterministic), true),
         // Any other node over the states passes on rows that depend on them.
-        node => (node, unfinished),
+        node => (node, !unfinished.is_empty()),
     };
+    let repeats = partial
+        && !any_valid_states
+        && repeats_read
+        && (state.has_repeated_groups() || (maps_rows && !unfinished.is_empty()));
     let mut fed = state.fed().to_vec();
     let pending = state.is_pending() || inputs.iter().any(|input| input.pending);
     let (digest, dynamic, any_valid) = match node {
@@ -414,6 +436,7 @@ fn walk_node(
         dynamic,
         fed,
         any_valid_states: partial && any_valid_states,
+        repeats,
         no_order,
         pending,
     }
@@ -1352,6 +1375,77 @@ mod tests {
         assert_eq!(of(&finished(other)).fingerprint, whole.fingerprint);
         let fewer = finished(sums(AggregateMode::Partial, filter(above(), rows())));
         assert_ne!(of(&fewer).fingerprint, whole.fingerprint);
+    }
+
+    /// The groups of the column `a` of `input`, without aggregates.
+    fn groups(mode: AggregateMode, input: Plan) -> Plan {
+        let input_schema = input.schema();
+        let group_by =
+            PhysicalGroupBy::new_single(vec![(column("a", 0), "a".to_string())]);
+        let groups =
+            AggregateExec::try_new(mode, group_by, vec![], vec![], input, input_schema);
+        Arc::new(groups.unwrap())
+    }
+
+    #[test]
+    fn groups_that_repeat_are_finished_by_a_node_that_ignores_repeats() {
+        let rows = || numbers(DataType::Int64);
+        let joined = |left: Plan, right: Plan, join_type| -> Plan {
+            let nulls = NullEquality::NullEqualsNothing;
+            Arc::new(join(left, right, ("a", 0), join_type, nulls))
+        };
+        // How many times each group is returned changes from run to run.
+        let repeated = || repartitioned(groups(AggregateMode::Partial, rows()));
+        assert!(of(&repeated()).partial);
+        // It does as well in what is made of single rows of them.
+        let positive = || -> Arc<dyn PhysicalExpr> {
+            Arc::new(BinaryExpr::new(column("a", 0), Operator::Gt, lit(0i64)))
+        };
+        let mapped = || {
+            let kept = project("a", filter(positive(), repeated()));
+            joined(kept, rows(), JoinType::Inner)
+        };
+        assert!(of(&mapped()).partial);
+
+        // The side that only filters the other finishes them, and only it.
+        for (join_type, filters_right) in [
+            (JoinType::LeftSemi, false),
+            (JoinType::LeftAnti, false),
+            (JoinType::LeftMark, false),
+            (JoinType::RightSemi, true),
+            (JoinType::RightAnti, true),
+            (JoinType::RightMark, true),
+        ] {
+            for input in [repeated(), mapped()] {
+                let on_left = of(&joined(Arc::clone(&input), rows(), join_type));
+                let on_right = of(&joined(rows(), input, join_type));
+                let (filtering, returned) = match filters_right {
+                    true => (on_left, on_right),
+                    false => (on_right, on_left),
+                };
+                assert!(filtering.fingerprint.is_ok(), "{join_type}");
+                assert!(!filtering.partial && !filtering.any_valid, "{join_type}");
+                assert!(returned.partial, "{join_type}");
+            }
+        }
+        // So does an aggregation of the groups alone, not one of aggregates.
+        assert!(!of(&groups(AggregateMode::Single, mapped())).partial);
+        assert!(of(&sums(AggregateMode::Single, repeated())).partial);
+        assert!(of(&groups(AggregateMode::Partial, repeated())).partial);
+
+        // The states of aggregates do not only repeat, nor does what
+        // aggregates or limits rows that repeat.
+        let filtered_by = |input: Plan| {
+            let plan = joined(rows(), input, JoinType::LeftSemi);
+            of(&plan).partial
+        };
+        assert!(filtered_by(sums(AggregateMode::Partial, rows())));
+        assert!(filtered_by(sums(AggregateMode::Partial, repeated())));
+        assert!(filtered_by(sums(AggregateMode::Single, repeated())));
+        let limited = GlobalLimitExec::new(repeated(), 0, Some(1));
+        assert!(filtered_by(Arc::new(limited)));
+        // Groups of repeated groups are groups that repeat.
+        assert!(!filtered_by(groups(AggregateMode::Partial, repeated())));
     }
 
     #[test]

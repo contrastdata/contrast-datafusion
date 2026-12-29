@@ -351,6 +351,7 @@ impl ExecutionPlan for ProjectionExec {
             overrides_metadata: _,
         } = self;
         projector.fingerprint(state)?;
+        state.maps_rows();
         Ok(NodeFingerprint::Deterministic)
     }
 
