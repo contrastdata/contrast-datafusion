@@ -12,12 +12,12 @@ use arrow::array::{
 use arrow::datatypes::{ArrowNativeType, DataType, Int32Type, Int64Type};
 use datafusion_common::Result;
 use datafusion_common::types::{NativeType, logical_string};
-use datafusion_common::utils::repeated_views::evaluate_repeated;
 use datafusion_expr::{
     Coercion, ColumnarValue, Documentation, EncodingPreservation, ScalarFunctionArgs,
     ScalarUDFImpl, Signature, TypeSignatureClass, Volatility,
 };
 use datafusion_macros::user_doc;
+use datafusion_physical_expr_common::distinct_views::evaluate_distinct;
 use std::sync::Arc;
 
 #[user_doc(
@@ -112,8 +112,8 @@ fn character_length(args: &[ArrayRef]) -> Result<ArrayRef> {
             let lengths = |array: &ArrayRef| {
                 character_length_general::<Int32Type, _>(&array.as_string_view())
             };
-            match evaluate_repeated(&args[0], |distinct| lengths(&distinct))? {
-                Some(repeated) => Ok(repeated),
+            match evaluate_distinct(&args[0], |distinct| lengths(&distinct))? {
+                Some(lengths) => Ok(lengths),
                 None => lengths(&args[0]),
             }
         }

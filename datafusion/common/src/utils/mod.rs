@@ -9,7 +9,6 @@ pub mod expr;
 pub mod hex;
 pub mod memory;
 pub mod proxy;
-pub mod repeated_views;
 pub mod string_utils;
 
 use crate::assert_or_internal_err;
