@@ -7,7 +7,7 @@ mod literal_lookup_table;
 use super::{Column, Literal};
 use crate::expressions::{
     BinaryExpr, CastExpr, InListExpr, IsNotNullExpr, IsNullExpr, LambdaVariable,
-    NegativeExpr, NotExpr, lit, try_cast,
+    LikeExpr, NegativeExpr, NotExpr, lit, try_cast,
 };
 use crate::{PhysicalExpr, ScalarFunctionExpr};
 use arrow::array::*;
@@ -38,6 +38,7 @@ use crate::expressions::case::literal_lookup_table::LiteralLookupTable;
 use arrow::compute::kernels::merge::{MergeIndex, merge, merge_n};
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_physical_expr_common::datum::compare_with_eq;
+use datafusion_physical_expr_common::physical_expr::is_volatile;
 use datafusion_physical_expr_common::utils::scatter;
 use itertools::Itertools;
 use std::fmt::{Debug, Formatter};
@@ -1718,12 +1719,13 @@ impl PhysicalExpr for CaseExpr {
                 Ok(e) => e,
             };
 
-            let can_be_true = match evaluate_predicate(&with_null).and_then(|bounds| {
-                bounds.contains_value(ScalarValue::Boolean(Some(true)))
-            }) {
-                Err(e) => return Some(Err(e)),
-                Ok(b) => b,
-            };
+            let can_be_true =
+                match evaluate_predicate(&with_null, input_schema).and_then(|bounds| {
+                    bounds.contains_value(ScalarValue::Boolean(Some(true)))
+                }) {
+                    Err(e) => return Some(Err(e)),
+                    Ok(b) => b,
+                };
 
             if can_be_true { Some(Ok(())) } else { None }
         });
@@ -1946,8 +1948,15 @@ impl CaseExpr {
     }
 }
 
-/// Uses three-valued bounds when input columns prevent constant evaluation.
-fn evaluate_predicate(predicate: &Arc<dyn PhysicalExpr>) -> Result<NullableInterval> {
+/// Computes the possible truth values of `predicate` from what is known when planning.
+///
+/// Keep this at least as precise as the logical-plan equivalent, `evaluate_bounds` in
+/// `datafusion/expr/src/predicate_bounds.rs`. Where only the logical planner proves that a
+/// `CASE` is not NULL, the two schemas differ and an aggregate over it fails to plan.
+fn evaluate_predicate(
+    predicate: &Arc<dyn PhysicalExpr>,
+    input_schema: &Schema,
+) -> Result<NullableInterval> {
     // Create a dummy record with no columns and one row
     let batch = RecordBatch::try_new_with_options(
         Arc::new(Schema::empty()),
@@ -1955,26 +1964,121 @@ fn evaluate_predicate(predicate: &Arc<dyn PhysicalExpr>) -> Result<NullableInter
         &RecordBatchOptions::new().with_row_count(Some(1)),
     )?;
 
-    // Evaluate the predicate and interpret the result as a boolean
-    let result = match predicate.evaluate(&batch) {
-        Err(_) => {
-            if let Some(expr) = predicate.downcast_ref::<BinaryExpr>()
-                && matches!(expr.op(), Operator::And | Operator::Or)
-            {
-                return evaluate_predicate(expr.left())?
-                    .apply_operator(expr.op(), &evaluate_predicate(expr.right())?);
-            }
-            if let Some(expr) = predicate.downcast_ref::<NotExpr>() {
-                return evaluate_predicate(expr.arg())?.not();
-            }
-            return Ok(NullableInterval::ANY_TRUTH_VALUE);
-        }
-        Ok(ColumnarValue::Array(array)) => {
+    // Evaluate the predicate and interpret the result as a boolean. One value of a volatile
+    // predicate does not tell the others.
+    let result = if is_volatile(predicate) {
+        None
+    } else {
+        predicate.evaluate(&batch).ok()
+    };
+    let result = match result {
+        // Input columns or a scalar subquery that has not run prevent the evaluation
+        None => return predicate_bounds(predicate, input_schema),
+        Some(ColumnarValue::Array(array)) => {
             ScalarValue::try_from_array(array.as_ref(), 0)?
         }
-        Ok(ColumnarValue::Scalar(scalar)) => scalar,
+        Some(ColumnarValue::Scalar(scalar)) => scalar,
     };
     Ok(result.cast_to(&DataType::Boolean)?.into())
+}
+
+/// Bounds a predicate that cannot be evaluated by the bounds and the nullability of its parts.
+fn predicate_bounds(
+    predicate: &Arc<dyn PhysicalExpr>,
+    input_schema: &Schema,
+) -> Result<NullableInterval> {
+    if let Some(expr) = predicate.downcast_ref::<BinaryExpr>() {
+        match expr.op() {
+            Operator::And | Operator::Or => {
+                return evaluate_predicate(expr.left(), input_schema)?.apply_operator(
+                    expr.op(),
+                    &evaluate_predicate(expr.right(), input_schema)?,
+                );
+            }
+            // `IS [NOT] {TRUE | FALSE | UNKNOWN}`
+            op @ (Operator::IsDistinctFrom | Operator::IsNotDistinctFrom) => {
+                if let Some(literal) = expr.right().downcast_ref::<Literal>()
+                    && let ScalarValue::Boolean(value) = literal.value()
+                {
+                    let bounds = evaluate_predicate(expr.left(), input_schema)?;
+                    let is_value = match value {
+                        Some(true) => bounds.is_true()?,
+                        Some(false) => bounds.is_false()?,
+                        None => bounds.is_unknown()?,
+                    };
+                    return match op {
+                        Operator::IsDistinctFrom => is_value.not(),
+                        _ => Ok(is_value),
+                    };
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(expr) = predicate.downcast_ref::<NotExpr>() {
+        return evaluate_predicate(expr.arg(), input_schema)?.not();
+    }
+    if let Some(expr) = predicate.downcast_ref::<IsNullExpr>() {
+        return is_null_bounds(expr.arg(), input_schema);
+    }
+    if let Some(expr) = predicate.downcast_ref::<IsNotNullExpr>() {
+        return is_null_bounds(expr.arg(), input_schema)?.not();
+    }
+    Ok(if is_certainly_null(predicate) {
+        NullableInterval::UNKNOWN
+    } else if is_certainly_not_null(predicate, input_schema) {
+        NullableInterval::TRUE_OR_FALSE
+    } else {
+        NullableInterval::ANY_TRUTH_VALUE
+    })
+}
+
+/// The possible truth values of `expr IS NULL`.
+fn is_null_bounds(
+    expr: &Arc<dyn PhysicalExpr>,
+    input_schema: &Schema,
+) -> Result<NullableInterval> {
+    Ok(if is_certainly_not_null(expr, input_schema) {
+        NullableInterval::FALSE
+    } else if expr.data_type(input_schema)? == DataType::Boolean {
+        evaluate_predicate(expr, input_schema)?.is_unknown()?
+    } else if is_certainly_null(expr) {
+        NullableInterval::TRUE
+    } else {
+        NullableInterval::TRUE_OR_FALSE
+    })
+}
+
+fn is_certainly_not_null(expr: &Arc<dyn PhysicalExpr>, input_schema: &Schema) -> bool {
+    matches!(expr.nullable(input_schema), Ok(false))
+}
+
+/// Whether `expr` is NULL whatever the values of its columns and subqueries are.
+fn is_certainly_null(expr: &Arc<dyn PhysicalExpr>) -> bool {
+    if let Some(literal) = expr.downcast_ref::<Literal>() {
+        return literal.value().is_null();
+    }
+    if let Some(binary) = expr.downcast_ref::<BinaryExpr>() {
+        let (left, right) = (binary.left(), binary.right());
+        return match binary.op() {
+            Operator::And | Operator::Or => {
+                is_certainly_null(left) && is_certainly_null(right)
+            }
+            op if op.returns_null_on_null() => {
+                is_certainly_null(left) || is_certainly_null(right)
+            }
+            _ => false,
+        };
+    }
+    // These are NULL if any of their children is
+    let is_strict = expr.is::<CastExpr>()
+        || expr.is::<NegativeExpr>()
+        || expr.is::<NotExpr>()
+        || expr.is::<LikeExpr>()
+        || expr
+            .downcast_ref::<ScalarFunctionExpr>()
+            .is_some_and(|function| function.fun().is_strict());
+    is_strict && expr.children().into_iter().any(is_certainly_null)
 }
 
 fn replace_with_null(
@@ -2030,6 +2134,7 @@ mod tests {
 
     use crate::expressions;
     use crate::expressions::{binary, cast, col, is_not_null};
+    use crate::scalar_subquery::ScalarSubqueryExpr;
     use arrow::buffer::Buffer;
     use arrow::datatypes::DataType::Float64;
     use arrow::datatypes::Field;
@@ -2037,7 +2142,13 @@ mod tests {
     use datafusion_common::config::ConfigOptions;
     use datafusion_common::plan_err;
     use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
+    use datafusion_expr::physical_planning_context::{
+        ScalarSubqueryResults, SubqueryIndex,
+    };
     use datafusion_expr::type_coercion::binary::type_union_coercion;
+    use datafusion_expr::{
+        ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
+    };
     use datafusion_physical_expr_common::physical_expr::fmt_sql;
     use half::f16;
 
@@ -3750,6 +3861,125 @@ mod tests {
             &boolean_schema,
         );
 
+        Ok(())
+    }
+
+    /// Conditions that planning cannot evaluate, because they read another column or a scalar
+    /// subquery that has not run, are NULL where a NULL operand makes them so. The logical
+    /// nullability finds the same, and an aggregate needs the two to agree.
+    #[test]
+    fn case_is_not_null_where_a_null_makes_the_condition_null() -> Result<()> {
+        let schema = Schema::new(vec![
+            Field::new("x", DataType::Int32, true),
+            Field::new("y", DataType::Int32, true),
+            Field::new("s", DataType::Utf8, true),
+            Field::new("p", DataType::Boolean, true),
+        ]);
+        let (x, y) = (col("x", &schema)?, col("y", &schema)?);
+        let (s, p) = (col("s", &schema)?, col("p", &schema)?);
+        let subquery: Arc<dyn PhysicalExpr> = Arc::new(ScalarSubqueryExpr::new(
+            DataType::Int64,
+            true,
+            SubqueryIndex::new(0),
+            ScalarSubqueryResults::new(1),
+        ));
+        let binary = |l: &Arc<dyn PhysicalExpr>, op, r: &Arc<dyn PhysicalExpr>| {
+            binary(Arc::clone(l), op, Arc::clone(r), &schema)
+        };
+        let cast_x = cast(Arc::clone(&x), &schema, DataType::Int64)?;
+        let x_below_subquery = binary(&cast_x, Operator::Lt, &subquery)?;
+        let x_below_y = binary(&x, Operator::Lt, &y)?;
+        let y_is_null = expressions::is_null(Arc::clone(&y))?;
+        let between = binary(
+            &binary(&x, Operator::GtEq, &y)?,
+            Operator::And,
+            &x_below_subquery,
+        )?;
+        let zero = lit(0i32);
+
+        for condition in [
+            Arc::clone(&x_below_subquery),
+            binary(&subquery, Operator::Gt, &cast_x)?,
+            Arc::clone(&x_below_y),
+            binary(&binary(&x, Operator::Plus, &y)?, Operator::Eq, &zero)?,
+            binary(
+                &expressions::negative(Arc::clone(&x), &schema)?,
+                Operator::Lt,
+                &y,
+            )?,
+            expressions::not(Arc::clone(&between))?,
+            binary(&x_below_y, Operator::And, &y_is_null)?,
+            binary(&x_below_y, Operator::Or, &x_below_subquery)?,
+            is_not_null(binary(&x, Operator::Plus, &y)?)?,
+            is_not_null(Arc::clone(&x_below_y))?,
+            // `x < y IS TRUE` and `x < y IS NOT UNKNOWN`
+            binary(&x_below_y, Operator::IsNotDistinctFrom, &lit(true))?,
+            binary(
+                &x_below_y,
+                Operator::IsDistinctFrom,
+                &lit(ScalarValue::Boolean(None)),
+            )?,
+        ] {
+            let case = when_then_else(&condition, &x, &zero)?;
+            assert!(!case.nullable(&schema)?, "{condition}");
+        }
+        for condition in [
+            Arc::clone(&y_is_null),
+            Arc::clone(&p),
+            binary(&y, Operator::Lt, &zero)?,
+            binary(&x_below_y, Operator::Or, &y_is_null)?,
+            // `x < y IS NOT FALSE`
+            binary(&x_below_y, Operator::IsDistinctFrom, &lit(false))?,
+            expressions::is_null(Arc::clone(&x_below_y))?,
+            expressions::is_null(binary(&x, Operator::Plus, &y)?)?,
+            binary(&x, Operator::IsDistinctFrom, &y)?,
+        ] {
+            let case = when_then_else(&condition, &x, &zero)?;
+            assert!(case.nullable(&schema)?, "{condition}");
+        }
+        let like = expressions::like(
+            false,
+            false,
+            Arc::clone(&s),
+            cast(Arc::clone(&y), &schema, DataType::Utf8)?,
+            &schema,
+        )?;
+        assert!(!when_then_else(&like, &s, &lit("none"))?.nullable(&schema)?);
+        Ok(())
+    }
+
+    /// One sample of a volatile condition says nothing about the rows of a query.
+    #[test]
+    fn case_with_a_volatile_condition_may_be_null() -> Result<()> {
+        #[derive(Debug, PartialEq, Eq, Hash)]
+        struct Volatile(Signature);
+
+        impl ScalarUDFImpl for Volatile {
+            fn name(&self) -> &str {
+                "volatile"
+            }
+            fn signature(&self) -> &Signature {
+                &self.0
+            }
+            fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+                Ok(DataType::Boolean)
+            }
+            fn invoke_with_args(&self, _: ScalarFunctionArgs) -> Result<ColumnarValue> {
+                Ok(ColumnarValue::Scalar(ScalarValue::Boolean(Some(false))))
+            }
+        }
+
+        let schema = Schema::new(vec![Field::new("x", DataType::Int32, true)]);
+        let condition: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::try_new(
+            Arc::new(ScalarUDF::from(Volatile(Signature::nullary(
+                Volatility::Volatile,
+            )))),
+            vec![],
+            &schema,
+            Arc::new(ConfigOptions::default()),
+        )?);
+        let case = when_then_else(&condition, &col("x", &schema)?, &lit(0i32))?;
+        assert!(case.nullable(&schema)?);
         Ok(())
     }
 
