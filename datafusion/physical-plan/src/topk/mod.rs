@@ -9,11 +9,12 @@ use arrow::{
     compute::{
         FilterBuilder, interleave_record_batch, prep_null_mask_filter, take_record_batch,
     },
-    row::{RowConverter, Rows, SortField},
+    row::{Row, RowConverter, Rows, SortField},
 };
 use datafusion_expr::Operator;
 use std::borrow::Borrow;
 use std::mem::size_of;
+use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::{cmp::Ordering, collections::BinaryHeap, sync::Arc};
 
@@ -384,6 +385,24 @@ pub(crate) fn build_sort_fields(
         .collect::<Result<_>>()
 }
 
+/// How many rows of one batch the heap takes for each that it keeps before the
+/// batch's other rows are narrowed to its first ones. Rows in random order take
+/// `1 + ln(n / k)` for a first batch of `n` rows, about 5 for the first 100 of
+/// 8192, and fewer for later ones.
+const REPLACEMENTS_PER_KEPT_ROW: usize = 4;
+
+/// The `n`th of the `candidates` among `rows` in sort order, or `None` if there
+/// are too few to be worth narrowing to `n`.
+fn nth_row(rows: &Rows, candidates: Range<usize>, n: usize) -> Option<Row<'_>> {
+    if n == 0 || candidates.len() / 2 < n {
+        return None;
+    }
+    let mut positions: Vec<usize> = candidates.collect();
+    let (_, &mut nth, _) =
+        positions.select_nth_unstable_by(n - 1, |&a, &b| rows.row(a).cmp(&rows.row(b)));
+    Some(rows.row(nth))
+}
+
 impl TopK {
     /// Create a new [`TopK`] that stores the top `k` values, as
     /// defined by the sort expressions in `expr`.
@@ -546,15 +565,27 @@ impl TopK {
         Ok(())
     }
 
+    /// Offers the rows of a batch to the heap and returns how many it took.
+    ///
+    /// Rows that arrive in about the opposite of the wanted order each replace a
+    /// row that the heap has just taken. Once a batch has replaced
+    /// [`REPLACEMENTS_PER_KEPT_ROW`] times as many rows as the heap keeps, only
+    /// the first `k` of its other rows, and those equal to the last of them, are
+    /// offered. No other row can be among the first `k`.
     fn find_new_topk_items(
         &mut self,
         items: impl Iterator<Item = usize>,
         batch_entry: &mut RecordBatchEntry,
     ) -> usize {
         let mut replacements = 0;
-        let rows = &mut self.scratch_rows;
+        let most_replacements = self.heap.k.saturating_mul(REPLACEMENTS_PER_KEPT_ROW);
+        let mut last_candidate = None;
+        let rows = &self.scratch_rows;
         self.kept_rows.clear();
         for (position, (index, row)) in items.zip(rows.iter()).enumerate() {
+            if last_candidate.is_some_and(|last| row > last) {
+                continue;
+            }
             match self.heap.max() {
                 // heap has k items, and the new row is greater than the
                 // current max in the heap ==> it is not a new topk
@@ -564,6 +595,10 @@ impl TopK {
                     self.heap.add(batch_entry, row, index);
                     self.kept_rows.push(position);
                     replacements += 1;
+                    if replacements == most_replacements {
+                        last_candidate =
+                            nth_row(rows, position + 1..rows.num_rows(), self.heap.k);
+                    }
                 }
             }
         }
@@ -3527,6 +3562,84 @@ mod tests {
         assert_eq!(row_counts, vec![2, 2, 1]);
         assert_eq!(output_batches_and_rows(&metrics), (3, 5));
 
+        Ok(())
+    }
+
+    /// Rows that arrive worst first replace few of the kept rows, and the kept
+    /// rows are the first of a full sort whatever the order they arrive in.
+    #[tokio::test]
+    async fn test_rows_in_the_opposite_order_replace_few() -> Result<()> {
+        const ROWS: usize = 8192;
+        const BATCHES: usize = 4;
+        let k = 100;
+        let schema = make_ab_schema_with_nullable_a(true);
+        let total = (ROWS * BATCHES) as i32;
+        let mix = |i: i32| ((i as u32).wrapping_mul(2_654_435_761) >> 8) as i32;
+        type Key = Box<dyn Fn(i32) -> Option<i32>>;
+        let inputs: Vec<(&str, usize, Key)> = vec![
+            (
+                "opposite",
+                500 * BATCHES,
+                Box::new(move |i| Some(total - i)),
+            ),
+            // Each key repeats up to 30 times, also across the last row kept.
+            (
+                "ties",
+                530 * BATCHES,
+                Box::new(move |i| Some((total - i) / 30)),
+            ),
+            // Only the second key, one of three values, tells the rows apart.
+            ("equal", 3 * k, Box::new(|_| Some(7))),
+            ("wanted", k, Box::new(Some)),
+            // Few rows are better than those of an earlier batch.
+            ("random", 1000, Box::new(move |i| Some(mix(i)))),
+            (
+                "nulls",
+                500 * BATCHES,
+                Box::new(move |i| (i % 5 != 0).then_some(total - i)),
+            ),
+        ];
+        for (name, most_replacements, key) in inputs {
+            let rows: Vec<AbRow> =
+                (0..total).map(|i| (key(i), f64::from(i % 3))).collect();
+            let ordering = LexOrdering::from([
+                PhysicalSortExpr::new_default(col("a", schema.as_ref())?),
+                PhysicalSortExpr::new_default(col("b", schema.as_ref())?),
+            ]);
+            let metrics = ExecutionPlanMetricsSet::new();
+            let mut topk = TopK::try_new(
+                0,
+                Arc::clone(&schema),
+                vec![],
+                ordering,
+                k,
+                ROWS,
+                Arc::new(RuntimeEnv::default()),
+                &metrics,
+                make_topk_filter(),
+            )?;
+            for chunk in rows.chunks(ROWS) {
+                topk.insert_batch(make_ab_rows_batch(Arc::clone(&schema), chunk)?)?;
+            }
+            let replacements = topk.metrics.row_replacements.value();
+            assert!(
+                (k..=most_replacements).contains(&replacements),
+                "{name}: {replacements}"
+            );
+            let emitted: Vec<RecordBatch> = topk.emit()?.try_collect().await?;
+            let emitted = arrow::compute::concat_batches(&schema, &emitted)?;
+            let all = make_ab_rows_batch(Arc::clone(&schema), &rows)?;
+            let columns: Vec<_> = all
+                .columns()
+                .iter()
+                .map(|values| arrow::compute::SortColumn {
+                    values: Arc::clone(values),
+                    options: Some(SortOptions::default()),
+                })
+                .collect();
+            let first = arrow::compute::lexsort_to_indices(&columns, Some(k))?;
+            assert_eq!(emitted, take_record_batch(&all, &first)?, "{name}");
+        }
         Ok(())
     }
 
