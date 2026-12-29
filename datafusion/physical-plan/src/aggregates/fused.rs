@@ -1261,6 +1261,24 @@ unsafe fn same_strings(left: *const u64, right: *const u64, count: usize) -> boo
     }
 }
 
+/// Whether two keys whose fixed words match have strings of the same lengths and first
+/// bytes: all that is known of long ones without reading them. Of keys that match so, all
+/// match each other.
+///
+/// # Safety
+/// Each key has `count` readable pairs.
+#[inline(always)]
+unsafe fn alike_strings(left: *const u64, right: *const u64, count: usize) -> bool {
+    // SAFETY: by the contract of this function.
+    unsafe {
+        (0..count).all(|index| {
+            let (left, right) = (left.add(2 * index), right.add(2 * index));
+            *left == *right
+                && (string_len(*left) > INLINE_BYTES || *left.add(1) == *right.add(1))
+        })
+    }
+}
+
 #[inline]
 unsafe fn update_extreme(
     kind: Kind,
@@ -5335,8 +5353,16 @@ struct TopKBound {
     hint: TopKHint,
     best: BinaryHeap<u128>,
     probe_ties: bool,
+    /// The groups rejected, for `pruned` once it is dropped.
+    skipped: usize,
     pruned: Count,
     _reservation: MemoryReservation,
+}
+
+impl Drop for TopKBound {
+    fn drop(&mut self) {
+        self.pruned.add(self.skipped);
+    }
 }
 
 impl TopKBound {
@@ -5344,12 +5370,14 @@ impl TopKBound {
         let (hint, pruned) = plan.topk.as_ref()?;
         let reservation = held.new_empty();
         reservation
-            .try_grow_optional(hint.fetch * size_of::<u128>())
+            // Twice: `prune_if` keeps a copy.
+            .try_grow_optional(2 * hint.fetch * size_of::<u128>())
             .ok()?;
         Some(Self {
             hint: *hint,
             best: BinaryHeap::with_capacity(hint.fetch),
             probe_ties: false,
+            skipped: 0,
             pruned: pruned.clone(),
             _reservation: reservation,
         })
@@ -5393,9 +5421,38 @@ impl TopKBound {
         let skipped = before - heads.len();
         self.probe_ties =
             skipped == 0 && self.hint.keep_ties && self.best.len() == self.hint.fetch;
-        if skipped != 0 {
-            self.pruned.add(skipped);
+        self.skipped += skipped;
+    }
+
+    /// Whether a group's score never gets better by leaving out some of its rows: a count
+    /// of which the largest are asked for.
+    fn grows(&self, plan: &FusedPlan) -> bool {
+        self.hint.options.descending
+            && matches!(
+                plan.aggs[self.hint.index].kind,
+                Kind::CountStar | Kind::Count
+            )
+    }
+
+    /// Runs `prune` of `heads`, and forgets it unless `check` accepts what it left.
+    ///
+    /// # Safety
+    /// That of [`Self::prune`].
+    unsafe fn prune_if(
+        &mut self,
+        plan: &FusedPlan,
+        heads: &mut Vec<usize>,
+        check: impl FnOnce(&[usize]) -> bool,
+    ) -> bool {
+        let (best, probe_ties) = (self.best.clone(), self.probe_ties);
+        let skipped = self.skipped;
+        // SAFETY: by the contract of this function.
+        unsafe { self.prune(plan, heads, None) };
+        let accepted = check(heads);
+        if !accepted {
+            (self.best, self.probe_ties, self.skipped) = (best, probe_ties, skipped);
         }
+        accepted
     }
 
     /// # Safety
@@ -5526,6 +5583,8 @@ fn slots_for(groups: usize) -> usize {
 struct Phase2 {
     plan: Arc<FusedPlan>,
     topk: Option<TopKBound>,
+    /// Whether the bound makes comparing most long strings needless.
+    alike: bool,
     buffers: Vec<Buffer>,
     /// Open addressing: bits of the hash above the address of a group's row; 0 if empty.
     slots: Vec<u64>,
@@ -5555,10 +5614,10 @@ impl Phase2 {
         batches: &mut Vec<RecordBatch>,
     ) -> Result<()> {
         match self.plan.k {
-            1 => self.aggregate::<1>(&mut part)?,
-            2 => self.aggregate::<2>(&mut part)?,
-            3 => self.aggregate::<3>(&mut part)?,
-            _ => self.aggregate::<4>(&mut part)?,
+            1 => self.aggregate_groups::<1>(&mut part)?,
+            2 => self.aggregate_groups::<2>(&mut part)?,
+            3 => self.aggregate_groups::<3>(&mut part)?,
+            _ => self.aggregate_groups::<4>(&mut part)?,
         }
         // Group addresses are valid until part drops.
         self.emit(batch_size, batches)
@@ -5578,6 +5637,146 @@ impl Phase2 {
         Ok(())
     }
 
+    /// Aggregates a sub-partition, and drops the groups that the bound rejects.
+    fn aggregate_groups<const K: usize>(&mut self, part: &mut Partition) -> Result<()> {
+        if self.alike {
+            let Reduction { rows, groups } = self.reduction;
+            if self.aggregate_alike::<K>(part)? {
+                return Ok(());
+            }
+            self.reduction = Reduction { rows, groups };
+        }
+        self.aggregate::<K, false>(part)?;
+        if let Some(topk) = &mut self.topk {
+            // SAFETY: the heads are addresses of the states of rows of `part`.
+            unsafe { topk.prune(&self.plan, &mut self.heads, None) };
+        }
+        Ok(())
+    }
+
+    /// Aggregates a sub-partition without reading its long strings, and drops the groups
+    /// that the bound rejects. Returns false, with the states as they were, if two strings
+    /// that differ were taken for the same.
+    ///
+    /// Rows are of one group here if their keys agree in all but the bytes of long strings,
+    /// a hash of which is among the words compared. A group may then hold the rows of
+    /// several, of which none counts more than all together. So a group that counts too
+    /// little for the bound holds none that is asked for, whatever its strings are, and only
+    /// those of the groups that are left are compared: few, once the bound is known.
+    fn aggregate_alike<const K: usize>(&mut self, part: &mut Partition) -> Result<bool> {
+        self.aggregate::<K, true>(part)?;
+        let plan = Arc::clone(&self.plan);
+        let mut heads = std::mem::take(&mut self.heads);
+        let mut topk = self.topk.take().expect("only with a bound");
+        // SAFETY: the heads are addresses of the states of rows of `part`.
+        let same = unsafe {
+            topk.prune_if(&plan, &mut heads, |left| {
+                self.strings_agree::<K>(part, left)
+            })
+        };
+        self.topk = Some(topk);
+        self.heads = heads;
+        if !same {
+            self.take_apart::<K>(part);
+        }
+        Ok(same)
+    }
+
+    /// Whether all rows of the groups `heads` have the strings of their group.
+    fn strings_agree<const K: usize>(&self, part: &Partition, heads: &[usize]) -> bool {
+        if heads.is_empty() {
+            return true;
+        }
+        // Tells most rows of other groups by a few bits of their hash.
+        let mut wanted = [0u64; 64];
+        let bit = |hash: u64| ((hash >> 30) as usize % 64, (hash >> 36) % 64);
+        for head in heads {
+            // SAFETY: a head is the address of a row, whose first word is its hash.
+            let (word, shift) = bit(unsafe { *(*head as *const u64) });
+            wanted[word] |= 1 << shift;
+        }
+        self.each_alike::<K>(
+            part,
+            |hash| {
+                let (word, shift) = bit(hash);
+                (wanted[word] >> shift) & 1 != 0
+            },
+            // SAFETY: both are rows of `part` with `K` key words and then their strings.
+            |head, row| unsafe {
+                let count = self.plan.string_count;
+                same_strings(head.add(K), row.add(K), count)
+            },
+        )
+    }
+
+    /// Takes the counts of the rows of `part` from the groups they were added to.
+    fn take_apart<const K: usize>(&self, part: &Partition) {
+        let states = self.plan.kw();
+        self.each_alike::<K>(
+            part,
+            |_| true,
+            // SAFETY: both are rows of `part`, whose words from `states` on are the counts.
+            |head, row| unsafe {
+                for agg in &self.plan.aggs {
+                    let count = *row.add(states + agg.off);
+                    let total = head.cast_mut().add(states + agg.off);
+                    *total = (*total).wrapping_sub(count);
+                }
+                true
+            },
+        );
+    }
+
+    /// Calls `each` with the first row of its group and the row, for the rows of `part`
+    /// that `aggregate_alike` added to a group and whose hash `wanted` accepts, until it
+    /// returns false. Returns whether it never did.
+    fn each_alike<const K: usize>(
+        &self,
+        part: &Partition,
+        wanted: impl Fn(u64) -> bool,
+        mut each: impl FnMut(*const u64, *const u64) -> bool,
+    ) -> bool {
+        let stride = self.plan.stride();
+        let strings = self.plan.string_count;
+        let mask = self.slots.len() - 1;
+        let address_mask = (1u64 << ADDRESS_BITS) - 1;
+        for buf in &part.states {
+            for block in buf.full.iter().chain(std::iter::once(&buf.cur)) {
+                for row in 0..block.len() / stride {
+                    // By address: `each` may write to the first row of a group.
+                    // SAFETY: the row is within the block.
+                    let row = unsafe { block.as_ptr().add(row * stride) };
+                    // SAFETY: the same.
+                    let hash = unsafe { *row };
+                    if !wanted(hash) {
+                        continue;
+                    }
+                    let tag = Self::tag(hash);
+                    let mut pos = hash as usize & mask;
+                    let head = loop {
+                        let held = self.slots[pos];
+                        assert_ne!(held, 0, "every row has a group");
+                        let head = (held & address_mask) as *const u64;
+                        // SAFETY: an address in the table is that of a row of `part`.
+                        let alike = held & !address_mask == tag
+                            && unsafe {
+                                (0..K).all(|word| *head.add(word) == *row.add(word))
+                                    && alike_strings(head.add(K), row.add(K), strings)
+                            };
+                        if alike {
+                            break head;
+                        }
+                        pos = (pos + 1) & mask;
+                    };
+                    if head != row && !each(head, row) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
     /// The bytes of its table and its buffers.
     fn bytes(&self) -> usize {
         let words = self.slots.capacity()
@@ -5594,8 +5793,15 @@ impl Phase2 {
 
     fn for_output(plan: Arc<FusedPlan>, held: &MemoryReservation) -> Self {
         let topk = TopKBound::try_new(&plan, held);
+        let alike = plan.string_count != 0
+            && topk.as_ref().is_some_and(|topk| topk.grows(&plan))
+            && plan
+                .aggs
+                .iter()
+                .all(|agg| matches!(agg.kind, Kind::CountStar | Kind::Count));
         Self {
             topk,
+            alike,
             ..Self::new(plan)
         }
     }
@@ -5604,6 +5810,7 @@ impl Phase2 {
         Self {
             plan,
             topk: None,
+            alike: false,
             reduction: Reduction::default(),
             buffers: vec![],
             slots: vec![],
@@ -5753,7 +5960,11 @@ impl Phase2 {
     }
 
     /// Aggregate in place. Group addresses remain valid while `part` lives.
-    fn aggregate<const K: usize>(&mut self, part: &mut Partition) -> Result<()> {
+    /// With `ALIKE`, long strings are not compared: see [`Self::aggregate_alike`].
+    fn aggregate<const K: usize, const ALIKE: bool>(
+        &mut self,
+        part: &mut Partition,
+    ) -> Result<()> {
         let (bufs, raws) = (&mut part.states, &mut part.raws);
         self.heads.clear();
         self.raw_heads.clear();
@@ -5798,7 +6009,7 @@ impl Phase2 {
                             )
                         };
                         self.hashes.push(hash_of(&key, string));
-                        if string {
+                        if string && !ALIKE {
                             let len = string_len(unsafe { *base.add(row * stride + K) });
                             if len <= INLINE_BYTES {
                                 continue;
@@ -5840,13 +6051,22 @@ impl Phase2 {
                                     for word in 0..K {
                                         same &= *first.add(word) == *row.add(word);
                                     }
+                                    let strings = plan.string_count;
                                     if same
                                         && (!string
-                                            || same_strings(
-                                                first.add(K),
-                                                row.add(K),
-                                                plan.string_count,
-                                            ))
+                                            || if ALIKE {
+                                                alike_strings(
+                                                    first.add(K),
+                                                    row.add(K),
+                                                    strings,
+                                                )
+                                            } else {
+                                                same_strings(
+                                                    first.add(K),
+                                                    row.add(K),
+                                                    strings,
+                                                )
+                                            })
                                     {
                                         self.into.push(first.add(kw) as usize);
                                         self.from.push(row.add(kw) as usize);
@@ -6003,9 +6223,6 @@ impl Phase2 {
     /// batch.
     fn emit(&mut self, batch_size: usize, batches: &mut Vec<RecordBatch>) -> Result<()> {
         let plan = Arc::clone(&self.plan);
-        if let Some(topk) = &mut self.topk {
-            unsafe { topk.prune(&plan, &mut self.heads, None) };
-        }
         let stride = plan.stride();
         let whole = self.heads.len() / batch_size * batch_size;
         for chunk in self.heads[..whole].chunks(batch_size) {
