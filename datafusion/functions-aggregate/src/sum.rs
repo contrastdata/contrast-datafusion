@@ -4,6 +4,7 @@
 
 //! Defines `SUM` and `SUM DISTINCT` aggregate accumulators
 
+use crate::widening_sum::{sum_as_i64, sums_as_i64};
 use arrow::array::{Array, ArrayRef, ArrowNativeTypeOp, ArrowNumericType, AsArray};
 use arrow::datatypes::Field;
 use arrow::datatypes::{
@@ -37,6 +38,7 @@ use datafusion_functions_aggregate_common::aggregate::sum_distinct::DistinctSumA
 use datafusion_functions_aggregate_common::sliding::SlidingFloatSum;
 use datafusion_macros::user_doc;
 use datafusion_physical_expr::expressions::{CastExpr, Column};
+use std::any::Any;
 use std::mem::{size_of, size_of_val};
 
 make_udaf_expr_and_func!(
@@ -487,12 +489,25 @@ impl<T: ArrowNumericType> Accumulator for SumAccumulator<T> {
     }
 
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        if self.accepts_uncast(values[0].data_type())
+            && let Some(total) =
+                (&mut self.sum as &mut dyn Any).downcast_mut::<Option<i64>>()
+        {
+            if let Some(x) = sum_as_i64(&values[0])? {
+                *total = Some(total.unwrap_or(0).wrapping_add(x));
+            }
+            return Ok(());
+        }
         let values = values[0].as_primitive::<T>();
         if let Some(x) = arrow::compute::sum(values) {
             let v = self.sum.get_or_insert_with(|| T::Native::usize_as(0));
             *v = v.add_wrapping(x);
         }
         Ok(())
+    }
+
+    fn accepts_uncast(&self, from: &DataType) -> bool {
+        T::DATA_TYPE == DataType::Int64 && sums_as_i64(from)
     }
 
     fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {

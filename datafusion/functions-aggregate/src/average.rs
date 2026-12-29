@@ -4,6 +4,7 @@
 
 //! Defines `Avg` & `Mean` aggregate & accumulators
 
+use crate::widening_sum::{sum_as_f64, sums_as_f64};
 use arrow::array::{
     Array, ArrayRef, ArrowNativeTypeOp, ArrowNumericType, ArrowPrimitiveType, AsArray,
     BooleanArray, PrimitiveArray, PrimitiveBuilder, UInt64Array,
@@ -630,13 +631,22 @@ pub struct AvgAccumulator {
 
 impl Accumulator for AvgAccumulator {
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
-        let values = values[0].as_primitive::<Float64Type>();
+        let values = &values[0];
         self.count += (values.len() - values.null_count()) as u64;
-        if let Some(x) = sum(values) {
+        let sum = if self.accepts_uncast(values.data_type()) {
+            sum_as_f64(values)?
+        } else {
+            sum(values.as_primitive::<Float64Type>())
+        };
+        if let Some(x) = sum {
             let v = self.sum.get_or_insert(0.);
             *v += x;
         }
         Ok(())
+    }
+
+    fn accepts_uncast(&self, from: &DataType) -> bool {
+        sums_as_f64(from)
     }
 
     fn evaluate(&mut self) -> Result<ScalarValue> {

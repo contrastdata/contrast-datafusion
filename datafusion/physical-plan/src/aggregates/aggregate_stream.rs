@@ -301,7 +301,7 @@ impl AggregateStream {
             }
             AggregateInputMode::Partial => AggregateFilters::none(agg.aggr_expr().len()),
         };
-        let aggregate_arguments = argument_expressions
+        let mut aggregate_arguments: Vec<Vec<AggregateArgument>> = argument_expressions
             .into_iter()
             .map(|exprs| exprs.into_iter().map(AggregateArgument::new).collect())
             .collect();
@@ -318,6 +318,16 @@ impl AggregateStream {
                 aggregate_labels.iter().cloned(),
             ),
         )?;
+        if agg.mode.input_mode() == AggregateInputMode::Raw {
+            let schema = agg.input.schema();
+            for (arguments, accumulator) in
+                aggregate_arguments.iter_mut().zip(&accumulators)
+            {
+                if let [argument] = arguments.as_mut_slice() {
+                    argument.leave_cast_to(accumulator.as_ref(), &schema)?;
+                }
+            }
+        }
         let aggregate_argument_metrics = AggregateArgumentMetrics::new(
             &agg.metrics,
             partition,
@@ -688,17 +698,95 @@ mod tests {
     use crate::metrics::{MetricValue, MetricsSet};
     use crate::test::TestMemoryExec;
     use crate::{ExecutionPlan, collect};
-    use arrow::array::{Float64Array, Int32Array, Int64Array, UInt32Array};
-    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::array::{
+        AsArray, Float64Array, Int16Array, Int32Array, Int64Array, UInt32Array,
+    };
+    use arrow::datatypes::{DataType, Field, Float64Type, Int64Type, Schema};
+    use datafusion_expr::Operator;
     use datafusion_functions_aggregate::{
         array_agg::array_agg_udaf,
+        average::avg_udaf,
         min_max::{max_udaf, min_udaf},
         sum::sum_udaf,
     };
     use datafusion_physical_expr::aggregate::{
         AggregateExprBuilder, AggregateFunctionExpr,
     };
-    use datafusion_physical_expr::expressions::col;
+    use datafusion_physical_expr::expressions::{BinaryExpr, cast, col, lit};
+
+    #[tokio::test]
+    async fn sums_and_averages_read_integers_without_their_cast() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("small", DataType::Int16, true),
+            Field::new("large", DataType::Int64, false),
+        ]));
+        let large = [i64::MAX, i64::MIN, 3, 1 << 53, 1, -7];
+        let batches = [
+            [Some(i16::MAX), None, Some(i16::MIN)],
+            [Some(1), Some(2), None],
+        ]
+        .into_iter()
+        .zip(large.chunks(3))
+        .map(|(small, large)| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int16Array::from(small.to_vec())),
+                    Arc::new(Int64Array::from(large.to_vec())),
+                ],
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+        let aggregate = |udaf, column: &str, to: DataType, filtered: bool| {
+            let argument = cast(col(column, &schema)?, &schema, to)?;
+            let expr = AggregateExprBuilder::new(udaf, vec![argument])
+                .schema(Arc::clone(&schema))
+                .alias(column)
+                .build()?;
+            let filter = filtered.then(|| {
+                Arc::new(BinaryExpr::new(
+                    col("small", &schema).unwrap(),
+                    Operator::Gt,
+                    lit(0i16),
+                )) as Arc<dyn PhysicalExpr>
+            });
+            Result::<_>::Ok((Arc::new(expr), filter))
+        };
+        let (expressions, filters): (Vec<_>, Vec<_>) = [
+            aggregate(sum_udaf(), "small", DataType::Int64, false)?,
+            aggregate(sum_udaf(), "small", DataType::Int64, true)?,
+            aggregate(avg_udaf(), "small", DataType::Float64, false)?,
+            aggregate(avg_udaf(), "large", DataType::Float64, true)?,
+        ]
+        .into_iter()
+        .unzip();
+        let input = TestMemoryExec::try_new_exec(&[batches], Arc::clone(&schema), None)?;
+        let aggregate = AggregateExec::try_new(
+            AggregateMode::Single,
+            PhysicalGroupBy::default(),
+            expressions,
+            filters,
+            input,
+            Arc::clone(&schema),
+        )?;
+        let result =
+            collect(Arc::new(aggregate), Arc::new(TaskContext::default())).await?;
+
+        let [result] = result.as_slice() else {
+            panic!("one batch expected, not {}", result.len());
+        };
+        let sum = i64::from(i16::MAX) + i64::from(i16::MIN) + 3;
+        let sums =
+            |index: usize| result.column(index).as_primitive::<Int64Type>().value(0);
+        assert_eq!(sums(0), sum);
+        assert_eq!(sums(1), i64::from(i16::MAX) + 3);
+        let averages =
+            |index: usize| result.column(index).as_primitive::<Float64Type>().value(0);
+        assert_eq!(averages(2), sum as f64 / 4.);
+        let passing = i64::MAX as f64 + ((1i64 << 53) as f64 + 1.);
+        assert_eq!(averages(3), passing / 3.);
+        Ok(())
+    }
 
     fn sum_aggregate(
         schema: &SchemaRef,
