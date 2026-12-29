@@ -1410,10 +1410,10 @@ config_namespace! {
         pub adaptive_row_filters: bool, default = false
 
         /// (reading) If true, a scan that applies its filters itself
-        /// (`adaptive_row_filters`) skips the granules of 8192 rows of a file in
-        /// which an earlier scan found no row its static filter keeps, and
-        /// records them, in the runtime's condition cache, if it has one. As
-        /// ClickHouse's `use_query_condition_cache`.
+        /// (`adaptive_row_filters`) skips the granules of 8192 rows of a file, or
+        /// the parts of them, in which an earlier scan found no row its static
+        /// filter keeps, and records them, in the runtime's condition cache, if it
+        /// has one. As ClickHouse's `use_query_condition_cache`.
         pub condition_cache: bool, default = true
 
         /// (reading) If true, a scan with the dynamic filters of TopK sorts also
