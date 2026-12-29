@@ -24,10 +24,10 @@ use crate::{
 use arrow::datatypes::Fields;
 use arrow::datatypes::{DataType, Schema, SchemaRef};
 use datafusion_common::config::ConfigOptions;
-use datafusion_common::tree_node::TreeNodeRecursion;
+use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{
-    Constraint, Constraints, Result, ScalarValue, SplitPoint, Statistics,
-    internal_datafusion_err, internal_err,
+    ColumnStatistics, Constraint, Constraints, Result, ScalarValue, SplitPoint,
+    Statistics, internal_datafusion_err, internal_err,
 };
 use datafusion_execution::{
     SendableRecordBatchStream, TaskContext, object_store::ObjectStoreUrl,
@@ -725,8 +725,6 @@ fn would_duplicate_costly_exprs(
     inner: &ProjectionExprs,
     outer: &ProjectionExprs,
 ) -> bool {
-    use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
-
     let inner_exprs = inner.as_ref();
 
     let mut ref_counts = vec![0usize; inner_exprs.len()];
@@ -1068,7 +1066,7 @@ impl DataSource for FileScanConfig {
             let output_schema = self.projected_schema()?;
             if let Some(projection) = &projection {
                 Ok(Arc::new(projection.project_statistics_with_input_schema(
-                    statistics.clone(),
+                    statistics,
                     self.file_source.table_schema().table_schema(),
                     &output_schema,
                 )?))
@@ -1723,10 +1721,57 @@ impl FileScanConfig {
         }
     }
 
+    /// [`Self::statistics`], with unknown statistics for the columns that neither
+    /// the projection nor the filter reads. Planning asks for a scan's
+    /// statistics often, and copying the bounds of every column of a wide table
+    /// each time costs more than the estimate itself.
+    fn statistics_of_read_columns(&self) -> Statistics {
+        let Some(projection) = self.file_source.projection() else {
+            return self.statistics();
+        };
+        let mut read = vec![false; self.statistics.column_statistics.len()];
+        let filter = self.file_source.filter();
+        let filtered = filter.is_some();
+        for expr in projection.expr_iter().chain(filter) {
+            expr.apply(|expr| {
+                if let Some(column) = expr.downcast_ref::<Column>()
+                    && let Some(read) = read.get_mut(column.index())
+                {
+                    *read = true;
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+            .expect("infallible closure should not fail");
+        }
+        let statistics = Statistics {
+            num_rows: self.statistics.num_rows,
+            total_byte_size: self.statistics.total_byte_size,
+            column_statistics: self
+                .statistics
+                .column_statistics
+                .iter()
+                .zip(read)
+                .map(|(column, read)| {
+                    if read {
+                        column.clone()
+                    } else {
+                        ColumnStatistics::new_unknown()
+                    }
+                })
+                .collect(),
+        };
+        if filtered && statistics.num_rows != Precision::Exact(0) {
+            statistics.to_inexact()
+        } else {
+            statistics
+        }
+    }
+
     /// Returns the unprojected statistics of the rows the scan returns: if the
-    /// source applies its filter, of the rows its static conjuncts keep.
+    /// source applies its filter, of the rows its static conjuncts keep. Those
+    /// of columns that the scan does not read are unknown.
     fn filtered_statistics(&self) -> Statistics {
-        let statistics = self.statistics();
+        let statistics = self.statistics_of_read_columns();
         let Some(filter) = self.file_source.filter() else {
             return statistics;
         };
@@ -3484,6 +3529,83 @@ mod tests {
             Arc::new(Literal::new(ScalarValue::Boolean(Some(true)))),
         )));
         assert_eq!(rows(&dynamic), Precision::Inexact(1000));
+    }
+
+    #[test]
+    fn test_statistics_of_read_columns_estimate_as_all_do() {
+        let schema = Arc::new(Schema::new(
+            ["a", "b", "c", "d"]
+                .map(|name| Field::new(name, DataType::Int32, true))
+                .to_vec(),
+        ));
+        let int = |value| Precision::Exact(ScalarValue::Int32(Some(value)));
+        let stats = Statistics {
+            num_rows: Precision::Exact(1000),
+            total_byte_size: Precision::Exact(16000),
+            column_statistics: (1..=4)
+                .map(|i| ColumnStatistics {
+                    null_count: Precision::Exact(i as usize),
+                    min_value: int(i),
+                    max_value: int(100 * i),
+                    distinct_count: Precision::Exact(10 * i as usize),
+                    ..Default::default()
+                })
+                .collect(),
+        };
+        let compare = |name: &str, index, op, value| -> Arc<dyn PhysicalExpr> {
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new(name, index)),
+                op,
+                Arc::new(Literal::new(ScalarValue::Int32(Some(value)))),
+            ))
+        };
+        let table_schema = TableSchema::from(&schema);
+        for filter in [
+            None,
+            Some(compare("b", 1, Operator::Eq, 5)),
+            Some(compare("d", 3, Operator::Lt, 40)),
+            // Contradicts the bounds.
+            Some(compare("b", 1, Operator::Gt, 5000)),
+        ] {
+            let mut source = MockSource::new(table_schema.clone());
+            if let Some(filter) = &filter {
+                source = source.with_filter(Arc::clone(filter)).with_filter_applied();
+            }
+            let config = FileScanConfigBuilder::new(
+                ObjectStoreUrl::parse("test:///").unwrap(),
+                Arc::new(source),
+            )
+            .with_file_groups(vec![FileGroup::new(vec![PartitionedFile::new(
+                "test.parquet",
+                1024,
+            )])])
+            .with_statistics(stats.clone())
+            .with_projection_indices(Some(vec![2, 1]))
+            .unwrap()
+            .build();
+
+            // Unread columns are left out, not those of the filter.
+            let read = config.statistics_of_read_columns().column_statistics;
+            assert_eq!(read[0], ColumnStatistics::new_unknown());
+            assert_ne!(read[1], ColumnStatistics::new_unknown());
+            assert_ne!(read[2], ColumnStatistics::new_unknown());
+
+            let mut all = config.statistics();
+            if let Some(filter) = &filter {
+                all = filter_statistics(&schema, all, filter).unwrap();
+            }
+            let expected = config
+                .file_source
+                .projection()
+                .unwrap()
+                .project_statistics_with_input_schema(
+                    all,
+                    &schema,
+                    &config.projected_schema().unwrap(),
+                )
+                .unwrap();
+            assert_eq!(*config.partition_statistics(None).unwrap(), expected);
+        }
     }
 
     /// Regression test for reusing a `DataSourceExec` after its execution-local
