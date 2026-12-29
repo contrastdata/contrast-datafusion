@@ -28,8 +28,8 @@ use datafusion_common::format::{
 };
 use datafusion_common::utils::{usize_from_wire, usize_to_wire};
 use datafusion_common::{
-    NullEquality, Result, TableReference, assert_or_internal_err, context,
-    internal_datafusion_err, internal_err, not_impl_err, plan_err,
+    NullEquality, RecursionLimits, Result, TableReference, assert_or_internal_err,
+    context, internal_datafusion_err, internal_err, not_impl_err, plan_err,
 };
 use datafusion_datasource::file_format::FileFormat;
 use datafusion_datasource::file_format::{
@@ -1339,7 +1339,21 @@ impl AsLogicalPlan for LogicalPlanNode {
                     Arc::new(recursive_term),
                     recursive_query_node.is_distinct,
                 )
-                .map(LogicalPlan::RecursiveQuery)
+                .and_then(|query| {
+                    let limit = |value: Option<u64>, field| {
+                        value
+                            .map(|value| {
+                                usize_from_wire(value, "RecursiveQueryNode", field)
+                            })
+                            .transpose()
+                    };
+                    Ok(LogicalPlan::RecursiveQuery(query.with_limits(
+                        RecursionLimits {
+                            levels: limit(recursive_query_node.max_levels, "max_levels")?,
+                            rows: limit(recursive_query_node.max_rows, "max_rows")?,
+                        },
+                    )))
+                })
             }
             LogicalPlanType::CteWorkTableScan(cte_work_table_scan_node) => {
                 let CteWorkTableScanNode { name, schema } = cte_work_table_scan_node;
@@ -2419,6 +2433,20 @@ impl AsLogicalPlan for LogicalPlanNode {
                             static_term: Some(Box::new(static_term)),
                             recursive_term: Some(Box::new(recursive_term)),
                             is_distinct: recursive.is_distinct,
+                            max_levels: recursive
+                                .limits
+                                .levels
+                                .map(|value| {
+                                    usize_to_wire(value, "RecursiveQueryNode", "max_levels")
+                                })
+                                .transpose()?,
+                            max_rows: recursive
+                                .limits
+                                .rows
+                                .map(|value| {
+                                    usize_to_wire(value, "RecursiveQueryNode", "max_rows")
+                                })
+                                .transpose()?,
                         },
                     ))),
                 })

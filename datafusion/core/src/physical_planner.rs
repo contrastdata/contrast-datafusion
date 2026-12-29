@@ -8,6 +8,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use crate::catalog::cte_worktable::CteWorkTable;
 use crate::datasource::file_format::file_type_to_format;
 use crate::datasource::listing::ListingTableUrl;
 use crate::datasource::physical_plan::{FileOutputMode, FileSinkConfig};
@@ -524,7 +525,7 @@ impl DefaultPhysicalPlanner {
     #[allow(clippy::allow_attributes, clippy::mutable_key_type)] // Subquery contains Arc with interior mutability but is intentionally used as hash key
     fn collect_scalar_subqueries(plan: &LogicalPlan) -> Vec<Subquery> {
         let mut subqueries = IndexSet::new();
-        plan.apply(|node| {
+        Self::visit_planning_level(plan, &mut |node| {
             for expr in node.expressions() {
                 expr.apply(|e| {
                     if let Expr::ScalarSubquery(sq) = e
@@ -536,10 +537,73 @@ impl DefaultPhysicalPlanner {
                 })
                 .expect("infallible");
             }
-            Ok(TreeNodeRecursion::Continue)
-        })
-        .expect("infallible");
+        });
         subqueries.into_iter().collect()
+    }
+
+    /// Calls `visit` with each node that [`Self::create_initial_plan`] plans
+    /// together with `plan`.
+    fn visit_planning_level<'a>(
+        plan: &'a LogicalPlan,
+        visit: &mut dyn FnMut(&'a LogicalPlan),
+    ) {
+        let mut stack = vec![plan];
+        while let Some(node) = stack.pop() {
+            visit(node);
+            stack.extend(Self::planning_level_inputs(node).into_iter().rev());
+        }
+    }
+
+    /// The inputs of `node` that are planned together with it: all but a
+    /// recursive term with a scalar subquery that reads the previous iteration.
+    /// The value of such a subquery is of one iteration, so that the term is
+    /// planned with its own [`ScalarSubqueryExec`].
+    fn planning_level_inputs(node: &LogicalPlan) -> Vec<&LogicalPlan> {
+        match node {
+            LogicalPlan::RecursiveQuery(query)
+                if Self::has_recursive_scalar_subquery(query) =>
+            {
+                vec![query.static_term.as_ref()]
+            }
+            _ => node.inputs(),
+        }
+    }
+
+    /// Whether an uncorrelated scalar subquery in the recursive term of `query`
+    /// reads the rows of its previous iteration.
+    fn has_recursive_scalar_subquery(query: &RecursiveQuery) -> bool {
+        let reads_previous_iteration = |plan: &LogicalPlan| {
+            let mut found = false;
+            plan.apply_with_subqueries(|node| {
+                if let LogicalPlan::TableScan(scan) = node
+                    && let Ok(provider) = source_as_provider(&scan.source)
+                    && let Some(table) = provider.downcast_ref::<CteWorkTable>()
+                    && table.name() == query.name
+                {
+                    found = true;
+                    return Ok(TreeNodeRecursion::Stop);
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+            .expect("infallible");
+            found
+        };
+        let mut found = false;
+        Self::visit_planning_level(&query.recursive_term, &mut |node| {
+            for expr in node.expressions() {
+                found |= expr
+                    .exists(|e| {
+                        Ok(matches!(
+                            e,
+                            Expr::ScalarSubquery(subquery)
+                                if subquery.outer_ref_columns.is_empty()
+                                    && reads_previous_iteration(&subquery.subquery)
+                        ))
+                    })
+                    .expect("infallible");
+            }
+        });
+        found
     }
 
     /// Create a physical plan from a logical plan.
@@ -637,16 +701,16 @@ impl DefaultPhysicalPlanner {
             // Because of how we extend the visit stack here, we visit the children
             // in reverse order of how they appear, so later we need to reverse
             // the order of children when building the nodes.
-            dfs_visit_stack
-                .extend(node.inputs().iter().map(|&n| (Some(current_index), n)));
-            let state = match node.inputs().len() {
+            let inputs = Self::planning_level_inputs(node);
+            dfs_visit_stack.extend(inputs.iter().map(|&n| (Some(current_index), n)));
+            let state = match inputs.len() {
                 0 => {
                     flat_tree_leaf_indices.push(current_index);
                     NodeState::ZeroOrOneChild
                 }
                 1 => NodeState::ZeroOrOneChild,
                 _ => {
-                    let ready_children = Vec::with_capacity(node.inputs().len());
+                    let ready_children = Vec::with_capacity(inputs.len());
                     let ready_children = Mutex::new(ready_children);
                     NodeState::TwoOrMoreChildren(ready_children)
                 }
@@ -1971,17 +2035,33 @@ impl DefaultPhysicalPlanner {
             LogicalPlan::RecursiveQuery(RecursiveQuery {
                 name,
                 is_distinct,
+                limits,
                 schema,
+                recursive_term,
                 ..
             }) => {
-                let [static_term, recursive_term] = children.two()?;
-                Arc::new(RecursiveQueryExec::try_new(
-                    name.clone(),
-                    Arc::clone(schema.inner()),
-                    static_term,
-                    recursive_term,
-                    *is_distinct,
-                )?)
+                let (static_term, recursive_term) = match children {
+                    ChildrenContainer::One(static_term) => {
+                        // See `planning_level_inputs`.
+                        let recursive_term =
+                            self.create_initial_plan(recursive_term, session).await?;
+                        (static_term, recursive_term)
+                    }
+                    children => {
+                        let [static_term, recursive_term] = children.two()?;
+                        (static_term, recursive_term)
+                    }
+                };
+                Arc::new(
+                    RecursiveQueryExec::try_new(
+                        name.clone(),
+                        Arc::clone(schema.inner()),
+                        static_term,
+                        recursive_term,
+                        *is_distinct,
+                    )?
+                    .with_limits(*limits),
+                )
             }
 
             LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)) => {

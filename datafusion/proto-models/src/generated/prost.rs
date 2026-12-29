@@ -2696,6 +2696,10 @@ pub struct RecursiveQueryNode {
     >,
     #[prost(bool, tag = "4")]
     pub is_distinct: bool,
+    #[prost(uint64, optional, tag = "5")]
+    pub max_levels: ::core::option::Option<u64>,
+    #[prost(uint64, optional, tag = "6")]
+    pub max_rows: ::core::option::Option<u64>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CteWorkTableScanNode {
