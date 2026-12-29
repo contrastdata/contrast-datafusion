@@ -4,13 +4,13 @@
 
 //! What a scan learns of its filter on a file, kept in a
 //! [`ConditionCache`](datafusion_execution::cache::condition_cache::ConditionCache):
-//! the granules in which no row satisfies it, which the next scan of the file
+//! the parts in which no row satisfies it, which the next scan of the file
 //! with the same filter skips.
 //!
 //! A file records only what it evaluated, and only once it has read all it
-//! planned to: of a scan without a limit, only granules all of whose rows it
-//! read. Rows a deletion vector removes, rows of another part of the file and
-//! pages the page index ruled out leave their granules unrecorded.
+//! planned to: of a scan without a limit, only parts all of whose rows it
+//! read. Rows a deletion vector removes, rows of another range of the file and
+//! pages the page index ruled out leave their parts unrecorded.
 //!
 //! An entry of the static conjuncts of a filter holds for any scan of the
 //! file: the scan reads every row group it planned (no row group pruned as it
@@ -18,8 +18,8 @@
 //! kept them.
 //!
 //! A scan with TopK filters records, under the TopKs' salts and a hash of the
-//! scan's files, the granules no row of which passed all its filters as the
-//! TopKs ran. Their bounds only tighten, so such a granule holds no row of the
+//! scan's files, the parts no row of which passed all its filters as the
+//! TopKs ran. Their bounds only tighten, so such a part holds no row of the
 //! TopKs' output, and the same TopKs over the same files leave it out. Row
 //! groups the bounds prune as the scan reads, and the rest of a file they end
 //! early, have no row that passes either.
@@ -40,9 +40,7 @@ use arrow::record_batch::RecordBatch;
 use datafusion_common::Result;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_datasource::PartitionedFile;
-use datafusion_execution::cache::condition_cache::{
-    ConditionEntry, GRANULE_ROWS, granules,
-};
+use datafusion_execution::cache::condition_cache::{ConditionEntry, PART_ROWS, parts};
 use datafusion_physical_expr::ScalarFunctionExpr;
 use datafusion_physical_expr::expressions::DynamicFilterPhysicalExpr;
 use datafusion_physical_expr::higher_order_function::HigherOrderFunctionExpr;
@@ -117,11 +115,11 @@ impl ConditionRows {
 /// knows a scan's filter on a file by.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ConditionHashes {
-    /// The static conjuncts of the filter, in any order: the granules no row
+    /// The static conjuncts of the filter, in any order: the parts no row
     /// of which they keep.
     pub(crate) fixed: Option<u64>,
     /// The static conjuncts with the TopK filters of the scan, over the
-    /// scan's files: the granules no row of which they kept as the TopKs
+    /// scan's files: the parts no row of which they kept as the TopKs
     /// ran, which hold no row of the TopKs' output.
     pub(crate) top_k: Option<u64>,
     /// The smallest TopK that can tighten its bound from one output batch.
@@ -168,7 +166,7 @@ pub(super) fn condition_hashes(
     salts.sort_unstable();
     let top_k = scan.filter(|_| !salts.is_empty() && !unsalted).map(|scan| {
         let mut hasher = DefaultHasher::new();
-        GRANULE_ROWS.hash(&mut hasher);
+        PART_ROWS.hash(&mut hasher);
         fixed.hash(&mut hasher);
         salts.hash(&mut hasher);
         scan.hash(&mut hasher);
@@ -176,7 +174,7 @@ pub(super) fn condition_hashes(
     });
     let fixed = (!fixed.is_empty()).then(|| {
         let mut hasher = DefaultHasher::new();
-        GRANULE_ROWS.hash(&mut hasher);
+        PART_ROWS.hash(&mut hasher);
         fixed.hash(&mut hasher);
         hasher.finish()
     });
@@ -295,7 +293,7 @@ fn hash_selection(selection: &RowSelection, hasher: &mut impl Hasher) {
     }
 }
 
-/// Leaves out of `access_plan` the granules that `entry` names, and returns the
+/// Leaves out of `access_plan` the parts that `entry` names, and returns the
 /// number of rows that left out.
 pub(super) fn skip_unmatched(
     access_plan: &mut ParquetAccessPlan,
@@ -304,12 +302,12 @@ pub(super) fn skip_unmatched(
 ) -> usize {
     let mut skipped = 0;
     for idx in access_plan.row_group_indexes() {
-        let Some(unmatched) = entry.unmatched(idx) else {
+        let Some(skipped_parts) = entry.skippable(idx) else {
             continue;
         };
         let rows = row_groups[idx].num_rows() as usize;
         let before = selected_rows(&access_plan.inner()[idx], rows);
-        access_plan.scan_selection(idx, granule_selection(&unmatched, rows));
+        access_plan.scan_selection(idx, part_selection(&skipped_parts, rows));
         let after = selected_rows(&access_plan.inner()[idx], rows);
         if after == 0 {
             access_plan.skip(idx);
@@ -328,13 +326,13 @@ fn selected_rows(access: &RowGroupAccess, rows: usize) -> usize {
     }
 }
 
-/// The rows of a row group of `rows` rows but those of the granules whose bits
+/// The rows of a row group of `rows` rows but those of the parts whose bits
 /// `unmatched` sets.
-fn granule_selection(unmatched: &[u64], rows: usize) -> RowSelection {
-    let selectors = (0..granules(rows))
-        .map(|granule| {
-            let len = GRANULE_ROWS.min(rows - granule * GRANULE_ROWS);
-            if is_set(unmatched, granule) {
+fn part_selection(unmatched: &[u64], rows: usize) -> RowSelection {
+    let selectors = (0..parts(rows))
+        .map(|part| {
+            let len = PART_ROWS.min(rows - part * PART_ROWS);
+            if is_set(unmatched, part) {
                 RowSelector::skip(len)
             } else {
                 RowSelector::select(len)
@@ -355,14 +353,14 @@ fn set(bits: &mut [u64], index: usize) {
     }
 }
 
-/// The granules of a row group of `rows` rows that `access` reads every row of,
+/// The parts of a row group of `rows` rows that `access` reads every row of,
 /// one bit each.
-fn read_granules(access: &RowGroupAccess, rows: usize) -> Vec<u64> {
-    let count = granules(rows);
+fn read_parts(access: &RowGroupAccess, rows: usize) -> Vec<u64> {
+    let count = parts(rows);
     let mut bits = vec![0; count.div_ceil(64)];
     match access {
         RowGroupAccess::Skip => {}
-        RowGroupAccess::Scan => (0..count).for_each(|granule| set(&mut bits, granule)),
+        RowGroupAccess::Scan => (0..count).for_each(|part| set(&mut bits, part)),
         RowGroupAccess::Selection(selection) => {
             let mut read = vec![0; count];
             let mut row = 0;
@@ -371,17 +369,17 @@ fn read_granules(access: &RowGroupAccess, rows: usize) -> Vec<u64> {
                     let end = row + selector.row_count;
                     let mut start = row;
                     while start < end {
-                        let granule = start / GRANULE_ROWS;
-                        let granule_end = ((granule + 1) * GRANULE_ROWS).min(end);
-                        read[granule] += granule_end - start;
-                        start = granule_end;
+                        let part = start / PART_ROWS;
+                        let part_end = ((part + 1) * PART_ROWS).min(end);
+                        read[part] += part_end - start;
+                        start = part_end;
                     }
                 }
                 row += selector.row_count;
             }
-            for (granule, &read) in read.iter().enumerate() {
-                if read == GRANULE_ROWS.min(rows - granule * GRANULE_ROWS) {
-                    set(&mut bits, granule);
+            for (part, &read) in read.iter().enumerate() {
+                if read == PART_ROWS.min(rows - part * PART_ROWS) {
+                    set(&mut bits, part);
                 }
             }
         }
@@ -395,10 +393,10 @@ pub(crate) struct ConditionRecorder {
     entry: Arc<ConditionEntry>,
     /// The file row number each row group starts at.
     row_group_starts: Vec<i64>,
-    /// The row groups the scan reads, each with the granules it reads every row
+    /// The row groups the scan reads, each with the parts it reads every row
     /// of.
     read: Vec<(usize, Vec<u64>)>,
-    /// For each row group, the granules with a row that the filter keeps.
+    /// For each row group, the parts with a row that the filter keeps.
     matched: Mutex<Vec<Vec<u64>>>,
     /// Whether the rows noted are those that pass all the scan's filters,
     /// rather than its static ones.
@@ -432,14 +430,12 @@ impl ConditionRecorder {
             .into_iter()
             .map(|idx| {
                 let rows = row_groups[idx].num_rows() as usize;
-                (idx, read_granules(&access_plan.inner()[idx], rows))
+                (idx, read_parts(&access_plan.inner()[idx], rows))
             })
             .collect();
         let matched = row_groups
             .iter()
-            .map(|row_group| {
-                vec![0; granules(row_group.num_rows() as usize).div_ceil(64)]
-            })
+            .map(|row_group| vec![0; parts(row_group.num_rows() as usize).div_ceil(64)])
             .collect();
         Self {
             entry,
@@ -457,7 +453,7 @@ impl ConditionRecorder {
         self.observes_output
     }
 
-    /// Notes the granules of the rows of a decoded batch, numbered
+    /// Notes the parts of the rows of a decoded batch, numbered
     /// `row_numbers` in the file, that `kept` keeps, or all of them.
     pub(crate) fn observe(&self, row_numbers: &Int64Array, kept: Option<&BooleanArray>) {
         let kept_rows: Vec<i64>;
@@ -480,25 +476,25 @@ impl ConditionRecorder {
                 .partition_point(|&start| start <= row)
                 .saturating_sub(1);
             let start = self.row_group_starts[group];
-            let granule = (row - start) as usize / GRANULE_ROWS;
-            set(&mut matched[group], granule);
-            // The rows after it of the same granule, which mostly come next;
-            // the last granule of a row group may end before the others do.
+            let part = (row - start) as usize / PART_ROWS;
+            set(&mut matched[group], part);
+            // The rows after it of the same part, which mostly come next;
+            // the last part of a row group may end before the others do.
             let end = self
                 .row_group_starts
                 .get(group + 1)
                 .copied()
                 .unwrap_or(i64::MAX);
-            let first = start + (granule * GRANULE_ROWS) as i64;
-            let granule_rows = first..(first + GRANULE_ROWS as i64).min(end);
+            let first = start + (part * PART_ROWS) as i64;
+            let part_rows = first..(first + PART_ROWS as i64).min(end);
             i += 1 + rows[i + 1..]
                 .iter()
-                .take_while(|row| granule_rows.contains(row))
+                .take_while(|row| part_rows.contains(row))
                 .count();
         }
     }
 
-    /// Records the granules the scan read every row of and kept none of.
+    /// Records the parts the scan read every row of and kept none of.
     fn finish(&self) {
         if self.abandoned.load(Ordering::Relaxed) {
             return;
@@ -609,15 +605,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn granules_read_in_full() {
-        let rows = 2 * GRANULE_ROWS + 10;
-        assert_eq!(read_granules(&RowGroupAccess::Scan, rows), vec![0b111]);
-        assert_eq!(read_granules(&RowGroupAccess::Skip, rows), vec![0]);
-        // Skips one row of the first granule and reads the others whole.
+    fn parts_read_in_full() {
+        let rows = 2 * PART_ROWS + 10;
+        assert_eq!(read_parts(&RowGroupAccess::Scan, rows), vec![0b111]);
+        assert_eq!(read_parts(&RowGroupAccess::Skip, rows), vec![0]);
+        // Skips one row of the first part and reads the others whole.
         let selection =
             RowSelection::from(vec![RowSelector::skip(1), RowSelector::select(rows - 1)]);
         assert_eq!(
-            read_granules(&RowGroupAccess::Selection(selection), rows),
+            read_parts(&RowGroupAccess::Selection(selection), rows),
             vec![0b110]
         );
     }
@@ -637,7 +633,7 @@ mod tests {
             RowFilter,
         };
 
-        let rows = 3 * GRANULE_ROWS;
+        let rows = 3 * PART_ROWS;
         let batch = RecordBatch::try_from_iter([(
             "a",
             Arc::new(Int64Array::from_iter_values(0..rows as i64)) as _,
@@ -674,12 +670,12 @@ mod tests {
             false,
         ));
         let a = ProjectionMask::leaves(builder.parquet_schema(), [0]);
-        // The static filter keeps the first granule and some rows of the
+        // The static filter keeps the first part and some rows of the
         // second; the dynamic one after the recorder rejects every row.
         let fixed = ArrowPredicateFn::new(a.clone(), |batch: RecordBatch| {
             let a = batch.column(0).as_primitive::<Int64Type>();
             Ok(a.iter()
-                .map(|a| a.map(|a| a < GRANULE_ROWS as i64 + 5))
+                .map(|a| a.map(|a| a < PART_ROWS as i64 + 5))
                 .collect())
         });
         let dynamic = ArrowPredicateFn::new(a, |batch: RecordBatch| {
@@ -726,7 +722,7 @@ mod tests {
     }
 
     #[test]
-    fn rows_of_the_next_row_group_note_their_own_granule() {
+    fn rows_of_the_next_row_group_note_their_own_part() {
         use datafusion_execution::cache::condition_cache::{
             ConditionCache, ConditionKey,
         };
@@ -734,7 +730,7 @@ mod tests {
         use parquet::file::metadata::RowGroupMetaData;
         use parquet::schema::types::{SchemaDescriptor, Type};
 
-        // Two row groups of ten rows: one short granule each.
+        // Two row groups of ten rows: one short part each.
         let schema = Arc::new(SchemaDescriptor::new(Arc::new(
             Type::group_type_builder("schema").build().unwrap(),
         )));
@@ -769,12 +765,12 @@ mod tests {
     }
 
     #[test]
-    fn unmatched_granules_skipped() {
-        let rows = 3 * GRANULE_ROWS;
-        let selection = granule_selection(&[0b101], rows);
-        assert_eq!(selection.row_count(), GRANULE_ROWS);
+    fn unmatched_parts_skipped() {
+        let rows = 3 * PART_ROWS;
+        let selection = part_selection(&[0b101], rows);
+        assert_eq!(selection.row_count(), PART_ROWS);
         assert_eq!(
-            read_granules(&RowGroupAccess::Selection(selection), rows),
+            read_parts(&RowGroupAccess::Selection(selection), rows),
             vec![0b010]
         );
     }

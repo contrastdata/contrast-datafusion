@@ -9,10 +9,12 @@
 //! Indexing for Cloud Data Warehouses", Schmidt et al., SIGMOD 2024), as
 //! ClickHouse's query condition cache implements it. An entry is keyed by a
 //! file's identity and a hash of the filter, and holds, for each row group of
-//! the file, the granules of [`GRANULE_ROWS`] rows in which no row satisfied
-//! the filter. It only ever says that rows can be skipped: a granule it does
-//! not name may or may not match, so an entry that a scan has filled in part,
-//! or not at all, is never wrong. Data files do not change once written, so
+//! the file, the parts of [`PART_ROWS`] rows in which no row satisfied the
+//! filter. A scan skips them where that leaves it much less to read than whole
+//! granules of [`GRANULE_ROWS`] rows without a match would, and otherwise only
+//! those: see [`ConditionEntry::skippable`]. An entry only ever says that rows
+//! can be skipped: a part it does not name may or may not match, so an entry
+//! that a scan has filled in part, or not at all, is never wrong. Data files do not change once written, so
 //! entries are not invalidated; one whose file is gone is evicted as the
 //! least recently used.
 
@@ -26,9 +28,24 @@ use parking_lot::Mutex;
 
 use crate::cache::lru_queue::LruQueue;
 
-/// The rows of a granule, which a scan skips or reads as a whole: as many as a
-/// decoded batch holds by default, and ClickHouse's index granularity.
+/// The rows of a granule, as many as a decoded batch holds by default, and
+/// ClickHouse's index granularity: a scan that skips whole granules passes the
+/// batches it reads on as they are.
 pub const GRANULE_ROWS: usize = 8192;
+
+/// The rows of a part of a granule, for each of which a [`ConditionCache`]
+/// knows whether a filter matched any.
+pub const PART_ROWS: usize = 256;
+
+/// The parts of a granule. They fill half a word of the bits of a row group.
+const GRANULE_PARTS: usize = GRANULE_ROWS / PART_ROWS;
+const _: () = assert!(GRANULE_PARTS == 32);
+
+/// A scan skips parts of granules if it then reads at most one row in this
+/// many of those that skipping whole granules leaves. What is left of a batch
+/// has to be put together with that of others, which costs more than reading
+/// a few rows less saves.
+const LEAST_GAIN: usize = 8;
 
 /// A file and a filter, as a [`ConditionCache`] knows them.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -54,20 +71,22 @@ impl ConditionKey {
     }
 }
 
-/// The granules of one row group that a filter matches no row of.
+/// The parts of one row group that a filter matches no row of.
 #[derive(Debug)]
-struct RowGroupGranules {
-    /// Whether a scan has evaluated the filter on the row group: its granules
+struct RowGroupParts {
+    /// Whether a scan has evaluated the filter on the row group: its parts
     /// that are not named may hold rows the filter keeps only if so.
     recorded: bool,
-    /// One bit per granule, set if no row of the granule satisfies the filter.
+    /// The number of parts.
+    parts: usize,
+    /// One bit per part, set if no row of the part satisfies the filter.
     unmatched: Vec<u64>,
 }
 
 /// What a [`ConditionCache`] knows of a filter on one file.
 #[derive(Debug)]
 pub struct ConditionEntry {
-    row_groups: Vec<Mutex<RowGroupGranules>>,
+    row_groups: Vec<Mutex<RowGroupParts>>,
 }
 
 impl ConditionEntry {
@@ -75,9 +94,11 @@ impl ConditionEntry {
         let row_groups = row_group_rows
             .iter()
             .map(|&rows| {
-                Mutex::new(RowGroupGranules {
+                let parts = parts(rows);
+                Mutex::new(RowGroupParts {
                     recorded: false,
-                    unmatched: vec![0; granules(rows).div_ceil(64)],
+                    parts,
+                    unmatched: vec![0; parts.div_ceil(64)],
                 })
             })
             .collect();
@@ -93,31 +114,45 @@ impl ConditionEntry {
     pub fn recorded(&self, row_group: usize) -> bool {
         self.row_groups
             .get(row_group)
-            .is_some_and(|granules| granules.lock().recorded)
+            .is_some_and(|parts| parts.lock().recorded)
     }
 
-    /// The granules of `row_group` that no row of satisfies the filter, one
-    /// bit per granule, if there are any.
+    /// The parts of `row_group` that no row of satisfies the filter, one bit
+    /// per part, if there are any.
     pub fn unmatched(&self, row_group: usize) -> Option<Vec<u64>> {
-        let granules = self.row_groups.get(row_group)?.lock();
-        granules
-            .unmatched
-            .iter()
-            .any(|&word| word != 0)
-            .then(|| granules.unmatched.clone())
+        let parts = self.row_groups.get(row_group)?.lock();
+        any(&parts.unmatched).then(|| parts.unmatched.clone())
     }
 
-    /// Records that no row satisfies the filter in the granules of
-    /// `row_group` whose bits `unmatched` sets, after a scan evaluated the
-    /// filter on its rows. Granules it does not name keep what earlier scans
-    /// recorded.
+    /// The parts of `row_group` that a scan should skip, one bit per part, if
+    /// there are any: those that no row of satisfies the filter, if they leave
+    /// the scan at most one in [`LEAST_GAIN`] of the rows that it would read by
+    /// skipping whole granules only; otherwise the parts of those granules.
+    pub fn skippable(&self, row_group: usize) -> Option<Vec<u64>> {
+        let parts = self.row_groups.get(row_group)?.lock();
+        let whole = whole_granules(&parts.unmatched, parts.parts);
+        let left = |skipped: &[u64]| {
+            let skipped: usize = skipped.iter().map(|w| w.count_ones() as usize).sum();
+            parts.parts - skipped
+        };
+        let skipped = if left(&parts.unmatched) * LEAST_GAIN <= left(&whole) {
+            parts.unmatched.clone()
+        } else {
+            whole
+        };
+        any(&skipped).then_some(skipped)
+    }
+
+    /// Records that no row satisfies the filter in the parts of `row_group`
+    /// whose bits `unmatched` sets, after a scan evaluated the filter on its
+    /// rows. Parts it does not name keep what earlier scans recorded.
     pub fn record(&self, row_group: usize, unmatched: &[u64]) {
-        let Some(granules) = self.row_groups.get(row_group) else {
+        let Some(parts) = self.row_groups.get(row_group) else {
             return;
         };
-        let mut granules = granules.lock();
-        granules.recorded = true;
-        for (word, recorded) in granules.unmatched.iter_mut().zip(unmatched) {
+        let mut parts = parts.lock();
+        parts.recorded = true;
+        for (word, recorded) in parts.unmatched.iter_mut().zip(unmatched) {
             *word |= recorded;
         }
     }
@@ -125,17 +160,41 @@ impl ConditionEntry {
     fn memory_size(&self) -> usize {
         self.row_groups
             .iter()
-            .map(|granules| {
-                size_of::<Mutex<RowGroupGranules>>()
-                    + granules.lock().unmatched.len() * size_of::<u64>()
+            .map(|parts| {
+                size_of::<Mutex<RowGroupParts>>()
+                    + parts.lock().unmatched.len() * size_of::<u64>()
             })
             .sum()
     }
 }
 
-/// The number of granules of `rows` rows.
-pub fn granules(rows: usize) -> usize {
-    rows.div_ceil(GRANULE_ROWS)
+/// The number of parts of `rows` rows.
+pub fn parts(rows: usize) -> usize {
+    rows.div_ceil(PART_ROWS)
+}
+
+fn any(bits: &[u64]) -> bool {
+    bits.iter().any(|&word| word != 0)
+}
+
+/// The bits of `unmatched`, of a row group of `parts` parts, of the granules
+/// that have all of theirs set. The last granule may have fewer parts.
+fn whole_granules(unmatched: &[u64], parts: usize) -> Vec<u64> {
+    let granule = (1u64 << GRANULE_PARTS) - 1;
+    let words = unmatched.iter().enumerate();
+    words
+        .map(|(i, &word)| {
+            let used = parts - i * 64;
+            // No part has these bits.
+            let unused = if used < 64 { !0 << used } else { 0 };
+            let set = word | unused;
+            [granule, granule << GRANULE_PARTS]
+                .into_iter()
+                .filter(|granule| set & granule == *granule)
+                .fold(0, |whole, granule| whole | granule)
+                & !unused
+        })
+        .collect()
 }
 
 struct State {
@@ -247,12 +306,12 @@ mod tests {
     }
 
     #[test]
-    fn entries_only_add_granules_to_skip() {
+    fn entries_only_add_parts_to_skip() {
         let cache = ConditionCache::new(1 << 20);
         let key = ConditionKey::new(&meta("a.parquet", 10), 7);
         assert!(cache.get(&key).is_none());
-        // Two row groups: three granules and one.
-        let entry = cache.get_or_insert(&key, &[2 * GRANULE_ROWS + 1, 10]);
+        // Two row groups: three parts and one.
+        let entry = cache.get_or_insert(&key, &[2 * PART_ROWS + 1, 10]);
         assert_eq!(entry.row_groups(), 2);
         assert!(!entry.recorded(0) && entry.unmatched(0).is_none());
         entry.record(0, &[0b101]);
@@ -262,6 +321,34 @@ mod tests {
         assert_eq!(entry.unmatched(0), Some(vec![0b111]));
         assert!(!entry.recorded(1));
         assert!(Arc::ptr_eq(&entry, &cache.get(&key).unwrap()));
+    }
+
+    #[test]
+    fn parts_of_granules_are_skipped_where_that_leaves_much_less() {
+        let cache = ConditionCache::new(1 << 20);
+        // Three granules and one of ten parts.
+        let rows = 3 * GRANULE_ROWS + 10 * PART_ROWS - 1;
+        let skippable = |hash: u64, unmatched: [u64; 2]| {
+            let key = ConditionKey::new(&meta("a.parquet", 10), hash);
+            let entry = cache.get_or_insert(&key, &[rows]);
+            assert_eq!(entry.skippable(0), None);
+            entry.record(0, &unmatched);
+            entry.skippable(0)
+        };
+        let granule = u64::from(u32::MAX);
+        let last = 0x3ff << 32;
+        // Matches in one part of the first granule and in one of the last.
+        let few = [!1, granule | (last & !(1 << 40))];
+        assert_eq!(skippable(0, few), Some(few.to_vec()));
+        // In a fourth of the parts of the first granule: it is read whole.
+        let more = [!0xff, granule | last];
+        let whole = vec![!granule, granule | last];
+        assert_eq!(skippable(1, more), Some(whole));
+        // In every granule, and in most parts.
+        assert_eq!(skippable(2, [0xffff_0000_0000_ffff, 1 | (1 << 40)]), None);
+        // In none.
+        let none = [!0, granule | last];
+        assert_eq!(skippable(3, none), Some(none.to_vec()));
     }
 
     #[test]

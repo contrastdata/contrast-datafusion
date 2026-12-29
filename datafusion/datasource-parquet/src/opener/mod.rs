@@ -3265,7 +3265,7 @@ mod test {
     use datafusion_execution::cache::cache_manager::{
         CachedFileMetadataEntry, FileMetadataCache,
     };
-    use datafusion_execution::cache::condition_cache::GRANULE_ROWS;
+    use datafusion_execution::cache::condition_cache::{GRANULE_ROWS, PART_ROWS};
     use datafusion_execution::cache::default_cache::DefaultCache;
     use datafusion_execution::object_store::ObjectStoreUrl;
     use datafusion_expr::{Expr, col, lit};
@@ -4532,7 +4532,7 @@ mod test {
             &schema,
         );
         let cache = Arc::new(ConditionCache::new(1 << 20));
-        // The first scan reads every row and records the other granules.
+        // The first scan reads every row and records all parts but that of the five.
         assert_eq!(
             scan_with_condition_cache(&store, &file, &schema, &few, &cache, None, None)
                 .await,
@@ -4541,7 +4541,7 @@ mod test {
         assert_eq!(
             scan_with_condition_cache(&store, &file, &schema, &few, &cache, None, None)
                 .await,
-            (5, 9 * GRANULE_ROWS)
+            (5, 10 * GRANULE_ROWS - PART_ROWS)
         );
         // Another filter has an entry of its own.
         let other = logical2physical(&col("b").lt(lit(granule + 1)), &schema);
@@ -4706,7 +4706,7 @@ mod test {
         stream.try_collect::<Vec<_>>().await.unwrap();
 
         // A fresh execution must still see the winner. The cache should
-        // now skip every other granule even before it learns a new bound.
+        // now skip every other part even before it learns a new bound.
         let predicate = conjunction([fixed, top_k_filter(&schema, start(), id)]);
         assert_eq!(
             scan_with_condition_cache(
@@ -4719,7 +4719,7 @@ mod test {
                 Some(1),
             )
             .await,
-            (1, 9 * GRANULE_ROWS)
+            (1, 10 * GRANULE_ROWS - PART_ROWS)
         );
     }
 
@@ -4825,7 +4825,7 @@ mod test {
                 scan,
             )
             .await,
-            (2 * GRANULE_ROWS, 8 * GRANULE_ROWS)
+            (2 * PART_ROWS, 10 * GRANULE_ROWS - 2 * PART_ROWS)
         );
         // Another TopK, other files, and the static filter alone have nothing
         // recorded.
@@ -4881,7 +4881,7 @@ mod test {
                 None
             )
             .await,
-            (3, 9 * GRANULE_ROWS)
+            (3, 10 * GRANULE_ROWS - PART_ROWS)
         );
     }
 
