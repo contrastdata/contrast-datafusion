@@ -27,7 +27,7 @@ use crate::projection::{ProjectionExec, all_columns, make_with_child, update_exp
 use crate::sorts::streaming_merge::StreamingMergeBuilder;
 use crate::spill::gc_view_arrays;
 use crate::spill::spill_manager::SpillManager;
-use crate::spill::spill_pool::{self, SpillPoolSink, SpillPoolWriter};
+use crate::spill::spill_pool::{self, SpillPoolSink};
 use crate::statistics::{ChildStats, StatisticsArgs};
 use crate::stream::{EmptyRecordBatchStream, RecordBatchStreamAdapter};
 use crate::{
@@ -87,7 +87,7 @@ use std::hash::{Hash, Hasher};
 
 use crate::repartition::distributor_channels::SendError;
 use distributor_channels::{
-    DistributionReceiver, DistributionSender, channels, partition_aware_channels,
+    DistributionReceiver, DistributionSender, partition_aware_channels,
 };
 
 /// A batch in the repartition queue - either in memory or spilled to disk.
@@ -158,49 +158,42 @@ enum RepartitionBatch {
 }
 
 type MaybeBatch = Option<Result<RepartitionBatch>>;
-type InputPartitionsToCurrentPartitionSender = Vec<DistributionSender<MaybeBatch>>;
 type InputPartitionsToCurrentPartitionReceiver = Vec<DistributionReceiver<MaybeBatch>>;
 
 /// Output channel with its associated memory reservation and spill writer.
 ///
 /// `coalescer` is `None` for preserve-order mode, where downstream
-/// [`StreamingMergeBuilder`] performs the batching; otherwise it's a
-/// [`SharedCoalescer`] cloned from the per-partition one held by
-/// [`PartitionChannels`].
+/// [`StreamingMergeBuilder`] performs the batching.
 struct OutputChannel {
     sender: DistributionSender<MaybeBatch>,
     reservation: SharedMemoryReservation,
     spill_writer: SpillPoolSink,
-    shared_coalescer: Option<SharedCoalescer>,
+    shared_coalescer: Option<Mutex<LimitedBatchCoalescer>>,
 }
 
-/// The set of spill-pool writers for a single output partition, before they are handed to the
-/// per-input tasks. The variant encodes the repartition mode so the wrong writer topology cannot
-/// be constructed for a given mode.
-enum PartitionSpillWriters {
-    /// `preserve_order`: one single-producer FIFO writer per input partition. Each is `take`n
-    /// exactly once (moved into the matching input task), so the pool always has one writer.
-    PerInput(Vec<Option<SpillPoolSink>>),
-    /// Non-preserve-order: one shared writer, cloned into every input task.
-    Shared(SpillPoolWriter),
+/// The output channels, by output partition, that a number of input tasks send to: all of them,
+/// or one in preserve-order mode, where each (input, output) pair has a channel of its own.
+///
+/// The tasks share one reference to this rather than having handles of their own for each output:
+/// with hundreds of partitions on both sides, making, dropping and closing a handle per pair took
+/// longer than a short query, much of it on the cache lines of a few counters.
+///
+/// The channels close when the last of the tasks drops its reference.
+struct OutputChannels {
+    channels: Vec<OutputChannel>,
+    /// The inputs that may still push into the coalescers.
+    pushing: AtomicUsize,
+    /// The inputs whose end [`RepartitionExec::wait_for_task`] has not seen.
+    running: AtomicUsize,
 }
 
-impl PartitionSpillWriters {
-    /// Hand out the writer for input partition `input`.
-    ///
-    /// In `PerInput` mode this moves the dedicated writer out (it must only be requested once per
-    /// input); in `Shared` mode it clones the shared writer.
-    fn take_for_input(&mut self, input: usize) -> Result<SpillPoolSink> {
-        match self {
-            PartitionSpillWriters::PerInput(writers) => {
-                writers[input].take().ok_or_else(|| {
-                    internal_datafusion_err!(
-                        "spill writer for input partition requested more than once"
-                    )
-                })
-            }
-            PartitionSpillWriters::Shared(writer) => Ok(writer.new_sink()),
-        }
+impl OutputChannels {
+    fn new(channels: Vec<OutputChannel>, num_inputs: usize) -> Arc<Self> {
+        Arc::new(Self {
+            channels,
+            pushing: AtomicUsize::new(num_inputs),
+            running: AtomicUsize::new(num_inputs),
+        })
     }
 }
 
@@ -226,11 +219,34 @@ fn has_wide_lists(batch: &RecordBatch) -> bool {
     })
 }
 
+/// Pushes `batch` into `coalescer` and drains any newly completed batches into `out`.
+fn push_and_drain(
+    coalescer: &mut LimitedBatchCoalescer,
+    batch: RecordBatch,
+    out: &mut Vec<RecordBatch>,
+) -> Result<()> {
+    let mut wide = None;
+    if has_wide_lists(&batch) {
+        // Send wide states to the reservation gate immediately, after any
+        // smaller rows that were already buffered for this destination.
+        coalescer.flush_buffered_batch()?;
+        wide = Some(batch);
+    } else {
+        coalescer.push_batch(batch)?;
+    }
+    while let Some(b) = coalescer.next_completed_batch() {
+        out.push(b);
+    }
+    out.extend(wide);
+    Ok(())
+}
+
 impl OutputChannel {
     /// Appends the batches that are ready to send to `out`.
-    fn coalesce(&mut self, batch: RecordBatch, out: &mut Vec<RecordBatch>) -> Result<()> {
+    fn coalesce(&self, batch: RecordBatch, out: &mut Vec<RecordBatch>) -> Result<()> {
         match &self.shared_coalescer {
-            Some(shared) => shared.push_and_drain(batch, out),
+            // The mutex is held only briefly.
+            Some(shared) => push_and_drain(&mut shared.lock(), batch, out),
             None => {
                 out.push(batch);
                 Ok(())
@@ -238,12 +254,11 @@ impl OutputChannel {
         }
     }
 
-    /// Send a single batch through the channel for `partition`, applying
-    /// the memory reservation / spill-writer fallback. Removes the channel
-    /// from `self.inner` if the receiver has hung up.
+    /// Send a single batch through the channel, applying the memory
+    /// reservation / spill-writer fallback. Fails if the receiver has hung up.
     ///
     /// Used after [`OutputChannel::coalesce`] for performance purposes.
-    async fn send(&mut self, batch: RecordBatch) -> Result<(), SendError<MaybeBatch>> {
+    async fn send(&self, batch: RecordBatch) -> Result<(), SendError<MaybeBatch>> {
         let size = batch.get_array_memory_size();
 
         // Decide the payload outside of any await: never hold a MutexGuard
@@ -265,86 +280,25 @@ impl OutputChannel {
         result
     }
 
-    async fn finalize(mut self) -> Result<()> {
-        let Some(shared) = self.shared_coalescer.take() else {
+    /// Sends the rows left in the coalescer, once no input pushes into it any more.
+    async fn finalize(&self) -> Result<()> {
+        let Some(shared) = &self.shared_coalescer else {
             return Ok(());
         };
-        for batch in shared.finalize()? {
+        let mut rest = Vec::new();
+        {
+            let mut c = shared.lock();
+            c.finish()?;
+            while let Some(b) = c.next_completed_batch() {
+                rest.push(b);
+            }
+        }
+        for batch in rest {
             // If this errored, it means that nobody is listening on the other side, which is fine
             // and can happen in certain cases, like when a LIMIT drops the stream that listens.
             let _ = self.send(batch).await;
         }
         Ok(())
-    }
-}
-
-/// A producer-side coalescer shared across all input tasks targeting a
-/// single output partition.
-///
-/// Bundles the [`LimitedBatchCoalescer`] (behind a [`Mutex`]) with the
-/// active-sender counter that tracks how many input tasks may still push
-/// into it. The last task to call [`Self::finalize`] is the one that
-/// finalizes the coalescer and ships the residual batch.
-///
-/// Cheap to [`Clone`]: both fields are [`Arc`]s.
-#[derive(Clone)]
-struct SharedCoalescer {
-    inner: Arc<Mutex<LimitedBatchCoalescer>>,
-    active_senders: Arc<AtomicUsize>,
-}
-
-impl SharedCoalescer {
-    fn new(schema: SchemaRef, target_batch_size: usize, num_senders: usize) -> Self {
-        Self {
-            inner: Arc::new(Mutex::new(LimitedBatchCoalescer::new(
-                schema,
-                target_batch_size,
-                None,
-            ))),
-            active_senders: Arc::new(AtomicUsize::new(num_senders)),
-        }
-    }
-
-    /// Push `batch` into the coalescer and drain any newly completed
-    /// batches into `out`. The mutex is held only briefly.
-    fn push_and_drain(
-        &self,
-        batch: RecordBatch,
-        out: &mut Vec<RecordBatch>,
-    ) -> Result<()> {
-        let mut c = self.inner.lock();
-        if has_wide_lists(&batch) {
-            // Send wide states to the reservation gate immediately, after any
-            // smaller rows that were already buffered for this destination.
-            c.flush_buffered_batch()?;
-            while let Some(b) = c.next_completed_batch() {
-                out.push(b);
-            }
-            out.push(batch);
-        } else {
-            c.push_batch(batch)?;
-            while let Some(b) = c.next_completed_batch() {
-                out.push(b);
-            }
-        }
-        Ok(())
-    }
-
-    /// Decrement the active-senders counter. If this caller was the last
-    /// sender, finalize the coalescer and return its residual batches; if
-    /// other senders are still active, return `Ok(None)`.
-    fn finalize(&self) -> Result<Vec<RecordBatch>> {
-        let was_last = self.active_senders.fetch_sub(1, AtomicOrdering::AcqRel) == 1;
-        if !was_last {
-            return Ok(vec![]);
-        }
-        let mut acc = Vec::new();
-        let mut c = self.inner.lock();
-        c.finish()?;
-        while let Some(b) = c.next_completed_batch() {
-            acc.push(b);
-        }
-        Ok(acc)
     }
 }
 
@@ -356,35 +310,25 @@ impl SharedCoalescer {
 ///
 /// # Structure
 ///
-/// For an output partition receiving from N input partitions:
-/// - `tx`: N senders (one per input) for sending batches to this output
+/// For an output partition receiving from N input partitions in preserve-order mode:
 /// - `rx`: N receivers (one per input) for receiving batches at this output
-/// - `spill_writers`: N spill writers (one per input) for writing spilled data
 /// - `spill_readers`: N spill readers (one per input) for reading spilled data
 ///
 /// This 1:1 mapping between input partitions and spill channels ensures that
 /// batches from each input are processed in FIFO order, even when some batches
-/// are spilled to disk and others remain in memory.
+/// are spilled to disk and others remain in memory. Otherwise, all inputs share
+/// one receiver and one spill reader.
+///
+/// The senders and spill writers are in the [`OutputChannels`] of the input tasks.
 ///
 /// See [`RepartitionExec`] for the overall N×M architecture.
 ///
 /// [`spill_pool::channel`]: crate::spill::spill_pool::spsc_channel
 struct PartitionChannels {
-    /// Senders for each input partition to send data to this output partition
-    tx: InputPartitionsToCurrentPartitionSender,
     /// Receivers for each input partition sending data to this output partition
     rx: InputPartitionsToCurrentPartitionReceiver,
     /// Memory reservation for this output partition
     reservation: SharedMemoryReservation,
-    /// Shared coalescer used by all input tasks targeting this output
-    /// partition. `None` in preserve-order mode (downstream
-    /// `StreamingMergeBuilder` handles batching).
-    shared_coalescer: Option<SharedCoalescer>,
-    /// Spill writers for writing spilled data, before they are handed to the per-input tasks.
-    /// The variant is chosen by the repartition mode (see [`PartitionSpillWriters`]): a dedicated
-    /// single-producer FIFO writer per input in preserve-order mode, or one shared writer in
-    /// non-preserve-order mode.
-    spill_writers: PartitionSpillWriters,
     /// Spill readers for reading spilled data - one per input partition (FIFO semantics).
     /// Each (input, output) pair gets its own reader to maintain proper ordering.
     spill_readers: Vec<SendableRecordBatchStream>,
@@ -499,94 +443,83 @@ impl RepartitionExecState {
 
         let spill_manager = Arc::new(spill_manager);
 
-        let (txs, rxs) = if preserve_order {
-            // Create partition-aware channels with one channel per (input, output) pair
-            // This provides backpressure while maintaining proper ordering
-            let (txs_all, rxs_all) =
-                partition_aware_channels(num_input_partitions, num_output_partitions);
-            // Take transpose of senders and receivers. `state.channels` keeps track of entries per output partition
-            let txs = transpose(txs_all);
-            let rxs = transpose(rxs_all);
-            (txs, rxs)
+        // Preserving the order takes a channel per (input, output) pair, which also provides
+        // backpressure per input. Otherwise all inputs share one channel per output partition.
+        let (num_producers, inputs_per_producer) = if preserve_order {
+            (num_input_partitions, 1)
         } else {
-            // Create one channel per *output* partition with backpressure
-            let (txs, rxs) = channels(num_output_partitions);
-            // Clone sender for each input partitions
-            let txs = txs
-                .into_iter()
-                .map(|item| vec![item; num_input_partitions])
-                .collect::<Vec<_>>();
-            let rxs = rxs.into_iter().map(|item| vec![item]).collect::<Vec<_>>();
-            (txs, rxs)
+            (1, num_input_partitions)
         };
+        let (txs, rxs) = partition_aware_channels(num_producers, num_output_partitions);
+        let mut txs: Vec<_> = txs.into_iter().map(Vec::into_iter).collect();
+        // By producer, its channel for each output partition.
+        let mut outputs: Vec<_> = (0..num_producers)
+            .map(|_| Vec::with_capacity(num_output_partitions))
+            .collect();
 
-        let mut channels = HashMap::with_capacity(txs.len());
-        for (partition, (tx, rx)) in txs.into_iter().zip(rxs).enumerate() {
+        let max_file_size = context
+            .session_config()
+            .options()
+            .execution
+            .max_spill_file_size_bytes
+            .get();
+        let mut channels = HashMap::with_capacity(num_output_partitions);
+        for (partition, rx) in transpose(rxs).into_iter().enumerate() {
             let reservation = Arc::new(
                 MemoryConsumer::new(format!("{name}[{partition}]"))
                     .with_can_spill(true)
                     .register(context.memory_pool()),
             );
-
-            // Create spill channels based on mode:
-            // - preserve_order: one spill channel per (input, output) pair for proper FIFO ordering
-            // - non-preserve-order: one shared spill channel per output partition since all inputs
-            //   share the same receiver
-            let max_file_size = context
-                .session_config()
-                .options()
-                .execution
-                .max_spill_file_size_bytes
-                .get();
-
-            let (spill_writers, spill_readers) = if preserve_order {
-                // preserve_order: one dedicated single-producer FIFO pool per input partition.
-                // Each writer is moved into exactly one input task (never cloned), so the ordering
-                // the downstream merge relies on is preserved across the spill boundary.
-                let mut writers = Vec::with_capacity(num_input_partitions);
-                let mut readers = Vec::with_capacity(num_input_partitions);
-                for _ in 0..num_input_partitions {
-                    let (writer, reader) = spill_pool::spsc_channel(
+            let mut spill_readers = Vec::with_capacity(num_producers);
+            for (outputs, txs) in outputs.iter_mut().zip(&mut txs) {
+                // - preserve_order: a dedicated single-producer FIFO pool, so the ordering the
+                //   downstream merge relies on is preserved across the spill boundary
+                // - non-preserve-order: a multi-producer pool that all inputs write to, since the
+                //   output is an unordered multiset
+                let (spill_writer, spill_reader) = if preserve_order {
+                    spill_pool::spsc_channel(max_file_size, Arc::clone(&spill_manager))
+                } else {
+                    let (writer, reader) = spill_pool::mpsc_channel(
                         max_file_size,
                         Arc::clone(&spill_manager),
                     );
-                    writers.push(Some(writer));
-                    readers.push(reader);
-                }
-                (PartitionSpillWriters::PerInput(writers), readers)
-            } else {
-                // non-preserve-order: one shared multi-producer pool per output partition, since
-                // all inputs share the same receiver and the output is an unordered multiset.
-                let (writer, reader) =
-                    spill_pool::mpsc_channel(max_file_size, Arc::clone(&spill_manager));
-                (PartitionSpillWriters::Shared(writer), vec![reader])
-            };
-
-            // Coalesce on the producer side, before the channel's gate, so
-            // the consumer never sees the per-input-task small batches.
-            // Skip in preserve-order mode, where `StreamingMergeBuilder`
-            // handles batching, and for unbounded inputs, where a residual
-            // batch could otherwise be withheld indefinitely.
-            let shared_coalescer = coalesce_batches.then(|| {
-                SharedCoalescer::new(
-                    input.schema(),
-                    coalescer_batch_size,
-                    num_input_partitions,
-                )
-            });
-
+                    (writer.new_sink(), reader)
+                };
+                spill_readers.push(spill_reader);
+                // Coalesce on the producer side, before the channel's gate, so
+                // the consumer never sees the per-input-task small batches.
+                // Skip in preserve-order mode, where `StreamingMergeBuilder`
+                // handles batching, and for unbounded inputs, where a residual
+                // batch could otherwise be withheld indefinitely.
+                let shared_coalescer = coalesce_batches.then(|| {
+                    Mutex::new(LimitedBatchCoalescer::new(
+                        input.schema(),
+                        coalescer_batch_size,
+                        None,
+                    ))
+                });
+                outputs.push(OutputChannel {
+                    sender: txs.next().ok_or_else(|| {
+                        internal_datafusion_err!("an output partition has no channel")
+                    })?,
+                    reservation: Arc::clone(&reservation),
+                    spill_writer,
+                    shared_coalescer,
+                });
+            }
             channels.insert(
                 partition,
                 PartitionChannels {
-                    tx,
                     rx,
                     reservation,
-                    shared_coalescer,
-                    spill_writers,
                     spill_readers,
                 },
             );
         }
+        let outputs: Vec<_> = outputs
+            .into_iter()
+            .map(|channels| OutputChannels::new(channels, inputs_per_producer))
+            .collect();
 
         let range_router = if let Partitioning::Range(range_partitioning) = &partitioning
         {
@@ -611,33 +544,10 @@ impl RepartitionExecState {
         for (i, (stream, metrics)) in
             std::mem::take(streams_and_metrics).into_iter().enumerate()
         {
-            let txs: HashMap<_, _> = channels
-                .iter_mut()
-                .map(|(partition, channels)| {
-                    // Hand this input task its spill writer: in preserve_order mode this moves
-                    // the input's dedicated FIFO writer out; otherwise it clones the shared
-                    // writer. See [`PartitionSpillWriters::take_for_input`].
-                    Ok((
-                        *partition,
-                        OutputChannel {
-                            sender: channels.tx[i].clone(),
-                            reservation: Arc::clone(&channels.reservation),
-                            spill_writer: channels.spill_writers.take_for_input(i)?,
-                            shared_coalescer: channels.shared_coalescer.clone(),
-                        },
-                    ))
-                })
-                .collect::<Result<HashMap<_, _>>>()?;
-
-            // Extract senders for wait_for_task before moving txs
-            let senders: HashMap<_, _> = txs
-                .iter()
-                .map(|(partition, channel)| (*partition, channel.sender.clone()))
-                .collect();
-
+            let outputs = &outputs[if preserve_order { i } else { 0 }];
             let input_task = SpawnedTask::spawn(RepartitionExec::pull_from_input(
                 stream,
-                txs,
+                Arc::clone(outputs),
                 partitioning.clone(),
                 range_router.clone(),
                 metrics,
@@ -648,8 +558,10 @@ impl RepartitionExecState {
 
             // In a separate task, wait for each input to be done
             // (and pass along any errors, including panic!s)
-            let wait_for_task =
-                SpawnedTask::spawn(RepartitionExec::wait_for_task(input_task, senders));
+            let wait_for_task = SpawnedTask::spawn(RepartitionExec::wait_for_task(
+                input_task,
+                Arc::clone(outputs),
+            ));
             spawned_tasks.push(wait_for_task);
         }
         *self = Self::ConsumingInputStreams(ConsumingInputStreamsState {
@@ -1897,8 +1809,6 @@ impl ExecutionPlan for RepartitionExec {
             state.ensure_input_streams_initialized(&input, &metrics, &context)?;
         }
 
-        let num_input_partitions = input.output_partitioning().partition_count();
-
         let stream = futures::stream::once(async move {
             // lock scope
             let (rx, reservation, spill_readers, abort_helper) = {
@@ -1921,7 +1831,6 @@ impl ExecutionPlan for RepartitionExec {
                     rx,
                     reservation,
                     spill_readers,
-                    ..
                 } = state
                     .channels
                     .remove(&partition)
@@ -1959,7 +1868,6 @@ impl ExecutionPlan for RepartitionExec {
                             Arc::clone(&abort_helper),
                             Arc::clone(&reservation),
                             spill_stream,
-                            1, // Each receiver handles one input partition
                             None,
                         )) as SendableRecordBatchStream
                     })
@@ -1997,7 +1905,6 @@ impl ExecutionPlan for RepartitionExec {
                     abort_helper,
                     reservation,
                     spill_stream,
-                    num_input_partitions,
                     Some(BaselineMetrics::new(&metrics, partition)),
                 )) as SendableRecordBatchStream)
             }
@@ -2406,7 +2313,7 @@ impl RepartitionExec {
     /// `output_channels` holds the output sending channels for each output partition
     async fn pull_from_input(
         mut stream: SendableRecordBatchStream,
-        mut output_channels: HashMap<usize, OutputChannel>,
+        outputs: Arc<OutputChannels>,
         partitioning: Partitioning,
         range_router: Option<Arc<RangeRouter>>,
         metrics: RepartitionMetrics,
@@ -2435,7 +2342,10 @@ impl RepartitionExec {
         // While there are still outputs to send to, keep pulling inputs
         let mut batches_until_yield = partitioner.num_partitions();
         let mut coalesced = Vec::new();
-        while !output_channels.is_empty() {
+        // The outputs whose receiver has hung up, and the number of the others.
+        let mut gone = vec![false; outputs.channels.len()];
+        let mut listening = outputs.channels.len();
+        while listening > 0 {
             // fetch the next batch
             let timer = metrics.fetch_time.timer();
             let result = stream.next().await;
@@ -2457,13 +2367,15 @@ impl RepartitionExec {
 
                 let timer = metrics.send_time.timer();
                 // if there is still a receiver, send to it
-                if let Some(output_channel) = output_channels.get_mut(&partition) {
+                if !gone[partition] {
+                    let output_channel = &outputs.channels[partition];
                     output_channel.coalesce(batch, &mut coalesced)?;
                     for batch in coalesced.drain(..) {
                         if output_channel.send(batch).await.is_err() {
                             // If the other end has hung up, it was an early shutdown (e.g. LIMIT)
                             // so ignore this channel from now on.
-                            output_channels.remove(&partition);
+                            gone[partition] = true;
+                            listening -= 1;
                             break;
                         }
                     }
@@ -2495,12 +2407,14 @@ impl RepartitionExec {
             }
         }
 
-        // End of input for this task. For each output partition we still
-        // have a channel to, decrement the active-senders counter; whoever
-        // sees the count drop to zero is the last input task and must
-        // finalize the shared coalescer and ship its residual.
-        for (_, output_channel) in output_channels.drain() {
-            output_channel.finalize().await?;
+        // End of input for this task. The last of the input tasks finalizes the
+        // coalescers and ships what is left in them.
+        if outputs.pushing.fetch_sub(1, AtomicOrdering::AcqRel) == 1 {
+            for (output_channel, gone) in outputs.channels.iter().zip(gone) {
+                if !gone {
+                    output_channel.finalize().await?;
+                }
+            }
         }
 
         // Spill writers will auto-finalize when dropped
@@ -2509,13 +2423,13 @@ impl RepartitionExec {
     }
 
     /// Waits for `input_task` which is consuming one of the inputs to
-    /// complete. Upon each successful completion, sends a `None` to
-    /// each of the output tx channels to signal one of the inputs is
-    /// complete. Upon error, propagates the errors to all output tx
-    /// channels.
+    /// complete. Once all inputs that send to `outputs` completed
+    /// successfully, sends a `None` to each of its channels to signal
+    /// that there is no more data. Upon error, propagates the errors to
+    /// all of the channels.
     async fn wait_for_task(
         input_task: SpawnedTask<Result<()>>,
-        txs: HashMap<usize, DistributionSender<MaybeBatch>>,
+        outputs: Arc<OutputChannels>,
     ) {
         // wait for completion, and propagate error
         // note we ignore errors on send (.ok) as that means the receiver has already shutdown.
@@ -2525,12 +2439,12 @@ impl RepartitionExec {
             Err(e) => {
                 let e = Arc::new(e);
 
-                for (_, tx) in txs {
+                for OutputChannel { sender, .. } in &outputs.channels {
                     let err = Err(DataFusionError::Context(
                         "Join Error".to_string(),
                         Box::new(DataFusionError::External(Box::new(Arc::clone(&e)))),
                     ));
-                    tx.send(Some(err)).await.ok();
+                    sender.send(Some(err)).await.ok();
                 }
             }
             // Error from running input task
@@ -2538,17 +2452,19 @@ impl RepartitionExec {
                 // send the same Arc'd error to all output partitions
                 let e = Arc::new(e);
 
-                for (_, tx) in txs {
+                for OutputChannel { sender, .. } in &outputs.channels {
                     // wrap it because need to send error to all output partitions
                     let err = Err(DataFusionError::from(&e));
-                    tx.send(Some(err)).await.ok();
+                    sender.send(Some(err)).await.ok();
                 }
             }
             // Input task completed successfully
             Ok(Ok(())) => {
-                // notify each output partition that this input partition has no more data
-                for (_partition, tx) in txs {
-                    tx.send(None).await.ok();
+                // The last input to end notifies each output partition.
+                if outputs.running.fetch_sub(1, AtomicOrdering::AcqRel) == 1 {
+                    for OutputChannel { sender, .. } in &outputs.channels {
+                        sender.send(None).await.ok();
+                    }
                 }
             }
         }
@@ -2627,11 +2543,6 @@ struct PerPartitionStream {
     /// Internal state indicating if we are reading from memory or spill stream
     state: StreamState,
 
-    /// Number of input partitions that have not yet finished.
-    /// In non-preserve-order mode, multiple input partitions send to the same channel,
-    /// each sending None when complete. We must wait for all of them.
-    remaining_partitions: usize,
-
     /// Execution metrics (None in preserve-order mode where StreamingMerge owns the metrics)
     baseline_metrics: Option<BaselineMetrics>,
 }
@@ -2643,7 +2554,6 @@ impl PerPartitionStream {
         drop_helper: Arc<Vec<SpawnedTask<()>>>,
         reservation: SharedMemoryReservation,
         spill_stream: SendableRecordBatchStream,
-        num_input_partitions: usize,
         baseline_metrics: Option<BaselineMetrics>,
     ) -> Self {
         Self {
@@ -2653,7 +2563,6 @@ impl PerPartitionStream {
             reservation,
             spill_stream,
             state: StreamState::ReadingMemory,
-            remaining_partitions: num_input_partitions,
             baseline_metrics,
         }
     }
@@ -2699,13 +2608,8 @@ impl PerPartitionStream {
                             }
                         },
                         Some(None) => {
-                            // One input partition finished
-                            self.remaining_partitions -= 1;
-                            if self.remaining_partitions == 0 {
-                                // All input partitions finished
-                                return Poll::Ready(None);
-                            }
-                            // Otherwise poll for more data from the other partitions
+                            // All input partitions that send here finished
+                            return Poll::Ready(None);
                         }
                         None => {
                             // Channel closed unexpectedly
@@ -2858,13 +2762,14 @@ mod tests {
                 None,
             );
             let small = RecordBatch::try_new(part.schema(), vec![Arc::new(small_lists)])?;
-            let coalescer = SharedCoalescer::new(part.schema(), 8192, 1);
+            let mut coalescer = LimitedBatchCoalescer::new(part.schema(), 8192, None);
             let mut out = Vec::new();
-            coalescer.push_and_drain(small.clone(), &mut out)?;
+            push_and_drain(&mut coalescer, small.clone(), &mut out)?;
             assert!(out.is_empty());
-            coalescer.push_and_drain(part.clone(), &mut out)?;
+            push_and_drain(&mut coalescer, part.clone(), &mut out)?;
             assert_eq!(out, vec![small, part]);
-            assert!(coalescer.finalize()?.is_empty());
+            coalescer.finish()?;
+            assert!(coalescer.next_completed_batch().is_none());
         }
         Ok(())
     }
@@ -4389,6 +4294,82 @@ mod tests {
             result_string.contains("bad data error"),
             "actual: {result_string}"
         );
+    }
+
+    /// An input that ends, or fails, after a number of batches.
+    #[derive(Debug)]
+    struct EndingPartition {
+        batch: RecordBatch,
+        batches: usize,
+        fails: bool,
+    }
+
+    impl PartitionStream for EndingPartition {
+        fn schema(&self) -> &SchemaRef {
+            self.batch.schema_ref()
+        }
+
+        fn execute(&self, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
+            let batches = std::iter::repeat_n(self.batch.clone(), self.batches).map(Ok);
+            let error = self.fails.then(|| exec_err!("bad data error"));
+            let stream =
+                futures::stream::iter(batches.chain(error)).then(|batch| async move {
+                    tokio::task::yield_now().await;
+                    batch
+                });
+            Box::pin(RecordBatchStreamAdapter::new(self.batch.schema(), stream))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn inputs_that_end_apart_share_the_outputs() -> Result<()> {
+        const INPUTS: usize = 8;
+        const OUTPUTS: usize = 16;
+        let keys = UInt32Array::from_iter_values(0..100);
+        let batch = RecordBatch::try_from_iter([("c0", Arc::new(keys) as ArrayRef)])?;
+        for fails in [None, Some(0), Some(5)] {
+            let schema = batch.schema();
+            let inputs = (0..INPUTS).map(|i| {
+                Arc::new(EndingPartition {
+                    batch: batch.clone(),
+                    batches: i,
+                    fails: fails == Some(i),
+                }) as Arc<dyn PartitionStream>
+            });
+            let input = StreamingTableExec::try_new(
+                Arc::clone(&schema),
+                inputs.collect(),
+                None,
+                vec![],
+                false,
+                None,
+            )?;
+            let partitioning = Partitioning::Hash(vec![col("c0", &schema)?], OUTPUTS);
+            let exec = RepartitionExec::try_new(Arc::new(input), partitioning)?;
+            let context = Arc::new(TaskContext::default());
+            let mut tasks = JoinSet::new();
+            for output in 0..OUTPUTS {
+                tasks.spawn(crate::common::collect(
+                    exec.execute(output, Arc::clone(&context))?,
+                ));
+            }
+            let mut rows = 0;
+            while let Some(output) = tasks.join_next().await {
+                match output.map_err(|e| DataFusionError::External(Box::new(e)))? {
+                    Ok(batches) => {
+                        assert!(fails.is_none(), "an output missed the error");
+                        rows += batches.iter().map(RecordBatch::num_rows).sum::<usize>();
+                    }
+                    Err(e) => {
+                        assert!(fails.is_some() && e.to_string().contains("bad data"))
+                    }
+                }
+            }
+            if fails.is_none() {
+                assert_eq!(rows, (0..INPUTS).sum::<usize>() * batch.num_rows());
+            }
+        }
+        Ok(())
     }
 
     #[tokio::test]

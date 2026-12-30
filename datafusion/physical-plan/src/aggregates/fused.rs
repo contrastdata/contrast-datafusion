@@ -2039,7 +2039,9 @@ struct Done {
     finished: bool,
     /// Dropped after an error is recorded, so that a reader that sees the channels close
     /// sees the error too.
-    senders: Vec<DistributionSender<RecordBatch>>,
+    /// The tasks share one reference: with hundreds of tasks and outputs, a sender of its own
+    /// for each pair takes longer to make and drop than a short query takes otherwise.
+    senders: Arc<[DistributionSender<RecordBatch>]>,
 }
 
 impl Drop for Done {
@@ -2101,6 +2103,7 @@ impl Fused {
             Stage::Running
         });
         let (senders, receivers) = channels::<RecordBatch>(plan.outputs);
+        let senders: Arc<[_]> = senders.into();
         let shared = Arc::new_cyclic(|weak| Shared {
             parts: (0..partitions).map(|_| Mutex::new(vec![])).collect(),
             raw_parts: (0..partitions).map(|_| Mutex::new(vec![])).collect(),
@@ -2172,7 +2175,7 @@ impl Fused {
                 shared: Some(Arc::clone(&shared)),
                 stage: Arc::clone(&shared.stage),
                 finished: false,
-                senders: senders.clone(),
+                senders: Arc::clone(&senders),
             };
             let plan = Arc::clone(plan);
             let batch_size = context.session_config().batch_size().max(1);
