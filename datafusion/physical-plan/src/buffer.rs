@@ -28,6 +28,7 @@ use datafusion_common::{Result, Statistics, internal_err};
 use datafusion_common_runtime::SpawnedTask;
 use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion_execution::{SendableRecordBatchStream, TaskContext};
+use datafusion_physical_expr::expressions::FilterRenewal;
 use datafusion_physical_expr_common::metrics::{
     ExecutionPlanMetricsSet, MetricBuilder, MetricCategory, MetricsSet,
 };
@@ -170,6 +171,14 @@ impl ExecutionPlan for BufferExec {
         _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
     ) -> Result<TreeNodeRecursion> {
         Ok(TreeNodeRecursion::Continue)
+    }
+
+    fn renewed(
+        &self,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+        _renewal: &mut FilterRenewal,
+    ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        crate::execution_plan::renewed_with_children(self.clone(), children)
     }
 
     fn replace_children(

@@ -40,7 +40,7 @@ use datafusion_physical_plan::fingerprint::{
 use crate::source::OpenArgs;
 use datafusion_common::stats::{Precision, is_known_empty};
 use datafusion_physical_expr::expressions::{
-    BinaryExpr, Column, DynamicFilterPhysicalExpr, Literal,
+    BinaryExpr, Column, DynamicFilterPhysicalExpr, FilterRenewal, Literal,
 };
 use datafusion_physical_expr::projection::{ProjectionExprs, ProjectionMapping};
 use datafusion_physical_expr::utils::reassign_expr_columns;
@@ -1293,6 +1293,18 @@ impl DataSource for FileScanConfig {
     /// partitioning needed for the rest of the plan, or work stealing is
     /// disabled via
     /// `datafusion.execution.enable_file_stream_work_stealing`.
+    fn renewed(
+        &self,
+        renewal: &mut FilterRenewal,
+    ) -> Result<Option<Arc<dyn DataSource>>> {
+        Ok(self.file_source.renewed(renewal)?.map(|file_source| {
+            Arc::new(Self {
+                file_source,
+                ..self.clone()
+            }) as Arc<dyn DataSource>
+        }))
+    }
+
     fn create_sibling_state(
         &self,
         config: &ConfigOptions,

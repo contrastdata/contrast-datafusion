@@ -55,6 +55,7 @@ use datafusion_common_runtime::SpawnedTask;
 use datafusion_execution::TaskContext;
 use datafusion_execution::memory_pool::MemoryConsumer;
 use datafusion_expr::ColumnarValue;
+use datafusion_physical_expr::expressions::FilterRenewal;
 use datafusion_physical_expr::{EquivalenceProperties, PhysicalExpr, RangePartitioning};
 use datafusion_physical_expr_common::physical_expr::PhysicalExprRef;
 use datafusion_physical_expr_common::sort_expr::LexOrdering;
@@ -1788,6 +1789,19 @@ impl ExecutionPlan for RepartitionExec {
             ),
             _ => Ok(TreeNodeRecursion::Continue),
         }
+    }
+
+    fn renewed(
+        &self,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+        _renewal: &mut FilterRenewal,
+    ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        Arc::new(self.clone())
+            .replace_children(
+                children,
+                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Keep),
+            )
+            .map(Some)
     }
 
     fn replace_children(

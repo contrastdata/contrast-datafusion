@@ -25,6 +25,7 @@ use datafusion_common::{Result, assert_eq_or_internal_err, internal_err};
 use datafusion_execution::TaskContext;
 use datafusion_execution::memory_pool::MemoryConsumer;
 use datafusion_physical_expr::PhysicalExpr;
+use datafusion_physical_expr::expressions::FilterRenewal;
 use datafusion_physical_expr_common::sort_expr::{LexOrdering, OrderingRequirements};
 
 use crate::execution_plan::{CardinalityEffect, EvaluationType, SchedulingType};
@@ -292,6 +293,14 @@ impl ExecutionPlan for SortPreservingMergeExec {
             self.expr.iter().map(|sort_expr| &sort_expr.expr),
             f,
         )
+    }
+
+    fn renewed(
+        &self,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+        _renewal: &mut FilterRenewal,
+    ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        crate::execution_plan::renewed_with_children(self.clone(), children)
     }
 
     fn replace_children(

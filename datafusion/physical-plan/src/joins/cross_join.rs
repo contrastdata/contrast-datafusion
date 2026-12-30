@@ -297,6 +297,22 @@ impl ExecutionPlan for CrossJoinExec {
         Ok(TreeNodeRecursion::Continue)
     }
 
+    fn renewed(
+        &self,
+        mut children: Vec<Arc<dyn ExecutionPlan>>,
+        _renewal: &mut datafusion_physical_expr::expressions::FilterRenewal,
+    ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        let right = children.swap_remove(1);
+        Ok(Some(Arc::new(Self {
+            left: children.swap_remove(0),
+            right,
+            schema: Arc::clone(&self.schema),
+            left_fut: Default::default(),
+            metrics: ExecutionPlanMetricsSet::new(),
+            cache: Arc::clone(&self.cache),
+        })))
+    }
+
     fn replace_children(
         self: Arc<Self>,
         mut children: Vec<Arc<dyn ExecutionPlan>>,

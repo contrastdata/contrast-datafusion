@@ -26,6 +26,7 @@ use crate::{
     ChildrenPropertiesMode, DisplayFormatType, ExecutionPlan, Partitioning,
     ReplaceChildrenOptions, validate_child_count,
 };
+use datafusion_physical_expr::expressions::FilterRenewal;
 use datafusion_physical_expr_common::sort_expr::PhysicalSortExpr;
 
 use datafusion_common::config::ConfigOptions;
@@ -162,6 +163,14 @@ impl ExecutionPlan for CoalescePartitionsExec {
         _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
     ) -> Result<TreeNodeRecursion> {
         Ok(TreeNodeRecursion::Continue)
+    }
+
+    fn renewed(
+        &self,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+        _renewal: &mut FilterRenewal,
+    ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        crate::execution_plan::renewed_with_children(self.clone(), children)
     }
 
     fn replace_children(

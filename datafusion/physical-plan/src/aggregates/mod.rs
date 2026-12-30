@@ -183,7 +183,9 @@ use datafusion_execution::TaskContext;
 use datafusion_expr::{Accumulator, Aggregate, AggregateMetrics};
 use datafusion_physical_expr::aggregate::AggregateFunctionExpr;
 use datafusion_physical_expr::equivalence::ProjectionMapping;
-use datafusion_physical_expr::expressions::{Column, DynamicFilterPhysicalExpr, lit};
+use datafusion_physical_expr::expressions::{
+    Column, DynamicFilterPhysicalExpr, FilterRenewal, lit,
+};
 use datafusion_physical_expr::{
     ConstExpr, EquivalenceProperties, physical_exprs_contains,
 };
@@ -2635,6 +2637,34 @@ impl ExecutionPlan for AggregateExec {
 
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
         vec![&self.input]
+    }
+
+    fn renewed(
+        &self,
+        mut children: Vec<Arc<dyn ExecutionPlan>>,
+        renewal: &mut FilterRenewal,
+    ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        let dynamic_filter = self.dynamic_filter.as_ref().map(|dynamic_filter| {
+            let bounds = dynamic_filter.accumulator_dyn_filter_info.iter();
+            Arc::new(AggrDynFilter {
+                filter: renewal.filter(&dynamic_filter.filter),
+                accumulator_dyn_filter_info: bounds
+                    .map(|bound| PerAccumulatorDynFilter {
+                        shared_bound: Arc::new(Mutex::new(
+                            bound.shared_bound.lock().clone(),
+                        )),
+                        ..bound.clone()
+                    })
+                    .collect(),
+            })
+        });
+        // The clone starts with none of what the partitions share.
+        Ok(Some(Arc::new(Self {
+            input: children.swap_remove(0),
+            dynamic_filter,
+            metrics: ExecutionPlanMetricsSet::new(),
+            ..self.clone()
+        })))
     }
 
     fn replace_children(

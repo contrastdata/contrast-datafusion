@@ -107,7 +107,7 @@ use datafusion_physical_expr::equivalence::{
     ProjectionMapping, join_equivalence_properties,
 };
 use datafusion_physical_expr::expressions::{
-    Column, DynamicFilterPhysicalExpr, LambdaExpr, LambdaVariable, lit,
+    Column, DynamicFilterPhysicalExpr, FilterRenewal, LambdaExpr, LambdaVariable, lit,
 };
 use datafusion_physical_expr::projection::{ProjectionRef, combine_projections};
 use datafusion_physical_expr::utils::collect_columns;
@@ -3362,6 +3362,31 @@ impl ExecutionPlan for HashJoinExec {
                     as Arc<dyn PhysicalExpr>
             })
             .collect()
+    }
+
+    fn renewed(
+        &self,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+        renewal: &mut FilterRenewal,
+    ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        // A join that already took part in a run holds what the run built.
+        if self.prepared_build.is_some()
+            || self.as_partition.is_some()
+            || self.build_room.is_some()
+        {
+            return Ok(None);
+        }
+        let dynamic_filter = self.dynamic_filter.as_ref();
+        let dynamic_filter = dynamic_filter.map(|filter| HashJoinExecDynamicFilter {
+            filter: renewal.filter(&filter.filter),
+            build_accumulator: OnceLock::new(),
+        });
+        let mut join = self.builder().with_new_children(children)?;
+        // Resetting the state resets the filter, which is this join's.
+        join.exec.dynamic_filter = None;
+        let mut join = join.reset_state();
+        join.exec.dynamic_filter = dynamic_filter;
+        join.build_exec().map(Some)
     }
 
     /// Creates a new HashJoinExec with different children while preserving configuration.

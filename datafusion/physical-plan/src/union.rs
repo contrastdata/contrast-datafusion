@@ -45,7 +45,7 @@ use datafusion_common::{
     Result, assert_or_internal_err, exec_err, internal_datafusion_err, plan_err,
 };
 use datafusion_execution::TaskContext;
-use datafusion_physical_expr::expressions::{CastExpr, Column};
+use datafusion_physical_expr::expressions::{CastExpr, Column, FilterRenewal};
 use datafusion_physical_expr::{
     EquivalenceProperties, PhysicalExpr, calculate_union, conjunction,
 };
@@ -330,6 +330,14 @@ impl ExecutionPlan for UnionExec {
         _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
     ) -> Result<TreeNodeRecursion> {
         Ok(TreeNodeRecursion::Continue)
+    }
+
+    fn renewed(
+        &self,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+        _renewal: &mut FilterRenewal,
+    ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        crate::execution_plan::renewed_with_children(self.clone(), children)
     }
 
     fn replace_children(
@@ -793,6 +801,14 @@ impl ExecutionPlan for InterleaveExec {
         _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
     ) -> Result<TreeNodeRecursion> {
         Ok(TreeNodeRecursion::Continue)
+    }
+
+    fn renewed(
+        &self,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+        _renewal: &mut FilterRenewal,
+    ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        crate::execution_plan::renewed_with_children(self.clone(), children)
     }
 
     fn replace_children(

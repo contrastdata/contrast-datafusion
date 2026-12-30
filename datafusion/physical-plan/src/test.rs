@@ -31,7 +31,7 @@ use datafusion_execution::{SendableRecordBatchStream, TaskContext};
 use datafusion_physical_expr::equivalence::{
     OrderingEquivalenceClass, ProjectionMapping,
 };
-use datafusion_physical_expr::expressions::Column;
+use datafusion_physical_expr::expressions::{Column, FilterRenewal};
 use datafusion_physical_expr::utils::collect_columns;
 use datafusion_physical_expr::{
     EquivalenceProperties, LexOrdering, Partitioning, PhysicalExpr,
@@ -133,6 +133,14 @@ impl ExecutionPlan for TestMemoryExec {
         _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
     ) -> Result<TreeNodeRecursion> {
         Ok(TreeNodeRecursion::Continue)
+    }
+
+    fn renewed(
+        &self,
+        _children: Vec<Arc<dyn ExecutionPlan>>,
+        _renewal: &mut FilterRenewal,
+    ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        Ok(Some(Arc::new(self.clone())))
     }
 
     fn replace_children(
