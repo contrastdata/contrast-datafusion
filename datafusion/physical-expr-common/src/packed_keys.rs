@@ -250,13 +250,12 @@ pub fn frame_ranges(
                             }
                         }
                         Some(nulls) => {
-                            for (row, value) in values.enumerate() {
-                                if nulls.is_valid(row) {
-                                    low = low.min(value);
-                                    high = high.max(value);
-                                    any = true;
-                                }
+                            // A select rather than a branch on scattered nulls.
+                            for (value, valid) in values.zip(nulls) {
+                                low = low.min(if valid { value } else { <$t>::MAX });
+                                high = high.max(if valid { value } else { <$t>::MIN });
                             }
+                            any = nulls.null_count() < nulls.len();
                         }
                     }
                     any.then(|| (i128::from(low), i128::from(high)))
@@ -434,21 +433,16 @@ impl KeyPacking {
                             packed.data_type
                         );
                     };
-                    let base = packed.frame.map_or(0, |frame| frame.base as u64);
-                    for (row, key) in keys.iter_mut().enumerate() {
-                        *key = if nulls.is_valid(row) {
-                            let value = &bytes[row * packed.width..][..packed.width];
-                            let value = match packed.frame {
-                                None => read(value),
-                                Some(_) => {
-                                    read_extended(value, signed).wrapping_sub(base)
-                                }
-                            };
-                            key.with(value, packed.shift)
-                        } else {
-                            key.with(1, null_bit)
-                        };
-                    }
+                    pack_nullable(
+                        keys,
+                        bytes,
+                        packed.width,
+                        signed && packed.frame.is_some(),
+                        packed.frame.map_or(0, |frame| frame.base as u64),
+                        packed.shift,
+                        nulls,
+                        null_bit,
+                    );
                 }
             }
         }
@@ -534,13 +528,14 @@ fn pack_strings<K: PackedKey>(
                     packed.data_type
                 );
             };
-            for (row, (key, &view)) in keys.iter_mut().zip(views.iter()).enumerate() {
-                *key = if nulls.is_valid(row) {
-                    key.with(short_string_word(view), packed.shift)
-                } else {
-                    key.with(1, null_bit)
-                };
-            }
+            pack_valid(
+                keys,
+                views,
+                nulls,
+                null_bit,
+                packed.shift,
+                short_string_word,
+            );
         }
     }
     Ok(())
@@ -647,6 +642,69 @@ fn pack_offsets<K: PackedKey>(
     }
 }
 
+/// As [`pack_offsets`] for the rows valid in `nulls`, and sets `null_bit` in the keys of the
+/// others.
+#[expect(clippy::too_many_arguments)]
+fn pack_nullable<K: PackedKey>(
+    keys: &mut [K],
+    bytes: &[u8],
+    width: usize,
+    signed: bool,
+    base: u64,
+    shift: u32,
+    nulls: &NullBuffer,
+    null_bit: u32,
+) {
+    macro_rules! pack {
+        ($t:ty, $wide:ty) => {{
+            let (values, _) = bytes.as_chunks::<{ size_of::<$t>() }>();
+            pack_valid(keys, values, nulls, null_bit, shift, |value| {
+                (<$t>::from_le_bytes(value) as $wide as u64).wrapping_sub(base)
+            })
+        }};
+    }
+    match (width, signed) {
+        (1, true) => pack!(i8, i64),
+        (2, true) => pack!(i16, i64),
+        (4, true) => pack!(i32, i64),
+        (8, true) => pack!(i64, i64),
+        (1, false) => pack!(u8, u64),
+        (2, false) => pack!(u16, u64),
+        (4, false) => pack!(u32, u64),
+        _ => pack!(u64, u64),
+    }
+}
+
+/// Adds the `bits` of the values valid in `nulls` to `keys`, at `shift`, and sets `null_bit` in
+/// the keys of the others. Takes the validity of 64 rows at a time, and no branch on that of a
+/// row, which a processor cannot foresee where nulls are scattered.
+#[inline]
+fn pack_valid<K: PackedKey, V: Copy>(
+    keys: &mut [K],
+    values: &[V],
+    nulls: &NullBuffer,
+    null_bit: u32,
+    shift: u32,
+    bits: impl Fn(V) -> u64,
+) {
+    let valid = nulls.inner().bit_chunks();
+    let rows = keys.chunks_mut(64).zip(values.chunks(64));
+    for ((keys, values), valid) in rows.zip(valid.iter_padded()) {
+        let rows = keys.iter_mut().zip(values);
+        if valid == u64::MAX {
+            for (key, &value) in rows {
+                *key = key.with(bits(value), shift);
+            }
+            continue;
+        }
+        for (row, (key, &value)) in rows.enumerate() {
+            let valid = (valid >> row) & 1;
+            let value = bits(value) & valid.wrapping_neg();
+            *key = key.with(value, shift).with(valid ^ 1, null_bit);
+        }
+    }
+}
+
 /// The values of `width` bytes whose offsets from the base of `frame` are at
 /// `shift` in `keys`; zero for the rows whose `null_bit` is set.
 fn unpack_offsets<K: PackedKey>(
@@ -676,24 +734,6 @@ fn unpack_offsets<K: PackedKey>(
         4 => unpack!(u32),
         _ => unpack!(u64),
     }
-}
-
-/// The value of the little-endian `bytes`, sign-extended if `signed`.
-fn read_extended(bytes: &[u8], signed: bool) -> u64 {
-    let value = read(bytes);
-    let bits = 8 * bytes.len() as u32;
-    if signed && bits < 64 {
-        (((value << (64 - bits)) as i64) >> (64 - bits)) as u64
-    } else {
-        value
-    }
-}
-
-/// The value of the little-endian `bytes`.
-fn read(bytes: &[u8]) -> u64 {
-    let mut value = [0; 8];
-    value[..bytes.len()].copy_from_slice(bytes);
-    u64::from_le_bytes(value)
 }
 
 #[cfg(test)]
@@ -822,6 +862,50 @@ mod tests {
         round_trip::<Key128>(&fields[..2], columns[..2].to_vec());
         let fields = [fields[1].clone(), fields[2].clone()];
         round_trip::<Key128>(&fields, columns[1..].to_vec());
+    }
+
+    /// Nullable columns of each width, more rows than a word of a null mask has bits, and from
+    /// the middle of a word: a key is that of its values, or has the null bit alone.
+    #[test]
+    fn nullable_columns_pack_as_their_rows_one_by_one() {
+        fn check(column: &dyn Array, frame: Option<Frame>) {
+            let field = Field::new("a", column.data_type().clone(), true);
+            for (offset, len) in [(0, 200), (3, 64), (61, 139), (64, 128), (130, 1)] {
+                let column = column.slice(offset, len);
+                let packing =
+                    KeyPacking::try_new_with_frames([&field], &[0], &[frame]).unwrap();
+                let mut keys: Vec<Key128> = vec![];
+                packing.pack(&[Arc::clone(&column)], &mut keys).unwrap();
+                for (row, key) in keys.iter().enumerate() {
+                    let mut one: Vec<Key128> = vec![];
+                    packing.pack(&[column.slice(row, 1)], &mut one).unwrap();
+                    assert!(*key == one[0], "{column:?} {row}");
+                    let null = Key128::default().with(1, packing.bits() - 1);
+                    assert_eq!(*key == null, column.is_null(row));
+                }
+                let unpacked = packing.unpack(&keys).unwrap();
+                assert_eq!(unpacked[0].to_data(), column.to_data());
+            }
+        }
+        // Nulls at random, none in the second word, and values below zero.
+        let value = |row: i32| {
+            (row % 7 != 3 || (64..128).contains(&row)).then_some(row * 37 % 101 - 50)
+        };
+        let ints: ArrayRef = Arc::new(Int32Array::from_iter((0..200).map(value)));
+        for data_type in [
+            DataType::Int8,
+            DataType::Int16,
+            DataType::Int32,
+            DataType::Int64,
+            DataType::Date32,
+        ] {
+            let column = arrow::compute::cast(&ints, &data_type).unwrap();
+            check(&column, None);
+            let frame = Frame::EMPTY.widened(&data_type, -50, 50);
+            if frame.is_some() {
+                check(&column, frame);
+            }
+        }
     }
 
     /// Framed columns take only their frames' bits, and their values,
