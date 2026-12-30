@@ -9,7 +9,9 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use super::{StandardWindowFunctionExpr, WindowExpr};
-use crate::window::window_expr::{WindowEvalContext, WindowFn, get_orderby_values};
+use crate::window::window_expr::{
+    WindowEvalContext, WindowFn, calculate_frames, get_orderby_values,
+};
 use crate::window::{PartitionBatches, PartitionWindowAggStates, WindowState};
 use crate::{EquivalenceProperties, PhysicalExpr};
 
@@ -128,8 +130,6 @@ impl WindowExpr for StandardWindowExpr {
         let num_rows = batch.num_rows();
         if evaluator.uses_window_frame() {
             let sort_options = self.order_by.iter().map(|o| o.options).collect();
-            let mut ranges = Vec::with_capacity(num_rows);
-
             let mut values = self.evaluate_args(batch)?;
             let order_bys = get_orderby_values(self.order_by_columns(batch)?);
             let n_args = values.len();
@@ -138,16 +138,15 @@ impl WindowExpr for StandardWindowExpr {
 
             let mut window_frame_ctx =
                 WindowFrameContext::new(Arc::clone(&self.window_frame), sort_options);
-            // We iterate on each row to calculate its window frame range
-            for idx in 0..num_rows {
-                let range = window_frame_ctx.calculate_range(
-                    order_bys_ref,
-                    ranges.last().unwrap_or(&(0..0)),
-                    num_rows,
-                    idx,
-                )?;
-                ranges.push(range);
-            }
+            let ranges = calculate_frames(
+                &mut window_frame_ctx,
+                order_bys_ref,
+                &(0..0),
+                num_rows,
+                0,
+                false,
+                |_, _| Ok(true),
+            )?;
             evaluator.evaluate_ranges(&values, &ranges)
         } else if evaluator.include_rank() {
             let columns = self.order_by_columns(batch)?;
@@ -233,56 +232,48 @@ impl WindowExpr for StandardWindowExpr {
             values.extend(order_bys);
             let order_bys_ref = &values[n_args..];
 
-            // We iterate on each row to perform a running calculation.
             let record_batch = &partition_batch_state.record_batch;
             let num_rows = record_batch.num_rows();
             let n_new_rows = num_rows.saturating_sub(state.last_calculated_index);
-            // Functions that use the window frame are evaluated on all frames after
-            // the loop. Other functions are evaluated row by row, because their
-            // `get_range` can depend on state that `evaluate` updates.
-            let (mut frame_ranges, mut row_wise_results) = if uses_window_frame {
-                (Vec::with_capacity(n_new_rows), Vec::new())
-            } else {
-                (Vec::new(), Vec::with_capacity(n_new_rows))
-            };
-            let is_causal = if uses_window_frame {
-                self.window_frame.is_causal()
-            } else {
-                evaluator.is_causal()
-            };
-            for idx in state.last_calculated_index..num_rows {
-                let frame_range = if uses_window_frame {
-                    state
-                        .window_frame_ctx
-                        .get_or_insert_with(|| {
-                            WindowFrameContext::new(
-                                Arc::clone(&self.window_frame),
-                                sort_options.clone(),
-                            )
-                        })
-                        .calculate_range(
-                            order_bys_ref,
-                            // Start search from the last range
-                            &state.window_frame_range,
-                            num_rows,
-                            idx,
-                        )
-                } else {
-                    evaluator.get_range(idx, num_rows)
-                }?;
-
-                // Exit if the range is non-causal and extends all the way:
-                if frame_range.end == num_rows
-                    && !is_causal
-                    && !partition_batch_state.is_end
-                {
-                    break;
+            // Functions that use the window frame are evaluated on all frames at once.
+            // Other functions are evaluated row by row, because their `get_range` can
+            // depend on state that `evaluate` updates.
+            let mut frame_ranges = Vec::new();
+            let mut row_wise_results = Vec::new();
+            if uses_window_frame {
+                let window_frame_ctx = state.window_frame_ctx.get_or_insert_with(|| {
+                    WindowFrameContext::new(
+                        Arc::clone(&self.window_frame),
+                        sort_options.clone(),
+                    )
+                });
+                frame_ranges = calculate_frames(
+                    window_frame_ctx,
+                    order_bys_ref,
+                    // Start search from the last range
+                    &state.window_frame_range,
+                    num_rows,
+                    state.last_calculated_index,
+                    !self.window_frame.is_causal() && !partition_batch_state.is_end,
+                    |_, _| Ok(false),
+                )?;
+                if let Some(last_range) = frame_ranges.last() {
+                    state.window_frame_range = last_range.clone();
                 }
-                // Update last range
-                state.window_frame_range = frame_range;
-                if uses_window_frame {
-                    frame_ranges.push(state.window_frame_range.clone());
-                } else {
+            } else {
+                row_wise_results = Vec::with_capacity(n_new_rows);
+                // We iterate on each row to perform a running calculation.
+                for idx in state.last_calculated_index..num_rows {
+                    let frame_range = evaluator.get_range(idx, num_rows)?;
+                    // Exit if the range is non-causal and extends all the way:
+                    if frame_range.end == num_rows
+                        && !evaluator.is_causal()
+                        && !partition_batch_state.is_end
+                    {
+                        break;
+                    }
+                    // Update last range
+                    state.window_frame_range = frame_range;
                     row_wise_results
                         .push(evaluator.evaluate(&values, &state.window_frame_range)?);
                 }

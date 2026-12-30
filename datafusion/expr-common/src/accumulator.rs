@@ -7,6 +7,7 @@
 use arrow::array::ArrayRef;
 use datafusion_common::{Result, ScalarValue, instant::Instant, internal_err};
 use std::fmt::Debug;
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -126,17 +127,27 @@ pub trait Accumulator: Send + Sync + Debug + std::any::Any {
     /// running sum.
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()>;
 
-    /// Adds the rows of `values` one after the other, and returns the result of
-    /// [`Self::evaluate`] after each of them.
+    /// Moves a window frame along `frames`, and returns the result of the rows in each of them.
     ///
-    /// Window functions call this for frames that begin with the partition and grow to the
-    /// current row, such as the one of a running total, instead of calling
-    /// [`Self::update_batch`] and [`Self::evaluate`] for every row.
+    /// Window functions call this instead of [`Self::update_batch`], [`Self::retract_batch`]
+    /// and [`Self::evaluate`] for every row, each with arrays of one row and a scalar.
     ///
-    /// Rows that a `FILTER` leaves out are passed as nulls, so only aggregates that ignore
-    /// nulls can implement this. The default returns `None`, which leaves the state as it
-    /// was. Whether an implementation does may depend on the types of `values` only.
-    fn update_batch_running(&mut self, _values: &[ArrayRef]) -> Result<Option<ArrayRef>> {
+    /// The accumulator has the rows `last` of `values`, and has those of the last frame
+    /// afterwards. Neither the starts nor the ends of `frames` ever go down. If the accumulator
+    /// does not support [`Self::retract_batch`], or has it but was not created for sliding
+    /// frames, a frame either starts where the one before does, or shares no row with it, as at
+    /// the start of another partition. Rows before `last.start` may be missing from `values`,
+    /// and are no longer needed. The rows before `last.end` may be, too, if all frames start
+    /// at `last.start`.
+    ///
+    /// The default returns `None`, which leaves the state as it was. Whether an implementation
+    /// does may depend on the types of `values` only.
+    fn evaluate_frames(
+        &mut self,
+        _values: &[ArrayRef],
+        _last: &Range<usize>,
+        _frames: &[Range<usize>],
+    ) -> Result<Option<ArrayRef>> {
         Ok(None)
     }
 

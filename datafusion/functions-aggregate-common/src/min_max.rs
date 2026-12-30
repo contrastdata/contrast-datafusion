@@ -5,11 +5,8 @@
 //! Basic min/max functionality shared across DataFusion aggregate functions
 
 use arrow::array::{
-    Array, ArrowNativeTypeOp, ArrowPrimitiveType, AsArray, downcast_primitive,
-};
-use arrow::array::{
-    ArrayRef, BinaryArray, BinaryViewArray, BooleanArray, Date32Array, Date64Array,
-    Decimal32Array, Decimal64Array, Decimal128Array, Decimal256Array,
+    Array, ArrayRef, BinaryArray, BinaryViewArray, BooleanArray, Date32Array,
+    Date64Array, Decimal32Array, Decimal64Array, Decimal128Array, Decimal256Array,
     DurationMicrosecondArray, DurationMillisecondArray, DurationNanosecondArray,
     DurationSecondArray, FixedSizeBinaryArray, Float16Array, Float32Array, Float64Array,
     Int8Array, Int16Array, Int32Array, Int64Array, IntervalDayTimeArray,
@@ -26,9 +23,9 @@ use datafusion_common::{
     DataFusionError, Result, ScalarValue, downcast_value, internal_err,
 };
 use datafusion_expr_common::accumulator::Accumulator;
-use std::{cmp::Ordering, mem::size_of_val, sync::Arc};
+use std::{cmp::Ordering, mem::size_of_val, ops::Range};
 
-use crate::running::running_values;
+use crate::frames::{Extreme, growing_extremes, supports_extremes};
 
 macro_rules! choose_min_max {
     (min) => {
@@ -444,52 +441,18 @@ fn min_max_scalar_same_variant(
     Ok(result)
 }
 
-/// Replaces `current` with each value of `values` that it compares as `ordering` to, and
-/// returns what it is after each row. `None` for types without such a loop.
-fn running_min_max(
-    current: &mut ScalarValue,
+/// [`Accumulator::evaluate_frames`] of `min` and `max` in frames that only grow.
+fn evaluate_growing_extremes(
+    extreme: Extreme,
+    best: &mut ScalarValue,
     values: &ArrayRef,
-    ordering: Ordering,
+    last: &Range<usize>,
+    frames: &[Range<usize>],
 ) -> Result<Option<ArrayRef>> {
-    fn primitive<T: ArrowPrimitiveType>(
-        current: &mut ScalarValue,
-        values: &ArrayRef,
-        ordering: Ordering,
-    ) -> Result<Option<ArrayRef>> {
-        let start = current.to_array()?;
-        let mut best = start.as_primitive::<T>().iter().next().flatten();
-        let results = running_values::<T, T>(
-            values.as_primitive(),
-            best.is_some(),
-            values.data_type(),
-            |value| {
-                if let Some(value) = value
-                    && best.is_none_or(|best| best.compare(value) == ordering)
-                {
-                    best = Some(value);
-                }
-                Ok(best.unwrap_or_default())
-            },
-        )?;
-        *current = ScalarValue::new_primitive::<T>(best, values.data_type())?;
-        Ok(Some(Arc::new(results)))
-    }
-
-    macro_rules! helper {
-        ($t:ty) => {
-            primitive::<$t>(current, values, ordering)
-        };
-    }
-    // Intervals have an order of their own as scalars.
-    if current.data_type() != *values.data_type()
-        || matches!(values.data_type(), DataType::Interval(_))
-    {
+    if !supports_extremes(values.data_type()) || best.data_type() != *values.data_type() {
         return Ok(None);
     }
-    downcast_primitive! {
-        values.data_type() => (helper),
-        _ => Ok(None),
-    }
+    growing_extremes(extreme, best, values, last, frames).map(Some)
 }
 
 /// An accumulator to compute the maximum value
@@ -517,8 +480,13 @@ impl Accumulator for MaxAccumulator {
         Ok(())
     }
 
-    fn update_batch_running(&mut self, values: &[ArrayRef]) -> Result<Option<ArrayRef>> {
-        running_min_max(&mut self.max, &values[0], Ordering::Less)
+    fn evaluate_frames(
+        &mut self,
+        values: &[ArrayRef],
+        last: &Range<usize>,
+        frames: &[Range<usize>],
+    ) -> Result<Option<ArrayRef>> {
+        evaluate_growing_extremes(Extreme::Max, &mut self.max, &values[0], last, frames)
     }
 
     fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
@@ -566,8 +534,13 @@ impl Accumulator for MinAccumulator {
         Ok(())
     }
 
-    fn update_batch_running(&mut self, values: &[ArrayRef]) -> Result<Option<ArrayRef>> {
-        running_min_max(&mut self.min, &values[0], Ordering::Greater)
+    fn evaluate_frames(
+        &mut self,
+        values: &[ArrayRef],
+        last: &Range<usize>,
+        frames: &[Range<usize>],
+    ) -> Result<Option<ArrayRef>> {
+        evaluate_growing_extremes(Extreme::Min, &mut self.min, &values[0], last, frames)
     }
 
     fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
@@ -966,7 +939,7 @@ mod tests {
 
     #[test]
     fn min_max_scalar_float_uses_total_cmp_for_nan() -> Result<()> {
-        type F16 = <arrow::datatypes::Float16Type as ArrowPrimitiveType>::Native;
+        type F16 = <arrow::datatypes::Float16Type as arrow::datatypes::ArrowPrimitiveType>::Native;
 
         let lhs = ScalarValue::Float64(Some(f64::NAN));
         let rhs = ScalarValue::Float64(Some(1.0));

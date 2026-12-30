@@ -34,12 +34,12 @@ use datafusion_expr::{
 use datafusion_functions_aggregate_common::accumulator::DecimalSumState;
 use datafusion_functions_aggregate_common::aggregate::groups_accumulator::prim_op::PrimitiveGroupsAccumulator;
 use datafusion_functions_aggregate_common::aggregate::sum_distinct::DistinctSumAccumulator;
-use datafusion_functions_aggregate_common::running::running_values;
+use datafusion_functions_aggregate_common::frames::{FrameState, primitive_frames};
 use datafusion_functions_aggregate_common::sliding::SlidingFloatSum;
 use datafusion_macros::user_doc;
 use datafusion_physical_expr::expressions::{CastExpr, Column};
 use std::mem::{size_of, size_of_val};
-use std::sync::Arc;
+use std::ops::Range;
 
 make_udaf_expr_and_func!(
     Sum,
@@ -483,6 +483,24 @@ impl<T: ArrowNumericType> SumAccumulator<T> {
     }
 }
 
+impl<T: ArrowNumericType> FrameState for SumAccumulator<T> {
+    type Value = T::Native;
+    type Output = T;
+
+    fn clear(&mut self) {
+        self.sum = None;
+    }
+
+    fn add(&mut self, value: T::Native) -> Result<()> {
+        self.sum = Some(self.sum.unwrap_or_default().add_wrapping(value));
+        Ok(())
+    }
+
+    fn result(&self) -> Result<Option<T::Native>> {
+        Ok(self.sum)
+    }
+}
+
 impl<T: ArrowNumericType> Accumulator for SumAccumulator<T> {
     fn state(&mut self) -> Result<Vec<ScalarValue>> {
         Ok(vec![self.evaluate()?])
@@ -497,21 +515,15 @@ impl<T: ArrowNumericType> Accumulator for SumAccumulator<T> {
         Ok(())
     }
 
-    fn update_batch_running(&mut self, values: &[ArrayRef]) -> Result<Option<ArrayRef>> {
+    fn evaluate_frames(
+        &mut self,
+        values: &[ArrayRef],
+        last: &Range<usize>,
+        frames: &[Range<usize>],
+    ) -> Result<Option<ArrayRef>> {
         let values = values[0].as_primitive::<T>();
-        let sums = running_values::<T, T>(
-            values,
-            self.sum.is_some(),
-            &self.data_type,
-            |value| {
-                if let Some(value) = value {
-                    let sum = self.sum.unwrap_or_default().add_wrapping(value);
-                    self.sum = Some(sum);
-                }
-                Ok(self.sum.unwrap_or_default())
-            },
-        )?;
-        Ok(Some(Arc::new(sums)))
+        let data_type = self.data_type.clone();
+        primitive_frames(self, values, last, frames, &data_type).map(Some)
     }
 
     fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
@@ -552,6 +564,32 @@ impl<T: ArrowNumericType> SlidingSumAccumulator<T> {
     }
 }
 
+impl<T: ArrowNumericType> FrameState for SlidingSumAccumulator<T> {
+    type Value = T::Native;
+    type Output = T;
+
+    fn clear(&mut self) {
+        self.sum = T::Native::default();
+        self.count = 0;
+    }
+
+    fn add(&mut self, value: T::Native) -> Result<()> {
+        self.sum = self.sum.add_wrapping(value);
+        self.count += 1;
+        Ok(())
+    }
+
+    fn remove(&mut self, value: T::Native) -> Result<()> {
+        self.sum = self.sum.sub_wrapping(value);
+        self.count -= 1;
+        Ok(())
+    }
+
+    fn result(&self) -> Result<Option<T::Native>> {
+        Ok((self.count != 0).then_some(self.sum))
+    }
+}
+
 impl<T: ArrowNumericType> Accumulator for SlidingSumAccumulator<T> {
     fn state(&mut self) -> Result<Vec<ScalarValue>> {
         Ok(vec![self.evaluate()?, self.count.into()])
@@ -564,6 +602,17 @@ impl<T: ArrowNumericType> Accumulator for SlidingSumAccumulator<T> {
             self.sum = self.sum.add_wrapping(x)
         }
         Ok(())
+    }
+
+    fn evaluate_frames(
+        &mut self,
+        values: &[ArrayRef],
+        last: &Range<usize>,
+        frames: &[Range<usize>],
+    ) -> Result<Option<ArrayRef>> {
+        let values = values[0].as_primitive::<T>();
+        let data_type = self.data_type.clone();
+        primitive_frames(self, values, last, frames, &data_type).map(Some)
     }
 
     fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
@@ -612,6 +661,17 @@ impl Accumulator for SlidingFloatSumAccumulator {
             self.sum.add(value);
         }
         Ok(())
+    }
+
+    fn evaluate_frames(
+        &mut self,
+        values: &[ArrayRef],
+        last: &Range<usize>,
+        frames: &[Range<usize>],
+    ) -> Result<Option<ArrayRef>> {
+        let values = values[0].as_primitive::<Float64Type>();
+        primitive_frames(&mut self.sum, values, last, frames, &DataType::Float64)
+            .map(Some)
     }
 
     fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {

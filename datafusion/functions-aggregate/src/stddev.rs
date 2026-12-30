@@ -7,19 +7,22 @@
 use std::fmt::Debug;
 use std::hash::Hash;
 use std::mem::align_of_val;
+use std::ops::Range;
 use std::sync::Arc;
 
 use arrow::array::{BooleanArray, Float64Array};
-use arrow::datatypes::FieldRef;
+use arrow::datatypes::{FieldRef, Float64Type};
 use arrow::{array::ArrayRef, datatypes::DataType, datatypes::Field};
 use datafusion_common::ScalarValue;
-use datafusion_common::{Result, internal_err, not_impl_err};
+use datafusion_common::cast::as_float64_array;
+use datafusion_common::{Result, not_impl_err};
 use datafusion_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion_expr::utils::{AggregateOrderSensitivity, format_state_name};
 use datafusion_expr::{
     Accumulator, AggregateUDFImpl, Documentation, GroupSelection, GroupsAccumulator,
     Signature, Volatility,
 };
+use datafusion_functions_aggregate_common::frames::{FrameState, primitive_frames};
 use datafusion_functions_aggregate_common::sliding::{
     MergeableAccumulator, MergingAccumulator,
 };
@@ -295,9 +298,36 @@ impl StddevAccumulator {
     }
 }
 
+impl FrameState for StddevAccumulator {
+    type Value = f64;
+    type Output = Float64Type;
+
+    fn clear(&mut self) {
+        self.variance.clear();
+    }
+
+    fn add(&mut self, value: f64) -> Result<()> {
+        self.variance.add(value)
+    }
+
+    fn result(&self) -> Result<Option<f64>> {
+        Ok(self.variance.result()?.map(f64::sqrt))
+    }
+}
+
 impl MergeableAccumulator for StddevAccumulator {
     fn merge_from(&mut self, other: &Self) {
         self.variance.merge_from(&other.variance);
+    }
+
+    fn evaluate_merging_frames(
+        merging: &mut MergingAccumulator<Self>,
+        values: &[ArrayRef],
+        last: &Range<usize>,
+        frames: &[Range<usize>],
+    ) -> Result<Option<ArrayRef>> {
+        let values = as_float64_array(&values[0])?;
+        primitive_frames(merging, values, last, frames, &DataType::Float64).map(Some)
     }
 }
 
@@ -314,6 +344,16 @@ impl Accumulator for StddevAccumulator {
         self.variance.update_batch(values)
     }
 
+    fn evaluate_frames(
+        &mut self,
+        values: &[ArrayRef],
+        last: &Range<usize>,
+        frames: &[Range<usize>],
+    ) -> Result<Option<ArrayRef>> {
+        let values = as_float64_array(&values[0])?;
+        primitive_frames(self, values, last, frames, &DataType::Float64).map(Some)
+    }
+
     fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
         self.variance.retract_batch(values)
     }
@@ -323,12 +363,7 @@ impl Accumulator for StddevAccumulator {
     }
 
     fn evaluate(&mut self) -> Result<ScalarValue> {
-        let variance = self.variance.evaluate()?;
-        match variance {
-            ScalarValue::Float64(None) => Ok(ScalarValue::Float64(None)),
-            ScalarValue::Float64(Some(f)) => Ok(ScalarValue::Float64(Some(f.sqrt()))),
-            _ => internal_err!("Variance should be f64"),
-        }
+        self.result().map(ScalarValue::Float64)
     }
 
     fn size(&self) -> usize {

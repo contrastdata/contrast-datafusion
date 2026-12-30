@@ -13,11 +13,16 @@
 use std::collections::VecDeque;
 use std::fmt::{Debug, Formatter};
 use std::mem::{size_of, size_of_val};
+use std::ops::Range;
 
-use arrow::array::{Array, ArrayRef};
-use arrow::compute::concat;
+use arrow::array::{Array, ArrayRef, ArrowPrimitiveType, UInt32Array};
+use arrow::compute::{concat, take};
+use arrow::datatypes::Float64Type;
 use datafusion_common::{DataFusionError, Result, ScalarValue, internal_err};
 use datafusion_expr_common::accumulator::Accumulator;
+use datafusion_expr_common::groups_accumulator::{EmitTo, GroupsAccumulator};
+
+use crate::frames::FrameState;
 
 /// A sum of floating-point values that forgets the values subtracted from it.
 ///
@@ -104,6 +109,29 @@ impl SlidingFloatSum {
     }
 }
 
+impl FrameState for SlidingFloatSum {
+    type Value = f64;
+    type Output = Float64Type;
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    fn add(&mut self, value: f64) -> Result<()> {
+        SlidingFloatSum::add(self, value);
+        Ok(())
+    }
+
+    fn remove(&mut self, value: f64) -> Result<()> {
+        self.subtract(value);
+        Ok(())
+    }
+
+    fn result(&self) -> Result<Option<f64>> {
+        Ok(self.value())
+    }
+}
+
 /// The arguments of an aggregate in the rows of a frame, the oldest first.
 ///
 /// A frame often takes one row at a time. Joining chunks of like sizes keeps their number
@@ -173,11 +201,23 @@ fn chunk_len(values: &[ArrayRef]) -> usize {
 }
 
 type NewAccumulator = Box<dyn Fn() -> Result<Box<dyn Accumulator>> + Send + Sync>;
+type NewGroups = Box<dyn Fn() -> Result<Box<dyn GroupsAccumulator>> + Send + Sync>;
+
+/// How many rows of frames to aggregate as groups at once
+const GROUPED_ROWS: usize = 8192;
+
+/// The average length up to which frames are aggregated as groups. The rows of longer ones are
+/// cheaper to aggregate in place than to copy.
+const GROUPED_FRAME_ROWS: usize = 256;
 
 /// Aggregates the rows of each frame anew, for accumulators that cannot take rows back. A frame
 /// costs as much as it has rows, as in an engine without incremental frames.
+///
+/// Many short frames are aggregated at once, like the groups of a `GROUP BY`, if the aggregate
+/// has a [`GroupsAccumulator`].
 pub struct RecomputingAccumulator {
     new_accumulator: NewAccumulator,
+    new_groups: Option<NewGroups>,
     rows: FrameRows,
 }
 
@@ -187,8 +227,50 @@ impl RecomputingAccumulator {
     ) -> Self {
         Self {
             new_accumulator: Box::new(new_accumulator),
+            new_groups: None,
             rows: FrameRows::default(),
         }
+    }
+
+    /// Aggregates short frames with the [`GroupsAccumulator`]s that `new_groups` returns.
+    pub fn with_groups(
+        mut self,
+        new_groups: impl Fn() -> Result<Box<dyn GroupsAccumulator>> + Send + Sync + 'static,
+    ) -> Self {
+        self.new_groups = Some(Box::new(new_groups));
+        self
+    }
+
+    /// The results of `frames`, each of which is a group of the rows of `values` in it.
+    fn aggregate_groups(
+        new_groups: &NewGroups,
+        values: &[ArrayRef],
+        frames: &[Range<usize>],
+    ) -> Result<ArrayRef> {
+        let mut results = vec![];
+        let mut rows: Vec<u32> = Vec::with_capacity(GROUPED_ROWS);
+        let mut groups: Vec<usize> = Vec::with_capacity(GROUPED_ROWS);
+        let mut first = 0;
+        for (index, frame) in frames.iter().enumerate() {
+            rows.extend(frame.start as u32..frame.end as u32);
+            groups.resize(rows.len(), index - first);
+            if rows.len() < GROUPED_ROWS && index + 1 < frames.len() {
+                continue;
+            }
+            let indices = UInt32Array::from(std::mem::take(&mut rows));
+            let values = values
+                .iter()
+                .map(|values| Ok(take(values, &indices, None)?))
+                .collect::<Result<Vec<_>>>()?;
+            let mut accumulator = new_groups()?;
+            accumulator.update_batch(&values, &groups, None, index + 1 - first)?;
+            results.push(accumulator.evaluate(EmitTo::All)?);
+            groups.clear();
+            first = index + 1;
+        }
+        Ok(concat(
+            &results.iter().map(|x| x.as_ref()).collect::<Vec<_>>(),
+        )?)
     }
 
     fn aggregate(&self) -> Result<Box<dyn Accumulator>> {
@@ -221,6 +303,54 @@ impl Accumulator for RecomputingAccumulator {
         true
     }
 
+    /// The rows are at hand, so this does not keep them.
+    fn evaluate_frames(
+        &mut self,
+        values: &[ArrayRef],
+        _last: &Range<usize>,
+        frames: &[Range<usize>],
+    ) -> Result<Option<ArrayRef>> {
+        if frames.is_empty() {
+            return Ok(None);
+        }
+        // Rows with the same frame share their result.
+        let mut distinct = frames.to_vec();
+        distinct.dedup();
+        let rows: usize = distinct.iter().map(|frame| frame.len()).sum();
+        let results = match &self.new_groups {
+            Some(new_groups) if rows <= distinct.len() * GROUPED_FRAME_ROWS => {
+                Self::aggregate_groups(new_groups, values, &distinct)?
+            }
+            _ => {
+                let results = distinct
+                    .iter()
+                    .map(|frame| {
+                        let mut accumulator = (self.new_accumulator)()?;
+                        let values = values
+                            .iter()
+                            .map(|values| values.slice(frame.start, frame.len()))
+                            .collect::<Vec<_>>();
+                        accumulator.update_batch(&values)?;
+                        accumulator.evaluate()
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                ScalarValue::iter_to_array(results)?
+            }
+        };
+        if distinct.len() == frames.len() {
+            return Ok(Some(results));
+        }
+        let mut index = 0;
+        let indices = frames
+            .iter()
+            .map(|frame| {
+                index += u32::from(*frame != distinct[index as usize]);
+                index
+            })
+            .collect::<UInt32Array>();
+        Ok(Some(take(&results, &indices, None)?))
+    }
+
     fn evaluate(&mut self) -> Result<ScalarValue> {
         self.aggregate()?.evaluate()
     }
@@ -242,6 +372,17 @@ impl Accumulator for RecomputingAccumulator {
 pub trait MergeableAccumulator: Accumulator + Clone {
     /// Adds the rows `other` has aggregated, which come after those of `self`.
     fn merge_from(&mut self, other: &Self);
+
+    /// [`Accumulator::evaluate_frames`] of `merging`, which implements [`FrameState`] if this
+    /// accumulator does. The default returns `None`.
+    fn evaluate_merging_frames(
+        _merging: &mut MergingAccumulator<Self>,
+        _values: &[ArrayRef],
+        _last: &Range<usize>,
+        _frames: &[Range<usize>],
+    ) -> Result<Option<ArrayRef>> {
+        Ok(None)
+    }
 }
 
 /// Merges the partial results of the rows in each frame, for accumulators small enough to keep
@@ -272,6 +413,32 @@ impl<A: MergeableAccumulator> MergingAccumulator<A> {
         }
     }
 
+    /// The accumulator of a frame without rows.
+    pub fn empty(&self) -> &A {
+        &self.empty
+    }
+
+    /// Takes the `rows` oldest rows out of the frame.
+    fn pop(&mut self, rows: usize) -> Result<()> {
+        let older = rows.min(self.older.len());
+        self.older.truncate(self.older.len() - older);
+        let rows = rows - older;
+        if rows > self.newer.len() {
+            return internal_err!("{rows} rows left a frame of {}", self.newer.len());
+        }
+        if rows > 0 {
+            for mut row in self.newer.drain(rows..).rev() {
+                if let Some(newer) = self.older.last() {
+                    row.merge_from(newer);
+                }
+                self.older.push(row);
+            }
+            self.newer.clear();
+            self.newer_total = self.empty.clone();
+        }
+        Ok(())
+    }
+
     fn total(&self) -> A {
         match self.older.last() {
             Some(older) => {
@@ -280,6 +447,35 @@ impl<A: MergeableAccumulator> MergingAccumulator<A> {
                 total
             }
             None => self.newer_total.clone(),
+        }
+    }
+}
+
+impl<A: MergeableAccumulator + FrameState> FrameState for MergingAccumulator<A> {
+    type Value = A::Value;
+    type Output = A::Output;
+
+    fn clear(&mut self) {
+        self.older.clear();
+        self.newer.clear();
+        self.newer_total.clone_from(&self.empty);
+    }
+
+    fn add(&mut self, value: A::Value) -> Result<()> {
+        let mut row = self.empty.clone();
+        row.add(value)?;
+        self.newer.push(row);
+        self.newer_total.add(value)
+    }
+
+    fn remove(&mut self, _value: A::Value) -> Result<()> {
+        self.pop(1)
+    }
+
+    fn result(&self) -> Result<Option<<A::Output as ArrowPrimitiveType>::Native>> {
+        match self.older.last() {
+            Some(_) => self.total().result(),
+            None => self.newer_total.result(),
         }
     }
 }
@@ -304,25 +500,17 @@ impl<A: MergeableAccumulator + 'static> Accumulator for MergingAccumulator<A> {
         self.newer_total.update_batch(values)
     }
 
+    fn evaluate_frames(
+        &mut self,
+        values: &[ArrayRef],
+        last: &Range<usize>,
+        frames: &[Range<usize>],
+    ) -> Result<Option<ArrayRef>> {
+        A::evaluate_merging_frames(self, values, last, frames)
+    }
+
     fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
-        let rows = chunk_len(values);
-        let older = rows.min(self.older.len());
-        self.older.truncate(self.older.len() - older);
-        let rows = rows - older;
-        if rows > self.newer.len() {
-            return internal_err!("{rows} rows left a frame of {}", self.newer.len());
-        }
-        if rows > 0 {
-            for mut row in self.newer.drain(rows..).rev() {
-                if let Some(newer) = self.older.last() {
-                    row.merge_from(newer);
-                }
-                self.older.push(row);
-            }
-            self.newer.clear();
-            self.newer_total = self.empty.clone();
-        }
-        Ok(())
+        self.pop(chunk_len(values))
     }
 
     fn supports_retract_batch(&self) -> bool {

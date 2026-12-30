@@ -950,9 +950,15 @@ impl AggregateFunctionExpr {
         // Frames that start at `UNBOUNDED PRECEDING` only gain rows and do not come here.
         if !accumulator.supports_retract_batch() {
             let aggregate = self.clone();
-            return Ok(Box::new(RecomputingAccumulator::new(move || {
-                aggregate.create_accumulator()
-            })));
+            let accumulator =
+                RecomputingAccumulator::new(move || aggregate.create_accumulator());
+            if !self.groups_accumulator_supported() {
+                return Ok(Box::new(accumulator));
+            }
+            let aggregate = self.clone();
+            return Ok(Box::new(
+                accumulator.with_groups(move || aggregate.create_groups_accumulator()),
+            ));
         }
         Ok(accumulator)
     }

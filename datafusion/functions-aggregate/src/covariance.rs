@@ -5,7 +5,7 @@
 //! [`CovarianceSample`]: covariance sample aggregations.
 
 use arrow::array::ArrayRef;
-use arrow::datatypes::{DataType, Field, FieldRef};
+use arrow::datatypes::{DataType, Field, FieldRef, Float64Type};
 use datafusion_common::cast::{as_float64_array, as_uint64_array};
 use datafusion_common::{Result, ScalarValue, not_impl_err};
 use datafusion_expr::DistinctHandling;
@@ -14,6 +14,7 @@ use datafusion_expr::{
     function::{AccumulatorArgs, StateFieldsArgs},
     utils::format_state_name,
 };
+use datafusion_functions_aggregate_common::frames::{FrameState, float_pair_frames};
 use datafusion_functions_aggregate_common::sliding::{
     MergeableAccumulator, MergingAccumulator,
 };
@@ -21,6 +22,7 @@ use datafusion_functions_aggregate_common::stats::StatsType;
 use datafusion_macros::user_doc;
 use std::fmt::Debug;
 use std::mem::size_of_val;
+use std::ops::Range;
 use std::sync::Arc;
 
 make_udaf_expr_and_func!(
@@ -310,6 +312,41 @@ impl CovarianceAccumulator {
     }
 }
 
+impl FrameState for CovarianceAccumulator {
+    type Value = (f64, f64);
+    type Output = Float64Type;
+
+    fn clear(&mut self) {
+        self.count = 0;
+        self.mean1 = 0.0;
+        self.mean2 = 0.0;
+        self.algo_const = 0.0;
+    }
+
+    fn add(&mut self, (value1, value2): (f64, f64)) -> Result<()> {
+        let new_count = self.count + 1;
+        let delta1 = value1 - self.mean1;
+        let new_mean1 = delta1 / new_count as f64 + self.mean1;
+        let delta2 = value2 - self.mean2;
+        let new_mean2 = delta2 / new_count as f64 + self.mean2;
+        let new_c = delta1 * (value2 - new_mean2) + self.algo_const;
+
+        self.count = new_count;
+        self.mean1 = new_mean1;
+        self.mean2 = new_mean2;
+        self.algo_const = new_c;
+        Ok(())
+    }
+
+    fn result(&self) -> Result<Option<f64>> {
+        let count = match self.stats_type {
+            StatsType::Population => self.count,
+            StatsType::Sample => self.count.saturating_sub(1),
+        };
+        Ok((count != 0).then(|| self.algo_const / count as f64))
+    }
+}
+
 impl MergeableAccumulator for CovarianceAccumulator {
     fn merge_from(&mut self, other: &Self) {
         if self.count == 0 {
@@ -317,6 +354,15 @@ impl MergeableAccumulator for CovarianceAccumulator {
         } else if other.count > 0 {
             self.merge_state(other.count, other.mean1, other.mean2, other.algo_const);
         }
+    }
+
+    fn evaluate_merging_frames(
+        merging: &mut MergingAccumulator<Self>,
+        values: &[ArrayRef],
+        last: &Range<usize>,
+        frames: &[Range<usize>],
+    ) -> Result<Option<ArrayRef>> {
+        float_pair_frames(merging, values, last, frames).map(Some)
     }
 }
 
@@ -339,20 +385,19 @@ impl Accumulator for CovarianceAccumulator {
                 continue;
             };
 
-            let new_count = self.count + 1;
-            let delta1 = value1 - self.mean1;
-            let new_mean1 = delta1 / new_count as f64 + self.mean1;
-            let delta2 = value2 - self.mean2;
-            let new_mean2 = delta2 / new_count as f64 + self.mean2;
-            let new_c = delta1 * (value2 - new_mean2) + self.algo_const;
-
-            self.count += 1;
-            self.mean1 = new_mean1;
-            self.mean2 = new_mean2;
-            self.algo_const = new_c;
+            self.add((value1, value2))?;
         }
 
         Ok(())
+    }
+
+    fn evaluate_frames(
+        &mut self,
+        values: &[ArrayRef],
+        last: &Range<usize>,
+        frames: &[Range<usize>],
+    ) -> Result<Option<ArrayRef>> {
+        float_pair_frames(self, values, last, frames).map(Some)
     }
 
     fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
@@ -405,22 +450,7 @@ impl Accumulator for CovarianceAccumulator {
     }
 
     fn evaluate(&mut self) -> Result<ScalarValue> {
-        let count = match self.stats_type {
-            StatsType::Population => self.count,
-            StatsType::Sample => {
-                if self.count > 0 {
-                    self.count - 1
-                } else {
-                    self.count
-                }
-            }
-        };
-
-        if count == 0 {
-            Ok(ScalarValue::Float64(None))
-        } else {
-            Ok(ScalarValue::Float64(Some(self.algo_const / count as f64)))
-        }
+        self.result().map(ScalarValue::Float64)
     }
 
     fn size(&self) -> usize {

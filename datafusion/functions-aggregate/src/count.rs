@@ -4,7 +4,7 @@
 
 use arrow::{
     array::{Array, ArrayRef, AsArray, BooleanArray, Int64Array, PrimitiveArray},
-    buffer::{BooleanBuffer, NullBuffer},
+    buffer::BooleanBuffer,
     compute,
     datatypes::{
         DataType, Date32Type, Date64Type, Decimal32Type, Decimal64Type, Decimal128Type,
@@ -48,6 +48,7 @@ use datafusion_functions_aggregate_common::aggregate::{
     groups_accumulator::accumulate::accumulate_indices,
     groups_accumulator::lanes::{LANES, MAX_LANED_GROUPS, count_lanes, lanes_for},
 };
+use datafusion_functions_aggregate_common::frames::count_frames;
 use datafusion_macros::user_doc;
 use datafusion_physical_expr::expressions;
 use datafusion_physical_expr_common::binary_map::OutputType;
@@ -56,6 +57,7 @@ use std::{
     fmt::Debug,
     mem::{size_of, size_of_val},
     ops::BitAnd,
+    ops::Range,
     sync::Arc,
 };
 
@@ -614,25 +616,14 @@ impl Accumulator for CountAccumulator {
         Ok(())
     }
 
-    fn update_batch_running(&mut self, values: &[ArrayRef]) -> Result<Option<ArrayRef>> {
-        let nulls = values
-            .iter()
-            .map(|values| values.logical_nulls())
-            .fold(None, |all, nulls| {
-                NullBuffer::union(all.as_ref(), nulls.as_ref())
-            });
-        let mut add = |counted: bool| {
-            self.count += i64::from(counted);
-            self.count
-        };
-        let counts: Int64Array = match nulls {
-            Some(nulls) => nulls.iter().map(add).collect::<Vec<_>>().into(),
-            None => (0..values[0].len())
-                .map(|_| add(true))
-                .collect::<Vec<_>>()
-                .into(),
-        };
-        Ok(Some(Arc::new(counts)))
+    fn evaluate_frames(
+        &mut self,
+        values: &[ArrayRef],
+        last: &Range<usize>,
+        frames: &[Range<usize>],
+    ) -> Result<Option<ArrayRef>> {
+        let counts = count_frames(&mut self.count, values, last, frames)?;
+        Ok(Some(Arc::new(Int64Array::from(counts))))
     }
 
     fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {

@@ -21,11 +21,12 @@
 
 pub mod accumulator;
 pub mod aggregate;
+pub mod frames;
 pub mod merge_arrays;
 pub mod min_max;
 pub mod noop_accumulator;
 pub mod order;
-pub mod running;
+
 pub mod sliding;
 pub mod stats;
 pub mod tdigest;
