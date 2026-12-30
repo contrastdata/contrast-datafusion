@@ -36,6 +36,15 @@ use datafusion_common::Result;
 const SAMPLE_ROWS: usize = 1024;
 const SAMPLE_REPEATS: usize = 16;
 
+/// The most distinct views that [`count_few`] counts by comparing every row
+/// with each, which up to there takes less time than looking each row up.
+const FEW_VIEWS: usize = 4;
+
+/// The rows that [`count_few`] compares with one view after another: enough to
+/// compare several at once, few enough that an array of more views is given up
+/// at little cost.
+const FEW_VIEWS_ROWS: usize = 256;
+
 /// The rows of a byte view array by their distinct views.
 #[derive(Debug)]
 pub struct DistinctViews {
@@ -55,7 +64,9 @@ pub fn distinct_views(array: &dyn Array) -> Result<Option<DistinctViews>> {
         _ => return Ok(None),
     };
     let mut keys = vec![0u32; views.len()];
-    let rows = tell_apart(views, array.nulls(), |row, key| keys[row] = key as u32);
+    let rows = tell_apart(views, array.nulls(), &ToldApart::default(), |row, key| {
+        keys[row] = key as u32
+    });
     let Some(rows) = rows else {
         return Ok(None);
     };
@@ -88,8 +99,17 @@ pub fn distinct_view_counts(
         DataType::BinaryView => array.as_binary_view().views(),
         _ => return Ok(None),
     };
+    let counted = if array.null_count() == 0 && views.len() >= SAMPLE_ROWS {
+        count_few(views, counts)
+    } else {
+        ToldApart::default()
+    };
+    if counted.until == views.len() && !views.is_empty() {
+        return Ok(Some(take(array, &UInt32Array::from(counted.rows), None)?));
+    }
     counts.resize(views.len(), 0);
-    let Some(rows) = tell_apart(views, array.nulls(), |_, key| counts[key] += 1) else {
+    let count = |_, key: usize| counts[key] += 1;
+    let Some(rows) = tell_apart(views, array.nulls(), &counted, count) else {
         counts.clear();
         return Ok(None);
     };
@@ -97,12 +117,82 @@ pub fn distinct_view_counts(
     Ok(Some(take(array, &UInt32Array::from(rows), None)?))
 }
 
-/// Calls `each` with every row and the key of its value: the values are numbered as they
-/// first occur. Returns the first row of each value, or none if too few rows repeat one;
-/// `each` may then have been called for some of them.
+/// What is known of the first rows of an array.
+#[derive(Debug, Default, PartialEq)]
+struct ToldApart {
+    /// The rows that are told apart: those before this one.
+    until: usize,
+    /// The first row of each of their distinct views, in order.
+    rows: Vec<u32>,
+}
+
+/// Counts the rows of each distinct view of `views`, up to the chunk in which there are more
+/// than [`FEW_VIEWS`] of them, if there is one. Writes the counts to the empty `counts`, in the
+/// order of the rows returned.
+fn count_few(views: &[u128], counts: &mut Vec<i64>) -> ToldApart {
+    let mut held = [0; FEW_VIEWS];
+    let mut held_counts = [0; FEW_VIEWS];
+    let mut told = ToldApart {
+        until: 0,
+        rows: Vec::with_capacity(FEW_VIEWS),
+    };
+    for chunk in views.chunks(FEW_VIEWS_ROWS) {
+        let before = (told.rows.len(), held_counts);
+        let mut counted = 0;
+        let mut compared = 0;
+        loop {
+            for (view, count) in held[compared..told.rows.len()]
+                .iter()
+                .zip(&mut held_counts[compared..])
+            {
+                let equal = count_equal(chunk, *view);
+                *count += equal as i64;
+                counted += equal;
+            }
+            compared = told.rows.len();
+            if counted == chunk.len() {
+                break;
+            }
+            let new = chunk
+                .iter()
+                .position(|view| !held[..compared].contains(view));
+            let (Some(new), Some(free)) = (new, held.get_mut(compared)) else {
+                // Leaves this chunk out.
+                told.rows.truncate(before.0);
+                counts.extend_from_slice(&before.1[..before.0]);
+                return told;
+            };
+            *free = chunk[new];
+            told.rows.push((told.until + new) as u32);
+        }
+        told.until += chunk.len();
+    }
+    counts.extend_from_slice(&held_counts[..told.rows.len()]);
+    told
+}
+
+/// The number of `views` equal to `view`, compared by halves: a 128-bit comparison is not
+/// done on several views at once.
+fn count_equal(views: &[u128], view: u128) -> usize {
+    let halves = |view: u128| (view as u64, (view >> 64) as u64);
+    let (low, high) = halves(view);
+    views
+        .iter()
+        .map(|&other| {
+            let (other_low, other_high) = halves(other);
+            u64::from((other_low ^ low) | (other_high ^ high) == 0)
+        })
+        .sum::<u64>() as usize
+}
+
+/// Calls `each` with every row that is not `told` apart yet and the key of its value: the
+/// values are numbered as they first occur, those `told` first. Returns the first row of each
+/// value, or none if too few rows repeat one; `each` may then have been called for some of
+/// them. No row `told` apart is null.
 fn tell_apart(
     views: &ScalarBuffer<u128>,
     nulls: Option<&NullBuffer>,
+    told: &ToldApart,
     mut each: impl FnMut(usize, usize),
 ) -> Option<Vec<u32>> {
     thread_local! {
@@ -118,25 +208,28 @@ fn tell_apart(
     {
         if let Some(distinct) = kept.distinct.get() {
             let Distinct { keys, rows } = distinct.as_ref()?;
-            for (row, key) in keys.iter().enumerate() {
+            for (row, key) in keys.iter().enumerate().skip(told.until) {
                 each(row, usize::from(*key));
             }
             return Some(rows.to_vec());
         }
+        // The keys of the rows that are told apart are needed as well.
         let mut keys = Vec::with_capacity(views.len());
         let rows = TABLE.with_borrow_mut(|table| {
-            table.tell_apart(views, None, |row, key| {
+            table.tell_apart(views, None, &ToldApart::default(), |row, key| {
                 keys.push(key as u16);
-                each(row, key);
+                if row >= told.until {
+                    each(row, key);
+                }
             })
         });
         kept.remember(rows.as_ref().map(|rows| (keys.as_slice(), rows.as_slice())));
         return rows;
     }
     if u16::try_from(views.len()).is_ok() {
-        TABLE.with_borrow_mut(|table| table.tell_apart(views, nulls, each))
+        TABLE.with_borrow_mut(|table| table.tell_apart(views, nulls, told, each))
     } else {
-        ViewTable::<u32>::default().tell_apart(views, nulls, each)
+        ViewTable::<u32>::default().tell_apart(views, nulls, told, each)
     }
 }
 
@@ -283,6 +376,7 @@ impl<K: Key> ViewTable<K> {
         &mut self,
         views: &[u128],
         nulls: Option<&NullBuffer>,
+        told: &ToldApart,
         mut each: impl FnMut(usize, usize),
     ) -> Option<Vec<u32>> {
         let len = views.len();
@@ -298,10 +392,19 @@ impl<K: Key> ViewTable<K> {
         let (held, first) = (&mut self.views[..len], &mut self.rows[..len]);
         let most = len - len.div_ceil(4);
         let mut null_key = None;
+        for (key, &row) in told.rows.iter().enumerate() {
+            let view = views[row as usize];
+            (held[key], first[key]) = (view, row);
+            let mut slot = slot_of(view, shift);
+            while table[slot] != K::FREE {
+                slot = (slot + 1) & (slots - 1);
+            }
+            table[slot] = K::new(key);
+        }
         // The values so far, fewer than the rows so far.
-        let mut distinct = 0;
-        for (block, views) in views.chunks(SAMPLE_ROWS).enumerate() {
-            let start = block * SAMPLE_ROWS;
+        let mut distinct = told.rows.len();
+        for (block, views) in views[told.until..].chunks(SAMPLE_ROWS).enumerate() {
+            let start = told.until + block * SAMPLE_ROWS;
             for (row, &view) in (start..).zip(views) {
                 if nulls.is_some_and(|nulls| nulls.is_null(row)) {
                     let key = *null_key.get_or_insert_with(|| {
@@ -330,7 +433,7 @@ impl<K: Key> ViewTable<K> {
                     slot = (slot + 1) & (slots - 1);
                 }
             }
-            let sampled = block == 0 && len > SAMPLE_ROWS;
+            let sampled = start == 0 && len > SAMPLE_ROWS;
             if distinct > most
                 || (sampled && (SAMPLE_ROWS - distinct) * SAMPLE_REPEATS < SAMPLE_ROWS)
             {
@@ -458,6 +561,63 @@ mod tests {
             }
             assert_eq!(actual, expected);
             assert_eq!(values.len(), expected.len());
+        }
+    }
+
+    #[test]
+    fn few_views_are_counted_in_the_order_they_occur() {
+        // Values that first occur in one chunk, at its ends, in later ones and in the last
+        // row, up to two more than are compared.
+        let last = SAMPLE_ROWS + 100;
+        for firsts in [
+            &[0][..],
+            &[0, 1],
+            &[0, FEW_VIEWS_ROWS - 1, FEW_VIEWS_ROWS],
+            &[0, 5, 6, last],
+            &[0, 1, 2, 700, last],
+            &[0, 1, 2, 700, 701],
+            &[0, 1, 2, 3, 4, 900],
+            &[0, 1, 300, 1030, 1031, last],
+        ] {
+            let value = |row: usize| {
+                let known = firsts.iter().filter(|&&first| first <= row).count();
+                match firsts.iter().position(|&first| first == row) {
+                    Some(new) => new,
+                    None => (row * 7) % known,
+                }
+            };
+            let keys = (0..=last).map(value).collect::<Vec<_>>();
+            // The second and third differ in one half of their views alone.
+            let names = ["", "abcdefgh1234", "abcdefgh1235", "abcdefgg1235", "x", "y"];
+            let array =
+                StringViewArray::from_iter_values(keys.iter().map(|&key| names[key]));
+            // Up to the chunk of the first value that is one too many.
+            let until = firsts
+                .get(FEW_VIEWS)
+                .map_or(keys.len(), |&row| row / FEW_VIEWS_ROWS * FEW_VIEWS_ROWS);
+            let rows = firsts.iter().filter(|&&row| row < until);
+            let rows = rows.map(|&row| row as u32).collect::<Vec<_>>();
+            let mut few = vec![];
+            let told = count_few(array.views(), &mut few);
+            assert_eq!(
+                few,
+                (0..rows.len())
+                    .map(|key| keys[..until].iter().filter(move |&&other| other == key))
+                    .map(|rows| rows.count() as i64)
+                    .collect::<Vec<_>>(),
+                "{firsts:?}"
+            );
+            assert_eq!(told, ToldApart { until, rows }, "{firsts:?}");
+            let mut counts = vec![7];
+            let values = distinct_view_counts(&array, &mut counts).unwrap().unwrap();
+            let expected = (0..firsts.len())
+                .map(|key| keys.iter().filter(|&&other| other == key).count() as i64)
+                .collect::<Vec<_>>();
+            assert_eq!(counts, expected, "{firsts:?}");
+            assert_eq!(
+                values.as_string_view().iter().flatten().collect::<Vec<_>>(),
+                names[..firsts.len()]
+            );
         }
     }
 
@@ -652,6 +812,23 @@ mod tests {
             // Only the first of all these compared the views.
             assert_eq!(IN_SCOPE.with_borrow(|times| *times), 1, "{times}");
         }
+        // Counts of which the first rows are compared with a few values.
+        let keys = UInt32Array::from_iter_values((0..8192).map(|i| match i {
+            0..2000 => i % 3,
+            _ => i * 7 % 500,
+        }));
+        let few_first = take(&dictionary, &keys, None).unwrap();
+        let few_first = few_first.as_string_view();
+        let values = distinct_view_counts(few_first, &mut expected_counts).unwrap();
+        let kept_few_first = remembering(few_first, None);
+        for _ in 0..2 {
+            let mut counts = vec![];
+            let kept = distinct_view_counts(&kept_few_first, &mut counts).unwrap();
+            assert_eq!(kept, values);
+            assert_eq!(counts, expected_counts);
+        }
+        drop(kept_few_first);
+        IN_SCOPE.with_borrow_mut(|times| *times -= 2);
         // A slice and rows of which some are null have other keys.
         let sliced = distinct_views(&kept.slice(5, 3000)).unwrap().unwrap();
         assert_eq!(
