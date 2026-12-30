@@ -14,7 +14,7 @@ use arrow::compute::SortOptions;
 use arrow::datatypes::ArrowNativeTypeOp;
 use datafusion_execution::memory_pool::MemoryReservation;
 
-use crate::sorts::row_code::{RowCode, SharedRows};
+use crate::sorts::row_code::{CodedRows, RowCode};
 
 /// A comparable collection of values for use with [`Cursor`]
 ///
@@ -230,7 +230,7 @@ impl<T: CursorValues> Ord for Cursor<T> {
 /// are the same.
 #[derive(Debug)]
 pub struct RowValues {
-    rows: SharedRows,
+    rows: CodedRows,
 
     /// Tracks for the memory used by in the `rows` of this
     /// cursor. Freed on drop
@@ -245,7 +245,7 @@ impl RowValues {
     /// the caller accounts for `rows` elsewhere for its whole lifetime.
     ///
     /// Panics if the reservation is neither of those, or if `rows` is empty.
-    pub(super) fn new(rows: SharedRows, reservation: MemoryReservation) -> Self {
+    pub(super) fn new(rows: CodedRows, reservation: MemoryReservation) -> Self {
         assert!(
             reservation.size() == 0 || reservation.size() == rows.size(),
             "memory reservation mismatch"
@@ -737,22 +737,22 @@ mod tests {
     /// Builds a `RowValues` cursor from a single string column, so tests can
     /// drive the multi-column path with concrete data.
     fn new_row_values(strings: &[&str]) -> Cursor<RowValues> {
-        use crate::sorts::row_code::CodedRows;
         use arrow::array::{ArrayRef, StringArray};
         use arrow::datatypes::DataType;
         use arrow::row::{RowConverter, SortField};
 
         let array: ArrayRef = Arc::new(StringArray::from(strings.to_vec()));
         let converter = RowConverter::new(vec![SortField::new(DataType::Utf8)]).unwrap();
-        let mut rows = CodedRows::empty(&converter);
-        rows.convert(&converter, &[array], &mut None).unwrap();
+        let rows = CodedRows::empty(&converter)
+            .convert(&converter, &[array], &mut None)
+            .unwrap();
 
         let memory_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1_000_000));
         let consumer = MemoryConsumer::new("test");
         let reservation = consumer.register(&memory_pool);
         reservation.grow(rows.size());
 
-        Cursor::new(RowValues::new(Arc::new(rows), reservation))
+        Cursor::new(RowValues::new(rows, reservation))
     }
 
     #[test]

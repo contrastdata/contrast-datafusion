@@ -28,8 +28,9 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 
 use arrow::array::ArrayRef;
+use arrow::buffer::ScalarBuffer;
 use arrow::row::{RowConverter, Rows};
-use datafusion_common::Result;
+use datafusion_common::{Result, internal_datafusion_err};
 
 use crate::sorts::cursor::MergeCode;
 
@@ -164,48 +165,64 @@ fn first_difference(left: &[u8], right: &[u8], from: usize) -> Option<usize> {
 }
 
 /// Rows in the row format, sorted, each with its code for the row before it.
-#[derive(Debug)]
+///
+/// Clones share the rows and codes.
+#[derive(Debug, Clone)]
 pub(crate) struct CodedRows {
-    rows: Rows,
-    codes: Vec<RowCode>,
+    /// The [`RowCode`]s. A merge reads one for each row that it returns, from many
+    /// inputs in turn, so they are one step away from here.
+    codes: ScalarBuffer<u64>,
+    rows: Arc<Rows>,
 }
 
 impl CodedRows {
     pub(super) fn empty(converter: &RowConverter) -> Self {
         Self {
-            rows: converter.empty_rows(0, 0),
-            codes: vec![],
+            codes: ScalarBuffer::from(vec![]),
+            rows: Arc::new(converter.empty_rows(0, 0)),
         }
     }
 
     /// Replaces the rows with those of `columns`, keeping the allocations. `last` is
     /// the row before them, if there is one, and then their last row.
+    ///
+    /// Returns an error if there are clones.
     pub(super) fn convert(
-        &mut self,
+        self,
         converter: &RowConverter,
         columns: &[ArrayRef],
         last: &mut Option<Vec<u8>>,
-    ) -> Result<()> {
-        self.rows.clear();
-        converter.append(&mut self.rows, columns)?;
-        self.codes.clear();
-        self.codes.reserve_exact(self.rows.num_rows());
+    ) -> Result<Self> {
+        let in_use =
+            || internal_datafusion_err!("Rows of a merge are still in use by a cursor");
+        let mut rows = Arc::try_unwrap(self.rows).map_err(|_| in_use())?;
+        let codes = self.codes.into_inner().into_vec::<u64>();
+        let mut codes = codes.map_err(|_| in_use())?;
+
+        rows.clear();
+        converter.append(&mut rows, columns)?;
+        codes.clear();
+        codes.reserve_exact(rows.num_rows());
         let mut previous = last.as_deref();
-        for row in &self.rows {
+        for row in &rows {
             let row = row.data();
-            self.codes.push(match previous {
+            let code = match previous {
                 Some(previous) => RowCode::after(previous, row),
                 None => RowCode::first(row),
-            });
+            };
+            codes.push(code.0);
             previous = Some(row);
         }
-        if let Some(row) = previous.filter(|_| !self.codes.is_empty()) {
-            let row = row.to_vec();
-            *last = Some(row);
+        if rows.num_rows() > 0 {
+            *last = previous.map(<[u8]>::to_vec);
         }
-        Ok(())
+        Ok(Self {
+            codes: ScalarBuffer::from(codes),
+            rows: Arc::new(rows),
+        })
     }
 
+    #[inline(always)]
     pub(super) fn num_rows(&self) -> usize {
         self.codes.len()
     }
@@ -217,17 +234,14 @@ impl CodedRows {
 
     #[inline(always)]
     pub(super) fn code(&self, index: usize) -> RowCode {
-        self.codes[index]
+        RowCode(self.codes[index])
     }
 
     /// The memory of the rows and codes.
     pub(super) fn size(&self) -> usize {
-        self.rows.size() + self.codes.capacity() * size_of::<RowCode>()
+        self.rows.size() + self.codes.inner().capacity()
     }
 }
-
-/// [`CodedRows`] that a cursor and the stream that reuses them share.
-pub(super) type SharedRows = Arc<CodedRows>;
 
 #[cfg(test)]
 mod tests {
