@@ -547,6 +547,156 @@ mod tests {
         Ok(())
     }
 
+    /// Merges rows that are the same beyond the last place that a code can tell, equal
+    /// rows on both sides of the end of a batch, and inputs that end before others.
+    #[tokio::test]
+    async fn test_merge_long_and_equal_rows() -> Result<()> {
+        use arrow::compute::{SortColumn, lexsort_to_indices, take_record_batch};
+
+        /// The sort keys of one input's rows
+        type Input = Vec<(Option<i32>, Option<String>)>;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Utf8, true),
+            Field::new("input", DataType::Int32, false),
+            Field::new("row", DataType::Int32, false),
+        ]));
+        // Codes tell places in the first 393 KB of a row.
+        let long = "x".repeat(450_000);
+        let long = |end: &str| Some(format!("{long}{end}"));
+        let short = |value: &str| Some(value.to_string());
+        let equal = || vec![(Some(1), short("same")); 5];
+        let cases: Vec<Vec<Input>> = vec![
+            vec![
+                vec![
+                    (Some(1), long("")),
+                    (Some(1), long("b")),
+                    (Some(1), long("d")),
+                ],
+                vec![
+                    (Some(1), long("a")),
+                    (Some(1), long("b")),
+                    (Some(1), long("b")),
+                ],
+                vec![
+                    (Some(1), long("")),
+                    (Some(1), short("y")),
+                    (Some(2), long("a")),
+                ],
+                vec![
+                    (None, long("c")),
+                    (Some(1), long("c")),
+                    (Some(1), long("cc")),
+                ],
+            ],
+            vec![
+                equal(),
+                vec![],
+                [equal(), vec![(Some(1), short("samf")), (Some(2), None)]].concat(),
+                vec![(Some(1), short("same"))],
+                [vec![(Some(0), short("same"))], equal()].concat(),
+            ],
+            vec![
+                vec![(None, None); 4],
+                vec![(None, None); 7],
+                vec![(None, None)],
+            ],
+        ];
+        for (case, inputs) in cases.into_iter().enumerate() {
+            for descending in [false, true] {
+                let options = SortOptions::new(descending, true);
+                let sort = LexOrdering::new(vec![
+                    PhysicalSortExpr::new(col("a", &schema)?, options),
+                    PhysicalSortExpr::new(col("b", &schema)?, options),
+                ])
+                .unwrap();
+                // Arrow's comparison of columns, which has no part in the merge
+                let sorted = |batch: &RecordBatch, stable: bool| -> Result<RecordBatch> {
+                    let columns = (0..if stable { 4 } else { 2 })
+                        .map(|column| SortColumn {
+                            values: Arc::clone(batch.column(column)),
+                            options: (column < 2).then_some(options),
+                        })
+                        .collect::<Vec<_>>();
+                    Ok(take_record_batch(
+                        batch,
+                        &lexsort_to_indices(&columns, None)?,
+                    )?)
+                };
+                let mut batches = vec![];
+                for (input, rows) in inputs.iter().enumerate() {
+                    let input = Int32Array::from(vec![input as i32; rows.len()]);
+                    let zeros = Int32Array::from(vec![0; rows.len()]);
+                    let batch = RecordBatch::try_new(
+                        Arc::clone(&schema),
+                        vec![
+                            Arc::new(Int32Array::from_iter(rows.iter().map(|r| r.0))),
+                            Arc::new(StringArray::from_iter(
+                                rows.iter().map(|r| r.1.as_deref()),
+                            )),
+                            Arc::new(input),
+                            Arc::new(zeros),
+                        ],
+                    )?;
+                    let mut columns = sorted(&batch, false)?.columns().to_vec();
+                    columns[3] =
+                        Arc::new(Int32Array::from_iter_values(0..rows.len() as i32));
+                    batches.push(RecordBatch::try_new(Arc::clone(&schema), columns)?);
+                }
+                let expected = sorted(&concat_batches(&schema, &batches)?, true)?;
+
+                for rows_per_batch in [1, 2, 3, 100] {
+                    for round_robin in [false, true] {
+                        let streams = batches
+                            .iter()
+                            .map(|batch| {
+                                let slices = (0..batch.num_rows())
+                                    .step_by(rows_per_batch)
+                                    .map(|start| {
+                                        let len =
+                                            rows_per_batch.min(batch.num_rows() - start);
+                                        Ok(batch.slice(start, len))
+                                    })
+                                    .collect::<Vec<_>>();
+                                Box::pin(RecordBatchStreamAdapter::new(
+                                    Arc::clone(&schema),
+                                    futures::stream::iter(slices),
+                                ))
+                                    as SendableRecordBatchStream
+                            })
+                            .collect();
+                        let merged = StreamingMergeBuilder::new()
+                            .with_streams(streams)
+                            .with_schema(Arc::clone(&schema))
+                            .with_expressions(&sort)
+                            .with_metrics(BaselineMetrics::new(
+                                &ExecutionPlanMetricsSet::new(),
+                                0,
+                            ))
+                            .with_batch_size(4)
+                            .with_round_robin_tie_breaker(round_robin)
+                            .with_bypass_mempool()
+                            .build()?;
+                        let mut merged =
+                            concat_batches(&schema, &collect(merged).await?)?;
+                        if round_robin {
+                            assert_eq!(merged.columns()[..2], expected.columns()[..2]);
+                            // Equal keys may come from the inputs in turns.
+                            merged = sorted(&merged, true)?;
+                        }
+                        // Not assert_eq, which would print the long rows
+                        assert!(
+                            merged == expected,
+                            "case {case}, descending {descending}, {rows_per_batch} rows a batch, round robin {round_robin}"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// `sort`, and then the input and the place in it.
     fn stable_order(sort: &LexOrdering, schema: &Schema) -> Result<LexOrdering> {
         let mut exprs = sort.to_vec();

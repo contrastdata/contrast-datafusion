@@ -220,4 +220,39 @@ mod tests {
         assert!(all.into_iter().eq(0..3000));
         Ok(())
     }
+
+    #[test]
+    fn sorts_rows_longer_than_codes_tell() -> Result<()> {
+        // More rows than are sorted by comparing them, in groups of all sizes that
+        // first differ after 450 KB, with ends in zero bytes and equal rows.
+        let long = "x".repeat(450_000);
+        let ends = ["", "\0", "\0\0", "a", "a\0", "ab"];
+        let strings = StringViewArray::from_iter((0..45_usize).map(|row| {
+            let long = if row % 9 == 0 { "x" } else { &long };
+            (row % 11 > 0).then(|| format!("{long}{}", ends[row * 7 % ends.len()]))
+        }));
+        let numbers =
+            Int64Array::from_iter((0..45).map(|row| (row % 7 > 0).then_some(1)));
+        for descending in [false, true] {
+            let columns = [
+                Arc::new(numbers.clone()) as ArrayRef,
+                Arc::new(strings.clone()),
+            ]
+            .map(|values| SortColumn {
+                values,
+                options: Some(SortOptions::new(descending, !descending)),
+            });
+            let indices = sort_to_indices(&columns)?;
+            let comparator = LexicographicalComparator::try_new(&columns)?;
+            assert!(indices.values().windows(2).all(|pair| {
+                comparator
+                    .compare(pair[0] as usize, pair[1] as usize)
+                    .is_le()
+            }));
+            let mut all = indices.values().to_vec();
+            all.sort_unstable();
+            assert!(all.into_iter().eq(0..45));
+        }
+        Ok(())
+    }
 }
