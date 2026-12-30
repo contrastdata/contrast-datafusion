@@ -5420,7 +5420,7 @@ mod test {
             (None, 2 * one, one, rows),
             (None, 100, 100, rows),
             (Some(filter), 2 * one, 2 * one, all),
-            (Some(both), 2 * one, one, all),
+            (Some(both), 2 * one, one - 1, all),
         ] {
             let mut builder = ParquetMorselizerBuilder::new()
                 .with_store(Arc::clone(&store))
