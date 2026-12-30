@@ -21,6 +21,7 @@ use datafusion_common::{
 };
 use datafusion_execution::TaskContext;
 use datafusion_physical_expr::equivalence::project_orderings;
+use datafusion_physical_expr::expressions::FilterRenewal;
 use datafusion_physical_expr::projection::ProjectionExprs;
 use datafusion_physical_expr::utils::collect_columns;
 use datafusion_physical_expr::{EquivalenceProperties, LexOrdering};
@@ -248,6 +249,14 @@ impl DataSource for MemorySourceConfig {
                 })
             })
             .transpose()
+    }
+
+    /// Reading the batches changes nothing of them.
+    fn renewed(
+        &self,
+        _renewal: &mut FilterRenewal,
+    ) -> Result<Option<Arc<dyn DataSource>>> {
+        Ok(Some(Arc::new(self.clone())))
     }
 
     fn apply_expressions(

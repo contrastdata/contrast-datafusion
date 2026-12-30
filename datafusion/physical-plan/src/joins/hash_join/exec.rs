@@ -3381,7 +3381,10 @@ impl ExecutionPlan for HashJoinExec {
             filter: renewal.filter(&filter.filter),
             build_accumulator: OnceLock::new(),
         });
-        let mut join = self.builder().with_new_children(children)?;
+        let filter = self.filter.as_ref();
+        let filter = filter.map(|filter| filter.renewed(renewal)).transpose()?;
+        let join = self.builder().with_filter(filter);
+        let mut join = join.with_new_children(children)?;
         // Resetting the state resets the filter, which is this join's.
         join.exec.dynamic_filter = None;
         let mut join = join.reset_state();

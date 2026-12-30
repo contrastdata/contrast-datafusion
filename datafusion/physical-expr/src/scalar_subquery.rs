@@ -66,6 +66,15 @@ impl ScalarSubqueryExpr {
         &self.results
     }
 
+    /// This expression, reading the result at its index from `results`.
+    pub fn with_results(&self, results: ScalarSubqueryResults) -> Self {
+        Self {
+            field: Arc::clone(&self.field),
+            index: self.index,
+            results,
+        }
+    }
+
     /// Returns the value of the subquery if it has run, or else the estimate
     /// of its value that planning made, for statistics.
     pub fn value_or_estimate(&self) -> Option<ScalarValue> {

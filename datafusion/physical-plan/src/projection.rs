@@ -402,9 +402,13 @@ impl ExecutionPlan for ProjectionExec {
     fn renewed(
         &self,
         children: Vec<Arc<dyn ExecutionPlan>>,
-        _renewal: &mut FilterRenewal,
+        renewal: &mut FilterRenewal,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
-        crate::execution_plan::renewed_with_children(self.clone(), children)
+        let expressions = self.projection_expr().clone();
+        let expressions = expressions.try_map_exprs(|expr| renewal.expr(&expr))?;
+        let mut projection = self.clone();
+        projection.projector = projection.projector.with_projection(expressions);
+        crate::execution_plan::renewed_with_children(projection, children)
     }
 
     fn replace_children(
