@@ -205,6 +205,10 @@ name = "range_repartition"
 
 [[bench]]
 harness = false
+name = "repartition_fixed_cost"
+
+[[bench]]
+harness = false
 name = "unnest"
 
 [[bench]]
