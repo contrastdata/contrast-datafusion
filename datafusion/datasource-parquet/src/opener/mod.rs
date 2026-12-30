@@ -2551,7 +2551,7 @@ impl RowGroupsPrunedParquetOpen {
         // The exchanges above take a number of batches ahead, not of rows.
         let full_batch = match &prepared.predicate {
             Some(predicate) if awaits_dynamic_filter(predicate) => {
-                prepared.batch_size.min(MAX_DECODED_ROWS)
+                prepared.batch_size.min(MAX_ROWS_WHILE_PENDING)
             }
             _ => prepared.batch_size,
         };
@@ -2561,8 +2561,6 @@ impl RowGroupsPrunedParquetOpen {
             }
             _ => full_batch,
         };
-        // Larger batches only form where rows are copied into them.
-        let decoded_batch = full_batch.min(MAX_DECODED_ROWS);
         // Waiting for the cutoff can also delay reads of other columns.
         // Preserve that overlap for scans reading more than the sort key.
         let delay_lookahead = batch_size < full_batch
@@ -2619,7 +2617,9 @@ impl RowGroupsPrunedParquetOpen {
             // metadata of a different RG than the decoder is about to yield.
             let decoder_config = DecoderBuilderConfig {
                 projection_mask: decoder_projection.projection_mask(),
-                batch_size: decoded_batch,
+                // Not `full_batch`: what a cache keeps of a file are batches of
+                // the decoder, and only those of one size are found again.
+                batch_size: prepared.batch_size,
                 arrow_reader_metrics: &arrow_reader_metrics,
                 force_filter_selections: prepared.force_filter_selections,
                 // Rows that filters after decoding drop do not count toward the limit.
@@ -2912,7 +2912,22 @@ impl RowGroupsPrunedParquetOpen {
                 if delay_lookahead {
                     rows_before_lookahead = full_batch;
                 }
+                let mut pending = dynamic.clone();
                 stream
+                    .map_ok(move |batch| {
+                        pending.retain(dynamic_conjunct_pending);
+                        let rows = batch.num_rows();
+                        let most = match pending.is_empty() {
+                            true => rows.max(1),
+                            false => MAX_ROWS_WHILE_PENDING,
+                        };
+                        futures::stream::iter((0..rows).step_by(most).map(move |start| {
+                            Ok::<_, DataFusionError>(
+                                batch.slice(start, most.min(rows - start)),
+                            )
+                        }))
+                    })
+                    .try_flatten()
                     .inspect_ok(move |batch| {
                         dynamic.retain(dynamic_conjunct_pending);
                         if !dynamic.is_empty() {
@@ -2943,16 +2958,9 @@ fn row_group_bytes(rg_meta: &RowGroupMetaData) -> u64 {
 
 type ConstantColumns = HashMap<String, ScalarValue>;
 
-/// The most rows that the decoder gives at once.
-///
-/// A batch size above it applies to what filters leave after decoding. The
-/// decoder decodes all rows of each batch of a row group that has a selected
-/// row, so larger batches decode more where few rows are selected. And the
-/// batches that a cache keeps of a file stay the same at any larger batch size.
-///
-/// It also bounds the batches of a file that opens while a dynamic filter of
-/// the scan has still to arrive.
-const MAX_DECODED_ROWS: usize = 8192;
+/// The most rows of a batch that a scan returns while a dynamic filter of it
+/// has still to arrive.
+const MAX_ROWS_WHILE_PENDING: usize = 8192;
 
 /// True when substituting `stats_constants` — the columns this file's
 /// statistics prove constant — is on its own enough to collapse `predicate`
@@ -5392,51 +5400,59 @@ mod test {
         assert_eq!(checked.swap(0, Ordering::Relaxed), 0);
     }
 
-    /// The decoder gives at most [`MAX_DECODED_ROWS`] at once. What a filter
-    /// leaves is merged into batches of the configured size, unless a dynamic
-    /// filter is still to arrive: fewer rows are read then that it would drop.
+    /// A file that opens before a dynamic filter arrives gives its rows in
+    /// batches of a bounded size: fewer are passed on that the filter would drop.
     #[tokio::test]
-    async fn only_filtered_rows_are_merged_into_batches_larger_than_decoded() {
+    async fn batches_are_bounded_while_a_dynamic_filter_is_pending() {
         let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
-        let rows = 4 * MAX_DECODED_ROWS;
+        let rows = 3 * MAX_ROWS_WHILE_PENDING;
         let batch =
             record_batch!(("a", Int32, (0..rows as i32).collect::<Vec<_>>())).unwrap();
         let size =
             write_parquet(Arc::clone(&store), "bounded.parquet", batch.clone()).await;
-        let pending =
-            make_dynamic_expr(Arc::new(Literal::new(ScalarValue::Boolean(Some(true)))));
-        // Drops a row of each decoded batch.
-        let filter = logical2physical(
-            &(col("a") % lit(MAX_DECODED_ROWS as i32)).not_eq(lit(7)),
-            &batch.schema(),
-        );
-        let both = Arc::new(datafusion_physical_expr::expressions::BinaryExpr::new(
-            Arc::clone(&filter),
-            datafusion_expr::Operator::And,
-            Arc::clone(&pending),
-        )) as Arc<dyn PhysicalExpr>;
-        let (one, all) = (MAX_DECODED_ROWS, rows - 4);
-        for (predicate, batch_size, first, read) in [
-            (None, 2 * one, one, rows),
-            (None, 100, 100, rows),
-            (Some(filter), 2 * one, 2 * one, all),
-            (Some(both), 2 * one, one - 1, all),
+        let always = || Arc::new(Literal::new(ScalarValue::Boolean(Some(true)))) as _;
+        let checking = logical2physical(&col("a").gt_eq(lit(0)), &batch.schema());
+        for (filter, batch_size, expected) in [
+            (always(), 2 * MAX_ROWS_WHILE_PENDING, MAX_ROWS_WHILE_PENDING),
+            (always(), 100, 100),
+            (
+                checking,
+                2 * MAX_ROWS_WHILE_PENDING,
+                2 * MAX_ROWS_WHILE_PENDING,
+            ),
         ] {
             let mut builder = ParquetMorselizerBuilder::new()
                 .with_store(Arc::clone(&store))
                 .with_schema(batch.schema())
                 .with_projection_indices(&[0])
-                .with_adaptive_row_filters(true);
-            if let Some(predicate) = predicate {
-                builder = builder.with_predicate(predicate);
-            }
+                .with_predicate(make_dynamic_expr(filter));
             builder.batch_size = batch_size;
             let file = PartitionedFile::new("bounded.parquet".to_string(), size as u64);
             let mut stream = open_file(&builder.build(), file).await.unwrap();
-            assert_eq!(stream.next().await.unwrap().unwrap().num_rows(), first);
+            assert_eq!(stream.next().await.unwrap().unwrap().num_rows(), expected);
             let rest = count_batches_and_rows(stream).await.1;
-            assert_eq!(first + rest, read);
+            assert_eq!(rest, rows - expected);
         }
+
+        // Once the filter arrives, batches come as they are decoded.
+        let filter = make_dynamic_expr(always());
+        let mut builder = ParquetMorselizerBuilder::new()
+            .with_store(store)
+            .with_schema(batch.schema())
+            .with_projection_indices(&[0])
+            .with_predicate(Arc::clone(&filter));
+        builder.batch_size = MAX_ROWS_WHILE_PENDING + 1;
+        let file = PartitionedFile::new("bounded.parquet".to_string(), size as u64);
+        let mut stream = open_file(&builder.build(), file).await.unwrap();
+        let mut next = async || stream.next().await.unwrap().unwrap().num_rows();
+        assert_eq!(next().await, MAX_ROWS_WHILE_PENDING);
+        filter
+            .downcast_ref::<DynamicFilterPhysicalExpr>()
+            .unwrap()
+            .update(logical2physical(&col("a").gt_eq(lit(0)), &batch.schema()))
+            .unwrap();
+        assert_eq!(next().await, 1);
+        assert_eq!(next().await, MAX_ROWS_WHILE_PENDING + 1);
     }
 
     #[tokio::test]
