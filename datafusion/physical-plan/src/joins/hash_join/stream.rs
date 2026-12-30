@@ -17,6 +17,7 @@ use crate::joins::Map;
 use crate::joins::PartitionMode;
 use crate::joins::hash_join::exec::JoinLeftData;
 use crate::joins::hash_join::final_rows::{FinalRowsWait, FinalStage};
+use crate::joins::hash_join::key_bitmap::KeyBitmap;
 use crate::joins::hash_join::not_in::NotInProbe;
 use crate::joins::hash_join::shared_bounds::{
     PartitionBounds, PartitionBuildData, SharedBuildAccumulator,
@@ -718,17 +719,24 @@ impl HashJoinStream {
             .iter()
             .any(|array| array.logical_null_count() > 0);
 
+        let keys = match left_data.values() {
+            [keys] if KeyBitmap::supports(keys.data_type()) => Some(Arc::clone(keys)),
+            _ => None,
+        };
+
         let build_data = match self.mode {
             PartitionMode::Partitioned => PartitionBuildData::Partitioned {
                 partition_id: self.partition,
                 pushdown,
                 bounds,
                 keys_have_null,
+                keys,
             },
             PartitionMode::CollectLeft => PartitionBuildData::CollectLeft {
                 pushdown,
                 bounds,
                 keys_have_null,
+                keys,
             },
             PartitionMode::Auto => unreachable!(
                 "PartitionMode::Auto should not be present at execution time. This is a bug in DataFusion, please report it!"
@@ -1627,6 +1635,7 @@ mod tests {
             pushdown: PushdownStrategy::Empty,
             bounds: PartitionBounds::new(vec![]),
             keys_have_null: false,
+            keys: None,
         }
     }
 

@@ -13,7 +13,7 @@ use std::fmt::Display;
 use std::hash::Hash;
 use std::sync::Arc;
 
-use arrow::array::{Array, BooleanArray};
+use arrow::array::{Array, ArrayRef, BooleanArray};
 use arrow::buffer::{BooleanBuffer, Buffer};
 use arrow::datatypes::{DataType, Schema};
 use arrow::record_batch::RecordBatch;
@@ -25,6 +25,7 @@ use datafusion_physical_expr_common::physical_expr::{PhysicalExpr, PhysicalExprR
 use datafusion_physical_expr_common::utils::evaluate_expressions_to_arrays;
 
 use crate::joins::hash_join::build_lookup::BuildLookup;
+use crate::joins::hash_join::key_bitmap::KeyBitmap;
 use crate::joins::hash_join::partitioned_hash_eval::SeededRandomState;
 use crate::joins::key_range_bitmap::KeyRangeBitmap;
 
@@ -190,16 +191,69 @@ impl JoinBloomFilter {
     }
 }
 
+/// The build side's keys, which the join lets go once its probe side is done.
+#[derive(Clone)]
+pub(super) enum BuildKeys {
+    /// A bloom filter over the hashes of the keys, by the random state they were hashed with.
+    Hashed(SeededRandomState, Arc<BuildLookup<JoinBloomFilter>>),
+    /// The values of a single integer key.
+    Exact(Arc<BuildLookup<KeyBitmap>>),
+}
+
+impl BuildKeys {
+    /// What identifies the keys, which are compared by identity.
+    fn id(&self) -> (Option<u64>, usize) {
+        match self {
+            Self::Hashed(random_state, bloom) => {
+                (Some(random_state.seed()), Arc::as_ptr(bloom).addr())
+            }
+            Self::Exact(bitmap) => (None, Arc::as_ptr(bitmap).addr()),
+        }
+    }
+
+    /// Whether each row of `keys` may be among the keys, unless they were let go. What it says
+    /// of a NULL has no meaning.
+    fn contains_each(&self, keys: &[ArrayRef]) -> Result<Option<BooleanBuffer>> {
+        match self {
+            Self::Hashed(random_state, bloom) => bloom
+                .get()
+                .map(|bloom| {
+                    with_hashes(keys, random_state.random_state(), |hashes| {
+                        Ok(bloom.contains_each(hashes))
+                    })
+                })
+                .transpose(),
+            Self::Exact(bitmap) => {
+                Ok(bitmap.get().map(|bitmap| bitmap.contains_each(&keys[0])))
+            }
+        }
+    }
+
+    /// The bytes held, none once released.
+    fn size(&self) -> usize {
+        match self {
+            Self::Hashed(_, bloom) => bloom.get().map_or(0, |bloom| bloom.size()),
+            Self::Exact(bitmap) => bitmap.get().map_or(0, |bitmap| bitmap.size()),
+        }
+    }
+
+    /// Lets the keys go: every row passes from then on.
+    pub(super) fn release(&self) {
+        match self {
+            Self::Hashed(_, bloom) => bloom.release(),
+            Self::Exact(bitmap) => bitmap.release(),
+        }
+    }
+}
+
 /// Physical expression that keeps the rows whose join keys may be in a hash
-/// join's build side, by a [`JoinBloomFilter`] over the build's key hashes. A row
-/// with a NULL key does not match.
+/// join's build side, by a [`JoinBloomFilter`] over the build's key hashes or by a
+/// bitmap of the keys themselves. A row with a NULL key does not match.
 pub struct BloomLookupExpr {
     /// Columns in the ON clause used to compute the join key
     on_columns: Vec<PhysicalExprRef>,
-    /// Random state the build side hashed its keys with
-    random_state: SeededRandomState,
-    /// The filter, which the join lets go once its probe side is done
-    bloom: Arc<BuildLookup<JoinBloomFilter>>,
+    /// What holds the build side's keys
+    keys: BuildKeys,
     /// Shared pruning-only view of the build side's key range, as
     /// [`HashTableLookupExpr::pruning_bitmap`](crate::joins::HashTableLookupExpr::pruning_bitmap).
     pruning_bitmap: Option<Arc<KeyRangeBitmap>>,
@@ -214,10 +268,18 @@ impl BloomLookupExpr {
         bloom: Arc<BuildLookup<JoinBloomFilter>>,
         pruning_bitmap: Option<Arc<KeyRangeBitmap>>,
     ) -> Self {
+        let keys = BuildKeys::Hashed(random_state, bloom);
+        Self::with_keys(on_columns, keys, pruning_bitmap)
+    }
+
+    pub(super) fn with_keys(
+        on_columns: Vec<PhysicalExprRef>,
+        keys: BuildKeys,
+        pruning_bitmap: Option<Arc<KeyRangeBitmap>>,
+    ) -> Self {
         Self {
             on_columns,
-            random_state,
-            bloom,
+            keys,
             pruning_bitmap,
             verification: None,
         }
@@ -235,9 +297,9 @@ impl BloomLookupExpr {
     }
 
     /// Attach the build's verifier only for a single join key. Composite keys
-    /// keep the usual approximate Bloom check.
+    /// keep the usual approximate Bloom check, and an exact check needs none.
     pub fn with_verification(mut self, verification: PhysicalExprRef) -> Self {
-        if self.on_columns.len() == 1 {
+        if self.on_columns.len() == 1 && matches!(self.keys, BuildKeys::Hashed(..)) {
             self.verification = Some(verification);
         }
         self
@@ -257,7 +319,7 @@ impl std::fmt::Debug for BloomLookupExpr {
             .map(|e| e.to_string())
             .collect::<Vec<_>>()
             .join(", ");
-        let bytes = self.bloom.get().map_or(0, |bloom| bloom.size());
+        let bytes = self.keys.size();
         write!(f, "{self}({columns}; {bytes} bytes)")
     }
 }
@@ -265,9 +327,7 @@ impl std::fmt::Debug for BloomLookupExpr {
 impl Hash for BloomLookupExpr {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.on_columns.dyn_hash(state);
-        self.random_state.seed().hash(state);
-        // The filter is compared by identity.
-        Arc::as_ptr(&self.bloom).hash(state);
+        self.keys.id().hash(state);
         self.verification.hash(state);
     }
 }
@@ -275,8 +335,7 @@ impl Hash for BloomLookupExpr {
 impl PartialEq for BloomLookupExpr {
     fn eq(&self, other: &Self) -> bool {
         self.on_columns == other.on_columns
-            && self.random_state.seed() == other.random_state.seed()
-            && Arc::ptr_eq(&self.bloom, &other.bloom)
+            && self.keys.id() == other.keys.id()
             && self.verification == other.verification
     }
 }
@@ -285,7 +344,10 @@ impl Eq for BloomLookupExpr {}
 
 impl Display for BloomLookupExpr {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "bloom_lookup")
+        f.write_str(match self.keys {
+            BuildKeys::Hashed(..) => "bloom_lookup",
+            BuildKeys::Exact(_) => "key_lookup",
+        })
     }
 }
 
@@ -302,10 +364,9 @@ impl PhysicalExpr for BloomLookupExpr {
         mut children: Vec<Arc<dyn PhysicalExpr>>,
     ) -> Result<Arc<dyn PhysicalExpr>> {
         let verification = self.verification.as_ref().and_then(|_| children.pop());
-        let mut lookup = BloomLookupExpr::new(
+        let mut lookup = BloomLookupExpr::with_keys(
             children,
-            self.random_state.clone(),
-            Arc::clone(&self.bloom),
+            self.keys.clone(),
             self.pruning_bitmap.clone(),
         );
         lookup.verification = verification;
@@ -321,18 +382,14 @@ impl PhysicalExpr for BloomLookupExpr {
     }
 
     fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
-        let Some(bloom) = self.bloom.get() else {
+        let keys = evaluate_expressions_to_arrays(&self.on_columns, batch)?;
+        let Some(mut matched) = self.keys.contains_each(&keys)? else {
             // The join's probe side is done: let every row through.
             return Ok(ColumnarValue::Array(Arc::new(BooleanArray::from(vec![
                 true;
                 batch.num_rows()
             ]))));
         };
-        let keys = evaluate_expressions_to_arrays(&self.on_columns, batch)?;
-        let mut matched =
-            with_hashes(&keys, self.random_state.random_state(), |hashes| {
-                Ok(bloom.contains_each(hashes))
-            })?;
         for key in &keys {
             if let Some(nulls) = key.logical_nulls() {
                 matched = &matched & nulls.inner();
@@ -365,7 +422,10 @@ impl PhysicalExpr for BloomLookupExpr {
     }
 
     fn fmt_sql(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "bloom_lookup")
+        f.write_str(match self.keys {
+            BuildKeys::Hashed(..) => "bloom_lookup",
+            BuildKeys::Exact(_) => "key_lookup",
+        })
     }
 }
 

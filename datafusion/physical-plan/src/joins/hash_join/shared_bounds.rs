@@ -15,10 +15,11 @@ use crate::ExecutionPlanProperties;
 use crate::Partitioning;
 use crate::joins::Map;
 use crate::joins::PartitionMode;
-use crate::joins::hash_join::bloom::{BloomLookupExpr, JoinBloomFilter};
+use crate::joins::hash_join::bloom::{BloomLookupExpr, BuildKeys, JoinBloomFilter};
 use crate::joins::hash_join::build_lookup::BuildLookup;
 use crate::joins::hash_join::exec::HASH_JOIN_SEED;
 use crate::joins::hash_join::inlist_builder::build_struct_fields;
+use crate::joins::hash_join::key_bitmap::KeyBitmap;
 use crate::joins::hash_join::not_in::NotIn;
 use crate::joins::hash_join::partitioned_hash_eval::{
     HashExpr, HashTableLookupExpr, PartitionRouter, SeededRandomState,
@@ -474,10 +475,10 @@ pub(crate) struct SharedBuildAccumulator {
     /// The largest bloom filter to publish, 0 for none. A bloom over the build's
     /// hashes needs probe keys that hash as the build's keys do.
     bloom_max_size: usize,
-    /// The memory of the published bloom filter.
+    /// The memory of the published bloom filter or key bitmap.
     bloom_reservation: MemoryReservation,
-    /// The published bloom filter, let go with the build side's maps.
-    bloom: Mutex<Option<Arc<BuildLookup<JoinBloomFilter>>>>,
+    /// The published bloom filter or key bitmap, let go with the build side's maps.
+    bloom: Mutex<Option<BuildKeys>>,
     /// The hash tables built from partitions' IN lists for the filter, let go with
     /// the build side's maps.
     in_list_maps: Mutex<Vec<Arc<BuildLookup<Map>>>>,
@@ -526,11 +527,15 @@ pub(crate) enum PartitionBuildData {
         pushdown: PushdownStrategy,
         bounds: PartitionBounds,
         keys_have_null: bool,
+        /// The values of a single key that a [`KeyBitmap`] can hold.
+        keys: Option<ArrayRef>,
     },
     CollectLeft {
         pushdown: PushdownStrategy,
         bounds: PartitionBounds,
         keys_have_null: bool,
+        /// As for a partition.
+        keys: Option<ArrayRef>,
     },
 }
 
@@ -542,6 +547,8 @@ struct PartitionData {
     /// Whether any build key of this partition is NULL. Decides whether the pushed
     /// filter must keep probe-side NULL rows for a null-equal join to match them.
     keys_have_null: bool,
+    /// The values of a single key that a [`KeyBitmap`] can hold, until the filter is built.
+    keys: Option<ArrayRef>,
 }
 
 /// Build-side data organized by partition mode
@@ -571,6 +578,18 @@ enum PartitionStatus {
     Pending,
     Reported(PartitionData),
     CanceledUnknown,
+}
+
+impl PartitionStatus {
+    /// This status, which keeps all but the values of the keys: only building the filter
+    /// needs them, and the join's build side may be gone long before the filter.
+    fn take(&mut self) -> Self {
+        let status = self.clone();
+        if let Self::Reported(data) = self {
+            data.keys = None;
+        }
+        status
+    }
 }
 
 #[derive(Clone)]
@@ -716,11 +735,10 @@ impl SharedBuildAccumulator {
                 map.for_each_hash(&mut |hash| filter.insert(hash));
             }
         }
-        let bloom = BuildLookup::new(Arc::new(filter));
-        *self.bloom.lock() = Some(Arc::clone(&bloom));
-        Some(BloomLookupExpr::new(
+        let bloom = BuildKeys::Hashed(HASH_JOIN_SEED, BuildLookup::new(Arc::new(filter)));
+        *self.bloom.lock() = Some(bloom.clone());
+        Some(BloomLookupExpr::with_keys(
             self.on_right.clone(),
-            HASH_JOIN_SEED,
             bloom,
             pruning_bitmap,
         ))
@@ -755,14 +773,77 @@ impl SharedBuildAccumulator {
         for hash in hashes {
             filter.insert(hash);
         }
-        let bloom = BuildLookup::new(Arc::new(filter));
-        *self.bloom.lock() = Some(Arc::clone(&bloom));
-        Ok(Some(BloomLookupExpr::new(
+        let bloom = BuildKeys::Hashed(HASH_JOIN_SEED, BuildLookup::new(Arc::new(filter)));
+        *self.bloom.lock() = Some(bloom.clone());
+        Ok(Some(BloomLookupExpr::with_keys(
             self.on_right.clone(),
-            HASH_JOIN_SEED,
             bloom,
             pruning_bitmap,
         )))
+    }
+
+    /// A [`BloomLookupExpr`] over the exact keys of the build side's `partitions` in place of
+    /// their hashes, if the join has a single integer key whose range is small enough (see
+    /// [`KeyBitmap::size_for`]) and the bitmap fits both [`Self::bloom_max_size`] and the
+    /// memory pool. `None` if the values of some partition's keys are unknown.
+    fn key_lookup(&self, partitions: &[&PartitionStatus]) -> Option<BloomLookupExpr> {
+        if self.bloom_max_size == 0 || self.on_right.len() != 1 {
+            return None;
+        }
+        let mut members = Vec::with_capacity(partitions.len());
+        let mut keys = Vec::with_capacity(partitions.len());
+        let mut merged: Option<PartitionBounds> = None;
+        for (id, partition) in partitions.iter().enumerate() {
+            let PartitionStatus::Reported(data) = partition else {
+                return None;
+            };
+            if matches!(data.pushdown, PushdownStrategy::Empty) {
+                continue;
+            }
+            keys.push(data.keys.as_ref()?);
+            merged = Some(match merged {
+                Some(merged) => merged.union(&data.bounds),
+                None => data.bounds.clone(),
+            });
+            members.push((id, data.pushdown.clone(), data.bounds.clone()));
+        }
+        // Statistics and bloom filters of the probe side prune by a short list.
+        let lists = members
+            .iter()
+            .filter_map(|(_, pushdown, _)| match pushdown {
+                PushdownStrategy::InList(values) => Some(values.as_ref()),
+                _ => None,
+            });
+        if lists.clone().count() == members.len() && self.in_lists_fit(lists) {
+            return None;
+        }
+
+        let bounds = merged.as_ref()?.get_column_bounds(0)?;
+        let rows = keys.iter().map(|keys| keys.len()).sum();
+        let size = KeyBitmap::size_for(bounds, JoinBloomFilter::size_for(rows))?;
+        if size > self.bloom_max_size {
+            return None;
+        }
+        let mut bitmap = KeyBitmap::try_new(bounds)?;
+        if self.bloom_reservation.try_grow_optional(size).is_err() {
+            return None;
+        }
+        if !keys.iter().all(|keys| bitmap.insert(keys.as_ref())) {
+            self.bloom_reservation.free();
+            return None;
+        }
+        let bitmap = BuildKeys::Exact(BuildLookup::new(Arc::new(bitmap)));
+        *self.bloom.lock() = Some(bitmap.clone());
+        // A single build has summarized its key range already.
+        let pruning_bitmap = match members.as_slice() {
+            [(_, PushdownStrategy::Map(_, bitmap), _)] => bitmap.clone(),
+            _ => self.merged_pruning_bitmap(&members, merged.as_ref()),
+        };
+        Some(BloomLookupExpr::with_keys(
+            self.on_right.clone(),
+            bitmap,
+            pruning_bitmap,
+        ))
     }
 
     /// Whether the partitions' IN lists `lists` together still fit the limits a
@@ -858,6 +939,7 @@ impl SharedBuildAccumulator {
                     pushdown,
                     bounds,
                     keys_have_null,
+                    keys,
                 },
                 AccumulatedBuildData::Partitioned {
                     partitions,
@@ -871,6 +953,7 @@ impl SharedBuildAccumulator {
                     bounds,
                     pushdown,
                     keys_have_null,
+                    keys,
                 });
             }
             (
@@ -878,6 +961,7 @@ impl SharedBuildAccumulator {
                     pushdown,
                     bounds,
                     keys_have_null,
+                    keys,
                 },
                 AccumulatedBuildData::CollectLeft { data },
             ) => {
@@ -886,6 +970,7 @@ impl SharedBuildAccumulator {
                         bounds,
                         pushdown,
                         keys_have_null,
+                        keys,
                     });
                 }
             }
@@ -922,16 +1007,18 @@ impl SharedBuildAccumulator {
             return None;
         }
 
-        let finalize_input = match &guard.data {
+        let finalize_input = match &mut guard.data {
             AccumulatedBuildData::Partitioned {
                 partitions,
                 completed_partitions,
             } if *completed_partitions == partitions.len() => {
-                Some(FinalizeInput::Partitioned(partitions.clone()))
+                Some(FinalizeInput::Partitioned(
+                    partitions.iter_mut().map(PartitionStatus::take).collect(),
+                ))
             }
             AccumulatedBuildData::CollectLeft {
                 data: data @ PartitionStatus::Reported(_),
-            } => Some(FinalizeInput::CollectLeft(data.clone())),
+            } => Some(FinalizeInput::CollectLeft(data.take())),
             _ => None,
         }?;
 
@@ -957,20 +1044,19 @@ impl SharedBuildAccumulator {
         if self.probing.fetch_sub(1, Ordering::AcqRel) != 1 {
             return;
         }
-        let guard = self.inner.lock();
-        let reported = match &guard.data {
+        let mut guard = self.inner.lock();
+        let reported = match &mut guard.data {
             AccumulatedBuildData::Partitioned { partitions, .. } => {
-                partitions.iter().collect()
+                partitions.iter_mut().collect()
             }
             AccumulatedBuildData::CollectLeft { data } => vec![data],
         };
         for partition in reported {
-            if let PartitionStatus::Reported(PartitionData {
-                pushdown: PushdownStrategy::Map(map, _),
-                ..
-            }) = partition
-            {
-                map.release();
+            if let PartitionStatus::Reported(data) = partition {
+                data.keys = None;
+                if let PushdownStrategy::Map(map, _) = &data.pushdown {
+                    map.release();
+                }
             }
         }
         drop(guard);
@@ -1025,20 +1111,22 @@ impl SharedBuildAccumulator {
 
     /// Builds the single global filter used by a collect-left join.
     fn build_collect_left_filter(&self, partition: PartitionStatus) -> Result<()> {
+        let key_lookup = self.key_lookup(&[&partition]);
         match partition {
             PartitionStatus::Reported(PartitionData {
                 bounds,
                 pushdown,
                 keys_have_null,
+                keys: _,
             }) => {
-                let bloom = match &pushdown {
+                let bloom = key_lookup.or_else(|| match &pushdown {
                     PushdownStrategy::Map(map, pruning_bitmap) => {
                         map.get().and_then(|map| {
                             self.bloom_lookup(&[map.as_ref()], pruning_bitmap.clone())
                         })
                     }
                     _ => None,
-                };
+                });
                 let lookup = || {
                     create_membership_predicate(
                         &self.on_right,
@@ -1127,6 +1215,7 @@ impl SharedBuildAccumulator {
                     bounds,
                     pushdown,
                     keys_have_null: partition_keys_have_null,
+                    keys: _,
                 }) => {
                     real_partition_ids.push(partition_id);
                     keys_have_null |= partition_keys_have_null;
@@ -1186,12 +1275,27 @@ impl SharedBuildAccumulator {
         let one_non_empty_partition =
             !has_canceled_unknown && real_partition_ids.len() == 1;
 
+        // One set of every partition's exact keys needs no routing. A Range partitioned
+        // probe side keeps its routed filters.
+        let key_lookup =
+            if has_canceled_unknown || self.probe_range_partitioning.is_some() {
+                None
+            } else {
+                self.key_lookup(&partitions.iter().collect::<Vec<_>>())
+            };
+
         let filter_expr = if all_partitions_canceled {
             // No build data is known, so filtering any probe row could discard a match.
             lit(true)
         } else if all_partitions_empty {
             // No build row exists, so no probe row can match.
             lit(false)
+        } else if let Some(lookup) = key_lookup {
+            let bounds = merged_bounds.as_ref().and_then(|bounds| {
+                create_bounds_predicate(&self.on_right, bounds, &self.probe_ranges)
+            });
+            combine_membership_and_bounds(Some(Arc::new(lookup)), bounds)
+                .unwrap_or_else(|| lit(true))
         } else if one_non_empty_partition {
             // Only one build partition contains rows, so its filter covers every
             // possible probe match without routing.
@@ -1845,6 +1949,7 @@ mod tests {
             pushdown,
             bounds,
             keys_have_null: false,
+            keys: None,
         })
     }
 
@@ -2317,6 +2422,80 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn exact_keys_are_checked_over_all_partitions() -> Result<()> {
+        use crate::joins::join_hash_map::JoinHashMapU32;
+
+        let held = |keys: Vec<Option<i32>>| {
+            let known: Vec<i32> = keys.iter().copied().flatten().collect();
+            let map = Map::HashMap(Box::new(JoinHashMapU32::with_capacity(keys.len())));
+            PartitionStatus::Reported(PartitionData {
+                bounds: bounds(
+                    *known.iter().min().unwrap(),
+                    *known.iter().max().unwrap(),
+                ),
+                pushdown: PushdownStrategy::Map(BuildLookup::new(Arc::new(map)), None),
+                keys_have_null: keys.len() > known.len(),
+                keys: Some(Arc::new(Int32Array::from(keys))),
+            })
+        };
+        let check = |acc: &SharedBuildAccumulator, kept: &[i32]| -> Result<()> {
+            let expr = current_expr(acc);
+            assert!(expr.to_string().contains("key_lookup"), "{expr}");
+            let probe: ArrayRef = Arc::new(Int32Array::from_iter(
+                (-20..=20).map(|key| (key != 0).then_some(key)),
+            ));
+            let batch = RecordBatch::try_new(
+                Arc::new(Schema::new(vec![Field::new(
+                    "probe_key",
+                    DataType::Int32,
+                    true,
+                )])),
+                vec![probe],
+            )?;
+            let result = expr.evaluate(&batch)?.into_array(batch.num_rows())?;
+            let result = result.as_any().downcast_ref::<BooleanArray>().unwrap();
+            let passed: Vec<i32> = (-20..=20)
+                .zip(result)
+                .filter(|(_, pass)| *pass == Some(true))
+                .map(|(key, _)| key)
+                .collect();
+            assert_eq!(passed, kept);
+            Ok(())
+        };
+
+        let mut acc = make_partitioned_expr_accumulator_for_test(3);
+        acc.bloom_max_size = usize::MAX;
+        acc.build_filter(FinalizeInput::Partitioned(vec![
+            held(vec![Some(-7), Some(3), None]),
+            held(vec![Some(12)]),
+            reported(PushdownStrategy::Empty, no_bounds()),
+        ]))?;
+        check(&acc, &[-7, 3, 12])?;
+        assert_eq!(acc.bloom_reservation.size(), 8);
+
+        let mut acc = make_collect_left_accumulator_for_test();
+        acc.bloom_max_size = usize::MAX;
+        acc.build_filter(FinalizeInput::CollectLeft(held(vec![Some(-3), Some(9)])))?;
+        check(&acc, &[-3, 9])?;
+
+        // Without room, or with a partition whose keys are unknown, the join checks as before.
+        for (bloom_max_size, last) in [
+            (0, held(vec![Some(1)])),
+            (usize::MAX, PartitionStatus::CanceledUnknown),
+        ] {
+            let mut acc = make_partitioned_expr_accumulator_for_test(2);
+            acc.bloom_max_size = bloom_max_size;
+            acc.build_filter(FinalizeInput::Partitioned(vec![
+                held(vec![Some(5), Some(6)]),
+                last,
+            ]))?;
+            let expr = current_expr(&acc);
+            assert!(!expr.to_string().contains("key_lookup"), "{expr}");
+        }
+        Ok(())
+    }
+
     #[cfg(feature = "experimental-verified-parquet-probe")]
     #[test]
     fn only_hash_routed_blooms_verify_keys_in_their_build_partition() -> Result<()> {
@@ -2719,6 +2898,7 @@ mod tests {
                     pushdown: PushdownStrategy::Empty,
                     bounds: PartitionBounds::new(vec![]),
                     keys_have_null: false,
+                    keys: None,
                 },
             )
             .unwrap();
@@ -2817,6 +2997,7 @@ mod tests {
             pushdown,
             bounds,
             keys_have_null: true,
+            keys: None,
         })
     }
 
