@@ -435,7 +435,7 @@ CREATE TABLE IF NOT EXISTS test_float AS VALUES
  ('e', '-NaN'::double, 6.2, 'NaN'::double, -3.3, 5.6)
  ;
 
-# IN expr for float
+# IN expr for float, where 'NaN' and '-NaN' are the same value
 query T
 SELECT column1 FROM test_float WHERE column2 IN (0.0, -1.2)
 ----
@@ -472,6 +472,7 @@ SELECT column1 FROM test_float WHERE column2 IN (column3, column4, column5, colu
 ----
 a
 d
+e
 
 query T
 SELECT column1 FROM test_float WHERE column2 IN (column3, column4, column5, column6, 2.1, NULL, '-NaN'::double)
@@ -484,7 +485,6 @@ e
 query T
 SELECT column1 FROM test_float WHERE column2 NOT IN (column3, column4, column5, column6)
 ----
-e
 
 query T
 SELECT column1 FROM test_float WHERE column2 NOT IN (column3, column4, column5, column6, 2.1, NULL, '-NaN'::double)
@@ -499,10 +499,12 @@ query T
 SELECT column1 FROM test_float WHERE 'NaN'::double IN (column2, column2 + 1, column2 + 2, column2 + 3)
 ----
 d
+e
 
 query T
 SELECT column1 FROM test_float WHERE '-NaN'::double IN (column2, column2 + 1, column2 + 2, column2 + 3)
 ----
+d
 e
 
 query II

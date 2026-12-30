@@ -64,6 +64,7 @@ use parquet::file::metadata::ParquetMetaData;
 
 use datafusion_common::Result;
 use datafusion_common::cast::as_boolean_array;
+use datafusion_common::float_semantics::canonicalize_batch_nans;
 use datafusion_common::tree_node::TreeNode;
 use datafusion_physical_expr::utils::reassign_expr_columns;
 use datafusion_physical_expr::{PhysicalExpr, split_conjunction};
@@ -72,6 +73,7 @@ use datafusion_physical_plan::metrics;
 
 use super::ParquetFileMetrics;
 use super::supported_predicates::supports_list_predicates;
+use crate::metadata::may_hold_nans;
 use crate::projection_read_plan::{
     ParquetReadPlan, PushdownChecker, PushdownColumns, assemble_read_plan,
     build_read_plan_with_cast_clipping,
@@ -99,6 +101,8 @@ pub(crate) struct DatafusionArrowPredicate {
     /// Path to the leaf columns in the parquet schema required to evaluate the
     /// expression
     projection_mask: ProjectionMask,
+    /// Whether those columns may hold NaNs, see [`may_hold_nans`]
+    nans: bool,
     /// how many rows were filtered out by this predicate
     rows_pruned: metrics::Count,
     /// how many rows passed this predicate
@@ -126,6 +130,7 @@ impl DatafusionArrowPredicate {
         Ok(Self {
             physical_expr,
             projection_mask: candidate.read_plan.projection_mask,
+            nans: true,
             rows_pruned,
             rows_matched,
             time,
@@ -142,9 +147,14 @@ impl ArrowPredicate for DatafusionArrowPredicate {
         // scoped timer updates on drop
         let mut timer = self.time.timer();
 
-        self.physical_expr
-            .evaluate(&batch)
-            .and_then(|v| v.into_array(batch.num_rows()))
+        let num_rows = batch.num_rows();
+        let batch = match self.nans {
+            true => canonicalize_batch_nans(batch),
+            false => Ok(batch),
+        };
+        batch
+            .and_then(|batch| self.physical_expr.evaluate(&batch))
+            .and_then(|v| v.into_array(num_rows))
             .and_then(|array| {
                 let bool_arr = as_boolean_array(&array)?.clone();
                 let num_matched = bool_arr.true_count();
@@ -483,6 +493,8 @@ pub(crate) struct PrebuiltRowFilterCandidate {
     /// Projection mask over the parquet leaf columns needed to evaluate this
     /// predicate.
     projection_mask: ProjectionMask,
+    /// Whether those columns may hold NaNs, see [`may_hold_nans`].
+    nans: bool,
     /// Precomputed sum-of-compressed-bytes for the referenced columns across
     /// all row groups in the file. Used to sort predicates when
     /// `reorder_predicates` is enabled. Stable across row groups within a
@@ -539,6 +551,7 @@ pub(crate) fn prebuild_row_filter_candidates(
             )?;
             Ok(PrebuiltRowFilterCandidate {
                 physical_expr,
+                nans: may_hold_nans(metadata, &candidate.read_plan.projection_mask),
                 projection_mask: candidate.read_plan.projection_mask.clone(),
                 required_bytes: candidate.required_bytes,
             })
@@ -596,6 +609,7 @@ pub(crate) fn predicates_from_prebuilt(
             Box::new(DatafusionArrowPredicate {
                 physical_expr: Arc::clone(&candidate.physical_expr),
                 projection_mask: candidate.projection_mask.clone(),
+                nans: candidate.nans,
                 rows_pruned: predicate_rows_pruned,
                 rows_matched: predicate_rows_matched,
                 time: time.clone(),

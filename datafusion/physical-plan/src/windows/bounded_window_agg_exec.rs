@@ -16,7 +16,7 @@ use std::task::{Context, Poll};
 use super::utils::{create_schema, evaluate_complete_partitions};
 use crate::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
 use crate::statistics::{ChildStats, StatisticsArgs};
-use crate::stream::EmptyRecordBatchStream;
+use crate::stream::{EmptyRecordBatchStream, canonicalize_nans_after};
 use crate::windows::{
     calc_requirements, get_ordered_partition_by_indices, get_partition_by_sort_exprs,
     window_equivalence_properties,
@@ -561,7 +561,10 @@ impl ExecutionPlan for BoundedWindowAggExec {
             self.state_observer.clone(),
             reservation,
         )?);
-        Ok(stream)
+        Ok(canonicalize_nans_after(
+            stream,
+            self.input.schema().fields().len(),
+        ))
     }
 
     fn metrics(&self) -> Option<MetricsSet> {

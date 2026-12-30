@@ -27,6 +27,7 @@ use crate::adaptive_row_filter::{
 use crate::bloom_filter_probe::{bloom_columns, load_probed, load_whole};
 use crate::byte_strings::ByteStrings;
 use crate::decoder_projection::{BatchFilters, DecoderProjection};
+use crate::metadata::may_hold_nans;
 use crate::metrics::{ByteProgress, RowFilterSkippedFullyMatchedMetric};
 use crate::page_filter::PagePruningAccessPlanFilter;
 use crate::prefetch_plan::{LateReads, PrefetchPlan};
@@ -2819,6 +2820,10 @@ impl RowGroupsPrunedParquetOpen {
             rg_plan,
             reader: Some(prepared.async_file_reader),
             first_fetch: None,
+            nans: may_hold_nans(
+                reader_metadata.metadata(),
+                decoder_projection.projection_mask(),
+            ),
             decoder_projection,
             arrow_reader_metrics,
             predicate_cache_inner_records,
@@ -3250,9 +3255,11 @@ mod test {
         ParquetFileReaderFactory, ParquetFileSchemaProvider, ParquetRowSelection,
         RowGroupAccess,
     };
-    use arrow::array::{Array, AsArray, RecordBatch, record_batch};
+    use arrow::array::{
+        Array, ArrayRef, AsArray, Float64Array, RecordBatch, StructArray, record_batch,
+    };
     use arrow::buffer::BooleanBuffer;
-    use arrow::datatypes::{DataType, Field, Int32Type, Schema, SchemaRef};
+    use arrow::datatypes::{DataType, Field, Float64Type, Int32Type, Schema, SchemaRef};
     use bytes::{BufMut, Bytes, BytesMut};
     use datafusion_common::{
         ColumnStatistics, ScalarValue, Statistics, assert_contains, internal_err,
@@ -4439,6 +4446,66 @@ mod test {
     }
 
     #[tokio::test]
+    async fn test_nans_in_a_file_lose_their_sign() {
+        // Another engine may have written NaNs with the sign bit set, which the reader
+        // returns as they are and which would order before every number.
+        let nan = f64::from_bits(f64::NAN.to_bits() | (1 << 63));
+        let values = Arc::new(Float64Array::from(
+            (0..1000)
+                .map(|i| if i % 100 == 7 { nan } else { f64::from(i % 5) })
+                .collect::<Vec<_>>(),
+        )) as ArrayRef;
+        let field = Arc::new(Field::new("v", DataType::Float64, true));
+        let nested =
+            Arc::new(StructArray::from(vec![(field, Arc::clone(&values))])) as ArrayRef;
+        let batch = RecordBatch::try_from_iter([("x", values), ("s", nested)]).unwrap();
+        let schema = batch.schema();
+        let predicate = logical2physical(&col("x").gt(lit(4.0)), &schema);
+        for dictionary in [true, false] {
+            let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+            let props = WriterProperties::builder()
+                .set_dictionary_enabled(dictionary)
+                .build();
+            let size = write_parquet_batches(
+                Arc::clone(&store),
+                "nan.parquet",
+                vec![batch.clone()],
+                Some(props),
+            )
+            .await;
+            let file = PartitionedFile::new("nan.parquet", u64::try_from(size).unwrap());
+            // Without a filter, with one in the decoder and with one that may move.
+            for (pushdown, adaptive) in [(false, false), (true, false), (false, true)] {
+                let mut builder = ParquetMorselizerBuilder::new()
+                    .with_store(Arc::clone(&store))
+                    .with_schema(Arc::clone(&schema))
+                    .with_projection_indices(&[0, 1]);
+                if pushdown || adaptive {
+                    builder = builder
+                        .with_predicate(Arc::clone(&predicate))
+                        .with_pushdown_filters(pushdown)
+                        .with_adaptive_row_filters(adaptive);
+                }
+                let mut nans = 0;
+                for batch in collect_batches(&builder.build(), file.clone()).await {
+                    let nested = batch.column(1).as_struct().column(0);
+                    for column in [batch.column(0), nested] {
+                        for v in column.as_primitive::<Float64Type>().values() {
+                            if v.is_nan() {
+                                assert_eq!(v.to_bits(), f64::NAN.to_bits());
+                                nans += 1;
+                            } else {
+                                assert!(!pushdown && !adaptive);
+                            }
+                        }
+                    }
+                }
+                assert_eq!(nans, 20, "{dictionary} {pushdown} {adaptive}");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn test_adaptive_row_filters_check_floating_point_conjuncts_on_nan() {
         // Rows 7, 107, ..., 907 are NaN, which Parquet's bounds leave out; the others
         // hold their row numbers, 0 to 999.
@@ -4589,7 +4656,7 @@ mod test {
             (
                 "a",
                 Arc::new(arrow::array::Int32Array::from_iter_values(0..6 * granule))
-                    as arrow::array::ArrayRef,
+                    as ArrayRef,
             ),
             (
                 "b",

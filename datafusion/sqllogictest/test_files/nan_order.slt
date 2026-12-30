@@ -1,0 +1,103 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+# A NaN sorts above every number, however it is computed. `inf - inf` and `0 * inf`
+# have the sign bit set on x86, and `-NaN` has it everywhere.
+
+statement ok
+CREATE TABLE t(k INT, x DOUBLE, y REAL) AS VALUES
+  (1, 'Infinity'::DOUBLE, 'Infinity'::REAL),
+  (1, 5.0, 5.0),
+  (2, 0.0, 0.0),
+  (2, 'NaN'::DOUBLE, 'NaN'::REAL),
+  (3, '-Infinity'::DOUBLE, '-Infinity'::REAL);
+
+# Arithmetic and negation.
+query RRRRR
+SELECT max(x - x), max(x * 0), max(-x), max(y - y), max(-y) FROM t;
+----
+NaN NaN NaN NaN NaN
+
+query RR
+SELECT x, x * 0 AS p FROM t ORDER BY p, x;
+----
+0 0
+5 0
+-Infinity NaN
+Infinity NaN
+NaN NaN
+
+query R
+SELECT x FROM t WHERE x - x > 1 ORDER BY x;
+----
+-Infinity
+Infinity
+NaN
+
+query I
+SELECT count(*) FROM t WHERE -x > 100;
+----
+2
+
+# Nested arithmetic, whose operands are not checked on their own.
+query I
+SELECT count(*) FROM t WHERE (x - x) * 2 + 1 > 100;
+----
+3
+
+query I
+SELECT count(*) FROM t WHERE abs(-(x - x) + 1) > 100 AND (x - x) + (y - y) > 100;
+----
+3
+
+# Constants.
+query BBB
+SELECT 'Infinity'::DOUBLE - 'Infinity'::DOUBLE > 1, -('NaN'::DOUBLE) > 1, 0.0::DOUBLE / 0.0::DOUBLE > 1;
+----
+true true true
+
+# Text.
+query RB
+SELECT max(s::DOUBLE), '-NaN'::REAL > 1 FROM (VALUES ('-NaN'), ('1')) AS v(s);
+----
+NaN true
+
+# Functions.
+query I
+SELECT count(*) FROM t WHERE cos(x) > 100;
+----
+3
+
+# Aggregates, with and without groups.
+query B
+SELECT sum(x) > 1 FROM t WHERE k <> 2;
+----
+true
+
+query IR
+SELECT g, sum(x) AS s FROM (SELECT k % 2 AS g, x FROM t WHERE k <> 2 UNION ALL SELECT 4, 7) GROUP BY g ORDER BY s;
+----
+4 7
+1 NaN
+
+query B
+SELECT avg(y) > 1 FROM t WHERE k <> 2;
+----
+true
+
+# Windows, over whole partitions and over sliding frames.
+query RR
+SELECT x, s FROM (SELECT x, sum(x) OVER () AS s FROM t WHERE k <> 2) WHERE s > 1 ORDER BY x;
+----
+-Infinity NaN
+5 NaN
+Infinity NaN
+
+query I
+SELECT count(*) FROM (SELECT sum(x) OVER (ORDER BY x ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) AS s FROM t WHERE k <> 2) WHERE s > 1;
+----
+1
+
+statement ok
+DROP TABLE t;

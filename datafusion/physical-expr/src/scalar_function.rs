@@ -27,6 +27,7 @@ use crate::expressions::Literal;
 use arrow::array::{Array, RecordBatch};
 use arrow::datatypes::{DataType, FieldRef, Schema};
 use datafusion_common::config::{ConfigEntry, ConfigOptions};
+use datafusion_common::float_semantics::{canonicalize_nans, canonicalize_scalar_nan};
 use datafusion_common::{Result, ScalarValue, internal_err};
 use datafusion_expr::interval_arithmetic::Interval;
 use datafusion_expr::sort_properties::ExprProperties;
@@ -302,6 +303,13 @@ impl PhysicalExpr for ScalarFunctionExpr {
             return_field: Arc::clone(&self.return_field),
             config_options: Arc::clone(&self.config_options),
         })?;
+        // Functions compute NaNs with either sign, see `canonicalize_nans`.
+        let output = match output {
+            ColumnarValue::Array(array) => ColumnarValue::Array(canonicalize_nans(array)),
+            ColumnarValue::Scalar(scalar) => {
+                ColumnarValue::Scalar(canonicalize_scalar_nan(scalar))
+            }
+        };
 
         if let ColumnarValue::Array(array) = &output
             && array.len() != batch.num_rows()

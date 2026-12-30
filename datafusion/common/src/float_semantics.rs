@@ -16,6 +16,11 @@
 //! [`normalize_floats_for_equality`], [`hash_input`]), as Spark's
 //! `NormalizeFloatingNumbers` does.
 //!
+//! Ordering takes only the positive NaN as above every number, so whatever creates
+//! floats returns no other: arithmetic, scalar functions, aggregate and window
+//! functions call [`canonicalize_nans`] on their results, and a Parquet scan calls
+//! [`canonicalize_batch_nans`] on the batches it decodes.
+//!
 //! Every comparison, hash or grouping boundary should be built from these
 //! helpers rather than inspecting float bits itself:
 //!
@@ -31,13 +36,15 @@
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-use arrow::array::{Array, ArrayRef, AsArray, make_array};
+use arrow::array::{
+    Array, ArrayRef, AsArray, RecordBatch, RecordBatchOptions, make_array,
+};
 use arrow::datatypes::{
     ArrowPrimitiveType, DataType, Float16Type, Float32Type, Float64Type,
 };
 use half::f16;
 
-use crate::ScalarValue;
+use crate::{Result, ScalarValue};
 
 /// The floating point types the functions in this module are defined for:
 /// [`f16`](struct@f16), [`f32`] and [`f64`].
@@ -198,6 +205,99 @@ where
     Arc::new(arr.unary::<_, T>(normalize_float))
 }
 
+/// `array` with every NaN as the one positive NaN that Rust calls `NAN`, whatever
+/// its sign and payload; `-0.0` stays as it is. Arrays without another NaN are
+/// shared rather than copied, after one read-only scan of the values.
+///
+/// Arrow orders floats by their bits, so a NaN with the sign bit set would sort
+/// before every number and lose every `MAX`. x86 returns such a NaN for
+/// `inf - inf` and `0.0 * inf`, and negating a NaN gives one everywhere. SQL has a
+/// single NaN, above every number, so whatever creates floats calls this on its
+/// result, and comparisons and sorts need not look for others.
+///
+/// Only a float `array` is changed. Nested floats are values that something else
+/// created before.
+pub fn canonicalize_nans(array: ArrayRef) -> ArrayRef {
+    match array.data_type() {
+        DataType::Float16 => canonicalize_primitive_nans::<Float16Type>(array),
+        DataType::Float32 => canonicalize_primitive_nans::<Float32Type>(array),
+        DataType::Float64 => canonicalize_primitive_nans::<Float64Type>(array),
+        _ => array,
+    }
+}
+
+/// Whether any of `values` is a NaN, at a fraction of the cost of the operator that
+/// computed them: one comparison tells whether either of two vectors holds one. Without
+/// an early return, which would keep it from being vectorized.
+fn has_nan<T: num_traits::Float>(values: &[T]) -> bool {
+    let (left, right) = values.split_at(values.len() / 2);
+    let pairs = left.iter().zip(right);
+    pairs.fold(false, |found, (l, r)| found | l.is_nan() | r.is_nan())
+        || values.last().is_some_and(|v| v.is_nan())
+}
+
+fn canonicalize_primitive_nans<T>(array: ArrayRef) -> ArrayRef
+where
+    T: ArrowPrimitiveType,
+    T::Native: num_traits::Float,
+{
+    use arrow::array::ArrowNativeTypeOp;
+    use num_traits::Float;
+
+    let nan = T::Native::nan();
+    let values = array.as_primitive::<T>();
+    // `is_ne` compares bits.
+    if !has_nan(values.values())
+        || !values.values().iter().any(|v| v.is_nan() & v.is_ne(nan))
+    {
+        return array;
+    }
+    Arc::new(values.unary::<_, T>(|v| if v.is_nan() { nan } else { v }))
+}
+
+/// [`canonicalize_nans`] of `array` and of the floats nested in it, for data that comes
+/// from elsewhere.
+pub fn canonicalize_nested_nans(array: &ArrayRef) -> ArrayRef {
+    if has_float_leaf(array.data_type()) && !array.data_type().is_floating() {
+        map_float_children(array, canonicalize_nested_nans)
+    } else {
+        canonicalize_nans(Arc::clone(array))
+    }
+}
+
+/// [`canonicalize_nested_nans`] of every column of `batch`.
+pub fn canonicalize_batch_nans(batch: RecordBatch) -> Result<RecordBatch> {
+    if !batch
+        .columns()
+        .iter()
+        .any(|c| has_float_leaf(c.data_type()))
+    {
+        return Ok(batch);
+    }
+    let (schema, columns, num_rows) = batch.into_parts();
+    let columns = columns.iter().map(canonicalize_nested_nans).collect();
+    let options = RecordBatchOptions::new().with_row_count(Some(num_rows));
+    Ok(RecordBatch::try_new_with_options(
+        schema, columns, &options,
+    )?)
+}
+
+/// Scalar counterpart of [`canonicalize_nans`].
+pub fn canonicalize_scalar_nan(scalar: ScalarValue) -> ScalarValue {
+    match scalar {
+        ScalarValue::Float16(Some(v)) if v.is_nan() => {
+            ScalarValue::Float16(Some(f16::NAN))
+        }
+        ScalarValue::Float32(Some(v)) if v.is_nan() => {
+            ScalarValue::Float32(Some(f32::NAN))
+        }
+        ScalarValue::Float64(Some(v)) if v.is_nan() => {
+            ScalarValue::Float64(Some(f64::NAN))
+        }
+        other => other,
+    }
+}
+
 /// Like [`normalize_floats`], and for SQL equality also folds every NaN sign
 /// and payload into one NaN ([`canonical_float`]), also in floats nested in
 /// lists, structs, maps, unions, dictionaries and run-end encoded arrays:
@@ -217,18 +317,7 @@ pub fn normalize_floats_for_equality(array: &ArrayRef) -> ArrayRef {
 
 /// Scalar counterpart of [`normalize_floats_for_equality`].
 pub fn normalize_scalar_for_equality(scalar: ScalarValue) -> ScalarValue {
-    match scalar {
-        ScalarValue::Float16(Some(v)) if v.is_nan() => {
-            ScalarValue::Float16(Some(f16::NAN))
-        }
-        ScalarValue::Float32(Some(v)) if v.is_nan() => {
-            ScalarValue::Float32(Some(f32::NAN))
-        }
-        ScalarValue::Float64(Some(v)) if v.is_nan() => {
-            ScalarValue::Float64(Some(f64::NAN))
-        }
-        other => other.normalize(),
-    }
+    canonicalize_scalar_nan(scalar).normalize()
 }
 
 fn normalize_primitive_for_equality<T>(array: &ArrayRef) -> ArrayRef
@@ -557,5 +646,50 @@ mod tests {
         assert_eq!(hash_input(payload_nan).to_bits(), f64::NAN.to_bits());
         assert_eq!(hash_input(-f32::NAN).to_bits(), f32::NAN.to_bits());
         assert_eq!(hash_input(-f16::NAN).to_bits(), f16::NAN.to_bits());
+    }
+
+    #[test]
+    fn canonicalize_nans_folds_only_nans() {
+        let payload_nan = f64::from_bits(f64::NAN.to_bits() | 1);
+        let floats: ArrayRef = Arc::new(Float64Array::from(vec![
+            Some(-f64::NAN),
+            None,
+            Some(payload_nan),
+            Some(-0.0),
+            Some(f64::NEG_INFINITY),
+        ]));
+        let canonical = canonicalize_nans(floats);
+        let bits: Vec<_> = (canonical.as_primitive::<Float64Type>().iter())
+            .map(|v| v.map(f64::to_bits))
+            .collect();
+        let expected = [
+            Some(f64::NAN),
+            None,
+            Some(f64::NAN),
+            Some(-0.0),
+            Some(f64::NEG_INFINITY),
+        ];
+        assert_eq!(bits, expected.map(|v| v.map(f64::to_bits)));
+
+        // Arrays without a value to change are returned as they are.
+        let clean: ArrayRef = Arc::new(Float32Array::from(vec![-0.0, 1.5, f32::NAN]));
+        assert!(Arc::ptr_eq(&canonicalize_nans(Arc::clone(&clean)), &clean));
+
+        let list: ArrayRef =
+            Arc::new(ListArray::from_iter_primitive::<Float64Type, _, _>([Some(
+                vec![Some(-f64::NAN), Some(-0.0)],
+            )]));
+        let list = canonicalize_nested_nans(&list);
+        let values = list.as_list::<i32>().values().as_primitive::<Float64Type>();
+        assert_eq!(values.value(0).to_bits(), f64::NAN.to_bits());
+        assert_eq!(values.value(1).to_bits(), (-0.0f64).to_bits());
+
+        for (scalar, expected) in [
+            (ScalarValue::from(-f64::NAN), ScalarValue::from(f64::NAN)),
+            (ScalarValue::from(-f32::NAN), ScalarValue::from(f32::NAN)),
+            (ScalarValue::from(-0.0f64), ScalarValue::from(-0.0f64)),
+        ] {
+            assert_eq!(canonicalize_scalar_nan(scalar), expected);
+        }
     }
 }

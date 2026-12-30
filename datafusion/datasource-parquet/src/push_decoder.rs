@@ -48,6 +48,7 @@ use parquet::arrow::push_decoder::{
 use parquet::file::metadata::ParquetMetaData;
 use parquet::file::page_cache::PageCache;
 
+use datafusion_common::float_semantics::canonicalize_batch_nans;
 use datafusion_common::{DataFusionError, Result, internal_err};
 use datafusion_physical_expr::expressions::DynamicFilterTracking;
 use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
@@ -301,6 +302,9 @@ pub(crate) struct PushDecoderStreamState {
     /// Per-file projection: the mask installed on every decoder and the
     /// per-batch transform applied by [`Self::project_batch`].
     pub(crate) decoder_projection: DecoderProjection,
+    /// Whether the decoded columns may hold NaNs, see
+    /// [`may_hold_nans`](crate::metadata::may_hold_nans).
+    pub(crate) nans: bool,
     pub(crate) arrow_reader_metrics: ArrowReaderMetrics,
     pub(crate) predicate_cache_inner_records: Gauge,
     pub(crate) predicate_cache_records: Gauge,
@@ -724,7 +728,7 @@ impl PushDecoderStreamState {
                 match reader.next() {
                     Some(Ok(batch)) => {
                         self.copy_arrow_reader_metrics();
-                        let result = self.project_batch(&batch);
+                        let result = self.project_batch(batch);
                         return Some((result, self));
                     }
                     Some(Err(e)) => {
@@ -1054,8 +1058,12 @@ impl PushDecoderStreamState {
         }
     }
 
-    fn project_batch(&self, batch: &RecordBatch) -> Result<RecordBatch> {
-        self.decoder_projection.map(batch)
+    fn project_batch(&self, batch: RecordBatch) -> Result<RecordBatch> {
+        let batch = match self.nans {
+            true => canonicalize_batch_nans(batch)?,
+            false => batch,
+        };
+        self.decoder_projection.map(&batch)
     }
 }
 
