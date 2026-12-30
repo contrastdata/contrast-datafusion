@@ -545,6 +545,10 @@ impl ArrowPredicate for StoppingPredicate {
         }
         self.predicate.evaluate(batch)
     }
+
+    fn takes_skipped_rows(&self) -> bool {
+        self.predicate.takes_skipped_rows()
+    }
 }
 
 impl PushDecoderStreamState {
