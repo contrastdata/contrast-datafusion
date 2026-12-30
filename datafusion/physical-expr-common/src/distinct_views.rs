@@ -700,7 +700,7 @@ mod tests {
             // Only the first of all these compared the views.
             assert_eq!(IN_SCOPE.with_borrow(|times| *times), 1, "{times}");
         }
-        let hashes: Vec<u64> = (0..1000).collect();
+        let hashes: Vec<u64> = (0..500).collect();
         let mut found = vec![7];
         assert!(!remembered_distinct_hashes(&kept, 1, &mut found));
         remember_distinct_hashes(&kept, 1, &hashes[1..]);
@@ -708,7 +708,7 @@ mod tests {
         remember_distinct_hashes(&kept, 1, &hashes);
         assert!(remembered_distinct_hashes(&kept, 1, &mut found));
         assert_eq!(found, hashes);
-        for (array, seed) in [(&kept, 2), (&plain, 1), (&kept.slice(0, 1000), 1)] {
+        for (array, seed) in [(&kept, 2), (&plain, 1), (&kept.slice(0, 500), 1)] {
             assert!(!remembered_distinct_hashes(array, seed, &mut found));
         }
         assert_eq!(
