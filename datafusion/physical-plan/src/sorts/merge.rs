@@ -547,12 +547,13 @@ impl<C: CursorValues> SortPreservingMergeStream<C> {
         challenger_wins: bool,
         code: C::Code,
     ) {
-        let loser = if challenger_wins {
-            std::mem::replace(winner, challenger)
-        } else {
-            challenger
-        };
-        self.loser_tree[cmp_node] = Node { code, ..loser };
+        if challenger_wins {
+            self.loser_tree[cmp_node] = Node { code, ..*winner };
+            *winner = challenger;
+        } else if code != challenger.code {
+            // Mostly nothing changes, and never for values without codes.
+            self.loser_tree[cmp_node].code = code;
+        }
     }
 
     /// Returns `true` if partition `a` has been polled more often than `b` in

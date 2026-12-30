@@ -83,7 +83,7 @@ pub trait CursorValues: Debug + Sync + Send {
 ///
 /// It tells how the row compares to an earlier one, which is the same for all rows
 /// that the merge compares with each other.
-pub trait MergeCode: Copy + Debug + Send + Sync + Unpin {
+pub trait MergeCode: Copy + Eq + Debug + Send + Sync + Unpin {
     /// The code of a row that is equal to the earlier one.
     const EQUAL: Self;
 
