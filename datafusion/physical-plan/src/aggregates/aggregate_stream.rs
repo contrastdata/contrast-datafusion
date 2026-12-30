@@ -4,7 +4,7 @@
 
 //! Aggregate without grouping columns
 
-use crate::aggregates::aggregate_argument::AggregateArgument;
+use crate::aggregates::aggregate_argument::{AggregateArgument, cast_from};
 use crate::aggregates::group_values::{
     AccumulatorPhase, AggregateAccumulatorMetrics, AggregateArgumentMetrics,
     aggregate_sub_metrics,
@@ -295,6 +295,17 @@ impl AggregateStream {
 
         let mut argument_expressions =
             aggregate_expressions(agg.aggr_expr(), &agg.mode, 0)?;
+        // Found before the filters make the arguments refer to the columns they keep.
+        let input_schema = agg.input.schema();
+        let casts_from = argument_expressions
+            .iter()
+            .map(|exprs| match exprs.as_slice() {
+                [expr] if agg.mode.input_mode() == AggregateInputMode::Raw => {
+                    cast_from(expr, &input_schema)
+                }
+                _ => Ok(None),
+            })
+            .collect::<Result<Vec<_>>>()?;
         let filters = match agg.mode.input_mode() {
             AggregateInputMode::Raw => {
                 AggregateFilters::try_new(&agg_filter_expr, &mut argument_expressions)?
@@ -318,14 +329,13 @@ impl AggregateStream {
                 aggregate_labels.iter().cloned(),
             ),
         )?;
-        if agg.mode.input_mode() == AggregateInputMode::Raw {
-            let schema = agg.input.schema();
-            for (arguments, accumulator) in
-                aggregate_arguments.iter_mut().zip(&accumulators)
-            {
-                if let [argument] = arguments.as_mut_slice() {
-                    argument.leave_cast_to(accumulator.as_ref(), &schema)?;
-                }
+        for ((arguments, accumulator), from) in aggregate_arguments
+            .iter_mut()
+            .zip(&accumulators)
+            .zip(&casts_from)
+        {
+            if let ([argument], Some(from)) = (arguments.as_mut_slice(), from) {
+                argument.leave_cast_to(accumulator.as_ref(), from);
             }
         }
         let aggregate_argument_metrics = AggregateArgumentMetrics::new(
@@ -700,6 +710,7 @@ mod tests {
     use crate::{ExecutionPlan, collect};
     use arrow::array::{
         AsArray, Float64Array, Int16Array, Int32Array, Int64Array, UInt32Array,
+        new_null_array,
     };
     use arrow::datatypes::{DataType, Field, Float64Type, Int64Type, Schema};
     use datafusion_expr::Operator;
@@ -716,7 +727,9 @@ mod tests {
 
     #[tokio::test]
     async fn sums_and_averages_read_integers_without_their_cast() -> Result<()> {
+        // A filtered aggregate gets batches without the columns it doesn't read.
         let schema = Arc::new(Schema::new(vec![
+            Field::new("unread", DataType::Boolean, true),
             Field::new("small", DataType::Int16, true),
             Field::new("large", DataType::Int64, false),
         ]));
@@ -731,6 +744,7 @@ mod tests {
             RecordBatch::try_new(
                 Arc::clone(&schema),
                 vec![
+                    new_null_array(&DataType::Boolean, small.len()),
                     Arc::new(Int16Array::from(small.to_vec())),
                     Arc::new(Int64Array::from(large.to_vec())),
                 ],
@@ -738,7 +752,14 @@ mod tests {
         })
         .collect::<Result<Vec<_>, _>>()?;
         let aggregate = |udaf, column: &str, to: DataType, filtered: bool| {
-            let argument = cast(col(column, &schema)?, &schema, to)?;
+            let value = col(column, &schema)?;
+            // The same value, whose type follows from that of the column.
+            let value = Arc::new(BinaryExpr::new(
+                Arc::clone(&value),
+                Operator::BitwiseAnd,
+                value,
+            ));
+            let argument = cast(value, &schema, to)?;
             let expr = AggregateExprBuilder::new(udaf, vec![argument])
                 .schema(Arc::clone(&schema))
                 .alias(column)
