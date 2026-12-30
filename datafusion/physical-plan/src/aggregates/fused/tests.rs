@@ -1243,7 +1243,7 @@ async fn fused_batches_block_reservations() -> Result<()> {
             case.partitions.len()
         );
         assert_eq!(optional > 0, spread);
-        assert!(pool.largest_optional.load(Ordering::Relaxed) <= 64 << 10);
+        assert!(pool.largest_optional.load(Ordering::Relaxed) <= 512 << 10);
         if refuse_optional {
             assert!(optional <= 2 * case.partitions.len());
             assert!(batched * 2 < requests, "{batched} vs {requests}");

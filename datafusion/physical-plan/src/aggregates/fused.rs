@@ -3515,11 +3515,7 @@ impl<const K: usize> Phase1<K> {
         let few_nulls = nulls.null_count() * 2 <= rows;
         if let Some(null_plan) = &plan.nulls {
             let phase = self.nulls.get_or_insert_with(|| {
-                null_rows(
-                    Arc::clone(null_plan),
-                    Arc::clone(&self.shared),
-                    self.metrics.clone(),
-                )
+                null_rows(null_plan, Arc::clone(&self.shared), self.metrics.clone())
             });
             if few_nulls {
                 let (groups, mut args) = pick(&not(&valid)?)?;
@@ -4809,15 +4805,15 @@ impl<const K: usize> NullRows for Phase1<K> {
 
 /// Phase 1 of the rows with a null key column, for one task.
 fn null_rows(
-    plan: Arc<FusedPlan>,
+    plan: &FusedPlan,
     shared: Arc<Shared>,
     metrics: Phase1Metrics,
 ) -> Box<dyn NullRows> {
     match plan.k {
-        1 => Box::new(Phase1::<1>::new(&plan, shared, metrics)),
-        2 => Box::new(Phase1::<2>::new(&plan, shared, metrics)),
-        3 => Box::new(Phase1::<3>::new(&plan, shared, metrics)),
-        _ => Box::new(Phase1::<4>::new(&plan, shared, metrics)),
+        1 => Box::new(Phase1::<1>::new(plan, shared, metrics)),
+        2 => Box::new(Phase1::<2>::new(plan, shared, metrics)),
+        3 => Box::new(Phase1::<3>::new(plan, shared, metrics)),
+        _ => Box::new(Phase1::<4>::new(plan, shared, metrics)),
     }
 }
 
