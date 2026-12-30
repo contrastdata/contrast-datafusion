@@ -13363,8 +13363,6 @@ mod tests {
         )];
         let left =
             TestMemoryExec::try_new_exec(&[vec![left.clone()]], left.schema(), None)?;
-        let right =
-            TestMemoryExec::try_new_exec(&[vec![right.clone()]], right.schema(), None)?;
         let (join, dynamic_filter) =
             hash_join_with_dynamic_filter(left, right, on, JoinType::Inner)?;
         let batches =
