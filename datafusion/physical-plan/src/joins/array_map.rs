@@ -4,16 +4,19 @@
 
 use arrow_schema::DataType;
 use num_traits::AsPrimitive;
+use std::hint::select_unpredictable;
 use std::mem::size_of;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::joins::chain::traverse_chain;
 use crate::joins::join_hash_map::ProbeOffset;
 use crate::joins::join_hash_map::ProbeOffset::{AtRow, MidChain};
 use crate::joins::join_hash_table::{assume_init, uninit_vec, zeroed};
-use arrow::array::{Array, ArrayRef, AsArray, BooleanArray};
+use arrow::array::{Array, ArrayRef, AsArray, BooleanArray, PrimitiveArray};
 use arrow::buffer::BooleanBuffer;
 use arrow::datatypes::ArrowNumericType;
-use datafusion_common::{Result, ScalarValue, internal_err};
+use datafusion_common::{Result, ScalarValue, exec_datafusion_err, internal_err};
 
 /// A macro to downcast only supported integer types (up to 64-bit) and invoke a generic function.
 ///
@@ -90,7 +93,8 @@ macro_rules! downcast_supported_integer {
 /// This correctly maps `-5` to index `0`, `0` to index `5`, etc.
 #[derive(Debug, PartialEq)]
 pub struct ArrayMap {
-    // data[probSideVal-offset] -> valIdxInBuildSide + 1; 0 for absent
+    // data[probSideVal-offset] -> valIdxInBuildSide + 1; 0 for absent. One more entry at the
+    // end is always 0, for keys out of range.
     data: Vec<u32>,
     // min val in buildSide
     offset: u64,
@@ -99,7 +103,31 @@ pub struct ArrayMap {
     // It uses the same chain-based conflict resolution as [`JoinHashMapType`].
     next: Vec<u32>,
     num_of_distinct_key: usize,
+    present: PresentKeys,
 }
+
+/// Which entries of a large [`ArrayMap::data`] hold a row, one bit each, for
+/// [`ArrayMap::contain_keys`]. The table is 32 times the size, and takes a cache miss per key
+/// where this still fits the cache.
+#[derive(Debug, Default)]
+struct PresentKeys {
+    /// The rows checked so far.
+    checked: AtomicUsize,
+    bits: OnceLock<Box<[u64]>>,
+}
+
+/// They follow from [`ArrayMap::data`], so maps are equal whether or not they have them yet.
+impl PartialEq for PresentKeys {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+/// The fewest entries of [`ArrayMap::data`] from which [`PresentKeys`] pays: 256 KiB of them.
+const PRESENT_KEYS_MIN_ENTRIES: usize = 1 << 16;
+
+/// The rows whose matches [`ArrayMap::lookup_single_matches`] looks up at once.
+const LOOKUP_ROWS: usize = 1024;
 
 /// The fewest rows whose array map is filled on several threads. One thread fills a
 /// smaller map in about a millisecond, and listing its rows by slice costs as much as the
@@ -149,8 +177,24 @@ impl ArrayMap {
             return usize::MAX;
         }
         let size = (range + 1) as usize;
-        size.saturating_mul(size_of::<u32>())
+        size.saturating_add(1)
+            .saturating_mul(size_of::<u32>())
             .saturating_add(num_rows.saturating_mul(size_of::<u32>()))
+            .saturating_add(Self::present_keys_size(size))
+    }
+
+    /// The bytes of [`PresentKeys`] for a range of `size` keys.
+    fn present_keys_size(size: usize) -> usize {
+        match size >= PRESENT_KEYS_MIN_ENTRIES {
+            true => (size / 64 + 1) * size_of::<u64>(),
+            false => 0,
+        }
+    }
+
+    /// The number of keys in range.
+    #[inline]
+    fn range_len(&self) -> usize {
+        self.data.len() - 1
     }
 
     pub fn calculate_range(min_val: u64, max_val: u64) -> u64 {
@@ -179,7 +223,7 @@ impl ArrayMap {
         }
         let size = (range + 1) as usize;
 
-        let mut data: Vec<u32> = vec![0; size];
+        let mut data: Vec<u32> = vec![0; size + 1];
         let mut next: Vec<u32> = vec![];
         let mut num_of_distinct_key = 0;
 
@@ -188,7 +232,7 @@ impl ArrayMap {
                 fill_data,
                 array,
                 min_val,
-                &mut data,
+                &mut data[..size],
                 &mut next,
                 &mut num_of_distinct_key
             )
@@ -199,6 +243,7 @@ impl ArrayMap {
             offset: min_val,
             next,
             num_of_distinct_key,
+            present: PresentKeys::default(),
         })
     }
 
@@ -221,10 +266,11 @@ impl ArrayMap {
         }
         let Some(first) = arrays.first() else {
             return Ok(Self {
-                data: vec![0; (range + 1) as usize],
+                data: vec![0; (range + 2) as usize],
                 offset: min_val,
                 next: vec![],
                 num_of_distinct_key: 0,
+                present: PresentKeys::default(),
             });
         };
         downcast_supported_integer!(
@@ -293,10 +339,11 @@ impl ArrayMap {
             .next_power_of_two()
             .trailing_zeros();
         let ranges = rows.div_ceil(1 << range_shift);
-        let mut data = uninit_vec::<u32>(size);
+        let mut data = uninit_vec::<u32>(size + 1);
+        data[size].write(0);
         let filled: Vec<(usize, ByRange)> = std::thread::scope(|scope| {
             let listed = &listed;
-            let handles: Vec<_> = data
+            let handles: Vec<_> = data[..size]
                 .chunks_mut(slice_len)
                 .enumerate()
                 .map(|(slice, part)| {
@@ -328,7 +375,8 @@ impl ArrayMap {
                 .map(|handle| handle.join().expect("filling an array map panicked"))
                 .collect()
         });
-        // SAFETY: the slices zeroed all of `data` before filling it.
+        // SAFETY: the last entry is written above, and the slices zeroed all others before
+        // filling them.
         let data = unsafe { assume_init(data) };
         let distinct: usize = filled.iter().map(|(distinct, _)| distinct).sum();
         // As `fill_data` leaves it, `next` is empty when no key repeats.
@@ -359,6 +407,7 @@ impl ArrayMap {
             offset: offset_val,
             next,
             num_of_distinct_key: distinct,
+            present: PresentKeys::default(),
         })
     }
 
@@ -415,7 +464,10 @@ impl ArrayMap {
 
     /// Returns the memory usage of this [`ArrayMap`] in bytes.
     pub fn size(&self) -> usize {
-        self.data.capacity() * size_of::<u32>() + self.next.capacity() * size_of::<u32>()
+        self.data.capacity() * size_of::<u32>()
+            + self.next.capacity() * size_of::<u32>()
+            // Set aside from the start, as the keys are only collected while probing.
+            + Self::present_keys_size(self.range_len())
     }
 
     pub fn get_matched_indices_with_limit_offset(
@@ -449,14 +501,21 @@ impl ArrayMap {
         )
     }
 
-    /// Looks up `key` (a raw probe value cast to `u64`) in the build side,
-    /// returning the 1-based build-side slot if the key maps to a non-empty
-    /// bucket, or `None` otherwise.
+    /// The entry of `data` for `key` (a raw probe value cast to `u64`), that of the keys out of
+    /// range if it is one, without a branch that depends on the key.
     #[inline]
-    fn get_value(&self, key: u64) -> Option<u32> {
-        let idx = Self::key_to_index(key, self.offset, self.data.len())?;
-        let value = self.data[idx];
-        (value != 0).then_some(value)
+    fn entry(&self, key: u64) -> usize {
+        let past_range = self.range_len() as u64;
+        let idx = key.wrapping_sub(self.offset);
+        select_unpredictable(idx < past_range, idx, past_range) as usize
+    }
+
+    /// Looks up `key` in the build side, returning the 1-based build-side slot if the key maps
+    /// to a non-empty bucket, or zero otherwise.
+    #[inline]
+    fn value_or_zero(&self, key: u64) -> u32 {
+        // SAFETY: an entry is at most `range_len`, the index of the last one.
+        unsafe { *self.data.get_unchecked(self.entry(key)) }
     }
 
     fn lookup_and_get_indices<T: ArrowNumericType>(
@@ -487,37 +546,13 @@ impl ArrayMap {
                 AtRow { row } => row,
                 MidChain { row, .. } => row,
             };
-            // At most one match per input. If the whole suffix fits and
-            // has no nulls, neither check belongs in the lookup loop.
-            if !have_null
-                && let Some(remaining) = arr.values().get(rows..)
-                && remaining.len() <= limit
-            {
-                for (i, &value) in remaining.iter().enumerate() {
-                    if let Some(build_value) = self.get_value(value.as_()) {
-                        build_indices.push(u64::from(build_value - 1));
-                        probe_indices.push((rows + i) as u32);
-                    }
-                }
-                return Ok(None);
-            }
-            for prob_idx in rows..arr.len() {
-                if build_indices.len() == limit {
-                    return Ok(Some(AtRow { row: prob_idx }));
-                }
-
-                // short circuit
-                if have_null && arr.is_null(prob_idx) {
-                    continue;
-                }
-                // SAFETY: prob_idx is guaranteed to be within bounds by the loop range.
-                let prob_val: u64 = unsafe { arr.value_unchecked(prob_idx) }.as_();
-                let Some(build_value) = self.get_value(prob_val) else {
-                    continue;
-                };
-                build_indices.push((build_value - 1) as u64);
-                probe_indices.push(prob_idx as u32);
-            }
+            return self.lookup_single_matches(
+                arr,
+                limit,
+                rows,
+                probe_indices,
+                build_indices,
+            );
         } else {
             let mut remaining_output = limit;
             let to_skip = match current_offset {
@@ -558,9 +593,10 @@ impl ArrayMap {
 
                 // SAFETY: prob_idx is guaranteed to be within bounds by the loop range.
                 let prob_val: u64 = unsafe { arr.value_unchecked(prob_side_idx) }.as_();
-                let Some(build_idx) = self.get_value(prob_val) else {
+                let build_idx = self.value_or_zero(prob_val);
+                if build_idx == 0 {
                     continue;
-                };
+                }
 
                 if let Some(offset) = traverse_chain(
                     &self.next,
@@ -574,6 +610,78 @@ impl ArrayMap {
                     return Ok(Some(offset));
                 }
             }
+        }
+        Ok(None)
+    }
+
+    /// Appends the matches of the rows of `arr` from `row` on, taking the first build row of
+    /// each key, until there are `limit` of them.
+    ///
+    /// Whether a row matches is often close to random, so each row's match is written past the
+    /// end of the output and then counted or not, instead of branching on it. Only where hardly
+    /// any row matches, the branch is cheaper than the writes.
+    fn lookup_single_matches<T: ArrowNumericType>(
+        &self,
+        arr: &PrimitiveArray<T>,
+        limit: usize,
+        mut row: usize,
+        probe_indices: &mut Vec<u32>,
+        build_indices: &mut Vec<u64>,
+    ) -> Result<Option<ProbeOffset>>
+    where
+        T::Native: AsPrimitive<u64>,
+    {
+        let nulls = arr.nulls().filter(|nulls| nulls.null_count() > 0);
+        let is_valid = |row: usize| {
+            // SAFETY: only called for rows of `arr`
+            nulls.is_none_or(|nulls| unsafe { nulls.inner().value_unchecked(row) })
+        };
+        let mut few_match = false;
+        while row < arr.len() {
+            // A row has at most one match, so this many rows cannot exceed the limit.
+            let rows = (arr.len() - row)
+                .min(limit.saturating_sub(build_indices.len()))
+                .min(LOOKUP_ROWS);
+            if rows == 0 {
+                return Ok(Some(AtRow { row }));
+            }
+            let reserved = probe_indices
+                .try_reserve(rows)
+                .and_then(|()| build_indices.try_reserve(rows));
+            reserved.map_err(|e| {
+                exec_datafusion_err!("failed to reserve {rows} join matches: {e}")
+            })?;
+            let probes = &mut probe_indices.spare_capacity_mut()[..rows];
+            let builds = &mut build_indices.spare_capacity_mut()[..rows];
+
+            let mut matches = 0;
+            let keys = (row..).zip(&arr.values()[row..row + rows]);
+            if few_match {
+                for (row, key) in keys {
+                    let value = self.value_or_zero(key.as_());
+                    if value != 0 && is_valid(row) {
+                        probes[matches].write(row as u32);
+                        builds[matches].write(u64::from(value - 1));
+                        matches += 1;
+                    }
+                }
+            } else {
+                for (row, key) in keys {
+                    let value = self.value_or_zero(key.as_());
+                    probes[matches].write(row as u32);
+                    builds[matches].write(u64::from(value).wrapping_sub(1));
+                    matches += usize::from((value != 0) & is_valid(row));
+                }
+            }
+
+            // SAFETY: each match was written to the next entry of the spare capacity of both
+            // vectors, and there are at most `rows` of them.
+            unsafe {
+                probe_indices.set_len(probe_indices.len() + matches);
+                build_indices.set_len(build_indices.len() + matches);
+            }
+            row += rows;
+            few_match = matches < rows / 16;
         }
         Ok(None)
     }
@@ -604,15 +712,52 @@ impl ArrayMap {
         T::Native: AsPrimitive<u64>,
     {
         let arr = array.as_primitive::<T>();
-        let buffer = BooleanBuffer::collect_bool(arr.len(), |i| {
-            if arr.is_null(i) {
-                return false;
-            }
-            // SAFETY: i is within bounds [0, arr.len())
-            let key: u64 = unsafe { arr.value_unchecked(i) }.as_();
-            self.get_value(key).is_some()
-        });
+        let keys = arr.values();
+        let mut buffer = match self.present_keys(arr.len()) {
+            Some(bits) => BooleanBuffer::collect_bool(keys.len(), |i| {
+                // SAFETY: i is within bounds [0, keys.len())
+                let entry = self.entry(unsafe { keys.get_unchecked(i) }.as_());
+                // SAFETY: `bits` has a bit for every entry.
+                (unsafe { bits.get_unchecked(entry / 64) } >> (entry % 64)) & 1 != 0
+            }),
+            None => BooleanBuffer::collect_bool(keys.len(), |i| {
+                // SAFETY: i is within bounds [0, keys.len())
+                self.value_or_zero(unsafe { keys.get_unchecked(i) }.as_()) != 0
+            }),
+        };
+        if let Some(nulls) = arr.nulls() {
+            buffer = &buffer & nulls.inner();
+        }
         Ok(BooleanArray::new(buffer, None))
+    }
+
+    /// The bits of [`PresentKeys`], about to check `rows` more rows, if the map is large and
+    /// was checked for enough rows to make up for reading all of it once.
+    fn present_keys(&self, rows: usize) -> Option<&[u64]> {
+        let PresentKeys { checked, bits } = &self.present;
+        if let Some(bits) = bits.get() {
+            return Some(bits);
+        }
+        let enough = self.range_len() / 4;
+        if self.range_len() < PRESENT_KEYS_MIN_ENTRIES {
+            return None;
+        }
+        let before = checked.fetch_add(rows, Ordering::Relaxed);
+        // One thread gets here. Until it is done, the others read the table.
+        (before < enough && before + rows >= enough).then(|| {
+            bits.get_or_init(|| {
+                self.data
+                    .chunks(64)
+                    .map(|entries| {
+                        entries
+                            .iter()
+                            .rev()
+                            .fold(0, |word, &entry| (word << 1) | u64::from(entry != 0))
+                    })
+                    .collect()
+            })
+            .as_ref()
+        })
     }
 }
 
@@ -645,6 +790,7 @@ mod tests {
     use arrow::array::Int32Array;
     use arrow::array::Int64Array;
     use arrow::array::UInt64Array;
+    use arrow::datatypes::Int64Type;
     use std::sync::Arc;
 
     #[test]
@@ -694,6 +840,109 @@ mod tests {
         )?;
         assert_eq!(next, None);
         assert_eq!(probes, [0, 0, 1, 1, 4]);
+        Ok(())
+    }
+
+    #[test]
+    fn single_matches_are_those_of_a_row_by_row_lookup() -> Result<()> {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut draw = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for (repeats, null_every) in [(false, 0), (false, 3), (true, 0), (true, 20)] {
+            // Two of three keys of a range that starts below zero, each once or twice.
+            let mut build: Vec<i64> = (-100..200)
+                .filter(|key: &i64| key.rem_euclid(3) != 0)
+                .collect();
+            if repeats {
+                build.extend(build.clone());
+            }
+            let first_row = |key| build.iter().position(|&other| other == key);
+            let map = ArrayMap::try_new(
+                &(Arc::new(Int64Array::from(build.clone())) as ArrayRef),
+                *build.iter().min().unwrap() as u64,
+                *build.iter().max().unwrap() as u64,
+            )?;
+            // Slices, so that values and nulls start inside a byte of the null buffer.
+            let probe = Int64Array::from_iter((0..1_000).map(|_| {
+                (null_every == 0 || draw(null_every) != 0).then(|| draw(400) as i64 - 150)
+            }))
+            .slice(5, 900);
+            let expected: Vec<(u32, u64)> = probe
+                .iter()
+                .enumerate()
+                .filter_map(|(row, key)| Some((row as u32, first_row(key?)? as u64)))
+                .collect();
+            let probe = [Arc::new(probe) as ArrayRef];
+
+            for limit in [1, 7, 64, 899, 900, 8192] {
+                let (mut probes, mut builds) = (vec![], vec![]);
+                let mut found = vec![];
+                let mut next = Some(AtRow { row: 0 });
+                while let Some(offset) = next {
+                    next = map.get_matched_indices_with_limit_offset(
+                        &probe,
+                        limit,
+                        offset,
+                        repeats,
+                        &mut probes,
+                        &mut builds,
+                    )?;
+                    assert!(probes.len() == limit || next.is_none());
+                    assert_eq!(probes.len(), builds.len());
+                    found.extend(probes.iter().copied().zip(builds.iter().copied()));
+                }
+                assert_eq!(found, expected, "limit {limit}");
+            }
+
+            let contained = map.contain_keys(&probe)?;
+            let rows: Vec<u32> = contained
+                .values()
+                .set_indices()
+                .map(|row| row as u32)
+                .collect();
+            let expected: Vec<u32> = expected.iter().map(|(row, _)| *row).collect();
+            assert_eq!(rows, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn present_keys_of_large_maps() -> Result<()> {
+        for range in [PRESENT_KEYS_MIN_ENTRIES - 1, PRESENT_KEYS_MIN_ENTRIES + 77] {
+            // Every third key, and the last one of the range.
+            let last = range as i64 - 1;
+            let build = Int64Array::from_iter_values((0..last).step_by(3).chain([last]));
+            let min = -1_000_i64;
+            let build: ArrayRef = Arc::new(build.unary::<_, Int64Type>(|key| key + min));
+            let map = ArrayMap::try_new(&build, min as u64, (min + last) as u64)?;
+            let is_large = range >= PRESENT_KEYS_MIN_ENTRIES;
+            assert_eq!(
+                map.size(),
+                ArrayMap::estimate_memory_size(min as u64, (min + last) as u64, 0)
+            );
+
+            let keys = (-10..last + 1_000).chain([i64::MIN, i64::MAX]);
+            let probe = Int64Array::from_iter(
+                keys.map(|key| (key % 7 != 0).then(|| key.wrapping_add(min))),
+            );
+            let expected = BooleanArray::from_iter(probe.iter().map(|key| {
+                let key = key.map(|key| key.wrapping_sub(min));
+                Some(key.is_some_and(|key| {
+                    (0..=last).contains(&key) && (key % 3 == 0 || key == last)
+                }))
+            }));
+            // The bits are there from the first or a later call on, with the same answers.
+            for (at, rows) in [(0, 100), (100, probe.len() - 100), (0, probe.len())] {
+                let actual =
+                    map.contain_keys(&[Arc::new(probe.slice(at, rows)) as ArrayRef])?;
+                assert_eq!(actual, expected.slice(at, rows));
+            }
+            assert_eq!(map.present.bits.get().is_some(), is_large);
+        }
         Ok(())
     }
 
@@ -909,7 +1158,12 @@ mod tests {
             let serial = ArrayMap::try_new(&whole, min, max)?;
             for threads in [1, 2, 3, 7, 16] {
                 let parallel = ArrayMap::try_new_parallel(&arrays, min, max, threads)?;
-                assert_eq!(parallel, serial, "range {range}, {threads} threads");
+                assert!(
+                    (&parallel.data, &parallel.next, parallel.offset)
+                        == (&serial.data, &serial.next, serial.offset),
+                    "range {range}, {threads} threads"
+                );
+                assert_eq!(parallel.num_of_distinct_key, serial.num_of_distinct_key);
             }
         }
         Ok(())
