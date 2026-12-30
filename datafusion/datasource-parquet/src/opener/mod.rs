@@ -68,7 +68,8 @@ use datafusion_common::parquet_config::RowGroupRangeAssignment;
 use datafusion_common::stats::Precision;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{
-    ColumnStatistics, HashSet, Result, ScalarValue, Statistics, exec_err, internal_err,
+    ColumnStatistics, DataFusionError, HashSet, Result, ScalarValue, Statistics,
+    exec_err, internal_err,
 };
 use datafusion_datasource::{PartitionedFile, TableSchema};
 use datafusion_execution::cache::condition_cache::{
