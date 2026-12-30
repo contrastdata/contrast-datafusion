@@ -35,7 +35,9 @@ use datafusion_common::{Result, internal_datafusion_err};
 use crate::sorts::cursor::MergeCode;
 
 /// How many bytes of a row one code can hold. A place in a row is a multiple of it.
-const CHUNK: usize = 6;
+///
+/// Many keys of two or three columns fit in it, so that few rows have to be read.
+const CHUNK: usize = 14;
 
 /// The first place that has no code of its own.
 const FAR: usize = u16::MAX as usize - 2;
@@ -43,38 +45,47 @@ const FAR: usize = u16::MAX as usize - 2;
 /// Where a row first differs from an earlier one, and its bytes there.
 ///
 /// The upper 16 bits are greater the closer to the start the place is. The lower
-/// 48 bits are the [`CHUNK`] bytes at that place, with zeros after the end of the
+/// 112 bits are the [`CHUNK`] bytes at that place, with zeros after the end of the
 /// row. Rows that differ from chunk [`FAR`] on, or only in how many zeros they end
 /// with, all have the code [`RowCode::FAR`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RowCode(u64);
+pub struct RowCode(u128);
 
 impl RowCode {
     const FAR: Self = Self(1 << (8 * CHUNK));
 
-    /// The code of a `row` that first differs from an earlier one in `chunk`.
+    /// The code of a row that first differs from an earlier one in `chunk`, where it
+    /// has `bytes`.
     #[inline(always)]
-    fn new(row: &[u8], chunk: usize) -> Self {
+    fn new(chunk: usize, bytes: u128) -> Self {
         if chunk >= FAR {
             return Self::FAR;
         }
-        let place = (u16::MAX as usize - 1 - chunk) as u64;
-        let bytes = bytes_at(row, chunk * CHUNK) >> (64 - 8 * CHUNK);
+        let place = (u16::MAX as usize - 1 - chunk) as u128;
         Self((place << (8 * CHUNK)) | bytes)
     }
 
     /// The code of the first row of an input, for an earlier one before all rows.
     fn first(row: &[u8]) -> Self {
-        Self::new(row, 0)
+        Self::new(0, chunk_of(row, 0))
     }
 
     /// The code of `row` for the row `earlier`.
     #[inline(always)]
     fn after(earlier: &[u8], row: &[u8]) -> Self {
-        match first_difference(earlier, row, 0) {
-            Some(at) => Self::new(row, at / CHUNK),
-            None if earlier.len() == row.len() => Self::EQUAL,
-            None => Self::FAR,
+        let end = earlier.len().max(row.len());
+        let mut chunk = 0;
+        while chunk * CHUNK < end {
+            let bytes = chunk_of(row, chunk);
+            if bytes != chunk_of(earlier, chunk) {
+                return Self::new(chunk, bytes);
+            }
+            chunk += 1;
+        }
+        if earlier.len() == row.len() {
+            Self::EQUAL
+        } else {
+            Self::FAR
         }
     }
 
@@ -98,19 +109,20 @@ impl RowCode {
             };
             return (order, code);
         };
+        let chunk = at / CHUNK;
         let left_byte = left.get(at).copied().unwrap_or_default();
         let right_byte = right.get(at).copied().unwrap_or_default();
         if left_byte < right_byte {
-            (Ordering::Less, Self::new(right, at / CHUNK))
+            (Ordering::Less, Self::new(chunk, chunk_of(right, chunk)))
         } else {
-            (Ordering::Greater, Self::new(left, at / CHUNK))
+            (Ordering::Greater, Self::new(chunk, chunk_of(left, chunk)))
         }
     }
 }
 
 impl MergeCode for RowCode {
     const EQUAL: Self = Self(0);
-    const FINISHED: Self = Self(u64::MAX);
+    const FINISHED: Self = Self(u128::MAX);
 
     #[inline(always)]
     fn compare(self, other: Self) -> Option<Ordering> {
@@ -124,6 +136,15 @@ impl MergeCode for RowCode {
             None
         }
     }
+}
+
+/// The [`CHUNK`] bytes of `row` at a place, with zeros after its end.
+#[inline(always)]
+fn chunk_of(row: &[u8], chunk: usize) -> u128 {
+    const REST: usize = 8 * (16 - CHUNK);
+    let at = chunk * CHUNK;
+    let (start, end) = (bytes_at(row, at), bytes_at(row, at + 8));
+    (u128::from(start) << (64 - REST)) | u128::from(end >> REST)
 }
 
 /// The 8 bytes of `row` from `at` on, with zeros after its end. They order like the
@@ -171,7 +192,7 @@ fn first_difference(left: &[u8], right: &[u8], from: usize) -> Option<usize> {
 pub(crate) struct CodedRows {
     /// The [`RowCode`]s. A merge reads one for each row that it returns, from many
     /// inputs in turn, so they are one step away from here.
-    codes: ScalarBuffer<u64>,
+    codes: ScalarBuffer<u128>,
     rows: Arc<Rows>,
 }
 
@@ -196,7 +217,7 @@ impl CodedRows {
         let in_use =
             || internal_datafusion_err!("Rows of a merge are still in use by a cursor");
         let mut rows = Arc::try_unwrap(self.rows).map_err(|_| in_use())?;
-        let codes = self.codes.into_inner().into_vec::<u64>();
+        let codes = self.codes.into_inner().into_vec::<u128>();
         let mut codes = codes.map_err(|_| in_use())?;
 
         rows.clear();

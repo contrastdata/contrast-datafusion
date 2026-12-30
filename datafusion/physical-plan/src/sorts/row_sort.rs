@@ -224,8 +224,8 @@ mod tests {
     #[test]
     fn sorts_rows_longer_than_codes_tell() -> Result<()> {
         // More rows than are sorted by comparing them, in groups of all sizes that
-        // first differ after 450 KB, with ends in zero bytes and equal rows.
-        let long = "x".repeat(450_000);
+        // first differ after 950 KB, with ends in zero bytes and equal rows.
+        let long = "x".repeat(950_000);
         let ends = ["", "\0", "\0\0", "a", "a\0", "ab"];
         let strings = StringViewArray::from_iter((0..45_usize).map(|row| {
             let long = if row % 9 == 0 { "x" } else { &long };
