@@ -1013,6 +1013,11 @@ impl Projector {
         projection.fingerprint(state)
     }
 
+    /// This projector with `projection`, whose expressions give the same fields.
+    pub fn with_projection(self, projection: ProjectionExprs) -> Self {
+        Self { projection, ..self }
+    }
+
     /// Construct the projector with metrics. After execution, related metrics will
     /// be tracked inside `ExecutionPlanMetricsSet`
     ///

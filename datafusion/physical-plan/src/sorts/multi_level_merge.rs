@@ -989,9 +989,11 @@ mod tests {
     use super::*;
 
     use crate::expressions::PhysicalSortExpr;
+    use crate::spill::get_record_batch_memory_size;
     use arrow::array::{AsArray, Int64Array};
     use arrow::compute::concat_batches;
     use arrow::datatypes::{DataType, Field, Int64Type, Schema};
+    use datafusion_common::DataFusionError;
     use datafusion_execution::memory_pool::{
         GreedyMemoryPool, MemoryConsumer, MemoryPool,
     };
@@ -1451,9 +1453,7 @@ mod tests {
             let batch = batch?;
             // Short input runs must not rebuild a larger output batch than
             // the attached merge reservation can hold.
-            assert!(
-                crate::spill::get_record_batch_memory_size(&batch) <= pool.reserved()
-            );
+            assert!(get_record_batch_memory_size(&batch) <= pool.reserved());
             batches.push(batch);
             assert!(pool.reserved() <= merge_limit);
         }
@@ -1704,9 +1704,17 @@ mod tests {
                         )
                         .map_err(Into::into)
                     });
-                    let (file, max_record_batch_memory) = manager
+                    let batches = batches.collect::<Result<Vec<_>>>()?;
+                    // An estimate that counts the spare capacity too, which the
+                    // batches do not have once they are read back.
+                    let max_record_batch_memory = batches
+                        .iter()
+                        .map(get_record_batch_memory_size)
+                        .max()
+                        .unwrap();
+                    let (file, _) = manager
                         .spill_record_batch_iter_and_return_max_batch_memory(
-                            batches,
+                            batches.into_iter().map(Ok::<_, DataFusionError>),
                             "small view singleton run",
                         )?
                         .unwrap();

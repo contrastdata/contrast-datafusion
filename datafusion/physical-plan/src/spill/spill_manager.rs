@@ -7,7 +7,8 @@
 use super::{SpillReaderStream, in_progress_spill_file::InProgressSpillFile};
 use crate::coop::cooperative;
 use crate::{common::spawn_buffered, metrics::SpillMetrics};
-use arrow::datatypes::SchemaRef;
+use arrow::array::ArrayData;
+use arrow::datatypes::{DataType, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use datafusion_common::{DataFusionError, Result, config::SpillCompression};
 use datafusion_execution::SendableRecordBatchStream;
@@ -15,6 +16,7 @@ use datafusion_execution::runtime_env::RuntimeEnv;
 use datafusion_execution::spill_file::SpillFile;
 use log::debug;
 use std::borrow::Borrow;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 /// The `SpillManager` is responsible for the following tasks:
@@ -215,22 +217,56 @@ impl SpillManager {
 }
 
 pub(crate) trait GetSlicedSize {
-    /// Returns the size of the `RecordBatch` when sliced.
-    /// Note: if multiple arrays or even a single array share the same data buffers, we may double count each buffer.
-    /// Therefore, make sure we call gc() or gc_view_arrays() before using this method.
+    /// Returns the size of the `RecordBatch` when sliced: about what it takes once written to
+    /// a spill file and read back.
+    ///
+    /// Each data buffer of the view arrays counts once and in full, by its own length, however
+    /// little of it the views use: call `gc_view_arrays()` first to count only what they use.
     fn get_sliced_size(&self) -> Result<usize>;
 }
 
 impl GetSlicedSize for RecordBatch {
     fn get_sliced_size(&self) -> Result<usize> {
+        let mut counted = HashSet::new();
         let mut total = 0;
         for array in self.columns() {
             let data = array.to_data();
-            // Since https://github.com/apache/arrow-rs/issues/8230 this also
-            // accounts for the variadic data buffers retained by view arrays
-            total += data.get_slice_memory_size()?;
+            let mut views = ViewBuffers::default();
+            views.add(&data, &mut counted);
+            total += data.get_slice_memory_size()? - views.allocated + views.held;
         }
         Ok(total)
+    }
+}
+
+/// The data buffers of the view arrays in an array.
+///
+/// [`ArrayData::get_slice_memory_size`] counts each at the capacity of the allocation it lies
+/// in. A batch read from a spill file is a single allocation, which it so counts for every
+/// buffer of every view column: the batch seems many times as large as it is, and no smaller
+/// once it is split.
+#[derive(Default)]
+struct ViewBuffers {
+    /// What `get_slice_memory_size` counts for them.
+    allocated: usize,
+    /// The bytes of those not in `counted` before.
+    held: usize,
+}
+
+impl ViewBuffers {
+    fn add(&mut self, data: &ArrayData, counted: &mut HashSet<(*const u8, usize)>) {
+        if matches!(data.data_type(), DataType::Utf8View | DataType::BinaryView) {
+            // The first buffer holds the views.
+            for buffer in &data.buffers()[1..] {
+                self.allocated += buffer.capacity();
+                if counted.insert((buffer.as_ptr(), buffer.len())) {
+                    self.held += buffer.len();
+                }
+            }
+        }
+        for child in data.child_data() {
+            self.add(child, counted);
+        }
     }
 }
 
@@ -241,6 +277,7 @@ mod tests {
     use crate::metrics::{ExecutionPlanMetricsSet, SpillMetrics};
     use crate::spill::{get_record_batch_memory_size, spill_manager::GetSlicedSize};
     use crate::stream::RecordBatchStreamAdapter;
+    use arrow::compute::concat_batches;
     use arrow::datatypes::{DataType, Field, Schema};
     use arrow::{
         array::{ArrayRef, Int32Array, StringArray, StringViewArray},
@@ -457,6 +494,65 @@ mod tests {
         Ok(())
     }
 
+    /// Six columns of strings too long to be inlined in their views.
+    fn string_view_batch(rows: usize) -> RecordBatch {
+        let columns = (0..6).map(|column| {
+            let strings = (0..rows).map(|row| format!("column {column}, row {row:08}"));
+            let array: ArrayRef = Arc::new(StringViewArray::from_iter_values(strings));
+            (format!("c{column}"), array)
+        });
+        RecordBatch::try_from_iter(columns).unwrap()
+    }
+
+    /// A batch read from a spill file is one allocation, which counts once and not for each
+    /// buffer in it, and each half of the batch written again counts as half.
+    #[tokio::test]
+    async fn sliced_size_of_a_batch_read_back_is_what_was_written() -> Result<()> {
+        let batch = string_view_batch(8192);
+        let manager = SpillManager::new(
+            Arc::new(RuntimeEnv::default()),
+            SpillMetrics::new(&ExecutionPlanMetricsSet::new(), 0),
+            batch.schema(),
+        );
+        let spill = |batches: Vec<RecordBatch>| {
+            manager
+                .spill_record_batch_iter_and_return_max_batch_memory(
+                    batches.into_iter().map(Ok::<_, DataFusionError>),
+                    "Test",
+                )
+                .map(|run| run.unwrap())
+        };
+
+        let (file, written) = spill(vec![batch])?;
+        let read = collect(manager.read_spill_as_stream(file, Some(written))?).await?;
+        let read = &read[0];
+        let held = get_record_batch_memory_size(read);
+        let sliced = read.get_sliced_size()?;
+        assert!(
+            sliced.abs_diff(held) < held / 10,
+            "{sliced} bytes counted for {held} held"
+        );
+
+        let half = read.num_rows() / 2;
+        let halves = vec![read.slice(0, half), read.slice(half, half)];
+        let (_, written_halves) = spill(halves)?;
+        assert!(
+            written_halves < written * 6 / 10,
+            "a half counts {written_halves} bytes, the whole {written}"
+        );
+        Ok(())
+    }
+
+    /// `concat` lists a buffer that its inputs share once for each of them.
+    #[test]
+    fn sliced_size_counts_a_repeated_view_buffer_once() -> Result<()> {
+        let batch = string_view_batch(1024);
+        let twice = concat_batches(&batch.schema(), [&batch, &batch])?;
+        let views = 6 * 1024 * size_of::<u128>();
+        assert_eq!(twice.get_sliced_size()?, batch.get_sliced_size()? + views);
+        Ok(())
+    }
+
     #[test]
     fn check_sliced_size_for_string_view_array() -> Result<()> {
         let array_length = 50;
@@ -486,11 +582,12 @@ mod tests {
         )
         .unwrap();
 
-        // We did not slice the batch, so these two memory size should be equal
-        assert_eq!(
-            batch.get_sliced_size().unwrap(),
-            get_record_batch_memory_size(&batch)
-        );
+        // The views, and the bytes of the long strings without the spare capacity
+        // of the buffer that holds them
+        let views = array_length * size_of::<u128>();
+        let long_strings = array_length / 2 * long_len;
+        assert_eq!(batch.get_sliced_size()?, views + long_strings);
+        assert!(batch.get_sliced_size()? <= get_record_batch_memory_size(&batch));
 
         // Slice the batch into half
         let half_batch = batch.slice(0, array_length / 2);
@@ -499,11 +596,8 @@ mod tests {
             half_batch.get_sliced_size().unwrap()
                 < get_record_batch_memory_size(&half_batch)
         );
-        // `get_slice_memory_size` accounts for the retained
-        // variadic data buffers as well, so it matches `get_sliced_size`
-        let data = arrow::array::Array::to_data(&half_batch.column(0));
-        let views_sliced_size = data.get_slice_memory_size()?;
-        assert_eq!(views_sliced_size, half_batch.get_sliced_size().unwrap());
+        // Slicing keeps the data buffers, so only the views are fewer
+        assert_eq!(half_batch.get_sliced_size()?, views / 2 + long_strings);
 
         Ok(())
     }

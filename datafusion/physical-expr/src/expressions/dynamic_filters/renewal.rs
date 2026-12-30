@@ -2,19 +2,25 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-//! Copies of the dynamic filters of a plan for another run of it.
+//! Copies of the dynamic filters of a plan for another run of it, and of what
+//! else its nodes and expressions share.
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
 use datafusion_common::Result;
-use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
+use datafusion_common::tree_node::{
+    Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
+};
+use datafusion_expr::physical_planning_context::ScalarSubqueryResults;
 use parking_lot::RwLock;
 use tokio::sync::watch;
 
 use super::{DerivedCaches, DynamicFilterPhysicalExpr, EXPR_ID_SOURCE, new_cache};
 use crate::PhysicalExpr;
+use crate::scalar_subquery::ScalarSubqueryExpr;
 
 /// Replaces the dynamic filters of the expressions of one plan by filters of
 /// a copy of the plan. Two instances of a filter, such as the one that a sort
@@ -23,10 +29,20 @@ use crate::PhysicalExpr;
 ///
 /// The filters replaced must be as planning left them: a new filter starts
 /// with the expression that the one it replaces holds.
+///
+/// What else the nodes of a plan share is replaced alike, once for the whole
+/// copy: the results of its scalar subqueries, which the expressions that
+/// read them hold too, and what nodes share among themselves
+/// ([`Self::shared`]).
 #[derive(Debug, Default)]
 pub struct FilterRenewal {
     /// An instance of each new filter, by the id of the one it replaces.
     filters: HashMap<u64, DynamicFilterPhysicalExpr>,
+    /// Containers of the results of scalar subqueries, with the new ones.
+    results: Vec<(ScalarSubqueryResults, ScalarSubqueryResults)>,
+    /// What replaces a value that nodes share, by the address of that value,
+    /// which the plan that is copied keeps alive.
+    shared: HashMap<usize, Arc<dyn Any + Send + Sync>>,
 }
 
 impl FilterRenewal {
@@ -43,22 +59,67 @@ impl FilterRenewal {
         Arc::new(new.instance_with_children_of(filter))
     }
 
-    /// `expr` with its dynamic filters replaced: `expr` itself if it has none.
+    /// The container that replaces `results`.
+    pub fn results(&mut self, results: &ScalarSubqueryResults) -> ScalarSubqueryResults {
+        if let Some((_, new)) = self.results.iter().find(|(old, _)| old == results) {
+            return new.clone();
+        }
+        let new = results.for_another_run();
+        self.results.push((results.clone(), new.clone()));
+        new
+    }
+
+    /// The value that replaces `value`, which nodes of the plan share: `new`
+    /// makes it for the first of them.
+    pub fn shared<T: Any + Send + Sync>(
+        &mut self,
+        value: &Arc<T>,
+        new: impl FnOnce() -> T,
+    ) -> Arc<T> {
+        let address = Arc::as_ptr(value).addr();
+        let known = self.shared.get(&address).cloned();
+        if let Some(known) = known.and_then(|known| known.downcast::<T>().ok()) {
+            return known;
+        }
+        let new = Arc::new(new());
+        let shared = Arc::clone(&new) as Arc<dyn Any + Send + Sync>;
+        self.shared.insert(address, shared);
+        new
+    }
+
+    /// Whether the plan has scalar subqueries.
+    pub fn has_results(&self) -> bool {
+        !self.results.is_empty()
+    }
+
+    /// Whether `expr` reads a result where the plan that is copied has it.
+    pub fn reads_replaced_results(&self, expr: &Arc<dyn PhysicalExpr>) -> Result<bool> {
+        let replaced = |expr: &ScalarSubqueryExpr| {
+            let mut results = self.results.iter();
+            results.any(|(old, _)| old == expr.results())
+        };
+        expr.exists(|expr| Ok(expr.downcast_ref().is_some_and(replaced)))
+    }
+
+    /// `expr` with its dynamic filters and the results that it reads replaced:
+    /// `expr` itself if it has none.
     pub fn expr(
         &mut self,
         expr: &Arc<dyn PhysicalExpr>,
     ) -> Result<Arc<dyn PhysicalExpr>> {
         Arc::clone(expr)
             .transform_down(|expr| {
-                Ok(match expr.downcast_ref::<DynamicFilterPhysicalExpr>() {
-                    // What the filter has below it are columns, for its bounds.
-                    Some(filter) => Transformed::new(
-                        self.filter(filter) as Arc<dyn PhysicalExpr>,
-                        true,
-                        datafusion_common::tree_node::TreeNodeRecursion::Jump,
-                    ),
-                    None => Transformed::no(expr),
-                })
+                // What a filter has below it are columns, for its bounds.
+                let new: Arc<dyn PhysicalExpr> = if let Some(filter) = expr.downcast_ref()
+                {
+                    self.filter(filter)
+                } else if let Some(subquery) = expr.downcast_ref::<ScalarSubqueryExpr>() {
+                    let results = self.results(subquery.results());
+                    Arc::new(subquery.with_results(results))
+                } else {
+                    return Ok(Transformed::no(expr));
+                };
+                Ok(Transformed::new(new, true, TreeNodeRecursion::Jump))
             })
             .data()
     }

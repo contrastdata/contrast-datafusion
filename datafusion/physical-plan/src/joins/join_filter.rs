@@ -5,7 +5,8 @@
 use crate::fingerprint::{Fingerprinter, NoFingerprint};
 use crate::joins::utils::ColumnIndex;
 use arrow::datatypes::SchemaRef;
-use datafusion_common::JoinSide;
+use datafusion_common::{JoinSide, Result};
+use datafusion_physical_expr::expressions::FilterRenewal;
 use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
 use std::{fmt::Display, sync::Arc};
 
@@ -50,6 +51,15 @@ impl JoinFilter {
         }
         state.write_schema(schema);
         Ok(())
+    }
+
+    /// The filter for a copy of the join, for another run.
+    pub(crate) fn renewed(&self, renewal: &mut FilterRenewal) -> Result<Self> {
+        Ok(Self {
+            expression: renewal.expr(&self.expression)?,
+            column_indices: self.column_indices.clone(),
+            schema: Arc::clone(&self.schema),
+        })
     }
 
     /// Creates new JoinFilter

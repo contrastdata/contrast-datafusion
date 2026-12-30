@@ -191,6 +191,15 @@ impl ScalarSubqueryResults {
         Ok(())
     }
 
+    /// A container for another run of the plan that this one is of: it has
+    /// the estimates of this one, and no results.
+    pub fn for_another_run(&self) -> Self {
+        Self {
+            slots: Self::new(self.slots.len()).slots,
+            estimates: Arc::clone(&self.estimates),
+        }
+    }
+
     /// Clears all populated results so the container can be reused.
     pub fn clear(&self) {
         for slot in self.slots.iter() {

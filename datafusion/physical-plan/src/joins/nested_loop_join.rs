@@ -663,8 +663,10 @@ impl ExecutionPlan for NestedLoopJoinExec {
     fn renewed(
         &self,
         mut children: Vec<Arc<dyn ExecutionPlan>>,
-        _renewal: &mut datafusion_physical_expr::expressions::FilterRenewal,
+        renewal: &mut datafusion_physical_expr::expressions::FilterRenewal,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        let filter = self.filter.as_ref();
+        let filter = filter.map(|filter| filter.renewed(renewal)).transpose()?;
         let right = children.swap_remove(1);
         Ok(Some(Arc::new(Self {
             left: children.swap_remove(0),
@@ -672,7 +674,7 @@ impl ExecutionPlan for NestedLoopJoinExec {
                 right.output_partitioning().partition_count(),
             )),
             right,
-            filter: self.filter.clone(),
+            filter,
             join_type: self.join_type,
             join_schema: Arc::clone(&self.join_schema),
             build_side_data: Default::default(),
