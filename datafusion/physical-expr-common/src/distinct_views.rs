@@ -442,7 +442,8 @@ mod tests {
 
     #[test]
     fn a_large_array_is_evaluated_in_pieces() {
-        let repeated = |row: usize| format!("one of a few long strings {}", row % 7);
+        // Short enough to be inlined: equal strings then have equal views.
+        let repeated = |row: usize| format!("string {}", row % 7);
         let distinct = |row: usize| format!("a long string of its own {row}");
         let strings = |repeats: &[bool], rows: usize| -> ArrayRef {
             Arc::new(StringViewArray::from_iter((0..rows).map(|row| {
