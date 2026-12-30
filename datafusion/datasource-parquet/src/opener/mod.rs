@@ -2549,11 +2549,21 @@ impl RowGroupsPrunedParquetOpen {
             plans.after_decoding.is_some() || !plans.dynamic_after_decoding.is_empty();
         // What is read before a dynamic filter arrives is not filtered by it.
         // The exchanges above take a number of batches ahead, not of rows.
-        let full_batch = match &prepared.predicate {
-            Some(predicate) if awaits_dynamic_filter(predicate) => {
-                prepared.batch_size.min(MAX_ROWS_WHILE_PENDING)
-            }
-            _ => prepared.batch_size,
+        // And the decoder decodes whole batches of the row group wherever a
+        // row is selected: larger ones decode more of a sparse selection.
+        let full_batch = if prepared.batch_size > BOUNDED_BATCH_ROWS
+            && (prepared
+                .predicate
+                .as_ref()
+                .is_some_and(awaits_dynamic_filter)
+                || access_plan.is_sparse_for(
+                    prepared.batch_size,
+                    BOUNDED_BATCH_ROWS,
+                    rg_metadata,
+                )) {
+            BOUNDED_BATCH_ROWS
+        } else {
+            prepared.batch_size
         };
         let batch_size = match (&recorder, top_k_fetch) {
             (Some(r), Some(fetch)) if coalesce && r.observes_output() => {
@@ -2942,8 +2952,8 @@ fn row_group_bytes(rg_meta: &RowGroupMetaData) -> u64 {
 type ConstantColumns = HashMap<String, ScalarValue>;
 
 /// The most rows of a batch of a file that opens while a dynamic filter of the
-/// scan has still to arrive.
-const MAX_ROWS_WHILE_PENDING: usize = 8192;
+/// scan has still to arrive, or of which few rows are selected.
+const BOUNDED_BATCH_ROWS: usize = 8192;
 
 /// True when substituting `stats_constants` — the columns this file's
 /// statistics prove constant — is on its own enough to collapse `predicate`
@@ -5388,7 +5398,7 @@ mod test {
     #[tokio::test]
     async fn batches_are_bounded_while_a_dynamic_filter_is_pending() {
         let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
-        let rows = 3 * MAX_ROWS_WHILE_PENDING;
+        let rows = 3 * BOUNDED_BATCH_ROWS;
         let batch =
             record_batch!(("a", Int32, (0..rows as i32).collect::<Vec<_>>())).unwrap();
         let size =
@@ -5396,13 +5406,9 @@ mod test {
         let always = || Arc::new(Literal::new(ScalarValue::Boolean(Some(true)))) as _;
         let checking = logical2physical(&col("a").gt_eq(lit(0)), &batch.schema());
         for (filter, batch_size, expected) in [
-            (always(), 2 * MAX_ROWS_WHILE_PENDING, MAX_ROWS_WHILE_PENDING),
+            (always(), 2 * BOUNDED_BATCH_ROWS, BOUNDED_BATCH_ROWS),
             (always(), 100, 100),
-            (
-                checking,
-                2 * MAX_ROWS_WHILE_PENDING,
-                2 * MAX_ROWS_WHILE_PENDING,
-            ),
+            (checking, 2 * BOUNDED_BATCH_ROWS, 2 * BOUNDED_BATCH_ROWS),
         ] {
             let mut builder = ParquetMorselizerBuilder::new()
                 .with_store(Arc::clone(&store))

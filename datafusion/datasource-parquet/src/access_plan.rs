@@ -681,6 +681,35 @@ impl ParquetAccessPlan {
         Ok(Some(total_selection))
     }
 
+    /// Whether batches of `batch_size` rows decode over a quarter more rows of
+    /// this plan than batches of `smaller`.
+    ///
+    /// The decoder divides a row group into batches and decodes all rows of
+    /// each batch with a selected row.
+    pub(crate) fn is_sparse_for(
+        &self,
+        batch_size: usize,
+        smaller: usize,
+        row_group_meta_data: &[RowGroupMetaData],
+    ) -> bool {
+        let (mut rows, mut rows_of_smaller) = (0, 0);
+        for (access, row_group) in self.row_groups.iter().zip(row_group_meta_data) {
+            let num_rows = usize::try_from(row_group.num_rows()).unwrap_or(0);
+            match access {
+                RowGroupAccess::Skip => {}
+                RowGroupAccess::Scan => {
+                    rows += num_rows;
+                    rows_of_smaller += num_rows;
+                }
+                RowGroupAccess::Selection(selection) => {
+                    rows += rows_of_batches(selection, batch_size, num_rows);
+                    rows_of_smaller += rows_of_batches(selection, smaller, num_rows);
+                }
+            }
+        }
+        rows > rows_of_smaller + rows_of_smaller / 4
+    }
+
     /// Return an iterator over the row group indexes that should be scanned
     pub fn row_group_index_iter(&self) -> impl Iterator<Item = usize> + '_ {
         self.row_groups
@@ -973,6 +1002,40 @@ impl PreparedAccessPlan {
             .map(|rg| rg.selection.row_group_index())
             .collect()
     }
+}
+
+/// The rows of the batches of `batch_size` rows, of a row group of `num_rows`,
+/// in which `selection` selects a row.
+fn rows_of_batches(
+    selection: &RowSelection,
+    batch_size: usize,
+    num_rows: usize,
+) -> usize {
+    let mut rows = 0;
+    // The end of the last batch counted.
+    let mut counted = 0;
+    let mut count = |start: usize, end: usize| {
+        let start = (start / batch_size * batch_size).max(counted);
+        let end = end.next_multiple_of(batch_size).min(num_rows);
+        if start < end {
+            rows += end - start;
+            counted = end;
+        }
+    };
+    match selection.as_mask() {
+        Some(mask) => mask.set_slices().for_each(|(start, end)| count(start, end)),
+        None => {
+            let mut position = 0;
+            for selector in selection.iter() {
+                let end = position + selector.row_count;
+                if !selector.skip && position < end {
+                    count(position, end);
+                }
+                position = end;
+            }
+        }
+    }
+    rows
 }
 
 #[cfg(test)]
@@ -1895,5 +1958,38 @@ mod test {
 
         // RG 1 (emptied by the intersection) is stripped; RG 0/2/3 remain.
         assert_eq!(prepared.row_group_indexes(), vec![0, 2, 3]);
+    }
+
+    #[test]
+    fn a_selection_is_sparse_where_larger_batches_decode_more() {
+        // Row group 3 has 40 rows.
+        let runs = |runs: &[(usize, usize)]| {
+            RowSelection::from_consecutive_ranges(
+                runs.iter().map(|&(start, end)| start..end),
+                40,
+            )
+        };
+        for (selection, of_4, of_8) in [
+            (runs(&[(4, 8)]), 4, 8),
+            (runs(&[(5, 6), (7, 8), (30, 31)]), 8, 16),
+            (runs(&[(6, 26)]), 24, 32),
+            (runs(&[(0, 40)]), 40, 40),
+            (runs(&[]), 0, 0),
+        ] {
+            for selection in [selection.clone(), selection.force_mask()] {
+                assert_eq!(rows_of_batches(&selection, 4, 40), of_4);
+                assert_eq!(rows_of_batches(&selection, 8, 40), of_8);
+                assert_eq!(rows_of_batches(&selection, 64, 40), of_8.min(1) * 40);
+                let mut plan = ParquetAccessPlan::new_none(4);
+                plan.set(3, RowGroupAccess::Selection(selection));
+                assert_eq!(
+                    plan.is_sparse_for(8, 4, &ROW_GROUP_METADATA),
+                    4 * of_8 > 5 * of_4
+                );
+                // What is read in full outweighs a small selection.
+                plan.scan(2);
+                assert!(!plan.is_sparse_for(8, 4, &ROW_GROUP_METADATA));
+            }
+        }
     }
 }
