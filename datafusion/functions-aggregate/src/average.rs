@@ -41,7 +41,7 @@ use datafusion_functions_aggregate_common::aggregate::groups_accumulator::lanes:
 use datafusion_functions_aggregate_common::aggregate::groups_accumulator::nulls::{
     filtered_null_mask, set_nulls,
 };
-use datafusion_functions_aggregate_common::running::running_values;
+use datafusion_functions_aggregate_common::frames::{FrameState, primitive_frames};
 use datafusion_functions_aggregate_common::sliding::SlidingFloatSum;
 use datafusion_functions_aggregate_common::utils::DecimalAverager;
 use datafusion_macros::user_doc;
@@ -49,6 +49,7 @@ use log::debug;
 use std::fmt::Debug;
 use std::marker::PhantomData;
 use std::mem::{size_of, size_of_val};
+use std::ops::Range;
 use std::sync::Arc;
 
 make_udaf_expr_and_func!(
@@ -629,6 +630,34 @@ pub struct AvgAccumulator {
     count: u64,
 }
 
+impl FrameState for AvgAccumulator {
+    type Value = f64;
+    type Output = Float64Type;
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    fn add(&mut self, value: f64) -> Result<()> {
+        self.sum = Some(self.sum.unwrap_or_default() + value);
+        self.count += 1;
+        Ok(())
+    }
+
+    fn remove(&mut self, value: f64) -> Result<()> {
+        self.sum = self.sum.map(|sum| sum - value);
+        self.count -= 1;
+        Ok(())
+    }
+
+    fn result(&self) -> Result<Option<f64>> {
+        Ok(match self.sum {
+            Some(sum) if self.count > 0 => Some(sum / self.count as f64),
+            _ => None,
+        })
+    }
+}
+
 impl Accumulator for AvgAccumulator {
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
         let values = values[0].as_primitive::<Float64Type>();
@@ -640,20 +669,14 @@ impl Accumulator for AvgAccumulator {
         Ok(())
     }
 
-    fn update_batch_running(&mut self, values: &[ArrayRef]) -> Result<Option<ArrayRef>> {
-        let averages = running_values::<Float64Type, Float64Type>(
-            values[0].as_primitive(),
-            self.count > 0,
-            &DataType::Float64,
-            |value| {
-                if let Some(value) = value {
-                    *self.sum.get_or_insert(0.) += value;
-                    self.count += 1;
-                }
-                Ok(self.sum.unwrap_or_default() / self.count as f64)
-            },
-        )?;
-        Ok(Some(Arc::new(averages)))
+    fn evaluate_frames(
+        &mut self,
+        values: &[ArrayRef],
+        last: &Range<usize>,
+        frames: &[Range<usize>],
+    ) -> Result<Option<ArrayRef>> {
+        let values = values[0].as_primitive::<Float64Type>();
+        primitive_frames(self, values, last, frames, &DataType::Float64).map(Some)
     }
 
     fn evaluate(&mut self) -> Result<ScalarValue> {
@@ -715,12 +738,50 @@ struct SlidingFloatAvgAccumulator {
     sum: SlidingFloatSum,
 }
 
+impl SlidingFloatAvgAccumulator {
+    fn average(&self) -> Option<f64> {
+        let count = self.sum.count() as f64;
+        self.sum.value().map(|sum| sum / count)
+    }
+}
+
+impl FrameState for SlidingFloatAvgAccumulator {
+    type Value = f64;
+    type Output = Float64Type;
+
+    fn clear(&mut self) {
+        self.sum.clear();
+    }
+
+    fn add(&mut self, value: f64) -> Result<()> {
+        FrameState::add(&mut self.sum, value)
+    }
+
+    fn remove(&mut self, value: f64) -> Result<()> {
+        self.sum.remove(value)
+    }
+
+    fn result(&self) -> Result<Option<f64>> {
+        Ok(self.average())
+    }
+}
+
 impl Accumulator for SlidingFloatAvgAccumulator {
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
         for value in values[0].as_primitive::<Float64Type>().iter().flatten() {
             self.sum.add(value);
         }
         Ok(())
+    }
+
+    fn evaluate_frames(
+        &mut self,
+        values: &[ArrayRef],
+        last: &Range<usize>,
+        frames: &[Range<usize>],
+    ) -> Result<Option<ArrayRef>> {
+        let values = values[0].as_primitive::<Float64Type>();
+        primitive_frames(self, values, last, frames, &DataType::Float64).map(Some)
     }
 
     fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
@@ -735,10 +796,7 @@ impl Accumulator for SlidingFloatAvgAccumulator {
     }
 
     fn evaluate(&mut self) -> Result<ScalarValue> {
-        let count = self.sum.count() as f64;
-        Ok(ScalarValue::Float64(
-            self.sum.value().map(|sum| sum / count),
-        ))
+        Ok(ScalarValue::Float64(self.average()))
     }
 
     fn size(&self) -> usize {
@@ -870,6 +928,44 @@ where
     Some(sum)
 }
 
+impl<I, S, F, O> FrameState for DecimalAvgAccumulator<I, S, F, O>
+where
+    I: DecimalType + ArrowNumericType + Debug,
+    O: DecimalType + ArrowNumericType + Debug,
+    S: DecimalType + ArrowNumericType + Debug,
+    I::Native: Into<S::Native>,
+    F: Fn(S::Native, u64) -> Result<O::Native> + Send + Sync + 'static,
+{
+    type Value = I::Native;
+    type Output = O;
+
+    fn clear(&mut self) {
+        self.sum = None;
+        self.count = 0;
+    }
+
+    fn add(&mut self, value: I::Native) -> Result<()> {
+        let sum = self.sum.unwrap_or_default();
+        self.sum = Some(add_avg_sum::<I, S>(sum, value));
+        self.count += 1;
+        Ok(())
+    }
+
+    fn remove(&mut self, value: I::Native) -> Result<()> {
+        let sum = self.sum.unwrap_or_default();
+        self.sum = Some(sub_avg_sum::<I, S>(sum, value));
+        self.count -= 1;
+        Ok(())
+    }
+
+    fn result(&self) -> Result<Option<O::Native>> {
+        match self.sum {
+            Some(sum) if self.count > 0 => (self.avg_fn)(sum, self.count).map(Some),
+            _ => Ok(None),
+        }
+    }
+}
+
 impl<I, S, F, O> Accumulator for DecimalAvgAccumulator<I, S, F, O>
 where
     I: DecimalType + ArrowNumericType + Debug,
@@ -889,24 +985,15 @@ where
         Ok(())
     }
 
-    fn update_batch_running(&mut self, values: &[ArrayRef]) -> Result<Option<ArrayRef>> {
-        let averages = running_values::<I, O>(
-            values[0].as_primitive(),
-            self.count > 0,
-            &self.return_data_type,
-            |value| {
-                if let Some(value) = value {
-                    let sum = self.sum.unwrap_or_default();
-                    self.sum = Some(add_avg_sum::<I, S>(sum, value));
-                    self.count += 1;
-                }
-                match self.sum {
-                    Some(sum) if self.count > 0 => (self.avg_fn)(sum, self.count),
-                    _ => Ok(O::Native::default()),
-                }
-            },
-        )?;
-        Ok(Some(Arc::new(averages)))
+    fn evaluate_frames(
+        &mut self,
+        values: &[ArrayRef],
+        last: &Range<usize>,
+        frames: &[Range<usize>],
+    ) -> Result<Option<ArrayRef>> {
+        let values = values[0].as_primitive::<I>();
+        let data_type = self.return_data_type.clone();
+        primitive_frames(self, values, last, frames, &data_type).map(Some)
     }
 
     fn evaluate(&mut self) -> Result<ScalarValue> {

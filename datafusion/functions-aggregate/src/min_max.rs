@@ -28,10 +28,13 @@ use datafusion_expr::{
     function::AccumulatorArgs, udaf_default_return_field,
 };
 use datafusion_expr::{GroupsAccumulator, StatisticsArgs};
+use datafusion_functions_aggregate_common::frames::{
+    Extreme, sliding_extremes, supports_extremes,
+};
 use datafusion_macros::user_doc;
 use std::collections::VecDeque;
 use std::mem::{size_of, size_of_val};
-use std::ops::Deref;
+use std::ops::{Deref, Range};
 
 fn get_min_max_result_type(input_types: &[DataType]) -> Result<Vec<DataType>> {
     // make sure that the input types only has one element.
@@ -368,6 +371,19 @@ impl Accumulator for SlidingMaxAccumulator {
         Ok(())
     }
 
+    fn evaluate_frames(
+        &mut self,
+        values: &[ArrayRef],
+        last: &Range<usize>,
+        frames: &[Range<usize>],
+    ) -> Result<Option<ArrayRef>> {
+        if !supports_extremes(values[0].data_type()) {
+            return Ok(None);
+        }
+        // `values` still has the rows of `last`, so `moving_max` is not needed.
+        sliding_extremes(Extreme::Max, &values[0], last, frames).map(Some)
+    }
+
     fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
         // We assume that values are retracted in the order they were added, so
         // the retracted values must be the oldest elements of `moving_max`.
@@ -603,6 +619,19 @@ impl Accumulator for SlidingMinAccumulator {
             }
         }
         Ok(())
+    }
+
+    fn evaluate_frames(
+        &mut self,
+        values: &[ArrayRef],
+        last: &Range<usize>,
+        frames: &[Range<usize>],
+    ) -> Result<Option<ArrayRef>> {
+        if !supports_extremes(values[0].data_type()) {
+            return Ok(None);
+        }
+        // `values` still has the rows of `last`, so `moving_min` is not needed.
+        sliding_extremes(Extreme::Min, &values[0], last, frames).map(Some)
     }
 
     fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {

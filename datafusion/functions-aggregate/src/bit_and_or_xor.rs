@@ -28,8 +28,12 @@ use datafusion_expr::{
 
 use datafusion_doc::aggregate_doc_sections::DOC_SECTION_GENERAL;
 use datafusion_functions_aggregate_common::aggregate::groups_accumulator::prim_op::PrimitiveGroupsAccumulator;
+use datafusion_functions_aggregate_common::frames::{FrameState, primitive_frames};
 use datafusion_functions_aggregate_common::noop_accumulator::NoopAccumulator;
-use std::ops::{BitAndAssign, BitOrAssign, BitXorAssign};
+use datafusion_functions_aggregate_common::sliding::{
+    MergeableAccumulator, MergingAccumulator,
+};
+use std::ops::{BitAndAssign, BitOrAssign, BitXorAssign, Range};
 use std::sync::LazyLock;
 
 /// This macro helps create group accumulators based on bitwise operations typically used internally
@@ -70,21 +74,22 @@ macro_rules! accumulator_helper {
 
 /// AND, OR and XOR only supports a subset of numeric types
 ///
+/// `helper` is the macro that creates the accumulator for a type
 /// `args` is [AccumulatorArgs]
 /// `opr` is [BitwiseOperationType]
 /// `is_distinct` is boolean value indicating whether the operation is distinct or not.
 macro_rules! downcast_bitwise_accumulator {
-    ($args:ident, $opr:expr, $is_distinct: expr) => {
+    ($helper:ident, $args:ident, $opr:expr, $is_distinct: expr) => {
         match $args.return_field.data_type() {
             DataType::Null => Ok(Box::new(NoopAccumulator::default())),
-            DataType::Int8 => accumulator_helper!(Int8Type, $opr, $is_distinct),
-            DataType::Int16 => accumulator_helper!(Int16Type, $opr, $is_distinct),
-            DataType::Int32 => accumulator_helper!(Int32Type, $opr, $is_distinct),
-            DataType::Int64 => accumulator_helper!(Int64Type, $opr, $is_distinct),
-            DataType::UInt8 => accumulator_helper!(UInt8Type, $opr, $is_distinct),
-            DataType::UInt16 => accumulator_helper!(UInt16Type, $opr, $is_distinct),
-            DataType::UInt32 => accumulator_helper!(UInt32Type, $opr, $is_distinct),
-            DataType::UInt64 => accumulator_helper!(UInt64Type, $opr, $is_distinct),
+            DataType::Int8 => $helper!(Int8Type, $opr, $is_distinct),
+            DataType::Int16 => $helper!(Int16Type, $opr, $is_distinct),
+            DataType::Int32 => $helper!(Int32Type, $opr, $is_distinct),
+            DataType::Int64 => $helper!(Int64Type, $opr, $is_distinct),
+            DataType::UInt8 => $helper!(UInt8Type, $opr, $is_distinct),
+            DataType::UInt16 => $helper!(UInt16Type, $opr, $is_distinct),
+            DataType::UInt32 => $helper!(UInt32Type, $opr, $is_distinct),
+            DataType::UInt64 => $helper!(UInt64Type, $opr, $is_distinct),
             _ => {
                 not_impl_err!(
                     "{} not supported for {}: {}",
@@ -93,6 +98,21 @@ macro_rules! downcast_bitwise_accumulator {
                     $args.return_field.data_type()
                 )
             }
+        }
+    };
+}
+
+/// Merges the partial results of a frame if a value cannot be taken back out of `$opr`.
+macro_rules! sliding_accumulator_helper {
+    ($t:ty, $opr:expr, $is_distinct: expr) => {
+        match $opr {
+            BitwiseOperationType::And => Ok(Box::new(MergingAccumulator::new(
+                BitAndAccumulator::<$t>::default(),
+            ))),
+            BitwiseOperationType::Or => Ok(Box::new(MergingAccumulator::new(
+                BitOrAccumulator::<$t>::default(),
+            ))),
+            BitwiseOperationType::Xor => accumulator_helper!($t, $opr, $is_distinct),
         }
     };
 }
@@ -244,7 +264,24 @@ impl AggregateUDFImpl for BitwiseOperation {
     }
 
     fn accumulator(&self, acc_args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
-        downcast_bitwise_accumulator!(acc_args, self.operation, acc_args.is_distinct)
+        downcast_bitwise_accumulator!(
+            accumulator_helper,
+            acc_args,
+            self.operation,
+            acc_args.is_distinct
+        )
+    }
+
+    fn create_sliding_accumulator(
+        &self,
+        args: AccumulatorArgs,
+    ) -> Result<Box<dyn Accumulator>> {
+        downcast_bitwise_accumulator!(
+            sliding_accumulator_helper,
+            args,
+            self.operation,
+            args.is_distinct
+        )
     }
 
     fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
@@ -343,9 +380,58 @@ impl<T: ArrowNumericType> std::fmt::Debug for BitAndAccumulator<T> {
     }
 }
 
+impl<T: ArrowNumericType> Clone for BitAndAccumulator<T> {
+    fn clone(&self) -> Self {
+        Self { value: self.value }
+    }
+}
+
 impl<T: ArrowNumericType> Default for BitAndAccumulator<T> {
     fn default() -> Self {
         Self { value: None }
+    }
+}
+
+impl<T: ArrowNumericType> FrameState for BitAndAccumulator<T>
+where
+    T::Native: std::ops::BitAnd<Output = T::Native>,
+{
+    type Value = T::Native;
+    type Output = T;
+
+    fn clear(&mut self) {
+        self.value = None;
+    }
+
+    fn add(&mut self, value: T::Native) -> Result<()> {
+        self.value = Some(self.value.map_or(value, |all| all & value));
+        Ok(())
+    }
+
+    fn result(&self) -> Result<Option<T::Native>> {
+        Ok(self.value)
+    }
+}
+
+impl<T: ArrowNumericType> MergeableAccumulator for BitAndAccumulator<T>
+where
+    T::Native: std::ops::BitAnd<Output = T::Native>,
+{
+    fn merge_from(&mut self, other: &Self) {
+        self.value = match (self.value, other.value) {
+            (Some(value), Some(other)) => Some(value & other),
+            (value, other) => value.or(other),
+        };
+    }
+
+    fn evaluate_merging_frames(
+        merging: &mut MergingAccumulator<Self>,
+        values: &[ArrayRef],
+        last: &Range<usize>,
+        frames: &[Range<usize>],
+    ) -> Result<Option<ArrayRef>> {
+        let values = values[0].as_primitive::<T>();
+        primitive_frames(merging, values, last, frames, &T::DATA_TYPE).map(Some)
     }
 }
 
@@ -359,6 +445,16 @@ where
             *v = *v & x;
         }
         Ok(())
+    }
+
+    fn evaluate_frames(
+        &mut self,
+        values: &[ArrayRef],
+        last: &Range<usize>,
+        frames: &[Range<usize>],
+    ) -> Result<Option<ArrayRef>> {
+        let values = values[0].as_primitive::<T>();
+        primitive_frames(self, values, last, frames, &T::DATA_TYPE).map(Some)
     }
 
     fn evaluate(&mut self) -> Result<ScalarValue> {
@@ -388,9 +484,58 @@ impl<T: ArrowNumericType> std::fmt::Debug for BitOrAccumulator<T> {
     }
 }
 
+impl<T: ArrowNumericType> Clone for BitOrAccumulator<T> {
+    fn clone(&self) -> Self {
+        Self { value: self.value }
+    }
+}
+
 impl<T: ArrowNumericType> Default for BitOrAccumulator<T> {
     fn default() -> Self {
         Self { value: None }
+    }
+}
+
+impl<T: ArrowNumericType> FrameState for BitOrAccumulator<T>
+where
+    T::Native: std::ops::BitOr<Output = T::Native>,
+{
+    type Value = T::Native;
+    type Output = T;
+
+    fn clear(&mut self) {
+        self.value = None;
+    }
+
+    fn add(&mut self, value: T::Native) -> Result<()> {
+        self.value = Some(self.value.map_or(value, |all| all | value));
+        Ok(())
+    }
+
+    fn result(&self) -> Result<Option<T::Native>> {
+        Ok(self.value)
+    }
+}
+
+impl<T: ArrowNumericType> MergeableAccumulator for BitOrAccumulator<T>
+where
+    T::Native: std::ops::BitOr<Output = T::Native>,
+{
+    fn merge_from(&mut self, other: &Self) {
+        self.value = match (self.value, other.value) {
+            (Some(value), Some(other)) => Some(value | other),
+            (value, other) => value.or(other),
+        };
+    }
+
+    fn evaluate_merging_frames(
+        merging: &mut MergingAccumulator<Self>,
+        values: &[ArrayRef],
+        last: &Range<usize>,
+        frames: &[Range<usize>],
+    ) -> Result<Option<ArrayRef>> {
+        let values = values[0].as_primitive::<T>();
+        primitive_frames(merging, values, last, frames, &T::DATA_TYPE).map(Some)
     }
 }
 
@@ -404,6 +549,16 @@ where
             *v = *v | x;
         }
         Ok(())
+    }
+
+    fn evaluate_frames(
+        &mut self,
+        values: &[ArrayRef],
+        last: &Range<usize>,
+        frames: &[Range<usize>],
+    ) -> Result<Option<ArrayRef>> {
+        let values = values[0].as_primitive::<T>();
+        primitive_frames(self, values, last, frames, &T::DATA_TYPE).map(Some)
     }
 
     fn evaluate(&mut self) -> Result<ScalarValue> {
@@ -446,6 +601,34 @@ impl<T: ArrowNumericType> Default for BitXorAccumulator<T> {
     }
 }
 
+impl<T: ArrowNumericType> FrameState for BitXorAccumulator<T>
+where
+    T::Native: std::ops::BitXor<Output = T::Native>,
+{
+    type Value = T::Native;
+    type Output = T;
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    fn add(&mut self, value: T::Native) -> Result<()> {
+        self.value = self.value ^ value;
+        self.non_null_count += 1;
+        Ok(())
+    }
+
+    fn remove(&mut self, value: T::Native) -> Result<()> {
+        self.value = self.value ^ value;
+        self.non_null_count -= 1;
+        Ok(())
+    }
+
+    fn result(&self) -> Result<Option<T::Native>> {
+        Ok((self.non_null_count > 0).then_some(self.value))
+    }
+}
+
 impl<T: ArrowNumericType> Accumulator for BitXorAccumulator<T>
 where
     T::Native: std::ops::BitXor<Output = T::Native>,
@@ -470,6 +653,16 @@ where
 
     fn supports_retract_batch(&self) -> bool {
         true
+    }
+
+    fn evaluate_frames(
+        &mut self,
+        values: &[ArrayRef],
+        last: &Range<usize>,
+        frames: &[Range<usize>],
+    ) -> Result<Option<ArrayRef>> {
+        let values = values[0].as_primitive::<T>();
+        primitive_frames(self, values, last, frames, &T::DATA_TYPE).map(Some)
     }
 
     fn evaluate(&mut self) -> Result<ScalarValue> {

@@ -5,6 +5,7 @@
 //! Defines physical expressions that can evaluated at runtime during query execution
 
 use std::mem::size_of_val;
+use std::ops::Range;
 
 use arrow::array::ArrayRef;
 use arrow::array::BooleanArray;
@@ -25,7 +26,10 @@ use datafusion_expr::{
 };
 
 use datafusion_functions_aggregate_common::aggregate::groups_accumulator::bool_op::BooleanGroupsAccumulator;
+use datafusion_functions_aggregate_common::frames::{Extreme, growing_extremes};
 use datafusion_macros::user_doc;
+
+use crate::min_max::{SlidingMaxAccumulator, SlidingMinAccumulator};
 
 // returns the new value after bool_and/bool_or with the new values, taking nullability into account
 macro_rules! typed_bool_and_or_batch {
@@ -144,6 +148,15 @@ impl AggregateUDFImpl for BoolAnd {
         true
     }
 
+    fn create_sliding_accumulator(
+        &self,
+        _args: AccumulatorArgs,
+    ) -> Result<Box<dyn Accumulator>> {
+        Ok(Box::new(SlidingMinAccumulator::try_new(
+            &DataType::Boolean,
+        )?))
+    }
+
     fn create_groups_accumulator(
         &self,
         args: AccumulatorArgs,
@@ -178,6 +191,24 @@ impl AggregateUDFImpl for BoolAnd {
     }
 }
 
+/// [`Accumulator::evaluate_frames`] in frames that only grow. False is the least boolean, so
+/// whether all are true is the least of them, and whether any is true the greatest.
+fn evaluate_growing_frames(
+    extreme: Extreme,
+    acc: &mut Option<bool>,
+    values: &[ArrayRef],
+    last: &Range<usize>,
+    frames: &[Range<usize>],
+) -> Result<Option<ArrayRef>> {
+    let mut best = ScalarValue::Boolean(*acc);
+    let results = growing_extremes(extreme, &mut best, &values[0], last, frames)?;
+    let ScalarValue::Boolean(best) = best else {
+        return internal_err!("the greatest boolean is a {}", best.data_type());
+    };
+    *acc = best;
+    Ok(Some(results))
+}
+
 #[derive(Debug, Default)]
 struct BoolAndAccumulator {
     acc: Option<bool>,
@@ -193,6 +224,15 @@ impl Accumulator for BoolAndAccumulator {
             _ => unreachable!(),
         };
         Ok(())
+    }
+
+    fn evaluate_frames(
+        &mut self,
+        values: &[ArrayRef],
+        last: &Range<usize>,
+        frames: &[Range<usize>],
+    ) -> Result<Option<ArrayRef>> {
+        evaluate_growing_frames(Extreme::Min, &mut self.acc, values, last, frames)
     }
 
     fn evaluate(&mut self) -> Result<ScalarValue> {
@@ -278,6 +318,15 @@ impl AggregateUDFImpl for BoolOr {
         true
     }
 
+    fn create_sliding_accumulator(
+        &self,
+        _args: AccumulatorArgs,
+    ) -> Result<Box<dyn Accumulator>> {
+        Ok(Box::new(SlidingMaxAccumulator::try_new(
+            &DataType::Boolean,
+        )?))
+    }
+
     fn create_groups_accumulator(
         &self,
         args: AccumulatorArgs,
@@ -328,6 +377,15 @@ impl Accumulator for BoolOrAccumulator {
             _ => unreachable!(),
         };
         Ok(())
+    }
+
+    fn evaluate_frames(
+        &mut self,
+        values: &[ArrayRef],
+        last: &Range<usize>,
+        frames: &[Range<usize>],
+    ) -> Result<Option<ArrayRef>> {
+        evaluate_growing_frames(Extreme::Max, &mut self.acc, values, last, frames)
     }
 
     fn evaluate(&mut self) -> Result<ScalarValue> {

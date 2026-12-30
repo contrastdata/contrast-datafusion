@@ -19,6 +19,7 @@ use datafusion_expr::{
     function::{AccumulatorArgs, StateFieldsArgs},
     utils::{AggregateOrderSensitivity, format_state_name},
 };
+use datafusion_functions_aggregate_common::frames::{FrameState, primitive_frames};
 use datafusion_functions_aggregate_common::sliding::{
     MergeableAccumulator, MergingAccumulator,
 };
@@ -28,6 +29,7 @@ use datafusion_functions_aggregate_common::{
 };
 use datafusion_macros::user_doc;
 use std::mem::{size_of, size_of_val};
+use std::ops::Range;
 use std::{fmt::Debug, sync::Arc};
 
 make_udaf_expr_and_func!(
@@ -321,6 +323,37 @@ impl VarianceAccumulator {
     pub fn get_m2(&self) -> f64 {
         self.m2
     }
+
+    fn variance(&self) -> Option<f64> {
+        let count = match self.stats_type {
+            StatsType::Population => self.count,
+            StatsType::Sample => self.count.saturating_sub(1),
+        };
+        // The variance of one value is exactly zero, whatever the value is.
+        match self.count {
+            0 => None,
+            1 => (self.stats_type == StatsType::Population).then_some(0.0),
+            _ => Some(self.m2 / count as f64),
+        }
+    }
+}
+
+impl FrameState for VarianceAccumulator {
+    type Value = f64;
+    type Output = Float64Type;
+
+    fn clear(&mut self) {
+        (self.count, self.mean, self.m2) = (0, 0.0, 0.0);
+    }
+
+    fn add(&mut self, value: f64) -> Result<()> {
+        (self.count, self.mean, self.m2) = update(self.count, self.mean, self.m2, value);
+        Ok(())
+    }
+
+    fn result(&self) -> Result<Option<f64>> {
+        Ok(self.variance())
+    }
 }
 
 #[inline]
@@ -386,6 +419,16 @@ impl MergeableAccumulator for VarianceAccumulator {
             );
         }
     }
+
+    fn evaluate_merging_frames(
+        merging: &mut MergingAccumulator<Self>,
+        values: &[ArrayRef],
+        last: &Range<usize>,
+        frames: &[Range<usize>],
+    ) -> Result<Option<ArrayRef>> {
+        let values = as_float64_array(&values[0])?;
+        primitive_frames(merging, values, last, frames, &DataType::Float64).map(Some)
+    }
 }
 
 impl Accumulator for VarianceAccumulator {
@@ -405,6 +448,16 @@ impl Accumulator for VarianceAccumulator {
         }
 
         Ok(())
+    }
+
+    fn evaluate_frames(
+        &mut self,
+        values: &[ArrayRef],
+        last: &Range<usize>,
+        frames: &[Range<usize>],
+    ) -> Result<Option<ArrayRef>> {
+        let values = as_float64_array(&values[0])?;
+        primitive_frames(self, values, last, frames, &DataType::Float64).map(Some)
     }
 
     fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
@@ -440,28 +493,7 @@ impl Accumulator for VarianceAccumulator {
     }
 
     fn evaluate(&mut self) -> Result<ScalarValue> {
-        let count = match self.stats_type {
-            StatsType::Population => self.count,
-            StatsType::Sample => {
-                if self.count > 0 {
-                    self.count - 1
-                } else {
-                    self.count
-                }
-            }
-        };
-
-        Ok(ScalarValue::Float64(match self.count {
-            0 => None,
-            1 => {
-                if self.stats_type == StatsType::Population {
-                    Some(0.0)
-                } else {
-                    None
-                }
-            }
-            _ => Some(self.m2 / count as f64),
-        }))
+        Ok(ScalarValue::Float64(self.variance()))
     }
 
     fn size(&self) -> usize {

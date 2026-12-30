@@ -6,6 +6,7 @@
 
 use std::fmt::Debug;
 use std::mem::size_of_val;
+use std::ops::Range;
 use std::sync::Arc;
 
 use arrow::array::{
@@ -21,6 +22,7 @@ use arrow::{
 use datafusion_expr::DistinctHandling;
 use datafusion_expr::{EmitTo, GroupSelection, GroupsAccumulator};
 use datafusion_functions_aggregate_common::aggregate::groups_accumulator::accumulate::accumulate_multiple;
+use datafusion_functions_aggregate_common::frames::{FrameState, float_pair_frames};
 use datafusion_functions_aggregate_common::sliding::{
     MergeableAccumulator, MergingAccumulator,
 };
@@ -183,11 +185,63 @@ impl CorrelationAccumulator {
     }
 }
 
+impl FrameState for CorrelationAccumulator {
+    type Value = (f64, f64);
+    type Output = Float64Type;
+
+    fn clear(&mut self) {
+        self.covar.clear();
+        self.stddev1.clear();
+        self.stddev2.clear();
+    }
+
+    fn add(&mut self, (value1, value2): (f64, f64)) -> Result<()> {
+        self.covar.add((value1, value2))?;
+        self.stddev1.add(value1)?;
+        self.stddev2.add(value2)
+    }
+
+    fn result(&self) -> Result<Option<f64>> {
+        // First check if we have NaN values by examining the internal state
+        // This handles the case where both inputs are NaN even with count=1
+        let mean1 = self.covar.get_mean1();
+        let mean2 = self.covar.get_mean2();
+
+        // If both means are NaN, then both input columns contain only NaN values
+        if mean1.is_nan() && mean2.is_nan() {
+            return Ok(Some(f64::NAN));
+        }
+        if mean1.is_nan() || mean2.is_nan() || self.covar.get_count() < 2 {
+            return Ok(None);
+        }
+
+        match (
+            self.covar.result()?,
+            self.stddev1.result()?,
+            self.stddev2.result()?,
+        ) {
+            (Some(c), Some(s1), Some(s2)) if s1 != 0_f64 && s2 != 0_f64 => {
+                Ok(Some(c / s1 / s2))
+            }
+            _ => Ok(None),
+        }
+    }
+}
+
 impl MergeableAccumulator for CorrelationAccumulator {
     fn merge_from(&mut self, other: &Self) {
         self.covar.merge_from(&other.covar);
         self.stddev1.merge_from(&other.stddev1);
         self.stddev2.merge_from(&other.stddev2);
+    }
+
+    fn evaluate_merging_frames(
+        merging: &mut MergingAccumulator<Self>,
+        values: &[ArrayRef],
+        last: &Range<usize>,
+        frames: &[Range<usize>],
+    ) -> Result<Option<ArrayRef>> {
+        float_pair_frames(merging, values, last, frames).map(Some)
     }
 }
 
@@ -215,36 +269,7 @@ impl Accumulator for CorrelationAccumulator {
     }
 
     fn evaluate(&mut self) -> Result<ScalarValue> {
-        let covar = self.covar.evaluate()?;
-        let stddev1 = self.stddev1.evaluate()?;
-        let stddev2 = self.stddev2.evaluate()?;
-
-        // First check if we have NaN values by examining the internal state
-        // This handles the case where both inputs are NaN even with count=1
-        let mean1 = self.covar.get_mean1();
-        let mean2 = self.covar.get_mean2();
-
-        // If both means are NaN, then both input columns contain only NaN values
-        if mean1.is_nan() && mean2.is_nan() {
-            return Ok(ScalarValue::Float64(Some(f64::NAN)));
-        }
-        let n = self.covar.get_count();
-        if mean1.is_nan() || mean2.is_nan() || n < 2 {
-            return Ok(ScalarValue::Float64(None));
-        }
-
-        if let ScalarValue::Float64(Some(c)) = covar
-            && let ScalarValue::Float64(Some(s1)) = stddev1
-            && let ScalarValue::Float64(Some(s2)) = stddev2
-        {
-            if s1 == 0_f64 || s2 == 0_f64 {
-                return Ok(ScalarValue::Float64(None));
-            } else {
-                return Ok(ScalarValue::Float64(Some(c / s1 / s2)));
-            }
-        }
-
-        Ok(ScalarValue::Float64(None))
+        self.result().map(ScalarValue::Float64)
     }
 
     fn size(&self) -> usize {
@@ -288,6 +313,15 @@ impl Accumulator for CorrelationAccumulator {
         self.stddev1.merge_batch(&states_s1)?;
         self.stddev2.merge_batch(&states_s2)?;
         Ok(())
+    }
+
+    fn evaluate_frames(
+        &mut self,
+        values: &[ArrayRef],
+        last: &Range<usize>,
+        frames: &[Range<usize>],
+    ) -> Result<Option<ArrayRef>> {
+        float_pair_frames(self, values, last, frames).map(Some)
     }
 
     fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {

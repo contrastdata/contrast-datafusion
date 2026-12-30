@@ -4073,6 +4073,312 @@ mod tests {
             Ok(())
         }
 
+        /// The rows of the frame of `row`, which is one of `partition`, by the definition of
+        /// its bounds. The rows are in ascending order of `order_by`, nulls first.
+        fn frame_of(
+            frame: &WindowFrame,
+            partition: &std::ops::Range<usize>,
+            order_by: &[ArrayRef],
+            row: usize,
+        ) -> std::ops::Range<usize> {
+            let is_peer = |other: usize| {
+                order_by.iter().all(|column| {
+                    column.slice(row, 1).to_data() == column.slice(other, 1).to_data()
+                })
+            };
+            let offset = |value: &ScalarValue| match value {
+                ScalarValue::UInt64(Some(x)) => Some(*x as i64),
+                ScalarValue::Int32(Some(x)) => Some(i64::from(*x)),
+                _ => None,
+            };
+            // How far the bound is after the row, `None` if it is unbounded
+            let distance = |bound: &WindowFrameBound| match bound {
+                WindowFrameBound::Preceding(x) => offset(x).map(|x| -x),
+                WindowFrameBound::CurrentRow => Some(0),
+                WindowFrameBound::Following(x) => offset(x),
+            };
+            let bounds = [&frame.start_bound, &frame.end_bound].map(distance);
+            let order = order_by[0].as_primitive_opt::<arrow::datatypes::Int32Type>();
+            let holds = |other: usize| {
+                let [start, end] = bounds;
+                let position = match frame.units {
+                    WindowFrameUnits::Rows => other as i64 - row as i64,
+                    _ if is_peer(other) => 0,
+                    WindowFrameUnits::Groups => {
+                        unreachable!("not in this test")
+                    }
+                    WindowFrameUnits::Range => match order {
+                        Some(order)
+                            if order_by.len() == 1
+                                && order.is_valid(row)
+                                && order.is_valid(other) =>
+                        {
+                            i64::from(order.value(other)) - i64::from(order.value(row))
+                        }
+                        _ if other < row => i64::MIN,
+                        _ => i64::MAX,
+                    },
+                };
+                // For a null, all offsets lead to its peers.
+                let is_null = frame.units == WindowFrameUnits::Range
+                    && order.is_some_and(|order| order.is_null(row));
+                let [start, end] =
+                    [start, end].map(|x| x.map(|x| if is_null { 0 } else { x }));
+                start.is_none_or(|x| position >= x) && end.is_none_or(|x| position <= x)
+            };
+            let start = partition.clone().find(|&x| holds(x)).unwrap_or(row);
+            let len = partition.clone().filter(|&x| holds(x)).count();
+            start..start + len
+        }
+
+        /// Aggregates over frames of all kinds against a new accumulator for each row, updated
+        /// with the rows of its frame at once
+        #[tokio::test]
+        async fn aggregates_match_an_accumulator_per_frame() -> Result<()> {
+            use WindowFrameBound::{CurrentRow, Following, Preceding};
+            use datafusion_expr::AggregateUDF;
+            use datafusion_functions_aggregate::approx_distinct::approx_distinct_udaf;
+            use datafusion_functions_aggregate::bit_and_or_xor::{
+                bit_and_udaf, bit_or_udaf, bit_xor_udaf,
+            };
+            use datafusion_functions_aggregate::bool_and_or::{
+                bool_and_udaf, bool_or_udaf,
+            };
+            use datafusion_functions_aggregate::correlation::corr_udaf;
+            use datafusion_functions_aggregate::covariance::covar_samp_udaf;
+            use datafusion_functions_aggregate::median::median_udaf;
+            use datafusion_functions_aggregate::stddev::stddev_udaf;
+            use datafusion_functions_aggregate::variance::var_pop_udaf;
+
+            let input = input()?;
+            let keys = [col("k1", &schema())?, col("k2", &schema())?]
+                .iter()
+                .map(|e| e.evaluate(&input)?.into_array(input.num_rows()))
+                .collect::<Result<Vec<_>>>()?;
+            let partitions = arrow::compute::partition(&keys)?.ranges();
+
+            let v = col("v", &schema())?;
+            let cast_v = |to| cast(Arc::clone(&v), &schema(), to);
+            let float = cast_v(DataType::Float64)?;
+            let decimal = cast_v(DataType::Decimal128(10, 2))?;
+            let string = cast_v(DataType::Utf8View)?;
+            let floats = vec![
+                Arc::clone(&float),
+                cast(col("o", &schema())?, &schema(), DataType::Float64)?,
+            ];
+            let one = lit(ScalarValue::Int64(Some(1)));
+            type Case = (Arc<AggregateUDF>, Vec<Arc<dyn PhysicalExpr>>);
+            let cases: Vec<Case> = vec![
+                (sum_udaf(), vec![Arc::clone(&v)]),
+                (sum_udaf(), vec![Arc::clone(&float)]),
+                (sum_udaf(), vec![Arc::clone(&decimal)]),
+                (avg_udaf(), vec![Arc::clone(&float)]),
+                (avg_udaf(), vec![decimal]),
+                (count_udaf(), vec![Arc::clone(&v)]),
+                (count_udaf(), vec![one]),
+                (min_udaf(), vec![Arc::clone(&v)]),
+                (max_udaf(), vec![Arc::clone(&v)]),
+                (min_udaf(), vec![Arc::clone(&string)]),
+                (max_udaf(), vec![string]),
+                (bool_and_udaf(), vec![positive_v()?]),
+                (bool_or_udaf(), vec![positive_v()?]),
+                (var_pop_udaf(), vec![Arc::clone(&float)]),
+                (stddev_udaf(), vec![float]),
+                (covar_samp_udaf(), floats.clone()),
+                (corr_udaf(), floats),
+                (bit_and_udaf(), vec![cast_v(DataType::Int64)?]),
+                (bit_or_udaf(), vec![Arc::clone(&v)]),
+                (bit_xor_udaf(), vec![Arc::clone(&v)]),
+                // Aggregates short frames as groups
+                (median_udaf(), vec![cast_v(DataType::Float64)?]),
+                (approx_distinct_udaf(), vec![Arc::clone(&v)]),
+                // Without `evaluate_frames`
+                (array_agg_udaf(), vec![Arc::clone(&v)]),
+            ];
+            let rows = |x| ScalarValue::UInt64(x);
+            let range = |x| ScalarValue::Int32(x);
+            let frames = [
+                (
+                    WindowFrameUnits::Rows,
+                    Preceding(rows(None)),
+                    Following(rows(Some(2))),
+                ),
+                (
+                    WindowFrameUnits::Rows,
+                    Preceding(rows(None)),
+                    Preceding(rows(Some(1))),
+                ),
+                (WindowFrameUnits::Rows, Preceding(rows(Some(3))), CurrentRow),
+                (
+                    WindowFrameUnits::Rows,
+                    Preceding(rows(Some(2))),
+                    Following(rows(Some(2))),
+                ),
+                (
+                    WindowFrameUnits::Rows,
+                    Preceding(rows(Some(4))),
+                    Preceding(rows(Some(2))),
+                ),
+                (
+                    WindowFrameUnits::Rows,
+                    Following(rows(Some(1))),
+                    Following(rows(Some(3))),
+                ),
+                (WindowFrameUnits::Rows, CurrentRow, CurrentRow),
+                (WindowFrameUnits::Range, Preceding(range(None)), CurrentRow),
+                (
+                    WindowFrameUnits::Range,
+                    Preceding(range(Some(1))),
+                    CurrentRow,
+                ),
+                (
+                    WindowFrameUnits::Range,
+                    Preceding(range(Some(1))),
+                    Following(range(Some(2))),
+                ),
+                (
+                    WindowFrameUnits::Range,
+                    Following(range(Some(1))),
+                    Following(range(Some(2))),
+                ),
+                (WindowFrameUnits::Range, CurrentRow, CurrentRow),
+            ];
+            let mut compared = 0;
+            for ((udaf, args), (units, start, end)) in cases
+                .iter()
+                .flat_map(|case| frames.iter().map(move |frame| (case, frame)))
+            {
+                let frame =
+                    Arc::new(WindowFrame::new_bounds(*units, start.clone(), end.clone()));
+                let is_offset = |bound: &WindowFrameBound| {
+                    !bound.is_unbounded() && *bound != CurrentRow
+                };
+                let has_offset = is_offset(start) || is_offset(end);
+                for (order_by, filter) in [
+                    (&["o"][..], None),
+                    (&["o"][..], Some(positive_v()?)),
+                    (&["o", "f"][..], None),
+                ] {
+                    if order_by.len() > 1
+                        && *units == WindowFrameUnits::Range
+                        && has_offset
+                    {
+                        continue;
+                    }
+                    let expr = expr_with_filter(
+                        WindowFunctionDefinition::AggregateUDF(Arc::clone(udaf)),
+                        args.clone(),
+                        order_by,
+                        Arc::clone(&frame),
+                        false,
+                        filter.clone(),
+                    )?;
+                    // The plain accumulator of the same aggregate
+                    let plain = expr_with_filter(
+                        WindowFunctionDefinition::AggregateUDF(Arc::clone(udaf)),
+                        args.clone(),
+                        &[],
+                        Arc::new(WindowFrame::new(Some(false))),
+                        false,
+                        None,
+                    )?;
+                    let plain = plain
+                        .as_any()
+                        .downcast_ref::<PlainAggregateWindowExpr>()
+                        .unwrap()
+                        .get_aggregate_expr();
+
+                    let evaluate = |expr: &Arc<dyn PhysicalExpr>| {
+                        expr.evaluate(&input)?.into_array(input.num_rows())
+                    };
+                    let order_values: Vec<ArrayRef> = order_by
+                        .iter()
+                        .map(|name| Arc::clone(input.column_by_name(name).unwrap()))
+                        .collect();
+                    let values = args.iter().map(evaluate).collect::<Result<Vec<_>>>()?;
+                    let kept = filter.as_ref().map(evaluate).transpose()?;
+                    let mut expected = vec![];
+                    for (partition, row) in partitions
+                        .iter()
+                        .flat_map(|p| p.clone().map(move |x| (p, x)))
+                    {
+                        let rows = frame_of(&frame, partition, &order_values, row);
+                        if rows.is_empty() {
+                            expected
+                                .push(plain.default_value(plain.field().data_type())?);
+                            continue;
+                        }
+                        let mut accumulator = plain.create_accumulator()?;
+                        let slices = values
+                            .iter()
+                            .map(|values| {
+                                let values = values.slice(rows.start, rows.len());
+                                match &kept {
+                                    Some(kept) => arrow::compute::filter(
+                                        &values,
+                                        kept.slice(rows.start, rows.len()).as_boolean(),
+                                    ),
+                                    None => Ok(values),
+                                }
+                            })
+                            .collect::<Result<Vec<_>, _>>()?;
+                        accumulator.update_batch(&slices)?;
+                        expected.push(accumulator.evaluate()?);
+                    }
+                    let expected = ScalarValue::iter_to_array(expected)?;
+                    // The statistics round, in another order when rows leave a frame.
+                    let rounds = matches!(
+                        udaf.name(),
+                        "stddev" | "var_pop" | "covar_samp" | "corr"
+                    );
+                    let assert_same = |actual: &ArrayRef, label: &str| {
+                        let label = format!("{} {label}", expr.name());
+                        if !rounds {
+                            assert_eq!(actual, &expected, "{label}");
+                            return;
+                        }
+                        let actual =
+                            actual.as_primitive::<arrow::datatypes::Float64Type>();
+                        let expected =
+                            expected.as_primitive::<arrow::datatypes::Float64Type>();
+                        for (row, (left, right)) in
+                            actual.iter().zip(expected).enumerate()
+                        {
+                            let same = match (left, right) {
+                                (Some(left), Some(right)) => {
+                                    left.is_nan() && right.is_nan()
+                                        || (left - right).abs()
+                                            <= 1e-6 * right.abs().max(1.0)
+                                }
+                                // A deviation of zero may round to another small number,
+                                // for which there is a correlation.
+                                (left, right) => left == right || udaf.name() == "corr",
+                            };
+                            assert!(same, "{label} row {row}: {left:?} {right:?}");
+                        }
+                    };
+
+                    let actual = expr.evaluate_partitions(&input, &partitions)?.unwrap();
+                    assert_same(&actual, "by partition");
+                    for (chunk, observer) in [(1, false), (7, false), (250, true)] {
+                        let out = run(
+                            vec![Arc::clone(&expr)],
+                            chunks(&input, chunk),
+                            observer && frame.is_ever_expanding(),
+                        )
+                        .await?;
+                        assert_same(
+                            out.column(out.num_columns() - 1),
+                            &format!("in batches of {chunk}"),
+                        );
+                    }
+                    compared += 1;
+                }
+            }
+            assert_eq!(compared, cases.len() * (frames.len() * 3 - 3));
+            Ok(())
+        }
+
         /// `evaluate_partitions` against one `evaluate` per partition, for
         /// runs of one partition, of long partitions and of short ones
         #[test]

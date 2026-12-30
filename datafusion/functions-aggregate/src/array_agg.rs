@@ -12,8 +12,8 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use arrow::array::{
-    Array, ArrayRef, AsArray, BooleanArray, ListArray, NullBufferBuilder, StructArray,
-    UInt32Array, make_array, new_empty_array,
+    Array, ArrayRef, AsArray, BooleanArray, ListArray, MutableArrayData,
+    NullBufferBuilder, StructArray, UInt32Array, make_array, new_empty_array,
 };
 use arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow::compute::{SortOptions, cast, filter, take as take_array};
@@ -465,6 +465,102 @@ impl Accumulator for ArrayAggAccumulator {
         let concated_array = arrow::compute::concat(&element_refs)?;
 
         Ok(SingleRowListArrayBuilder::new(concated_array).build_list_scalar())
+    }
+
+    /// The elements of each list follow each other in the elements of all frames, from which
+    /// they are copied.
+    fn evaluate_frames(
+        &mut self,
+        values: &[ArrayRef],
+        last: &Range<usize>,
+        frames: &[Range<usize>],
+    ) -> Result<Option<ArrayRef>> {
+        let ([values], Some(last_frame)) = (values, frames.last()) else {
+            return Ok(None);
+        };
+        // The elements of `last`, and those of the rows that enter a frame
+        let held = take(&mut self.values);
+        let front_offset = take(&mut self.front_offset);
+        let held_len = held.iter().map(|a| a.len()).sum::<usize>() - front_offset;
+        self.update_batch(&[
+            values.slice(last.end, last_frame.end.max(last.end) - last.end)
+        ])?;
+        let elements = held.iter().chain(&self.values).map(|a| a.as_ref());
+        let elements = match elements.collect::<Vec<_>>().as_slice() {
+            [] => new_empty_array(&self.datatype),
+            elements => arrow::compute::concat(elements)?,
+        };
+        let elements = elements.slice(front_offset, elements.len() - front_offset);
+
+        // How many elements there are before each row from `last.start` on
+        let nulls = match self.ignore_nulls {
+            true => values
+                .logical_nulls()
+                .filter(|nulls| nulls.null_count() > 0),
+            false => None,
+        };
+        let elements_before = nulls.map(|nulls| {
+            let mut count = 0;
+            let mut elements_before = vec![count];
+            elements_before.extend((last.start..last_frame.end.max(last.end)).map(
+                |row| {
+                    count += usize::from(nulls.is_valid(row));
+                    count
+                },
+            ));
+            elements_before
+        });
+        let elements_before = |row: usize| match &elements_before {
+            Some(elements_before) => elements_before[row - last.start],
+            None => row - last.start,
+        };
+        // The rows of `last` may be missing, so that it looks empty although it is not.
+        let end_position =
+            |row: usize| held_len + (elements_before(row) - elements_before(last.end));
+        let start_position = |row: usize| {
+            if row == last.start {
+                0
+            } else if row >= last.end {
+                end_position(row)
+            } else {
+                held_len - (elements_before(last.end) - elements_before(row))
+            }
+        };
+
+        let mut len = 0;
+        let mut offsets = Vec::with_capacity(frames.len() + 1);
+        offsets.push(0);
+        let mut nulls = NullBufferBuilder::new(frames.len());
+        let mut positions = Vec::with_capacity(frames.len());
+        for frame in frames {
+            let elements = start_position(frame.start)..end_position(frame.end);
+            len += elements.len();
+            let Ok(offset) = i32::try_from(len) else {
+                return exec_err!("array_agg returns more than {} elements", i32::MAX);
+            };
+            offsets.push(offset);
+            nulls.append(!elements.is_empty());
+            positions.push(elements);
+        }
+        let data = elements.to_data();
+        let mut lists = MutableArrayData::new(vec![&data], false, len);
+        for elements in &positions {
+            lists.try_extend(0, elements.start, elements.end)?;
+        }
+
+        self.values.clear();
+        if let Some(last) = positions.last()
+            && !last.is_empty()
+        {
+            self.values
+                .push_back(elements.slice(last.start, last.len()));
+        }
+        Ok(Some(Arc::new(ListArray::try_new(
+            Arc::new(Field::new_list_field(self.datatype.clone(), true)),
+            OffsetBuffer::new(offsets.into()),
+            make_array(lists.freeze()),
+            nulls.finish(),
+        )?)))
     }
 
     fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
@@ -4871,6 +4967,79 @@ mod tests {
     }
 
     // ---- retract_batch tests ----
+
+    /// Frames of many rows at once, in pieces, against the elements of each
+    #[test]
+    fn evaluates_frames_like_each_on_its_own() -> Result<()> {
+        use arrow::array::StringArray;
+
+        let rows = 60;
+        let values: Vec<Option<String>> = (0..rows)
+            .map(|x| (x * 7 % 5 != 0).then(|| format!("{x}")))
+            .collect();
+        let array: ArrayRef = Arc::new(StringArray::from(values.clone()));
+        let frame_of: [fn(usize) -> Range<usize>; 5] = [
+            |row| 0..row + 1,
+            |row| row.saturating_sub(3)..row + 1,
+            |row| row..60,
+            |row| (row + 1).min(60)..(row + 4).min(60),
+            // Two partitions
+            |row| if row < 25 { 0..row + 1 } else { 25..row + 1 },
+        ];
+        for (ignore_nulls, frame_of, step) in [false, true]
+            .into_iter()
+            .cartesian_product(frame_of)
+            .cartesian_product([1, 7, 60])
+            .map(|((ignore_nulls, frame_of), step)| (ignore_nulls, frame_of, step))
+        {
+            let mut acc = ArrayAggAccumulator::try_new(&DataType::Utf8, ignore_nulls)?;
+            let mut last = 0..0;
+            for first in (0..rows).step_by(step) {
+                let frames: Vec<_> =
+                    (first..rows.min(first + step)).map(frame_of).collect();
+                let results = acc
+                    .evaluate_frames(&[Arc::clone(&array)], &last, &frames)?
+                    .unwrap();
+                for (row, frame) in frames.iter().enumerate() {
+                    let expected: Vec<_> = values[frame.clone()]
+                        .iter()
+                        .filter(|x| x.is_some() || !ignore_nulls)
+                        .cloned()
+                        .collect();
+                    let result = results.as_list::<i32>();
+                    let elements = result.value(row);
+                    let elements: Vec<_> = elements
+                        .as_string::<i32>()
+                        .iter()
+                        .map(|x| x.map(String::from))
+                        .collect();
+                    assert_eq!(elements, expected, "{ignore_nulls} {step} {frame:?}");
+                    assert_eq!(result.is_null(row), expected.is_empty());
+                }
+                last = frames.last().unwrap().clone();
+            }
+        }
+        Ok(())
+    }
+
+    /// Rows that a growing frame has already taken may be gone.
+    #[test]
+    fn evaluates_growing_frames_without_their_first_rows() -> Result<()> {
+        let mut acc = ArrayAggAccumulator::try_new(&DataType::Utf8, false)?;
+        let mut evaluate = |values, last, frames: &[Range<usize>]| {
+            let results = acc.evaluate_frames(&[values], &last, frames)?.unwrap();
+            let results = results.as_list::<i32>();
+            let lens = (0..results.len()).map(|row| results.value(row).len());
+            Ok::<_, datafusion_common::DataFusionError>(lens.collect::<Vec<_>>())
+        };
+        assert_eq!(
+            evaluate(data(["a", "b", "c"]), 0..0, &[0..2, 0..3])?,
+            [2, 3]
+        );
+        assert_eq!(evaluate(data(["d"]), 0..0, &[0..0, 0..1])?, [3, 4]);
+        assert_eq!(evaluate(data(["d", "e"]), 0..1, &[0..1, 0..2])?, [4, 5]);
+        Ok(())
+    }
 
     #[test]
     fn retract_basic_sliding_window() -> Result<()> {
