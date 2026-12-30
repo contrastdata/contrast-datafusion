@@ -495,6 +495,18 @@ impl ExecutionPlan for BoundedWindowAggExec {
         vec![true]
     }
 
+    fn renewed(
+        &self,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+        _renewal: &mut datafusion_physical_expr::expressions::FilterRenewal,
+    ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        // An observer is of one run.
+        if self.state_observer.is_some() {
+            return Ok(None);
+        }
+        crate::execution_plan::renewed_with_children(self.clone(), children)
+    }
+
     fn replace_children(
         self: Arc<Self>,
         mut children: Vec<Arc<dyn ExecutionPlan>>,

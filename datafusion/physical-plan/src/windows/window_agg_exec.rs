@@ -283,6 +283,14 @@ impl ExecutionPlan for WindowAggExec {
         }
     }
 
+    fn renewed(
+        &self,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+        _renewal: &mut datafusion_physical_expr::expressions::FilterRenewal,
+    ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        crate::execution_plan::renewed_with_children(self.clone(), children)
+    }
+
     fn replace_children(
         self: Arc<Self>,
         mut children: Vec<Arc<dyn ExecutionPlan>>,

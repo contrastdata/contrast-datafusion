@@ -4,6 +4,7 @@
 
 //! Common behaviors that every file format needs to implement
 
+use datafusion_physical_expr::expressions::FilterRenewal;
 use datafusion_physical_expr_common::fingerprint::{Fingerprinter, NoFingerprint};
 use std::any::Any;
 use std::fmt;
@@ -138,6 +139,16 @@ pub trait FileSource: Any + Send + Sync {
     /// schema to get the effective output schema of this source.
     fn projection(&self) -> Option<&ProjectionExprs> {
         None
+    }
+
+    /// A copy of this source for a plan that runs beside the one it is of, or
+    /// `None` (the default) if it does not support that. See
+    /// [`DataSource::renewed`](crate::source::DataSource::renewed).
+    fn renewed(
+        &self,
+        _renewal: &mut FilterRenewal,
+    ) -> Result<Option<Arc<dyn FileSource>>> {
+        Ok(None)
     }
 
     /// Return execution plan metrics

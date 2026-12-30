@@ -40,7 +40,7 @@ use datafusion_datasource::file_scan_config::FileScanConfig;
 use datafusion_datasource::{PartitionedFile, TableSchema};
 use datafusion_functions::core::file_row_index::FileRowIndexFunc;
 use datafusion_physical_expr::expressions::{
-    Column, DynamicFilterPhysicalExpr, DynamicFilterTracking,
+    Column, DynamicFilterPhysicalExpr, DynamicFilterTracking, FilterRenewal,
 };
 use datafusion_physical_expr::projection::ProjectionExprs;
 use datafusion_physical_expr::utils::split_conjunction;
@@ -947,6 +947,20 @@ impl FileSource for ParquetSource {
 
     fn table_schema(&self) -> &TableSchema {
         &self.table_schema
+    }
+
+    fn renewed(
+        &self,
+        renewal: &mut FilterRenewal,
+    ) -> datafusion_common::Result<Option<Arc<dyn FileSource>>> {
+        let predicate = self.predicate.as_ref();
+        Ok(Some(Arc::new(Self {
+            predicate: predicate.map(|expr| renewal.expr(expr)).transpose()?,
+            metrics: ExecutionPlanMetricsSet::new(),
+            adaptive_filter_counts: Arc::default(),
+            file_plans: Arc::default(),
+            ..self.clone()
+        })))
     }
 
     fn filter(&self) -> Option<Arc<dyn PhysicalExpr>> {

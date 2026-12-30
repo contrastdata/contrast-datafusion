@@ -72,7 +72,9 @@ use datafusion_execution::memory_pool::{
 use datafusion_execution::runtime_env::RuntimeEnv;
 use datafusion_physical_expr::LexOrdering;
 use datafusion_physical_expr::PhysicalExpr;
-use datafusion_physical_expr::expressions::{DynamicFilterPhysicalExpr, lit};
+use datafusion_physical_expr::expressions::{
+    DynamicFilterPhysicalExpr, FilterRenewal, lit,
+};
 use datafusion_physical_expr_common::physical_expr::is_volatile;
 
 use futures::{Stream, StreamExt, TryStreamExt};
@@ -1926,6 +1928,21 @@ impl ExecutionPlan for SortExec {
 
     fn benefits_from_input_partitioning(&self) -> Vec<bool> {
         vec![false]
+    }
+
+    fn renewed(
+        &self,
+        mut children: Vec<Arc<dyn ExecutionPlan>>,
+        renewal: &mut FilterRenewal,
+    ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        let mut sort = self.cloned();
+        sort.input = children.swap_remove(0);
+        sort.metrics_set = ExecutionPlanMetricsSet::new();
+        sort.sort_concurrency = Arc::default();
+        sort.filter = self.filter.as_ref().map(|filter| {
+            self.create_filter_with_expr(renewal.filter(&filter.read().expr()))
+        });
+        Ok(Some(Arc::new(sort)))
     }
 
     fn replace_children(

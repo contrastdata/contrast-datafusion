@@ -22,7 +22,9 @@ use crate::expressions::lit;
 use datafusion_expr::ColumnarValue;
 use datafusion_expr_common::dyn_eq::DynHash;
 
+mod renewal;
 mod tracker;
+pub use renewal::FilterRenewal;
 pub use tracker::{DynamicFilterTracker, DynamicFilterTracking};
 
 /// Per-generation cache of the remapped current expression for

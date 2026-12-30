@@ -13,6 +13,7 @@ use std::fmt::{Debug, Formatter};
 use std::hash::Hasher;
 use std::sync::{Arc, OnceLock};
 
+use datafusion_physical_expr::expressions::FilterRenewal;
 use datafusion_physical_expr::projection::ProjectionExprs;
 use datafusion_physical_plan::display::hash_verbose_display;
 use datafusion_physical_plan::execution_plan::{
@@ -263,6 +264,17 @@ pub trait DataSource: Any + Send + Sync + Debug {
         _state: Arc<dyn Any + Send + Sync>,
     ) -> Option<Arc<dyn DataSource>> {
         None
+    }
+
+    /// A copy of this data source for a plan that runs beside the one it is
+    /// of, with the metrics and dynamic filters of its own, or `None` (the
+    /// default) if it does not support that. The copy must have the properties
+    /// of this one. See [`ExecutionPlan::renewed`].
+    fn renewed(
+        &self,
+        _renewal: &mut FilterRenewal,
+    ) -> Result<Option<Arc<dyn DataSource>>> {
+        Ok(None)
     }
 
     /// Create per execution state to share across sibling instances of this
@@ -632,6 +644,25 @@ impl ExecutionPlan for DataSourceExec {
             })
     }
 
+    fn renewed(
+        &self,
+        _children: Vec<Arc<dyn ExecutionPlan>>,
+        renewal: &mut FilterRenewal,
+    ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        // State that a caller attached is that of the run it was made for.
+        if self.execution_state.get().is_some() {
+            return Ok(None);
+        }
+        let Some(data_source) = self.data_source.renewed(renewal)? else {
+            return Ok(None);
+        };
+        Ok(Some(Arc::new(Self {
+            data_source,
+            cache: Arc::clone(&self.cache),
+            execution_state: Arc::new(OnceLock::new()),
+        })))
+    }
+
     fn reset_state(self: Arc<Self>) -> Result<Arc<dyn ExecutionPlan>> {
         let mut new_exec = Arc::unwrap_or_clone(self);
         new_exec.execution_state = Arc::new(OnceLock::new());
@@ -684,6 +715,18 @@ impl DataSourceExec {
 
     pub fn with_data_source(mut self, data_source: Arc<dyn DataSource>) -> Self {
         self.cache = Arc::new(Self::compute_properties(&data_source));
+        self.data_source = data_source;
+        self.execution_state = Arc::new(OnceLock::new());
+        self
+    }
+
+    /// This plan reading from `data_source`, which has the properties of the one
+    /// it replaces: one that differs only in how it reads its files, say. They
+    /// are not computed again.
+    pub fn with_equivalent_data_source(
+        mut self,
+        data_source: Arc<dyn DataSource>,
+    ) -> Self {
         self.data_source = data_source;
         self.execution_state = Arc::new(OnceLock::new());
         self

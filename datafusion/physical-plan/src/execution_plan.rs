@@ -23,6 +23,7 @@ pub use datafusion_common::utils::project_schema;
 pub use datafusion_common::{ColumnStatistics, Statistics, internal_err};
 pub use datafusion_execution::{RecordBatchStream, SendableRecordBatchStream};
 pub use datafusion_expr::{Accumulator, ColumnarValue};
+use datafusion_physical_expr::expressions::FilterRenewal;
 use datafusion_physical_expr::projection::ProjectionExpr;
 pub use datafusion_physical_expr::window::WindowExpr;
 pub use datafusion_physical_expr::{
@@ -523,6 +524,23 @@ pub trait ExecutionPlan: Any + Debug + DisplayAs + Send + Sync {
             children,
             ReplaceChildrenOptions::new(ChildrenPropertiesMode::Keep),
         )
+    }
+
+    /// A copy of this node over `children` that shares no execution state
+    /// with it: metrics, what its partitions build and share, or dynamic
+    /// filters, which `renewal` replaces throughout the plan. `None` if the
+    /// node does not support it, which is the default.
+    ///
+    /// Unlike [`Self::reset_state`], it leaves this node as it is, so that the
+    /// two may run at once. See [`renewed_plan`].
+    ///
+    /// `children` are copies of this node's children, with their properties.
+    fn renewed(
+        &self,
+        _children: Vec<Arc<dyn ExecutionPlan>>,
+        _renewal: &mut FilterRenewal,
+    ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        Ok(None)
     }
 
     /// If supported, attempt to increase the partitioning of this `ExecutionPlan` to
@@ -2118,6 +2136,44 @@ pub fn reset_plan_states(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn Executi
     .data()
 }
 
+/// A copy of `plan` to run while `plan` is kept for later copies, or `None`
+/// if a node of it does not support that (see [`ExecutionPlan::renewed`]).
+///
+/// `plan` must not have run: the copy starts with the dynamic filters as they
+/// are in `plan`. What planning computed and running does not change, such as
+/// the nodes' properties, the copy shares with it. Any number of copies may run
+/// at once.
+pub fn renewed_plan(
+    plan: &Arc<dyn ExecutionPlan>,
+) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    renewed_node(plan.as_ref(), &mut FilterRenewal::default())
+}
+
+fn renewed_node(
+    plan: &dyn ExecutionPlan,
+    renewal: &mut FilterRenewal,
+) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    let mut children = vec![];
+    for child in plan.children() {
+        match renewed_node(child.as_ref(), renewal)? {
+            Some(child) => children.push(child),
+            None => return Ok(None),
+        }
+    }
+    plan.renewed(children, renewal)
+}
+
+/// `plan`, whose streams hold all that running it changes besides its metrics,
+/// over `children` that have the properties of its own: what
+/// [`ExecutionPlan::renewed`] returns for such an operator.
+pub(crate) fn renewed_with_children<P: ExecutionPlan + 'static>(
+    plan: P,
+    children: Vec<Arc<dyn ExecutionPlan>>,
+) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    let options = ReplaceChildrenOptions::new(ChildrenPropertiesMode::Keep);
+    Arc::new(plan).replace_children(children, options).map(Some)
+}
+
 /// Check if the `plan` children has the same properties as passed `children`.
 /// In this case plan can avoid self properties re-computation when its children
 /// replace is requested.
@@ -2269,12 +2325,22 @@ mod tests {
 
     use super::*;
     use crate::buffer::BufferExec;
+    use crate::display::DisplayableExecutionPlan;
+    use crate::filter::FilterExec;
+    use crate::joins::{HashJoinExec, PartitionMode};
+    use crate::sorts::sort::SortExec;
+    use crate::sorts::sort_preserving_merge::SortPreservingMergeExec;
+    use crate::test::TestMemoryExec;
     use crate::test::exec::MockExec;
     use crate::{DisplayAs, DisplayFormatType, ExecutionPlan};
 
-    use arrow::array::{DictionaryArray, Int32Array, NullArray, RunArray};
-    use arrow::datatypes::{DataType, Field, Schema};
-    use datafusion_physical_expr::expressions::{DynamicFilterPhysicalExpr, lit};
+    use arrow::array::{AsArray, DictionaryArray, Int32Array, NullArray, RunArray};
+    use arrow::compute::{SortOptions, concat_batches};
+    use arrow::datatypes::{DataType, Field, Int32Type, Schema};
+    use datafusion_common::{JoinType, NullEquality};
+    use datafusion_physical_expr::expressions::{DynamicFilterPhysicalExpr, col, lit};
+    use datafusion_physical_expr::{LexOrdering, PhysicalSortExpr};
+    use futures::future::try_join_all;
 
     #[derive(Debug)]
     pub struct EmptyExec {
@@ -3434,6 +3500,111 @@ mod tests {
             result.err().unwrap().strip_backtrace(),
             "Execution error: Invalid batch column at '0' has null but schema specifies non-nullable",
         );
+        Ok(())
+    }
+
+    /// The ten largest values that a join of numbers finds, with the dynamic
+    /// filters of the sort and of the join applied below them.
+    #[expect(deprecated)]
+    fn filtered_top_values() -> Result<Arc<dyn ExecutionPlan>> {
+        let column = |plan: &Arc<dyn ExecutionPlan>| col("i", &plan.schema());
+        let dynamic = |on| Arc::new(DynamicFilterPhysicalExpr::new(vec![on], lit(true)));
+        // Half of the 100 numbers of each partition.
+        let numbers = crate::test::make_partition(50);
+        let build = TestMemoryExec::try_new_exec(
+            &[vec![numbers.clone()]],
+            numbers.schema(),
+            None,
+        )? as Arc<dyn ExecutionPlan>;
+        let scan = crate::test::scan_partitioned(4);
+        let of_join = dynamic(column(&scan)?);
+        let on = vec![(column(&build)?, column(&scan)?)];
+        let probe = FilterExec::try_new(Arc::clone(&of_join) as _, scan)?;
+        let join = HashJoinExec::try_new(
+            build,
+            Arc::new(probe),
+            on,
+            None,
+            &JoinType::Inner,
+            Some(vec![1]),
+            PartitionMode::CollectLeft,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?;
+        let join: Arc<dyn ExecutionPlan> =
+            Arc::new(join.with_dynamic_filter_expr(of_join)?);
+        let of_sort = dynamic(column(&join)?);
+        let by: LexOrdering = [PhysicalSortExpr::new(
+            column(&join)?,
+            SortOptions::new(true, false),
+        )]
+        .into();
+        let filter = FilterExec::try_new(Arc::clone(&of_sort) as _, join)?;
+        let sort = SortExec::new(by.clone(), Arc::new(filter))
+            .with_preserve_partitioning(true)
+            .with_fetch(Some(10))
+            .with_dynamic_filter_expr(of_sort)?;
+        Ok(Arc::new(
+            SortPreservingMergeExec::new(by, Arc::new(sort)).with_fetch(Some(10)),
+        ))
+    }
+
+    fn shown(plan: &Arc<dyn ExecutionPlan>) -> String {
+        DisplayableExecutionPlan::new(plan.as_ref())
+            .indent(true)
+            .to_string()
+    }
+
+    /// The rows that each node returned, from the root to the last operator
+    /// above the scan of the probe side.
+    fn rows_returned(plan: &Arc<dyn ExecutionPlan>) -> Vec<Option<usize>> {
+        let rows = plan.metrics().and_then(|metrics| metrics.output_rows());
+        let mut returned = vec![rows];
+        if let Some(input) = plan.children().last()
+            && !input.children().is_empty()
+        {
+            returned.extend(rows_returned(input));
+        }
+        returned
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn copies_of_a_plan_run_at_once() -> Result<()> {
+        let plan = filtered_top_values()?;
+        let unused = shown(&plan);
+        for _ in 0..3 {
+            let copies = (0..8)
+                .map(|_| Ok(renewed_plan(&plan)?.expect("the plan can be copied")))
+                .collect::<Result<Vec<_>>>()?;
+            let runs = copies.iter().map(|copy| {
+                assert_eq!(shown(copy), unused);
+                collect(Arc::clone(copy), Arc::new(TaskContext::default()))
+            });
+            for (rows, copy) in try_join_all(runs).await?.iter().zip(&copies) {
+                let rows = concat_batches(&copy.schema(), rows)?;
+                let expected = [49, 49, 49, 49, 48, 48, 48, 48, 47, 47];
+                assert_eq!(
+                    rows.column(0).as_primitive::<Int32Type>().values(),
+                    &expected
+                );
+                // Each counts what it returned itself, and has filters of its own.
+                assert_eq!(rows_returned(copy)[0], Some(10));
+                assert_ne!(shown(copy), unused);
+            }
+        }
+        // The plan that they are of is as it was.
+        assert_eq!(shown(&plan), unused);
+        assert_eq!(rows_returned(&plan), [None; 5]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_plan_with_a_node_that_cannot_be_copied_is_not() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("i", DataType::Int32, true)]));
+        let source = Arc::new(MockExec::new(vec![], schema)) as Arc<dyn ExecutionPlan>;
+        let plan: Arc<dyn ExecutionPlan> =
+            Arc::new(FilterExec::try_new(lit(true), source)?);
+        assert!(renewed_plan(&plan)?.is_none());
         Ok(())
     }
 }

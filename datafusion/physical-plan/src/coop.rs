@@ -61,6 +61,7 @@ use crate::fingerprint::{Fingerprinter, NoFingerprint, NodeFingerprint};
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_physical_expr::PhysicalExpr;
+use datafusion_physical_expr::expressions::FilterRenewal;
 #[cfg(datafusion_coop = "tokio_fallback")]
 use futures::Future;
 use std::pin::Pin;
@@ -275,6 +276,14 @@ impl ExecutionPlan for CooperativeExec {
         _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
     ) -> Result<TreeNodeRecursion> {
         Ok(TreeNodeRecursion::Continue)
+    }
+
+    fn renewed(
+        &self,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+        _renewal: &mut FilterRenewal,
+    ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        crate::execution_plan::renewed_with_children(self.clone(), children)
     }
 
     fn replace_children(
