@@ -85,6 +85,12 @@ use tokio::sync::Semaphore;
 #[cfg(test)]
 mod spill_tests;
 
+/// About how many runs the batches in memory are coalesced into at most.
+///
+/// Longer runs are slower to sort, as fewer of their rows fit in the CPU's caches. But
+/// a merge reads a row of each run in turn, and more runs than this do not fit either.
+const MAX_COALESCED_RUNS: usize = 256;
+
 struct ExternalSorterMetrics {
     /// metrics
     baseline: BaselineMetrics,
@@ -1000,14 +1006,18 @@ impl ExternalSorter {
     }
 
     /// Concatenates `batches` into fewer, larger runs, each bounded by
-    /// `sort_in_place_threshold_bytes`, to reduce merge fan-in. `self.reservation`
+    /// `sort_in_place_threshold_bytes`, or by what makes about
+    /// [`MAX_COALESCED_RUNS`], to reduce merge fan-in. `self.reservation`
     /// is resized to the coalesced footprint so the caller's per-run splits stay
     /// exact.
     fn coalesce_in_mem_batches_into_runs(
         &mut self,
         batches: Vec<RecordBatch>,
     ) -> Result<Vec<RecordBatch>> {
-        let target = self.sort_in_place_threshold_bytes.max(1);
+        let target = self
+            .sort_in_place_threshold_bytes
+            .max(self.reservation.size() / MAX_COALESCED_RUNS)
+            .max(1);
         let mut runs: Vec<RecordBatch> = Vec::new();
         let mut group: Vec<RecordBatch> = Vec::new();
         let mut group_bytes = 0usize;
