@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use arrow::array::{Array, ArrayRef, AsArray, UInt32Array};
 use arrow::buffer::NullBuffer;
-use arrow::compute::take;
+use arrow::compute::{concat, take};
 use arrow::datatypes::DataType;
 use datafusion_common::Result;
 
@@ -28,6 +28,11 @@ use datafusion_common::Result;
 /// 1024 only one in twelve.
 const SAMPLE_ROWS: usize = 1024;
 const SAMPLE_REPEATS: usize = 16;
+
+/// The rows of which [`evaluate_distinct`] looks for the distinct views at once:
+/// the table of more leaves the first level cache, and an array is given up by
+/// its first rows alone.
+const PIECE_ROWS: usize = 8192;
 
 /// The most distinct views that [`count_few`] counts by comparing every row
 /// with each, which up to there takes less time than looking each row up.
@@ -67,12 +72,45 @@ pub fn distinct_views(array: &dyn Array) -> Result<Option<DistinctViews>> {
     Ok(Some(DistinctViews { keys, values }))
 }
 
-/// The result of `f` for each row of `array`, evaluated once for each of its
-/// [`distinct_views`]; `None` without them. What `f` returns for a value has
-/// to depend on nothing else.
+/// The result of `f` for each row of `array`, evaluated once for each of the
+/// [`distinct_views`] of every [`PIECE_ROWS`] rows; `None` where no piece has
+/// them. What `f` returns for a value has to depend on nothing else.
 pub fn evaluate_distinct(
     array: &dyn Array,
-    f: impl FnOnce(ArrayRef) -> Result<ArrayRef>,
+    mut f: impl FnMut(ArrayRef) -> Result<ArrayRef>,
+) -> Result<Option<ArrayRef>> {
+    let rows = array.len();
+    if rows <= PIECE_ROWS {
+        return evaluate_piece(array, &mut f);
+    }
+    if !matches!(array.data_type(), DataType::Utf8View | DataType::BinaryView) {
+        return Ok(None);
+    }
+    let mut results = vec![];
+    for start in (0..rows).step_by(PIECE_ROWS) {
+        let piece = array.slice(start, PIECE_ROWS.min(rows - start));
+        match evaluate_piece(&piece, &mut f)? {
+            Some(result) => {
+                if results.is_empty() && start > 0 {
+                    results.push(f(array.slice(0, start))?);
+                }
+                results.push(result);
+            }
+            // The caller evaluates all rows if no piece has distinct views.
+            None if results.is_empty() => {}
+            None => results.push(f(piece)?),
+        }
+    }
+    if results.is_empty() {
+        return Ok(None);
+    }
+    let results: Vec<_> = results.iter().map(|result| result.as_ref()).collect();
+    Ok(Some(concat(&results)?))
+}
+
+fn evaluate_piece(
+    array: &dyn Array,
+    f: &mut impl FnMut(ArrayRef) -> Result<ArrayRef>,
 ) -> Result<Option<ArrayRef>> {
     let Some(DistinctViews { keys, values }) = distinct_views(array)? else {
         return Ok(None);
@@ -400,6 +438,42 @@ mod tests {
                 values.is_valid(key).then(|| values.value(key))
             })
             .collect()
+    }
+
+    #[test]
+    fn a_large_array_is_evaluated_in_pieces() {
+        let repeated = |row: usize| format!("one of a few long strings {}", row % 7);
+        let distinct = |row: usize| format!("a long string of its own {row}");
+        let strings = |repeats: &[bool], rows: usize| -> ArrayRef {
+            Arc::new(StringViewArray::from_iter((0..rows).map(|row| {
+                (row % 11 != 3).then(|| match repeats[row / PIECE_ROWS] {
+                    true => repeated(row),
+                    false => distinct(row),
+                })
+            })))
+        };
+        let rows = 3 * PIECE_ROWS + 5000;
+        for (repeats, calls) in [
+            // The rows before the first piece that repeats strings in one call.
+            ([false, false, true, false], vec![2 * PIECE_ROWS, 8, 5000]),
+            ([true, true, true, true], vec![8, 8, 8, 8]),
+            (
+                [true, false, false, true],
+                vec![8, PIECE_ROWS, PIECE_ROWS, 8],
+            ),
+        ] {
+            let array = strings(&repeats, rows);
+            let mut evaluated = vec![];
+            let result = evaluate_distinct(array.as_ref(), |values| {
+                evaluated.push(values.len());
+                Ok(values)
+            });
+            assert_eq!(&result.unwrap().unwrap(), &array);
+            assert_eq!(evaluated, calls);
+        }
+        let array = strings(&[false; 4], rows);
+        let result = evaluate_distinct(array.as_ref(), |_| unreachable!());
+        assert!(result.unwrap().is_none());
     }
 
     #[test]
