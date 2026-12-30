@@ -46,7 +46,7 @@ const FAR: usize = u16::MAX as usize - 2;
 /// row. Rows that differ from chunk [`FAR`] on, or only in how many zeros they end
 /// with, all have the code [`RowCode::FAR`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct RowCode(u64);
+pub struct RowCode(u64);
 
 impl RowCode {
     const FAR: Self = Self(1 << (8 * CHUNK));
@@ -58,7 +58,8 @@ impl RowCode {
             return Self::FAR;
         }
         let place = (u16::MAX as usize - 1 - chunk) as u64;
-        Self(place << (8 * CHUNK) | bytes_at(row, chunk * CHUNK) >> (64 - 8 * CHUNK))
+        let bytes = bytes_at(row, chunk * CHUNK) >> (64 - 8 * CHUNK);
+        Self((place << (8 * CHUNK)) | bytes)
     }
 
     /// The code of the first row of an input, for an earlier one before all rows.
@@ -78,7 +79,7 @@ impl RowCode {
 
     /// Compares two rows that both have this code for the same earlier row.
     /// Returns the code of the greater one for the lesser one, too.
-    fn compare_rows(self, left: &[u8], right: &[u8]) -> (Ordering, Self) {
+    pub(super) fn compare_rows(self, left: &[u8], right: &[u8]) -> (Ordering, Self) {
         let place = (self.0 >> (8 * CHUNK)) as usize;
         let same = if self == Self::FAR {
             FAR
@@ -128,13 +129,22 @@ impl MergeCode for RowCode {
 /// bytes do.
 #[inline(always)]
 pub(super) fn bytes_at(row: &[u8], at: usize) -> u64 {
-    let rest = row.get(at..).unwrap_or_default();
-    if let Some(bytes) = rest.first_chunk::<8>() {
+    const BYTES: usize = size_of::<u64>();
+    if let Some(bytes) = row.get(at..).and_then(|rest| rest.first_chunk::<BYTES>()) {
         return u64::from_be_bytes(*bytes);
     }
-    let mut bytes = [0; 8];
-    bytes[..rest.len()].copy_from_slice(rest);
-    u64::from_be_bytes(bytes)
+    let missing = (at + BYTES).saturating_sub(row.len());
+    if missing >= BYTES {
+        return 0;
+    }
+    // Reading the last bytes at once is faster than copying some of them.
+    let last = match row.last_chunk::<BYTES>() {
+        Some(bytes) => u64::from_be_bytes(*bytes),
+        None => row
+            .iter()
+            .fold(0, |bytes, byte| (bytes << 8) | u64::from(*byte)),
+    };
+    last << (8 * missing)
 }
 
 /// The first byte from `from` on that differs between `left` and `right`, where a
@@ -250,6 +260,18 @@ mod tests {
         rows.sort();
         rows.dedup();
         rows
+    }
+
+    #[test]
+    fn bytes_have_zeros_after_the_end_of_a_row() {
+        for len in 0..20_u8 {
+            let row: Vec<u8> = (1..=len).collect();
+            let padded = [row.as_slice(), &[0; 30]].concat();
+            for at in 0..22 {
+                let expected = u64::from_be_bytes(padded[at..at + 8].try_into().unwrap());
+                assert_eq!(bytes_at(&row, at), expected);
+            }
+        }
     }
 
     #[test]

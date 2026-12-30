@@ -78,6 +78,9 @@ const FEW_ROWS: usize = 16;
 /// are next to the index of the row, so that no comparison reads a row. Rows for
 /// which they are the same are sorted by the next 8 bytes that not all of them share,
 /// and so on.
+///
+/// Rows that differ only in how many zeros they end with may be in any order. There
+/// are none, as no row that a [`RowConverter`] makes is the start of another one.
 fn sort_keys(keys: &mut [(u64, u32)], rows: &Rows) {
     // Ranges of rows that are the same up to a byte. Not recursive, as there may be
     // about as many levels as rows.
