@@ -123,15 +123,18 @@ impl<'a> FileStreamBuilder<'a> {
         let Some(metrics) = metrics else {
             return internal_err!("FileStreamBuilder missing required metrics");
         };
-        let projected_schema = config.projected_schema()?;
-        let Some(file_group) = config.file_groups.get(partition).cloned() else {
+        let projected_schema = match &shared_work_source {
+            Some(shared) => shared.derived().projected_schema(config)?,
+            None => config.projected_schema()?,
+        };
+        let Some(file_group) = config.file_groups.get(partition) else {
             return internal_err!(
                 "FileStreamBuilder invalid partition index: {partition}"
             );
         };
         let work_source = match shared_work_source {
             Some(shared) => WorkSource::Shared(shared),
-            None => WorkSource::Local(file_group.into_inner().into()),
+            None => WorkSource::Local(file_group.clone().into_inner().into()),
         };
 
         let file_stream_metrics = FileStreamMetrics::new(metrics, partition);

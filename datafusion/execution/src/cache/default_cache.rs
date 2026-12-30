@@ -33,6 +33,9 @@ impl TimeProvider for SystemTimeProvider {
 #[derive(Clone)]
 struct ValueEntry<V: CacheValue> {
     value: V,
+    /// The size of the value when it was put, which is what the cache counts it as: a value
+    /// may grow while it is cached, as a footer does that learns where its pages are.
+    size: usize,
     expires: Option<Instant>,
 }
 
@@ -97,14 +100,18 @@ impl<K: CacheKey, V: CacheValue> DefaultCacheState<K, V> {
         }
 
         let expires = self.ttl.map(|ttl| now + ttl);
-        let entry = ValueEntry { value, expires };
+        let entry = ValueEntry {
+            value,
+            size: value_size,
+            expires,
+        };
 
         self.memory_used += total_size;
         self.hits.insert(key.clone(), 0);
         let old = self.lru_queue.put(key.clone(), entry);
         if let Some(old_entry) = &old {
             self.memory_used -= key_size;
-            self.memory_used -= old_entry.value.size();
+            self.memory_used -= old_entry.size;
         }
 
         self.evict_entries();
@@ -115,7 +122,7 @@ impl<K: CacheKey, V: CacheValue> DefaultCacheState<K, V> {
     fn remove(&mut self, key: &K) -> Option<V> {
         let entry = self.lru_queue.remove(key)?;
         self.memory_used -= key.size();
-        self.memory_used -= entry.value.size();
+        self.memory_used -= entry.size;
         self.hits.remove(key);
         Some(entry.value)
     }
@@ -133,7 +140,7 @@ impl<K: CacheKey, V: CacheValue> DefaultCacheState<K, V> {
                 return;
             };
             self.memory_used -= evicted_key.size();
-            self.memory_used -= evicted.value.size();
+            self.memory_used -= evicted.size;
             self.hits.remove(&evicted_key);
         }
     }
@@ -351,6 +358,53 @@ mod tests {
             e_tag: None,
             version: None,
         }
+    }
+
+    /// Metadata that takes `size` bytes, which may grow while it is cached.
+    struct GrowingMetadata(std::sync::atomic::AtomicUsize);
+
+    impl FileMetadata for GrowingMetadata {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        fn memory_size(&self) -> usize {
+            self.0.load(std::sync::atomic::Ordering::Relaxed)
+        }
+
+        fn extra_info(&self) -> HashMap<String, String> {
+            HashMap::new()
+        }
+    }
+
+    #[test]
+    fn values_that_grow_are_counted_as_they_were_put() {
+        let cache = DefaultCache::new(1024 * 1024);
+        let [first, second] =
+            ["first", "second"].map(|path| create_test_object_meta(path, 1024));
+        let mut used = vec![0];
+        let metadata = [&first, &second].map(|meta| {
+            let metadata = Arc::new(GrowingMetadata(100.into()));
+            let entry =
+                CachedFileMetadataEntry::new(meta.clone(), Arc::clone(&metadata) as _);
+            cache.put(&meta.location, entry);
+            used.push(cache.memory_used());
+            metadata
+        });
+        for metadata in &metadata {
+            metadata
+                .0
+                .store(1_000_000, std::sync::atomic::Ordering::Relaxed);
+        }
+        // Replaced, removed, and evicted.
+        let small = Arc::new(GrowingMetadata(100.into()));
+        let entry = CachedFileMetadataEntry::new(second.clone(), small);
+        cache.put(&second.location, entry);
+        assert_eq!(cache.memory_used(), used[2]);
+        cache.remove(&second.location);
+        assert_eq!(cache.memory_used(), used[1]);
+        cache.update_cache_limit(1);
+        assert_eq!(cache.memory_used(), 0);
     }
 
     #[test]

@@ -1448,6 +1448,52 @@ async fn fused_runs_begin_where_the_last_ended_up() -> Result<()> {
     Ok(())
 }
 
+/// Four tasks of 50,000 rows stay in the partial aggregation, which takes more to leave, and
+/// send on a third to a half of them. The next run begins past it, and the runs after that
+/// where it sent on about as few rows.
+#[tokio::test]
+async fn fused_runs_compare_both_ways_once_where_partial_tables_reduce_little()
+-> Result<()> {
+    let rows = 200_000;
+    let tuning = Tuning::default();
+    // The rows of a group come close together, or anywhere.
+    for (near, types, expected) in [
+        // Keys of types no other test groups by, so that no other plan is of the same shape.
+        (true, [DataType::UInt16, DataType::Int64], [rows, 0, 0, 0]),
+        (
+            false,
+            [DataType::UInt16, DataType::UInt64],
+            [rows, 0, rows, rows],
+        ),
+    ] {
+        let mut case = null_keys(&types, rows, 2, u32::MAX)?;
+        let mut rng = StdRng::seed_from_u64(7);
+        let mut made = 0;
+        with_keys(&mut case, &types, rows, || {
+            // A column of a batch of 1,000 rows, then the other.
+            let (column, row) = (made / 1000, made % 1000);
+            made += 1;
+            let key = match (near, column % 2) {
+                (_, 0) => 0,
+                (true, _) => column / 2 * 1000 + row / 300 * 100 + row % 100,
+                (false, _) => rng.random_range(0..30_000),
+            };
+            (key, false)
+        })?;
+        let answer = one_row_at_a_time(&case)?;
+        let mut own = vec![];
+        for _ in 0..expected.len() {
+            let plan = case.plan()?;
+            let ran = run(&plan, &context(session(8192, Some(&tuning)))).await?;
+            assert!(ran.fused);
+            assert_eq!(batches_to_sort_string(&ran.batches.concat()), answer);
+            own.push(rows_of(&plan, "fused_own_rows"));
+        }
+        assert_eq!(own, expected, "near: {near}");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn fused_first_runs_leave_at_the_cache_where_their_shape_left() -> Result<()> {
     // Keys of types no other test groups by, so that no other plan is of the same shape.
@@ -1510,15 +1556,19 @@ async fn reducing_partials_can_outgrow_the_cache_despite_a_shape_hint() -> Resul
     let partial = fused.partial.downcast_ref::<AggregateExec>().unwrap();
     assert_eq!(partial.group_counts.fused_left_shape(partial), Some(true));
     assert_eq!(partial.group_counts.fused_left(partial), None);
-    for _ in 0..2 {
+    // The second run begins past the partial table to compare, and sends on far more rows.
+    for own in [case.rows, 0, case.rows, case.rows] {
         let plan = case.plan()?;
         let ran = run(&plan, &ctx).await?;
         assert!(ran.fused);
         assert_eq!(ran.partitions, expected.partitions);
-        assert_eq!(rows_of(&plan, "fused_own_rows"), case.rows);
+        assert_eq!(rows_of(&plan, "fused_own_rows"), own);
+        assert_eq!(ctx.memory_pool().reserved(), 0);
+        if own == 0 {
+            continue;
+        }
         let states = rows_of(&plan, "fused_partitioned_rows");
         assert!((4 * super::CACHED_GROUPS..=4 * 50_001).contains(&states));
-        assert_eq!(ctx.memory_pool().reserved(), 0);
     }
     Ok(())
 }

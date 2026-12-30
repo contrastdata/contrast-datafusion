@@ -78,6 +78,7 @@ use futures::stream::Stream;
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use log::trace;
 use parking_lot::Mutex;
+use tokio::sync::oneshot;
 
 pub(crate) mod distributor_channels;
 mod range;
@@ -359,21 +360,34 @@ enum RepartitionExecState {
     /// upon instantiation.
     #[default]
     NotInitialized,
-    /// Input streams are initialized, but they are still not being consumed. The node
-    /// transitions to this state when the arrow's RecordBatch stream is created in
-    /// RepartitionExec::execute(), but before any message is polled.
-    InputStreamsInitialized(Vec<(SendableRecordBatchStream, RepartitionMetrics)>),
+    /// Each input is being executed in a task of its own, or has been, but none is being
+    /// consumed. The node transitions to this state in RepartitionExec::execute().
+    ExecutingInputs(Vec<InputTask>),
     /// The input streams are being consumed. The node transitions to this state when
     /// the first message in the arrow's RecordBatch stream is consumed.
     ConsumingInputStreams(ConsumingInputStreamsState),
+}
+
+/// The task of an input, which executes it at once and consumes it from `start` on.
+struct InputTask {
+    task: SpawnedTask<Result<()>>,
+    start: oneshot::Sender<Consume>,
+}
+
+/// What the task of an input needs to consume it.
+struct Consume {
+    outputs: Arc<OutputChannels>,
+    partitioning: Partitioning,
+    range_router: Option<Arc<RangeRouter>>,
+    input_partition: usize,
 }
 
 impl Debug for RepartitionExecState {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
             RepartitionExecState::NotInitialized => write!(f, "NotInitialized"),
-            RepartitionExecState::InputStreamsInitialized(v) => {
-                write!(f, "InputStreamsInitialized({:?})", v.len())
+            RepartitionExecState::ExecutingInputs(v) => {
+                write!(f, "ExecutingInputs({:?})", v.len())
             }
             RepartitionExecState::ConsumingInputStreams(v) => {
                 write!(f, "ConsumingInputStreams({v:?})")
@@ -383,30 +397,48 @@ impl Debug for RepartitionExecState {
 }
 
 impl RepartitionExecState {
-    fn ensure_input_streams_initialized(
+    /// Starts to execute the inputs, unless that was done.
+    ///
+    /// The task of each input executes it, rather than one task all of them: what it takes to
+    /// make the operators below is then done on as many cores as there are inputs. It does so
+    /// before an output is read, as that starts what is below at once where it can, such as
+    /// the build side of a join. The output may be the other side of a join further up, and is
+    /// then read late.
+    fn execute_inputs(
         &mut self,
         input: &Arc<dyn ExecutionPlan>,
         metrics: &ExecutionPlanMetricsSet,
-        ctx: &Arc<TaskContext>,
-    ) -> Result<()> {
+        context: &Arc<TaskContext>,
+    ) {
         if !matches!(self, RepartitionExecState::NotInitialized) {
-            return Ok(());
+            return;
         }
-
         let num_input_partitions = input.output_partitioning().partition_count();
-        let mut streams_and_metrics = Vec::with_capacity(num_input_partitions);
-
-        for i in 0..num_input_partitions {
-            let metrics = RepartitionMetrics::new(i, metrics);
-
-            let timer = metrics.fetch_time.timer();
-            let stream = input.execute(i, Arc::clone(ctx))?;
-            timer.done();
-
-            streams_and_metrics.push((stream, metrics));
-        }
-        *self = RepartitionExecState::InputStreamsInitialized(streams_and_metrics);
-        Ok(())
+        let tasks = (0..num_input_partitions).map(|i| {
+            let (input, context) = (Arc::clone(input), Arc::clone(context));
+            let metrics = metrics.clone();
+            let (start, started) = oneshot::channel();
+            let task = SpawnedTask::spawn(async move {
+                let metrics = RepartitionMetrics::new(i, &metrics);
+                let timer = metrics.fetch_time.timer();
+                let stream = input.execute(i, context);
+                timer.done();
+                // Not held while the stream is read, so that it does not outlive the query.
+                drop(input);
+                let Ok(consume) = started.await else {
+                    return Ok(());
+                };
+                RepartitionExec::pull_from_input(
+                    stream?,
+                    consume,
+                    metrics,
+                    num_input_partitions,
+                )
+                .await
+            });
+            InputTask { task, start }
+        });
+        *self = Self::ExecutingInputs(tasks.collect());
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -421,23 +453,16 @@ impl RepartitionExecState {
         spill_manager: SpillManager,
         coalescer_batch_size: usize,
     ) -> Result<&mut ConsumingInputStreamsState> {
-        let streams_and_metrics = match self {
-            RepartitionExecState::NotInitialized => {
-                self.ensure_input_streams_initialized(input, metrics, context)?;
-                let RepartitionExecState::InputStreamsInitialized(value) = self else {
-                    // This cannot happen, as ensure_input_streams_initialized() was just called,
-                    // but the compiler does not know.
-                    return internal_err!(
-                        "Programming error: RepartitionExecState must be in the InputStreamsInitialized state after calling RepartitionExecState::ensure_input_streams_initialized"
-                    );
-                };
-                value
-            }
+        self.execute_inputs(input, metrics, context);
+        let input_tasks = match self {
             RepartitionExecState::ConsumingInputStreams(value) => return Ok(value),
-            RepartitionExecState::InputStreamsInitialized(value) => value,
+            RepartitionExecState::ExecutingInputs(tasks) => tasks,
+            RepartitionExecState::NotInitialized => {
+                return internal_err!("the inputs of an exchange are not executed");
+            }
         };
 
-        let num_input_partitions = streams_and_metrics.len();
+        let num_input_partitions = input.output_partitioning().partition_count();
         let num_output_partitions = partitioning.partition_count();
         let coalesce_batches = !preserve_order && !input.boundedness().is_unbounded();
 
@@ -539,27 +564,26 @@ impl RepartitionExecState {
             None
         };
 
-        // launch one async task per *input* partition
+        // let the task of each *input* partition consume it
         let mut spawned_tasks = Vec::with_capacity(num_input_partitions);
-        for (i, (stream, metrics)) in
-            std::mem::take(streams_and_metrics).into_iter().enumerate()
+        for (i, InputTask { task, start }) in
+            std::mem::take(input_tasks).into_iter().enumerate()
         {
             let outputs = &outputs[if preserve_order { i } else { 0 }];
-            let input_task = SpawnedTask::spawn(RepartitionExec::pull_from_input(
-                stream,
-                Arc::clone(outputs),
-                partitioning.clone(),
-                range_router.clone(),
-                metrics,
+            let consume = Consume {
+                outputs: Arc::clone(outputs),
+                partitioning: partitioning.clone(),
+                range_router: range_router.clone(),
                 // preserve_order depends on partition index to start from 0
-                if preserve_order { 0 } else { i },
-                num_input_partitions,
-            ));
+                input_partition: if preserve_order { 0 } else { i },
+            };
+            // A task that has ended, which it does only by a panic, tells so when it is joined.
+            start.send(consume).ok();
 
             // In a separate task, wait for each input to be done
             // (and pass along any errors, including panic!s)
             let wait_for_task = SpawnedTask::spawn(RepartitionExec::wait_for_task(
-                input_task,
+                task,
                 Arc::clone(outputs),
             ));
             spawned_tasks.push(wait_for_task);
@@ -1805,8 +1829,9 @@ impl ExecutionPlan for RepartitionExec {
         let sort_exprs = self.sort_exprs().cloned();
 
         let state = Arc::clone(&self.state);
-        if let Some(mut state) = state.try_lock() {
-            state.ensure_input_streams_initialized(&input, &metrics, &context)?;
+        // Without a runtime here, the first output that is read does it.
+        if tokio::runtime::Handle::try_current().is_ok() {
+            state.lock().execute_inputs(&input, &metrics, &context);
         }
 
         let stream = futures::stream::once(async move {
@@ -2310,16 +2335,19 @@ impl RepartitionExec {
     /// Pulls data from the specified input plan, feeding it to the
     /// output partitions based on the desired partitioning
     ///
-    /// `output_channels` holds the output sending channels for each output partition
+    /// `consume` holds the output sending channels for each output partition
     async fn pull_from_input(
         mut stream: SendableRecordBatchStream,
-        outputs: Arc<OutputChannels>,
-        partitioning: Partitioning,
-        range_router: Option<Arc<RangeRouter>>,
+        consume: Consume,
         metrics: RepartitionMetrics,
-        input_partition: usize,
         num_input_partitions: usize,
     ) -> Result<()> {
+        let Consume {
+            outputs,
+            partitioning,
+            range_router,
+            input_partition,
+        } = consume;
         let mut partitioner = match (partitioning, range_router) {
             (Partitioning::Range(range_partitioning), Some(router)) => {
                 let ordering = range_partitioning.ordering().clone();
@@ -4247,20 +4275,27 @@ mod tests {
     #[tokio::test]
     async fn error_for_input_exec() {
         // This generates an error on a call to execute. The error
-        // should be returned and no results produced.
+        // should be the result of every output, in whose task it is.
 
         let task_ctx = Arc::new(TaskContext::default());
         let input = ErrorExec::new();
-        let partitioning = Partitioning::RoundRobinBatch(1);
+        let partitioning = Partitioning::RoundRobinBatch(2);
         let exec = RepartitionExec::try_new(Arc::new(input), partitioning).unwrap();
 
         // Expect that an error is returned
-        let result_string = exec.execute(0, task_ctx).err().unwrap().to_string();
-
-        assert!(
-            result_string.contains("ErrorExec, unsurprisingly, errored in partition 0"),
-            "actual: {result_string}"
-        );
+        let outputs =
+            [0, 1].map(|output| exec.execute(output, Arc::clone(&task_ctx)).unwrap());
+        for output in outputs {
+            let result_string = crate::common::collect(output)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                result_string
+                    .contains("ErrorExec, unsurprisingly, errored in partition 0"),
+                "actual: {result_string}"
+            );
+        }
     }
 
     #[tokio::test]

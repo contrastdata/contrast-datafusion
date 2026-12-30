@@ -6,7 +6,7 @@
 //! built once for the files of a scan that share a schema, and what the
 //! partitions that open parts of one file share.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
@@ -14,6 +14,7 @@ use arrow::datatypes::{SchemaRef, TimeUnit};
 use datafusion_common::ScalarValue;
 use datafusion_datasource::TableSchema;
 use datafusion_physical_expr::projection::ProjectionExprs;
+use datafusion_physical_expr::utils::collect_columns;
 use datafusion_physical_expr_adapter::PhysicalExprAdapterFactory;
 use datafusion_physical_expr_common::physical_expr::{PhysicalExpr, snapshot_generation};
 use datafusion_physical_plan::metrics::Count;
@@ -132,9 +133,30 @@ pub(crate) struct ScanFileSchemaPlans {
     planning: Mutex<()>,
     /// The pruning predicate of the files whose predicate is the scan's.
     pub(super) file_pruning: Arc<SharedPruningPredicate>,
+    /// The names of the columns the scan reads: see
+    /// [`ScanFileSchemaPlans::read_columns`].
+    read: OnceLock<HashSet<String>>,
 }
 
 impl ScanFileSchemaPlans {
+    /// The names of the columns that `projection` and `predicate`, those of the
+    /// scan, read.
+    pub(super) fn read_columns(
+        &self,
+        projection: &ProjectionExprs,
+        predicate: Option<&Arc<dyn PhysicalExpr>>,
+    ) -> &HashSet<String> {
+        self.read.get_or_init(|| {
+            projection
+                .iter()
+                .map(|projected| &projected.expr)
+                .chain(predicate)
+                .flat_map(collect_columns)
+                .map(|column| column.name().to_string())
+                .collect()
+        })
+    }
+
     /// Holds off the other files that plan their schema until the guard is
     /// dropped.
     pub(super) fn planning(&self) -> MutexGuard<'_, ()> {

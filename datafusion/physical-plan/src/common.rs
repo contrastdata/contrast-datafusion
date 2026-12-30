@@ -19,9 +19,11 @@ use arrow::datatypes::{Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use datafusion_common::stats::Precision;
 use datafusion_common::{Result, plan_err};
+use datafusion_execution::TaskContext;
 use datafusion_execution::memory_pool::MemoryReservation;
 
 use futures::{StreamExt, TryStreamExt};
+use tokio::sync::mpsc::Sender;
 
 /// [`MemoryReservation`] used across query execution streams
 pub(crate) type SharedMemoryReservation = Arc<MemoryReservation>;
@@ -171,44 +173,78 @@ pub fn project_plan_to_schema(
 /// allowing it to execute in parallel with an intermediate buffer of size `buffer`.
 /// At most `buffer` record batches will be produced ahead of the consumer.
 pub fn spawn_buffered(
-    mut input: SendableRecordBatchStream,
+    input: SendableRecordBatchStream,
     buffer: usize,
 ) -> SendableRecordBatchStream {
-    // Use tokio only if running from a multi-thread tokio context
-    match tokio::runtime::Handle::try_current() {
-        Ok(handle)
-            if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread =>
-        {
-            let mut builder = RecordBatchReceiverStream::builder(input.schema(), buffer);
+    if !spawns_buffered() {
+        return input;
+    }
+    let mut builder = RecordBatchReceiverStream::builder(input.schema(), buffer);
+    let sender = builder.tx();
+    builder.spawn(async move {
+        send_buffered(input, sender).await;
+        Ok(())
+    });
+    builder.build()
+}
 
-            let sender = builder.tx();
+/// Reads `partition` of `input` as [`spawn_buffered`] reads a stream, in a task that also
+/// executes it.
+///
+/// What it takes to execute a partition, such as to make the tables and the metrics of the
+/// operators below, is then done on as many cores as the partitions are read on, and in the
+/// thread that uses it, rather than for one partition after another. An error in it is the
+/// first item of the stream.
+pub(crate) fn execute_buffered(
+    input: &Arc<dyn ExecutionPlan>,
+    partition: usize,
+    context: Arc<TaskContext>,
+    buffer: usize,
+) -> Result<SendableRecordBatchStream> {
+    if !spawns_buffered() {
+        return input.execute(partition, context);
+    }
+    let mut builder = RecordBatchReceiverStream::builder(input.schema(), buffer);
+    let sender = builder.tx();
+    let input = Arc::clone(input);
+    builder.spawn(async move {
+        let stream = input.execute(partition, context)?;
+        // Not held while the stream is read, so that it does not outlive the query.
+        drop(input);
+        send_buffered(stream, sender).await;
+        Ok(())
+    });
+    Ok(builder.build())
+}
 
-            builder.spawn(async move {
-                // We call `reserve` (which waits until there's room for at least 1 message in the
-                // channel buffer) **before** polling from input to ensure we hold a maximum of
-                // `buffer` record batches in memory.
-                // Polling from input and then calling send() would block when the channel is full
-                // so it would essentially hold `buffer` + 1 record batches:
-                // * `buffer`: this many elements would live inside the channel, since this is the
-                //   channel's capacity
-                // * 1 extra RecordBatch which was produced, but there was no room for it in the
-                //   channel, so it's being owned by the send() future, which keeps the batch in
-                //   memory while it waits for a slot to free up
-                while let Ok(permit) = sender.reserve().await {
-                    // Receiver dropped when query is shutdown early (e.g., limit) or error,
-                    // no need to return propagate the send error.
-                    match input.next().await {
-                        Some(item) => permit.send(item),
-                        None => break,
-                    }
-                }
+/// Whether tasks can run beside the current one: only in a multi-thread tokio context.
+fn spawns_buffered() -> bool {
+    tokio::runtime::Handle::try_current().is_ok_and(|handle| {
+        handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+    })
+}
 
-                Ok(())
-            });
-
-            builder.build()
+async fn send_buffered(
+    mut input: SendableRecordBatchStream,
+    sender: Sender<Result<RecordBatch>>,
+) {
+    // We call `reserve` (which waits until there's room for at least 1 message in the
+    // channel buffer) **before** polling from input to ensure we hold a maximum of
+    // `buffer` record batches in memory.
+    // Polling from input and then calling send() would block when the channel is full
+    // so it would essentially hold `buffer` + 1 record batches:
+    // * `buffer`: this many elements would live inside the channel, since this is the
+    //   channel's capacity
+    // * 1 extra RecordBatch which was produced, but there was no room for it in the
+    //   channel, so it's being owned by the send() future, which keeps the batch in
+    //   memory while it waits for a slot to free up
+    while let Ok(permit) = sender.reserve().await {
+        // Receiver dropped when query is shutdown early (e.g., limit) or error,
+        // no need to return propagate the send error.
+        match input.next().await {
+            Some(item) => permit.send(item),
+            None => break,
         }
-        _ => input,
     }
 }
 
@@ -632,5 +668,155 @@ mod tests {
     async fn test_spawn_buffered_max_in_flight_batches() {
         spawn_buffered_max_in_flight_batches(1).await;
         spawn_buffered_max_in_flight_batches(2).await;
+    }
+
+    /// Ends the execution of a partition only once that of each has begun.
+    #[derive(Debug)]
+    struct MeetingExec {
+        meet: std::sync::Barrier,
+        properties: Arc<crate::PlanProperties>,
+    }
+
+    impl crate::DisplayAs for MeetingExec {
+        fn fmt_as(
+            &self,
+            _: crate::DisplayFormatType,
+            f: &mut std::fmt::Formatter,
+        ) -> std::fmt::Result {
+            write!(f, "MeetingExec")
+        }
+    }
+
+    impl ExecutionPlan for MeetingExec {
+        fn name(&self) -> &str {
+            "MeetingExec"
+        }
+
+        fn properties(&self) -> &Arc<crate::PlanProperties> {
+            &self.properties
+        }
+
+        fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+            vec![]
+        }
+
+        fn replace_children(
+            self: Arc<Self>,
+            _: Vec<Arc<dyn ExecutionPlan>>,
+            _: crate::ReplaceChildrenOptions,
+        ) -> Result<Arc<dyn ExecutionPlan>> {
+            Ok(self)
+        }
+
+        fn with_new_children(
+            self: Arc<Self>,
+            _: Vec<Arc<dyn ExecutionPlan>>,
+        ) -> Result<Arc<dyn ExecutionPlan>> {
+            Ok(self)
+        }
+
+        fn apply_expressions(
+            &self,
+            _: &mut dyn FnMut(
+                &Arc<dyn crate::PhysicalExpr>,
+            )
+                -> Result<datafusion_common::tree_node::TreeNodeRecursion>,
+        ) -> Result<datafusion_common::tree_node::TreeNodeRecursion> {
+            Ok(datafusion_common::tree_node::TreeNodeRecursion::Continue)
+        }
+
+        fn execute(
+            &self,
+            partition: usize,
+            _: Arc<TaskContext>,
+        ) -> Result<SendableRecordBatchStream> {
+            self.meet.wait();
+            plan_err!("partition {partition} met the others")
+        }
+    }
+
+    /// A [`MeetingExec`] of `partitions` that ends their executions once `meet` have begun.
+    fn meeting(partitions: usize, meet: usize) -> Arc<MeetingExec> {
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+        Arc::new(MeetingExec {
+            meet: std::sync::Barrier::new(meet),
+            properties: Arc::new(crate::PlanProperties::new(
+                datafusion_physical_expr::EquivalenceProperties::new(schema),
+                crate::Partitioning::UnknownPartitioning(partitions),
+                crate::execution_plan::EmissionType::Final,
+                crate::execution_plan::Boundedness::Bounded,
+            )),
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn execute_buffered_executes_partitions_at_once() {
+        let input: Arc<dyn ExecutionPlan> = meeting(3, 3);
+        let context = Arc::new(TaskContext::default());
+        let streams = [0, 1, 2].map(|partition| {
+            execute_buffered(&input, partition, Arc::clone(&context), 1).unwrap()
+        });
+        for (partition, stream) in streams.into_iter().enumerate() {
+            let error = stream.try_collect::<Vec<_>>().await.unwrap_err();
+            let expected = format!("partition {partition} met the others");
+            assert!(error.to_string().contains(&expected), "{error}");
+        }
+        // The tasks let go of the input.
+        assert_eq!(Arc::strong_count(&input), 1);
+    }
+
+    /// What is below an exchange, such as a join, starts before the exchange is read, as that
+    /// may be the other side of a join which reads it late.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn inputs_of_exchanges_execute_before_they_are_read() -> Result<()> {
+        use crate::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
+        use datafusion_common_runtime::SpawnedTask;
+        use datafusion_functions_aggregate::count::count_udaf;
+        use datafusion_physical_expr::aggregate::AggregateExprBuilder;
+        use datafusion_physical_expr::expressions::col;
+
+        for fused in [false, true] {
+            // The three partitions, and this test.
+            let input = meeting(3, 4);
+            let schema = input.schema();
+            let a = col("a", &schema)?;
+            let count = AggregateExprBuilder::new(count_udaf(), vec![Arc::clone(&a)])
+                .schema(Arc::clone(&schema))
+                .alias("count")
+                .build()?;
+            let aggregate = |mode, by, input| {
+                let by = PhysicalGroupBy::new_single(vec![(by, "a".to_string())]);
+                let count = vec![Arc::new(count.clone())];
+                AggregateExec::try_new(
+                    mode,
+                    by,
+                    count,
+                    vec![None],
+                    input,
+                    Arc::clone(&schema),
+                )
+            };
+            let below = Arc::clone(&input) as Arc<dyn ExecutionPlan>;
+            let partial = aggregate(AggregateMode::Partial, a, below)?;
+            let key = col("a", &partial.schema())?;
+            let exchange = Arc::new(crate::repartition::RepartitionExec::try_new(
+                Arc::new(partial),
+                crate::Partitioning::Hash(vec![Arc::clone(&key)], 2),
+            )?);
+            let plan: Arc<dyn ExecutionPlan> = if fused {
+                Arc::new(aggregate(AggregateMode::FinalPartitioned, key, exchange)?)
+            } else {
+                exchange
+            };
+            let stream = plan.execute(0, Arc::new(TaskContext::default()))?;
+            let metrics = plan.metrics().unwrap();
+            assert_eq!(metrics.sum_by_name("fused_wall_us").is_some(), fused);
+            SpawnedTask::spawn_blocking(move || input.meet.wait())
+                .await
+                .unwrap();
+            let error = stream.try_collect::<Vec<_>>().await.unwrap_err();
+            assert!(error.to_string().contains("met the others"), "{error}");
+        }
+        Ok(())
     }
 }
