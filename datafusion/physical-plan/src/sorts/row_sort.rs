@@ -69,7 +69,8 @@ pub(super) fn sort_to_indices(columns: &[SortColumn]) -> Result<UInt32Array> {
     Ok(UInt32Array::from_iter_values(indices))
 }
 
-/// Rows with the same key that are at most this many are sorted by comparing them.
+/// Rows with the same key that are at most this many are sorted by their next 8 bytes, and
+/// then by comparing them.
 const FEW_ROWS: usize = 16;
 
 /// Sorts the indices in `keys` by the `rows` that they stand for.
@@ -105,8 +106,15 @@ fn sort_keys(keys: &mut [(u64, u32)], rows: &Rows) {
             if same_key.len() > FEW_ROWS {
                 unsorted.push((start..end, same));
             } else if same_key.len() > 1 {
-                same_key.sort_unstable_by(|(_, left), (_, right)| {
-                    rest(row(*left), same).cmp(rest(row(*right), same))
+                // Read each row once, rather than for each comparison.
+                for (key, index) in same_key.iter_mut() {
+                    *key = bytes_at(row(*index), same);
+                }
+                let same = same + size_of::<u64>();
+                same_key.sort_unstable_by(|(left_key, left), (right_key, right)| {
+                    left_key
+                        .cmp(right_key)
+                        .then_with(|| rest(row(*left), same).cmp(rest(row(*right), same)))
                 });
             }
         }
