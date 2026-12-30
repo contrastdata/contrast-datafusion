@@ -3,7 +3,7 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use crate::sorts::cursor::{ArrayValues, CursorArray, RowValues};
-use crate::sorts::row_code::{CodedRows, SharedRows};
+use crate::sorts::row_code::CodedRows;
 use crate::sorts::row_sort::sort_to_indices;
 use crate::spill::gc_columns;
 use crate::spill::spilled_row_sizes::SpilledRowSizes;
@@ -14,7 +14,7 @@ use arrow::compute::take_record_batch;
 use arrow::datatypes::Schema;
 use arrow::record_batch::RecordBatch;
 use arrow::row::{RowConverter, SortField};
-use datafusion_common::{Result, internal_datafusion_err};
+use datafusion_common::Result;
 use datafusion_execution::memory_pool::MemoryReservation;
 use datafusion_physical_expr_common::sort_expr::LexOrdering;
 use datafusion_physical_expr_common::utils::evaluate_expressions_to_arrays;
@@ -84,7 +84,7 @@ impl FusedStreams {
     }
 }
 
-/// [`SharedRows`] that can be reused.
+/// [`CodedRows`] whose allocations can be reused.
 ///
 /// Owns the reservation covering every retained buffer for as long as it is
 /// retained, so the cache is visible to the pool rather than held off-book.
@@ -92,7 +92,7 @@ impl FusedStreams {
 /// each stream, not the size of the batch currently in flight.
 #[derive(Debug)]
 struct ReusableRows {
-    inner: Vec<Option<SharedRows>>,
+    inner: Vec<Option<CodedRows>>,
     /// Each stream's charge stays reserved while its buffer is taken for reuse.
     /// The sum of these sizes equals `reservation.size()`.
     reserved_sizes: Vec<usize>,
@@ -100,22 +100,12 @@ struct ReusableRows {
 }
 
 impl ReusableRows {
-    // return rows for writing,
-    // does not clone if the existing rows can be reused
-    fn take_next(
-        &mut self,
-        stream_idx: usize,
-        converter: &RowConverter,
-    ) -> Result<CodedRows> {
-        match self.inner[stream_idx].take() {
-            Some(rows) => Arc::try_unwrap(rows).map_err(|_| {
-                internal_datafusion_err!(
-                    "Rows from RowCursorStream is still in use by consumer"
-                )
-            }),
-            // Nothing retained yet, or already released, so start over.
-            None => Ok(CodedRows::empty(converter)),
-        }
+    /// Returns the rows of the stream's previous batch, whose allocations can be reused
+    /// once the consumer has dropped them.
+    fn take_next(&mut self, stream_idx: usize, converter: &RowConverter) -> CodedRows {
+        self.inner[stream_idx]
+            .take()
+            .unwrap_or_else(|| CodedRows::empty(converter))
     }
 
     /// Account for a freshly built buffer, and retain it for reuse.
@@ -126,7 +116,7 @@ impl ReusableRows {
     /// point either, since the cursor holds the same `Arc`. Retention on top of the
     /// reservation is free for the same reason. A pool that cannot cover the buffer
     /// fails the query here, as it did before the buffer was cached at all.
-    fn save(&mut self, stream_idx: usize, rows: &SharedRows) -> Result<()> {
+    fn save(&mut self, stream_idx: usize, rows: &CodedRows) -> Result<()> {
         let size = rows.size();
         let retained = self.reservation.size() - self.reserved_sizes[stream_idx] + size;
         debug_assert!(retained >= self.reservation.size());
@@ -134,7 +124,7 @@ impl ReusableRows {
             self.release(stream_idx);
             return Err(e);
         }
-        self.inner[stream_idx] = Some(Arc::clone(rows));
+        self.inner[stream_idx] = Some(rows.clone());
         self.reserved_sizes[stream_idx] = size;
         Ok(())
     }
@@ -173,7 +163,7 @@ pub struct RowCursorStream {
     last_rows: Vec<Option<Vec<u8>>>,
     /// Reused allocation of rows for each partition. The consumer must not
     /// buffer the `RowValues` returned for a partition, since the old
-    /// `SharedRows` must be dropped before that partition can be polled again.
+    /// `CodedRows` must be dropped before that partition can be polled again.
     rows: ReusableRows,
 }
 
@@ -218,18 +208,16 @@ impl RowCursorStream {
         let cols = evaluate_expressions_to_arrays(&self.column_expressions, batch)?;
 
         // At this point, ownership should of this Rows should be unique
-        let mut rows = self.rows.take_next(stream_idx, &self.converter)?;
-
-        rows.convert(&self.converter, &cols, &mut self.last_rows[stream_idx])?;
+        let rows = self.rows.take_next(stream_idx, &self.converter);
+        let last = &mut self.last_rows[stream_idx];
+        let rows = rows.convert(&self.converter, &cols, last)?;
         self.reservation.try_resize(self.converter.size())?;
-
-        let rows = Arc::new(rows);
 
         self.rows.save(stream_idx, &rows)?;
 
         // `self.rows` now holds the reservation for this buffer unconditionally, and
         // holds it for at least as long as the cursor does. `take_next` cannot reclaim
-        // the slot while the consumer still owns the `Arc`, so the cursor is handed an
+        // the slot while the consumer still shares the rows, so the cursor is handed an
         // empty reservation rather than accounting for the same bytes a second time.
         Ok(RowValues::new(rows, self.reservation.new_empty()))
     }
@@ -911,7 +899,8 @@ mod tests {
                 .enumerate()
                 .map(|(seq, &(num_rows, str_width))| {
                     let batch = make_batch(&self.schema, seq, num_rows, str_width);
-                    rows.convert(&converter, batch.columns(), &mut last)?;
+                    let previous = mem::replace(&mut rows, CodedRows::empty(&converter));
+                    rows = previous.convert(&converter, batch.columns(), &mut last)?;
                     Ok(rows.size())
                 })
                 .collect()
