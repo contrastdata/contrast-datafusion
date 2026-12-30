@@ -8,6 +8,8 @@ mod bounded_window_agg_exec;
 mod partition_spill;
 #[cfg(feature = "proto")]
 mod proto;
+#[cfg(test)]
+mod running_tests;
 mod utils;
 mod window_agg_exec;
 

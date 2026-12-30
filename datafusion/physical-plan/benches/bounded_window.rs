@@ -35,6 +35,9 @@
 //!   pending until that partition receives another row.
 //! - `linear dense rank N partitions`: the dense layout with an evaluator
 //!   that compares ORDER BY values row by row.
+//! - `sorted running sum+max rows-frame N partitions` / `sorted running
+//!   sum+max N partitions`: running totals with a ROWS frame and with the
+//!   default RANGE frame, which has to find the peers of each row.
 //! - `sorted count N partitions`: control; input sorted by partition key,
 //!   as `Sorted` mode requires, so finished partitions are pruned eagerly
 //!   and the state maps stay small.
@@ -51,6 +54,7 @@ use datafusion_expr::{
     WindowFrame, WindowFrameBound, WindowFrameUnits, WindowFunctionDefinition,
 };
 use datafusion_functions_aggregate::count::count_udaf;
+use datafusion_functions_aggregate::min_max::max_udaf;
 use datafusion_functions_aggregate::sum::sum_udaf;
 use datafusion_functions_window::lead_lag::lead_udwf;
 use datafusion_functions_window::rank::rank_udwf;
@@ -146,6 +150,15 @@ fn default_frame() -> WindowFrame {
     WindowFrame::new(Some(false))
 }
 
+/// `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`
+fn running_rows_frame() -> WindowFrame {
+    WindowFrame::new_bounds(
+        WindowFrameUnits::Rows,
+        WindowFrameBound::Preceding(ScalarValue::UInt64(None)),
+        WindowFrameBound::CurrentRow,
+    )
+}
+
 /// A window function to benchmark: definition, display name, and arguments.
 type BenchWindowFn = (
     WindowFunctionDefinition,
@@ -213,6 +226,14 @@ fn sum() -> BenchWindowFn {
     (
         WindowFunctionDefinition::AggregateUDF(sum_udaf()),
         "sum",
+        ts_arg(),
+    )
+}
+
+fn max() -> BenchWindowFn {
+    (
+        WindowFunctionDefinition::AggregateUDF(max_udaf()),
+        "max",
         ts_arg(),
     )
 }
@@ -359,6 +380,23 @@ fn bounded_window_benchmark(c: &mut Criterion) {
             &[rank()],
         ),
     );
+
+    for n_partitions in [1, 2_000, 40_000] {
+        for (name, frame) in
+            [(" rows-frame", running_rows_frame()), ("", default_frame())]
+        {
+            run_case(
+                format!("sorted running sum+max{name} {n_partitions} partitions"),
+                window_exec(
+                    sorted_batches(n_partitions),
+                    InputOrderMode::Sorted,
+                    vec![sort_expr("pk"), sort_expr("ts")],
+                    &frame,
+                    &[sum(), max()],
+                ),
+            );
+        }
+    }
 
     // Control: the same query over partition-sorted input, where finished
     // partitions are pruned eagerly and the state maps stay small.

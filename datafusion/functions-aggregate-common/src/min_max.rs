@@ -5,16 +5,17 @@
 //! Basic min/max functionality shared across DataFusion aggregate functions
 
 use arrow::array::{
-    ArrayRef, BinaryArray, BinaryViewArray, BooleanArray, Date32Array, Date64Array,
-    Decimal32Array, Decimal64Array, Decimal128Array, Decimal256Array,
-    DurationMicrosecondArray, DurationMillisecondArray, DurationNanosecondArray,
-    DurationSecondArray, FixedSizeBinaryArray, Float16Array, Float32Array, Float64Array,
-    Int8Array, Int16Array, Int32Array, Int64Array, IntervalDayTimeArray,
-    IntervalMonthDayNanoArray, IntervalYearMonthArray, LargeBinaryArray,
-    LargeStringArray, StringArray, StringViewArray, Time32MillisecondArray,
-    Time32SecondArray, Time64MicrosecondArray, Time64NanosecondArray,
-    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
-    TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+    Array, ArrayRef, ArrowNativeTypeOp, AsArray, BinaryArray, BinaryViewArray,
+    BooleanArray, Date32Array, Date64Array, Decimal32Array, Decimal64Array,
+    Decimal128Array, Decimal256Array, DurationMicrosecondArray, DurationMillisecondArray,
+    DurationNanosecondArray, DurationSecondArray, FixedSizeBinaryArray, Float16Array,
+    Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array,
+    IntervalDayTimeArray, IntervalMonthDayNanoArray, IntervalYearMonthArray,
+    LargeBinaryArray, LargeStringArray, StringArray, StringViewArray,
+    Time32MillisecondArray, Time32SecondArray, Time64MicrosecondArray,
+    Time64NanosecondArray, TimestampMicrosecondArray, TimestampMillisecondArray,
+    TimestampNanosecondArray, TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array,
+    UInt64Array, downcast_primitive,
 };
 use arrow::compute;
 use arrow::datatypes::{DataType, IntervalUnit, TimeUnit};
@@ -23,7 +24,9 @@ use datafusion_common::{
     DataFusionError, Result, ScalarValue, downcast_value, internal_err,
 };
 use datafusion_expr_common::accumulator::Accumulator;
-use std::{cmp::Ordering, mem::size_of_val};
+use std::{cmp::Ordering, mem::size_of_val, sync::Arc};
+
+use crate::running::running_primitive;
 
 macro_rules! choose_min_max {
     (min) => {
@@ -439,6 +442,67 @@ fn min_max_scalar_same_variant(
     Ok(result)
 }
 
+/// Whether [`running_extreme`] handles values of `data_type`. Intervals compare by their length
+/// as scalars, not by the order of their native type.
+fn supports_running_extreme(data_type: &DataType) -> bool {
+    data_type.is_primitive() && !matches!(data_type, DataType::Interval(_))
+}
+
+/// The largest (`Ordering::Greater`) or smallest (`Ordering::Less`) value up to each row of
+/// `values`, for [`Accumulator::update_running`]. `extreme` is the one before the first row and
+/// becomes that of the last.
+fn running_extreme(
+    extreme: &mut ScalarValue,
+    values: &ArrayRef,
+    starts: &[usize],
+    ordering: Ordering,
+) -> Result<ArrayRef> {
+    let data_type = extreme.data_type();
+    if data_type != *values.data_type() {
+        return internal_err!(
+            "MIN/MAX of {data_type} cannot take values of {}",
+            values.data_type()
+        );
+    }
+    macro_rules! running {
+        ($t:ty) => {{
+            let mut state = extreme
+                .to_array()?
+                .as_primitive::<$t>()
+                .iter()
+                .next()
+                .flatten();
+            let values = values.as_primitive::<$t>();
+            // One loop for each direction, so that neither tests it for each row
+            let results = if ordering == Ordering::Greater {
+                running_primitive::<$t, $t, _>(
+                    values,
+                    starts,
+                    &mut state,
+                    Ok,
+                    |max, value| Ok(if value.is_gt(max) { value } else { max }),
+                    Ok,
+                )
+            } else {
+                running_primitive::<$t, $t, _>(
+                    values,
+                    starts,
+                    &mut state,
+                    Ok,
+                    |min, value| Ok(if value.is_lt(min) { value } else { min }),
+                    Ok,
+                )
+            }?;
+            *extreme = ScalarValue::new_primitive::<$t>(state, &data_type)?;
+            Ok(Arc::new(results.with_data_type(data_type)) as ArrayRef)
+        }};
+    }
+    downcast_primitive! {
+        &data_type => (running),
+        other => internal_err!("running MIN/MAX is not implemented for {other}"),
+    }
+}
+
 /// An accumulator to compute the maximum value
 #[derive(Debug, Clone)]
 pub struct MaxAccumulator {
@@ -477,6 +541,18 @@ impl Accumulator for MaxAccumulator {
 
     fn size(&self) -> usize {
         size_of_val(self) - size_of_val(&self.max) + self.max.size()
+    }
+
+    fn supports_running_update(&self) -> bool {
+        supports_running_extreme(&self.max.data_type())
+    }
+
+    fn update_running(
+        &mut self,
+        values: &[ArrayRef],
+        starts: &[usize],
+    ) -> Result<ArrayRef> {
+        running_extreme(&mut self.max, &values[0], starts, Ordering::Greater)
     }
 }
 
@@ -519,6 +595,18 @@ impl Accumulator for MinAccumulator {
 
     fn size(&self) -> usize {
         size_of_val(self) - size_of_val(&self.min) + self.min.size()
+    }
+
+    fn supports_running_update(&self) -> bool {
+        supports_running_extreme(&self.min.data_type())
+    }
+
+    fn update_running(
+        &mut self,
+        values: &[ArrayRef],
+        starts: &[usize],
+    ) -> Result<ArrayRef> {
+        running_extreme(&mut self.min, &values[0], starts, Ordering::Less)
     }
 }
 

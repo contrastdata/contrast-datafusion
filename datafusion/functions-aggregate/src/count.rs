@@ -4,7 +4,7 @@
 
 use arrow::{
     array::{Array, ArrayRef, AsArray, BooleanArray, Int64Array, PrimitiveArray},
-    buffer::BooleanBuffer,
+    buffer::{BooleanBuffer, NullBuffer},
     compute,
     datatypes::{
         DataType, Date32Type, Date64Type, Decimal32Type, Decimal64Type, Decimal128Type,
@@ -48,6 +48,7 @@ use datafusion_functions_aggregate_common::aggregate::{
     groups_accumulator::accumulate::accumulate_indices,
     groups_accumulator::lanes::{LANES, MAX_LANED_GROUPS, count_lanes, lanes_for},
 };
+use datafusion_functions_aggregate_common::running::runs;
 use datafusion_macros::user_doc;
 use datafusion_physical_expr::expressions;
 use datafusion_physical_expr_common::binary_map::OutputType;
@@ -639,6 +640,40 @@ impl Accumulator for CountAccumulator {
 
     fn size(&self) -> usize {
         size_of_val(self)
+    }
+
+    fn supports_running_update(&self) -> bool {
+        true
+    }
+
+    fn update_running(
+        &mut self,
+        values: &[ArrayRef],
+        starts: &[usize],
+    ) -> Result<ArrayRef> {
+        let len = values[0].len();
+        let nulls = values.iter().fold(None, |nulls, value| {
+            NullBuffer::union(nulls.as_ref(), value.logical_nulls().as_ref())
+        });
+        let nulls = nulls.filter(|nulls| nulls.null_count() > 0);
+        let mut counts = Vec::with_capacity(len);
+        for (anew, run) in runs(len, starts) {
+            if anew {
+                self.count = 0;
+            }
+            match &nulls {
+                None => {
+                    let before = self.count;
+                    self.count += run.len() as i64;
+                    counts.extend(before + 1..=self.count);
+                }
+                Some(nulls) => counts.extend(run.map(|row| {
+                    self.count += i64::from(nulls.is_valid(row));
+                    self.count
+                })),
+            }
+        }
+        Ok(Arc::new(Int64Array::from(counts)))
     }
 }
 

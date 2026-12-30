@@ -34,10 +34,12 @@ use datafusion_expr::{
 use datafusion_functions_aggregate_common::accumulator::DecimalSumState;
 use datafusion_functions_aggregate_common::aggregate::groups_accumulator::prim_op::PrimitiveGroupsAccumulator;
 use datafusion_functions_aggregate_common::aggregate::sum_distinct::DistinctSumAccumulator;
+use datafusion_functions_aggregate_common::running::running_primitive;
 use datafusion_functions_aggregate_common::sliding::SlidingFloatSum;
 use datafusion_macros::user_doc;
 use datafusion_physical_expr::expressions::{CastExpr, Column};
 use std::mem::{size_of, size_of_val};
+use std::sync::Arc;
 
 make_udaf_expr_and_func!(
     Sum,
@@ -505,6 +507,26 @@ impl<T: ArrowNumericType> Accumulator for SumAccumulator<T> {
 
     fn size(&self) -> usize {
         size_of_val(self)
+    }
+
+    fn supports_running_update(&self) -> bool {
+        true
+    }
+
+    fn update_running(
+        &mut self,
+        values: &[ArrayRef],
+        starts: &[usize],
+    ) -> Result<ArrayRef> {
+        let sums = running_primitive::<T, T, _>(
+            values[0].as_primitive::<T>(),
+            starts,
+            &mut self.sum,
+            |value| Ok(T::Native::usize_as(0).add_wrapping(value)),
+            |sum, value| Ok(sum.add_wrapping(value)),
+            Ok,
+        )?;
+        Ok(Arc::new(sums.with_data_type(self.data_type.clone())))
     }
 }
 

@@ -10,18 +10,21 @@ use std::sync::Arc;
 use crate::PhysicalExpr;
 
 use arrow::array::BooleanArray;
-use arrow::array::{Array, ArrayRef, UInt32Array, make_comparator, new_empty_array};
+use arrow::array::{
+    Array, ArrayRef, UInt32Array, UInt64Array, make_comparator, new_empty_array,
+};
 use arrow::compute::SortOptions;
 use arrow::compute::filter as arrow_filter;
 use arrow::compute::kernels::sort::SortColumn;
-use arrow::compute::{concat, take};
-use arrow::datatypes::FieldRef;
+use arrow::compute::{concat, nullif, take};
+use arrow::datatypes::{DataType, FieldRef};
 use arrow::record_batch::RecordBatch;
 use datafusion_common::cast::as_boolean_array;
 use datafusion_common::hash_utils::RandomState;
+use datafusion_common::utils::evaluate_partition_ranges;
 use datafusion_common::{
-    Result, ScalarValue, arrow_datafusion_err, exec_datafusion_err, exec_err,
-    internal_err,
+    Result, ScalarValue, arrow_datafusion_err, assert_eq_or_internal_err,
+    exec_datafusion_err, exec_err, internal_err,
 };
 use datafusion_expr::window_state::{
     PartitionBatchState, WindowAggState, WindowFrameContext, WindowFrameStateGroups,
@@ -248,6 +251,14 @@ pub trait AggregateWindowExpr: WindowExpr {
     /// for all rows in the partition.
     fn is_constant_in_partition(&self) -> bool;
 
+    /// How the frame of each row ends, if every frame starts with the
+    /// partition and ends with the current row or its last peer. Such frames
+    /// are evaluated with [`Accumulator::update_running`] where the
+    /// accumulator supports it.
+    fn running_frame(&self) -> Option<RunningFrame> {
+        None
+    }
+
     /// Evaluates the window function against the batch.
     fn aggregate_evaluate(&self, batch: &RecordBatch) -> Result<ArrayRef> {
         let mut accumulator = self.get_accumulator()?;
@@ -301,6 +312,25 @@ pub trait AggregateWindowExpr: WindowExpr {
             get_orderby_values(self.order_by_columns(&batch)?)
         };
         let sort_options: Vec<_> = self.order_by().iter().map(|o| o.options).collect();
+        if let Some(frame) = self.running_frame() {
+            let mut accumulator = self.get_accumulator()?;
+            if supports_running(accumulator.as_ref(), &values, filter_mask) {
+                let starts: Vec<_> =
+                    partitions.iter().map(|p| p.start - offset).collect();
+                let results =
+                    update_running(&mut accumulator, &values, filter_mask, &starts)?;
+                return match frame {
+                    RunningFrame::ToCurrentRow => Ok(results),
+                    RunningFrame::ToLastPeer => {
+                        let peers = evaluate_partition_ranges(
+                            num_rows,
+                            &self.order_by_columns(&batch)?,
+                        )?;
+                        take_last_peers(results, &peers, &starts)
+                    }
+                };
+            }
+        }
         // A function constant in the partition has one result per partition,
         // repeated over its rows below; any other has one result per row.
         let mut results = Vec::with_capacity(if is_constant {
@@ -495,10 +525,63 @@ pub trait AggregateWindowExpr: WindowExpr {
             let value = accumulator.evaluate()?;
             return value.to_array_of_size(record_batch.num_rows());
         }
-        let order_bys = get_orderby_values(self.order_by_columns(record_batch)?);
+        let order_by_columns = self.order_by_columns(record_batch)?;
+        let length = values[0].len();
+
+        // A running frame that has taken all rows before `idx`, and no others,
+        // takes the rest at once.
+        if let Some(frame) = self.running_frame()
+            && last_range.end == idx
+            && idx < length
+            && supports_running(accumulator.as_ref(), &values, filter_mask)
+        {
+            let columns: Vec<_> = order_by_columns
+                .iter()
+                .map(|column| SortColumn {
+                    values: column.values.slice(idx, length - idx),
+                    options: column.options,
+                })
+                .collect();
+            let mut peers = match frame {
+                RunningFrame::ToCurrentRow => vec![],
+                RunningFrame::ToLastPeer => {
+                    evaluate_partition_ranges(length - idx, &columns)?
+                }
+            };
+            // The last peers may go on in rows that are still to come.
+            if not_end
+                && !peers.is_empty()
+                && !is_end_bound_safe(
+                    window_frame_ctx,
+                    &get_orderby_values(columns),
+                    most_recent_row_order_bys,
+                    self.order_by(),
+                    length - idx - 1,
+                    &mut None,
+                )?
+            {
+                peers.pop();
+            }
+            let num_rows = match frame {
+                RunningFrame::ToCurrentRow => length - idx,
+                RunningFrame::ToLastPeer => peers.last().map_or(0, |p| p.end),
+            };
+            if num_rows == 0 {
+                return Ok(new_empty_array(self.field()?.data_type()));
+            }
+            let values: Vec<_> = values.iter().map(|v| v.slice(idx, num_rows)).collect();
+            let filter_mask = filter_mask.map(|mask| mask.slice(idx, num_rows));
+            let results =
+                update_running(accumulator, &values, filter_mask.as_ref(), &[])?;
+            *last_range = 0..idx + num_rows;
+            return match frame {
+                RunningFrame::ToCurrentRow => Ok(results),
+                RunningFrame::ToLastPeer => take_last_peers(results, &peers, &[]),
+            };
+        }
+        let order_bys = get_orderby_values(order_by_columns);
 
         // We iterate on each row to perform a running calculation.
-        let length = values[0].len();
         let mut row_wise_results: Vec<ScalarValue> =
             Vec::with_capacity(length.saturating_sub(idx));
         let is_causal = self.get_window_frame().is_causal();
@@ -546,6 +629,96 @@ pub trait AggregateWindowExpr: WindowExpr {
             ScalarValue::iter_to_array(row_wise_results)
         }
     }
+}
+
+/// How a frame that starts with its partition ends, see
+/// [`AggregateWindowExpr::running_frame`]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunningFrame {
+    /// `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`
+    ToCurrentRow,
+    /// `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`, which takes in the
+    /// rows whose ORDER BY values are those of the current row
+    ToLastPeer,
+}
+
+/// Whether [`update_running`] can evaluate `accumulator` over `values`.
+fn supports_running(
+    accumulator: &dyn Accumulator,
+    values: &[ArrayRef],
+    filter_mask: Option<&BooleanArray>,
+) -> bool {
+    // An excluded row becomes NULL, which these types cannot hold.
+    let can_exclude = |value: &ArrayRef| {
+        !matches!(
+            value.data_type(),
+            DataType::Null | DataType::Union(..) | DataType::RunEndEncoded(..)
+        )
+    };
+    accumulator.supports_running_update()
+        && !values.is_empty()
+        && (filter_mask.is_none() || values.iter().all(can_exclude))
+}
+
+/// Calls [`Accumulator::update_running`] with the rows that `filter_mask`
+/// excludes as NULLs.
+fn update_running(
+    accumulator: &mut Box<dyn Accumulator>,
+    values: &[ArrayRef],
+    filter_mask: Option<&BooleanArray>,
+    starts: &[usize],
+) -> Result<ArrayRef> {
+    let results = match filter_mask {
+        None => accumulator.update_running(values, starts)?,
+        Some(mask) => {
+            let kept = match mask.nulls() {
+                Some(nulls) => mask.values() & nulls.inner(),
+                None => mask.values().clone(),
+            };
+            let excluded = BooleanArray::new(!&kept, None);
+            let values = values
+                .iter()
+                .map(|value| Ok(nullif(value.as_ref(), &excluded)?))
+                .collect::<Result<Vec<_>>>()?;
+            accumulator.update_running(&values, starts)?
+        }
+    };
+    assert_eq_or_internal_err!(
+        results.len(),
+        values[0].len(),
+        "a running aggregate must have one result for each row"
+    );
+    Ok(results)
+}
+
+/// Gives every row the result of its last peer. `peers` are the ranges of rows
+/// with equal ORDER BY values and `starts` the first rows of partitions, at
+/// which peers end too.
+fn take_last_peers(
+    results: ArrayRef,
+    peers: &[Range<usize>],
+    starts: &[usize],
+) -> Result<ArrayRef> {
+    if peers.len() == results.len() {
+        // No row has a peer.
+        return Ok(results);
+    }
+    let mut last_peers: Vec<u64> = Vec::with_capacity(results.len());
+    let mut starts = starts.iter().copied().peekable();
+    for range in peers {
+        while let Some(start) = starts.next_if(|start| *start < range.end) {
+            // The rows of this range before `start` are in another partition.
+            if start > range.start {
+                last_peers.resize(start, start as u64 - 1);
+            }
+        }
+        last_peers.resize(range.end, range.end as u64 - 1);
+    }
+    Ok(take(
+        results.as_ref(),
+        &UInt64Array::from(last_peers),
+        None,
+    )?)
 }
 
 /// Filters a single array with the provided boolean mask.

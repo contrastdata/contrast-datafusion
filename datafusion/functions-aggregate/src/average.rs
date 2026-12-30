@@ -41,6 +41,7 @@ use datafusion_functions_aggregate_common::aggregate::groups_accumulator::lanes:
 use datafusion_functions_aggregate_common::aggregate::groups_accumulator::nulls::{
     filtered_null_mask, set_nulls,
 };
+use datafusion_functions_aggregate_common::running::running_primitive;
 use datafusion_functions_aggregate_common::sliding::SlidingFloatSum;
 use datafusion_functions_aggregate_common::utils::DecimalAverager;
 use datafusion_macros::user_doc;
@@ -690,6 +691,29 @@ impl Accumulator for AvgAccumulator {
     fn supports_retract_batch(&self) -> bool {
         true
     }
+
+    fn supports_running_update(&self) -> bool {
+        true
+    }
+
+    fn update_running(
+        &mut self,
+        values: &[ArrayRef],
+        starts: &[usize],
+    ) -> Result<ArrayRef> {
+        let mut state = self.sum.filter(|_| self.count > 0).zip(Some(self.count));
+        let averages = running_primitive::<Float64Type, Float64Type, _>(
+            values[0].as_primitive::<Float64Type>(),
+            starts,
+            &mut state,
+            |value| Ok((0. + value, 1)),
+            |(sum, count), value| Ok((sum + value, count + 1)),
+            |(sum, count)| Ok(sum / count as f64),
+        )?;
+        self.sum = state.map(|(sum, _)| sum);
+        self.count = state.map_or(0, |(_, count)| count);
+        Ok(Arc::new(averages))
+    }
 }
 
 /// [`AvgAccumulator`] for frames that rows leave: floating-point subtraction is not exact.
@@ -926,6 +950,31 @@ where
 
     fn supports_retract_batch(&self) -> bool {
         true
+    }
+
+    fn supports_running_update(&self) -> bool {
+        true
+    }
+
+    fn update_running(
+        &mut self,
+        values: &[ArrayRef],
+        starts: &[usize],
+    ) -> Result<ArrayRef> {
+        let mut state = self.sum.filter(|_| self.count > 0).zip(Some(self.count));
+        let averages = running_primitive::<I, O, _>(
+            values[0].as_primitive::<I>(),
+            starts,
+            &mut state,
+            |value| Ok((value.into(), 1)),
+            |(sum, count), value| Ok((add_avg_sum::<I, S>(sum, value), count + 1)),
+            |(sum, count)| (self.avg_fn)(sum, count),
+        )?;
+        self.sum = state.map(|(sum, _)| sum);
+        self.count = state.map_or(0, |(_, count)| count);
+        Ok(Arc::new(
+            averages.with_data_type(self.return_data_type.clone()),
+        ))
     }
 }
 

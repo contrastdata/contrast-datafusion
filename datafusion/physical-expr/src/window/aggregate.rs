@@ -11,7 +11,7 @@ use std::sync::Arc;
 use crate::aggregate::AggregateFunctionExpr;
 use crate::window::standard::add_new_ordering_expr_with_partition_by;
 use crate::window::window_expr::{
-    AggregateWindowExpr, WindowEvalContext, WindowFn, filter_array,
+    AggregateWindowExpr, RunningFrame, WindowEvalContext, WindowFn, filter_array,
 };
 use crate::window::{
     PartitionBatches, PartitionWindowAggStates, SlidingAggregateWindowExpr, WindowExpr,
@@ -336,5 +336,20 @@ impl AggregateWindowExpr for PlainAggregateWindowExpr {
 
     fn is_constant_in_partition(&self) -> bool {
         self.is_constant_in_partition
+    }
+
+    fn running_frame(&self) -> Option<RunningFrame> {
+        let frame = &self.window_frame;
+        if self.is_constant_in_partition
+            || !frame.start_bound.is_unbounded()
+            || !matches!(frame.end_bound, WindowFrameBound::CurrentRow)
+        {
+            return None;
+        }
+        match frame.units {
+            WindowFrameUnits::Rows => Some(RunningFrame::ToCurrentRow),
+            WindowFrameUnits::Range => Some(RunningFrame::ToLastPeer),
+            WindowFrameUnits::Groups => None,
+        }
     }
 }

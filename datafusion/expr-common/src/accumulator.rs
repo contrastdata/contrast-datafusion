@@ -421,4 +421,32 @@ pub trait Accumulator: Send + Sync + Debug + std::any::Any {
     fn supports_retract_batch(&self) -> bool {
         false
     }
+
+    /// Whether [`Self::update_running`] is implemented for this accumulator.
+    fn supports_running_update(&self) -> bool {
+        false
+    }
+
+    /// Updates the accumulator's state with the rows of `values` one after
+    /// another and returns, as one array, what [`Self::evaluate`] returns after
+    /// each of them.
+    ///
+    /// Before each row in `starts`, which ascend, the state is first emptied to
+    /// that of a new accumulator, so that one call can evaluate many window
+    /// partitions. The state afterwards is that of the last row.
+    ///
+    /// This evaluates window frames that start with their partition and end
+    /// with the current row, such as `OVER (PARTITION BY a ORDER BY b ROWS
+    /// UNBOUNDED PRECEDING)`, without a call and a [`ScalarValue`] for each
+    /// row. It is called only if [`Self::supports_running_update`] returns true.
+    ///
+    /// A row with a NULL argument must leave the state as it is: callers pass
+    /// the rows that a `FILTER` excludes as NULLs.
+    fn update_running(
+        &mut self,
+        _values: &[ArrayRef],
+        _starts: &[usize],
+    ) -> Result<ArrayRef> {
+        internal_err!("update_running is not implemented for this accumulator")
+    }
 }
