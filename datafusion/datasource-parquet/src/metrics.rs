@@ -137,10 +137,7 @@ impl ParquetReadMetrics {
         metrics: &ExecutionPlanMetricsSet,
     ) -> Self {
         let filename = Label::new("filename", Arc::<str>::from(filename));
-        Self::build(
-            &MetricBuilder::new(metrics).with_label(filename),
-            partition,
-        )
+        Self::build(&MetricBuilder::new(metrics).with_label(filename), partition)
     }
 
     fn build(builder: &MetricBuilder, partition: usize) -> Self {

@@ -16,15 +16,16 @@
 //! can be skipped: a part it does not name may or may not match, so an entry
 //! that a scan has filled in part, or not at all, is never wrong. Data files do
 //! not change once written, so entries are not invalidated; one whose file is
-//! gone is evicted as the least recently used.
+//! gone is evicted, as it is not used.
 
 use std::fmt::{self, Debug, Formatter};
 use std::mem::size_of;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use object_store::ObjectMeta;
 use object_store::path::Path;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 
 use crate::cache::lru_queue::LruQueue;
 
@@ -197,15 +198,54 @@ fn whole_granules(unmatched: &[u64], parts: usize) -> Vec<u64> {
         .collect()
 }
 
+/// An entry of a [`ConditionCache`].
+struct Cached {
+    entry: Arc<ConditionEntry>,
+    /// The memory that it takes, in bytes.
+    size: usize,
+    /// Whether it was used since it was last put at the front of the queue.
+    used: AtomicBool,
+}
+
 struct State {
-    entries: LruQueue<ConditionKey, (Arc<ConditionEntry>, usize)>,
+    /// In the order they were added in, but for those that were found used
+    /// when it was their turn to be evicted.
+    entries: LruQueue<ConditionKey, Cached>,
     memory_used: usize,
 }
 
+impl State {
+    /// The entry of `key`, marked as used.
+    fn get(&self, key: &ConditionKey) -> Option<Arc<ConditionEntry>> {
+        let cached = self.entries.peek(key)?;
+        // Threads that find the entry at once then share its memory unchanged.
+        if !cached.used.load(Ordering::Relaxed) {
+            cached.used.store(true, Ordering::Relaxed);
+        }
+        Some(Arc::clone(&cached.entry))
+    }
+
+    /// Evicts the oldest entry that was not used since its last turn.
+    fn evict(&mut self) -> Option<()> {
+        loop {
+            let (key, mut cached) = self.entries.pop()?;
+            if !std::mem::take(cached.used.get_mut()) {
+                self.memory_used -= cached.size;
+                return Some(());
+            }
+            self.entries.put(key, cached);
+        }
+    }
+}
+
 /// The granules that filters match no row of, by file and filter, within a
-/// memory limit: the least recently used entries are evicted first.
+/// memory limit. Entries are evicted in the order they were added in, except
+/// that one used since its last turn gets another.
+///
+/// The partitions of a scan all look up their files as it starts, so that a
+/// lookup shares the lock: it does not order the entries by their use.
 pub struct ConditionCache {
-    state: Mutex<State>,
+    state: RwLock<State>,
     memory_limit: usize,
 }
 
@@ -213,7 +253,7 @@ impl ConditionCache {
     /// A cache of at most `memory_limit` bytes.
     pub fn new(memory_limit: usize) -> Self {
         Self {
-            state: Mutex::new(State {
+            state: RwLock::new(State {
                 entries: LruQueue::new(),
                 memory_used: 0,
             }),
@@ -223,8 +263,7 @@ impl ConditionCache {
 
     /// The entry of `key`, if the cache has one.
     pub fn get(&self, key: &ConditionKey) -> Option<Arc<ConditionEntry>> {
-        let mut state = self.state.lock();
-        state.entries.get(key).map(|(entry, _)| Arc::clone(entry))
+        self.state.read().get(key)
     }
 
     /// The entry of `key`, added for a file of row groups of `row_group_rows`
@@ -234,32 +273,37 @@ impl ConditionCache {
         key: &ConditionKey,
         row_group_rows: &[usize],
     ) -> Arc<ConditionEntry> {
-        let mut state = self.state.lock();
-        if let Some((entry, _)) = state.entries.get(key) {
-            return Arc::clone(entry);
+        let mut state = self.state.write();
+        if let Some(entry) = state.get(key) {
+            return entry;
         }
         let entry = Arc::new(ConditionEntry::new(row_group_rows));
         let size =
             entry.memory_size() + size_of::<ConditionKey>() + key.location.as_ref().len();
-        state.memory_used += size;
-        state.entries.put(key.clone(), (Arc::clone(&entry), size));
-        while state.memory_used > self.memory_limit {
-            match state.entries.pop() {
-                Some((_, (_, size))) => state.memory_used -= size,
-                None => break,
+        // Room is made first, so that it is not made of the new entry.
+        while state.memory_used + size > self.memory_limit {
+            if state.evict().is_none() {
+                return entry;
             }
         }
+        state.memory_used += size;
+        let cached = Cached {
+            entry: Arc::clone(&entry),
+            size,
+            used: AtomicBool::new(false),
+        };
+        state.entries.put(key.clone(), cached);
         entry
     }
 
     /// The memory the entries take, in bytes.
     pub fn memory_used(&self) -> usize {
-        self.state.lock().memory_used
+        self.state.read().memory_used
     }
 
     /// The number of entries.
     pub fn len(&self) -> usize {
-        self.state.lock().entries.len()
+        self.state.read().entries.len()
     }
 
     /// Whether the cache holds no entries.
@@ -274,7 +318,7 @@ impl ConditionCache {
 
     /// Drops every entry.
     pub fn clear(&self) {
-        let mut state = self.state.lock();
+        let mut state = self.state.write();
         state.entries.clear();
         state.memory_used = 0;
     }
@@ -282,7 +326,7 @@ impl ConditionCache {
 
 impl Debug for ConditionCache {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        let state = self.state.lock();
+        let state = self.state.read();
         f.debug_struct("ConditionCache")
             .field("entries", &state.entries.len())
             .field("memory_used", &state.memory_used)
@@ -366,7 +410,7 @@ mod tests {
     }
 
     #[test]
-    fn least_recently_used_entries_are_evicted() {
+    fn entries_not_used_since_their_last_turn_are_evicted() {
         let one = ConditionCache::new(usize::MAX)
             .get_or_insert(&ConditionKey::new(&meta("x.parquet", 1), 0), &[10]);
         let size = one.memory_size() + size_of::<ConditionKey>() + "a.parquet".len();
@@ -381,5 +425,14 @@ mod tests {
         assert!(cache.get(&key("b.parquet")).is_none());
         assert!(cache.get(&key("c.parquet")).is_some());
         assert_eq!(cache.memory_used(), 2 * size);
+        // Both are used, so the older one goes once each had its turn.
+        cache.get_or_insert(&key("d.parquet"), &[10]);
+        assert_eq!((cache.len(), cache.memory_used()), (2, 2 * size));
+        assert!(cache.get(&key("d.parquet")).is_some());
+        // One that does not fit at all evicts the others and is not kept.
+        let cache = ConditionCache::new(size - 1);
+        cache.get_or_insert(&key("a.parquet"), &[10]);
+        assert!(cache.is_empty());
+        assert_eq!(cache.memory_used(), 0);
     }
 }
