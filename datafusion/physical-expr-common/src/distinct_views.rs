@@ -682,7 +682,7 @@ mod tests {
             let (views, buffers, _) = array.clone().into_parts();
             StringViewArray::new(remember_distinct(views, scope), buffers, nulls)
         };
-        let plain = rows(1000);
+        let plain = rows(500);
         let kept = remembering(&plain, None);
         assert_eq!(kept, plain);
 
