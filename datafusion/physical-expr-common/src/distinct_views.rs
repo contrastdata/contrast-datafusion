@@ -455,8 +455,9 @@ mod tests {
         };
         let rows = 3 * PIECE_ROWS + 5000;
         for (repeats, calls) in [
-            // The rows before the first piece that repeats strings in one call.
-            ([false, false, true, false], vec![2 * PIECE_ROWS, 8, 5000]),
+            // The rows before the first piece that repeats strings in one call,
+            // once that piece is found.
+            ([false, false, true, false], vec![8, 2 * PIECE_ROWS, 5000]),
             ([true, true, true, true], vec![8, 8, 8, 8]),
             (
                 [true, false, false, true],
