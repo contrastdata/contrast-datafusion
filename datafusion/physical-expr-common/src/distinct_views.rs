@@ -73,8 +73,8 @@ pub fn distinct_views(array: &dyn Array) -> Result<Option<DistinctViews>> {
 }
 
 /// The result of `f` for each row of `array`, evaluated once for each of the
-/// [`distinct_views`] of every [`PIECE_ROWS`] rows; `None` where no piece has
-/// them. What `f` returns for a value has to depend on nothing else.
+/// [`distinct_views`] of every 8192 rows; `None` where no such piece has them.
+/// What `f` returns for a value has to depend on nothing else.
 pub fn evaluate_distinct(
     array: &dyn Array,
     mut f: impl FnMut(ArrayRef) -> Result<ArrayRef>,
