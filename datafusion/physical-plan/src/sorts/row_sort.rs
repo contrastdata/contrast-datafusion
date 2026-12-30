@@ -13,6 +13,8 @@ use arrow::row::{RowConverter, Rows, SortField};
 use datafusion_common::Result;
 use datafusion_physical_expr_common::sort_expr::LexOrdering;
 
+use crate::sorts::row_code::bytes_at;
+
 /// Whether [`sort_to_indices`] compares rows of `expr` in the row format.
 ///
 /// A single key is compared as fast without. Nested and dictionary keys can take
@@ -59,49 +61,79 @@ pub(super) fn sort_to_indices(columns: &[SortColumn]) -> Result<UInt32Array> {
         .collect::<Vec<_>>();
     let rows = RowConverter::new(fields)?.convert_columns(&values)?;
 
-    // Most comparisons end within a few bytes after those that all rows share.
-    // Those bytes are next to the index of the row, so that such a comparison
-    // reads no row.
-    let shared = shared_prefix(&rows);
-    let mut keys = rows
-        .iter()
-        .enumerate()
-        .map(|(index, row)| (key_after(row.as_ref(), shared), index as u32))
+    let mut keys = (0..rows.num_rows() as u32)
+        .map(|index| (0, index))
         .collect::<Vec<_>>();
-    keys.sort_unstable_by(|(left_key, left), (right_key, right)| {
-        left_key
-            .cmp(right_key)
-            .then_with(|| rows.row(*left as usize).cmp(&rows.row(*right as usize)))
-    });
+    sort_keys(&mut keys, &rows);
     let indices = keys.into_iter().map(|(_, index)| index);
     Ok(UInt32Array::from_iter_values(indices))
 }
 
-/// How many bytes at the start of all `rows` are the same.
-fn shared_prefix(rows: &Rows) -> usize {
-    let mut rows = rows.iter();
-    let Some(first) = rows.next() else {
-        return 0;
-    };
-    let mut shared = first.as_ref();
-    for row in rows {
-        let row = row.as_ref();
-        if !row.starts_with(shared) {
-            let same = shared.iter().zip(row).take_while(|(a, b)| a == b);
-            shared = &shared[..same.count()];
+/// Rows with the same key that are at most this many are sorted by comparing them.
+const FEW_ROWS: usize = 16;
+
+/// Sorts the indices in `keys` by the `rows` that they stand for.
+///
+/// Rows are sorted by the 8 bytes that follow those that all rows share. The bytes
+/// are next to the index of the row, so that no comparison reads a row. Rows for
+/// which they are the same are sorted by the next 8 bytes that not all of them share,
+/// and so on.
+fn sort_keys(keys: &mut [(u64, u32)], rows: &Rows) {
+    // Ranges of rows that are the same up to a byte. Not recursive, as there may be
+    // about as many levels as rows.
+    let mut unsorted = vec![(0..keys.len(), 0)];
+    while let Some((range, same)) = unsorted.pop() {
+        let mut end = range.start;
+        let keys = &mut keys[range];
+        let row = |index: u32| rows.row(index as usize).data();
+        let Some(shared) = shared_prefix(keys.iter().map(|(_, index)| row(*index)), same)
+        else {
+            continue;
+        };
+        for (key, index) in keys.iter_mut() {
+            *key = bytes_at(row(*index), shared);
+        }
+        keys.sort_unstable_by_key(|(key, _)| *key);
+
+        let same = shared + size_of::<u64>();
+        for same_key in keys.chunk_by_mut(|(left, _), (right, _)| left == right) {
+            let start = end;
+            end += same_key.len();
+            if same_key.len() > FEW_ROWS {
+                unsorted.push((start..end, same));
+            } else if same_key.len() > 1 {
+                same_key.sort_unstable_by(|(_, left), (_, right)| {
+                    rest(row(*left), same).cmp(rest(row(*right), same))
+                });
+            }
         }
     }
-    shared.len()
 }
 
-/// The first 8 bytes of `row` after `start`, which order like the bytes do. A
-/// shorter row is filled with zeros, so it can only tie with a longer one.
-fn key_after(row: &[u8], start: usize) -> u64 {
-    let row = &row[start..];
-    let mut key = [0; 8];
-    let len = row.len().min(8);
-    key[..len].copy_from_slice(&row[..len]);
-    u64::from_be_bytes(key)
+/// How many bytes at the start of all `rows` are the same, if the first `same` ones
+/// are. `None` if there is nothing after these in which the rows differ.
+fn shared_prefix<'a>(
+    mut rows: impl Iterator<Item = &'a [u8]>,
+    same: usize,
+) -> Option<usize> {
+    let first = rest(rows.next()?, same);
+    let mut shared = first;
+    let mut all_equal = true;
+    for row in rows {
+        let row = rest(row, same);
+        all_equal &= row.len() == first.len();
+        if !row.starts_with(shared) {
+            let equal = shared.iter().zip(row).take_while(|(a, b)| a == b);
+            shared = &shared[..equal.count()];
+            all_equal = false;
+        }
+    }
+    (!all_equal).then_some(same + shared.len())
+}
+
+/// What `row` has after its first `same` bytes.
+fn rest(row: &[u8], same: usize) -> &[u8] {
+    row.get(same..).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -156,6 +188,33 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn sorts_rows_with_long_common_starts() -> Result<()> {
+        // Groups of all sizes that are the same for longer and longer, and many
+        // rows that are equal.
+        let strings = StringViewArray::from_iter((0..3000_usize).map(|row| {
+            let shared = row * 7919 % 100;
+            Some("ab".repeat(shared * shared / 50) + ["", "a", "\0", "b"][row % 4])
+        }));
+        let groups = Int64Array::from_iter((0..3000).map(|row| Some(row % 3 / 2)));
+        let columns =
+            [Arc::new(groups) as ArrayRef, Arc::new(strings)].map(|values| SortColumn {
+                values,
+                options: None,
+            });
+        let indices = sort_to_indices(&columns)?;
+        let comparator = LexicographicalComparator::try_new(&columns)?;
+        assert!(indices.values().windows(2).all(|pair| {
+            comparator
+                .compare(pair[0] as usize, pair[1] as usize)
+                .is_le()
+        }));
+        let mut all = indices.values().to_vec();
+        all.sort_unstable();
+        assert!(all.into_iter().eq(0..3000));
         Ok(())
     }
 }
