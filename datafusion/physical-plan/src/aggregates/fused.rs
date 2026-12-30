@@ -64,7 +64,7 @@ use arrow::compute::{FilterBuilder, SortOptions, can_cast_types, cast, not};
 use arrow::datatypes::{
     DataType, Decimal128Type, Float64Type, Int64Type, Schema, SchemaRef, UInt64Type,
 };
-use datafusion_common::hash_utils::create_hashes;
+use datafusion_common::hash_utils::{create_hashes, hash_primitive_value};
 use datafusion_common::instant::Instant;
 use datafusion_common::utils::memory::estimate_memory_size;
 use datafusion_common::{DataFusionError, Result, exec_datafusion_err, exec_err};
@@ -1469,11 +1469,22 @@ impl<'a> Strings<'a> {
 
 #[inline(always)]
 fn hash_key<const K: usize>(key: &[u64; K]) -> u64 {
-    let mut h = mix(key[0]);
-    for word in &key[1..] {
-        h = mix(h ^ word.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    use datafusion_common::hash_utils::{QualityRandomState, RandomState};
+    use std::hash::BuildHasher;
+
+    if K == 1 {
+        return mix(key[0]);
     }
-    h
+    // The partitioner already used the low bits of its own hash. Mix the
+    // packed words independently, with a final quality round so even keys
+    // differing only in the last word spread across slots within a partition.
+    const SEED: u64 = 0x9e37_79b9_7f4a_7c15;
+    let state = RandomState::with_seed(SEED);
+    let mut hash = 0;
+    for word in &key[..K - 1] {
+        hash = state.hash_one(hash ^ word);
+    }
+    QualityRandomState::with_seed(SEED).hash_one(hash ^ key[K - 1])
 }
 
 /// The rows of one partition from one task, in blocks that double up to a limit and never move.
@@ -3158,6 +3169,97 @@ impl BlockCredit {
     }
 }
 
+/// One key column and the layout used to pack it in this batch.
+struct KeyInput<'a> {
+    col: &'a KeyCol,
+    data: arrow::array::ArrayData,
+    nulls: Option<((usize, u32), NullBuffer)>,
+}
+
+impl<'a> KeyInput<'a> {
+    fn new(col: &'a KeyCol, array: &ArrayRef) -> Self {
+        let nulls = array.logical_nulls().filter(|n| n.null_count() > 0);
+        Self {
+            col,
+            data: array.to_data(),
+            nulls: col.null.zip(nulls),
+        }
+    }
+}
+
+/// Pack fixed-width keys for one chunk. For dense keys in exchange order,
+/// compute the exchange hash as we read each value. A string, a null or a
+/// different exchange key still uses the ordinary batch hasher.
+fn pack_keys<const K: usize>(
+    keys: &mut [[u64; K]],
+    inputs: &[KeyInput<'_>],
+    lo: usize,
+    mut hashes: Option<&mut [u64]>,
+) {
+    let n = keys.len();
+    debug_assert!(hashes.as_deref().is_none_or(|h| h.len() == n));
+    if hashes.is_none() {
+        keys.fill([0; K]);
+    }
+    for (index, KeyInput { col, data, nulls }) in inputs.iter().enumerate() {
+        if col.string {
+            continue;
+        }
+        let offset = data.offset() + lo;
+        let buffer = &data.buffers()[0];
+        macro_rules! pack {
+            ($native:ty, $bits:ty) => {{
+                let values = &buffer.typed_data::<$native>()[offset..offset + n];
+                if let Some(hashes) = hashes.as_deref_mut() {
+                    let state = REPARTITION_RANDOM_STATE.random_state();
+                    if index == 0 {
+                        debug_assert_eq!((col.word, col.shift), (0, 0));
+                        for ((key, hash), &value) in
+                            keys.iter_mut().zip(hashes).zip(values)
+                        {
+                            *key = [0; K];
+                            key[0] = value as $bits as u64;
+                            *hash = hash_primitive_value(value, state, None);
+                        }
+                    } else {
+                        for ((key, hash), &value) in
+                            keys.iter_mut().zip(hashes).zip(values)
+                        {
+                            key[col.word] |= (value as $bits as u64) << col.shift;
+                            *hash = hash_primitive_value(value, state, Some(*hash));
+                        }
+                    }
+                } else {
+                    for (key, &value) in keys.iter_mut().zip(values) {
+                        key[col.word] |= (value as $bits as u64) << col.shift;
+                    }
+                }
+            }};
+        }
+        // Hash the native value. Only the packed representation is unsigned.
+        match col.natural {
+            DataType::Int8 => pack!(i8, u8),
+            DataType::UInt8 => pack!(u8, u8),
+            DataType::Int16 => pack!(i16, u16),
+            DataType::UInt16 => pack!(u16, u16),
+            DataType::Int32 => pack!(i32, u32),
+            DataType::UInt32 => pack!(u32, u32),
+            DataType::Int64 => pack!(i64, u64),
+            DataType::UInt64 => pack!(u64, u64),
+            _ => unreachable!("fixed key layout"),
+        }
+        if let Some(((word, shift), nulls)) = nulls {
+            let value = !(u64::MAX >> (64 - 8 * col.width) << col.shift);
+            for (i, key) in keys.iter_mut().enumerate() {
+                if nulls.is_null(lo + i) {
+                    key[col.word] &= value;
+                    key[*word] |= 1 << shift;
+                }
+            }
+        }
+    }
+}
+
 /// Phase 1 of one input partition.
 ///
 /// Its table is a cache of groups: a group lives in one of a few slots named by its hash.
@@ -3262,7 +3364,7 @@ impl<const K: usize> Phase1<K> {
             raw_bufs: (0..partitions).map(|_| PartBuf::default()).collect(),
             raw_cursors: vec![[0, 0]; partitions],
             raw_scratch: match &plan.raw {
-                Some(raw) => vec![0; CHUNK * (plan.k + raw.words)],
+                Some(raw) => vec![0; CHUNK * raw.words],
                 None => vec![],
             },
             keys: vec![],
@@ -3346,13 +3448,19 @@ impl<const K: usize> Phase1<K> {
         }
     }
 
-    /// Appends the raw row at `row` to partition `part`.
+    /// Append the key and its packed arguments as a single raw row.
     ///
     /// # Safety
-    /// `row` is the address of `width` words, the width of a raw row, and `part` is a
-    /// partition.
+    /// `args` points to `words` readable argument words in scratch, and `part` is a partition.
     #[inline(always)]
-    unsafe fn push_raw(&mut self, part: usize, row: *const u64, width: usize) {
+    unsafe fn push_raw(
+        &mut self,
+        part: usize,
+        key: [u64; K],
+        args: *const u64,
+        words: usize,
+    ) {
+        let width = K + words;
         // SAFETY: by the contract of this function; the cursor is within its block.
         unsafe {
             if self.raw_cursors.get_unchecked(part)[0]
@@ -3361,7 +3469,9 @@ impl<const K: usize> Phase1<K> {
                 self.next_block(part, width, true);
             }
             let cursor = self.raw_cursors.get_unchecked_mut(part);
-            copy_row(row, cursor[0] as *mut u64, width);
+            let dest = cursor[0] as *mut u64;
+            dest.cast::<[u64; K]>().write(key);
+            copy_row(args, dest.add(K), words);
             cursor[0] += width * 8;
         }
     }
@@ -3748,20 +3858,23 @@ impl<const K: usize> Phase1<K> {
             Some(counts) if COUNT_ONE_STRING => counts[run].iter().sum::<i64>() as u64,
             _ => run.len() as u64,
         };
-        let key_data = groups
+        let inputs = plan
+            .keys
             .iter()
-            .map(|array| array.to_data())
+            .zip(groups)
+            .map(|(col, array)| KeyInput::new(col, array))
             .collect::<Vec<_>>();
-        // The nulls of the key columns that have a bit for them.
-        let key_nulls = (plan.keys.iter().zip(groups))
-            .map(|(col, array)| {
-                let nulls = array.logical_nulls().filter(|n| n.null_count() > 0);
-                col.null.zip(nulls)
-            })
-            .collect::<Vec<Option<((usize, u32), NullBuffer)>>>();
         if let Some(raw) = raw {
-            self.hash(groups)?;
-            self.batch_raw::<SKIPS>(raw, &key_data, &key_nulls, args, skip);
+            // A raw plan has only fixed-width keys. For other exchange layouts,
+            // preserve both the order and the subset chosen by the partitioner.
+            let fuse = plan.hash_cols.iter().copied().eq(0..groups.len())
+                && groups.iter().all(|group| group.null_count() == 0);
+            if fuse {
+                self.exchange_hashes.resize(CHUNK, 0);
+            } else {
+                self.hash(groups)?;
+            }
+            self.batch_raw::<SKIPS>(raw, &inputs, args, skip, fuse);
             return Ok(());
         }
         let string_count = if COUNT_ONE_STRING {
@@ -3820,38 +3933,8 @@ impl<const K: usize> Phase1<K> {
         while lo < rows {
             let n = CHUNK.min(rows - lo);
 
-            self.keys.clear();
-            self.keys.resize(n, [0u64; K]);
-            for ((col, data), nulls) in plan.keys.iter().zip(&key_data).zip(&key_nulls) {
-                if col.string {
-                    continue;
-                }
-                let offset = data.offset() + lo;
-                let buffer = &data.buffers()[0];
-                macro_rules! go {
-                    ($t:ty) => {{
-                        let values = &buffer.typed_data::<$t>()[offset..offset + n];
-                        for (key, value) in self.keys.iter_mut().zip(values) {
-                            key[col.word] |= (*value as u64) << col.shift;
-                        }
-                    }};
-                }
-                match col.width {
-                    1 => go!(u8),
-                    2 => go!(u16),
-                    4 => go!(u32),
-                    _ => go!(u64),
-                }
-                if let Some(((word, shift), nulls)) = nulls {
-                    let value = !(u64::MAX >> (64 - 8 * col.width) << col.shift);
-                    for (i, key) in self.keys.iter_mut().enumerate() {
-                        if nulls.is_null(lo + i) {
-                            key[col.word] &= value;
-                            key[*word] |= 1 << shift;
-                        }
-                    }
-                }
-            }
+            self.keys.resize(n, [0; K]);
+            pack_keys(&mut self.keys, &inputs, lo, None);
             if string {
                 self.strings.resize(n * (kw - K), 0);
                 for (index, (column, bit, nulls)) in strings.iter().enumerate() {
@@ -4197,14 +4280,14 @@ impl<const K: usize> Phase1<K> {
     fn batch_raw<const SKIPS: bool>(
         &mut self,
         raw: &RawPlan,
-        key_data: &[arrow::array::ArrayData],
-        key_nulls: &[Option<((usize, u32), NullBuffer)>],
+        inputs: &[KeyInput<'_>],
         args: &[Option<ArrayRef>],
         skip: Option<Skip>,
+        fuse: bool,
     ) {
-        let rows = self.exchange_hashes.len();
+        let rows = inputs[0].data.len();
         let plan = Arc::clone(&self.plan);
-        let width = K + raw.words;
+        let words = raw.words;
         let outputs = plan.outputs as u64;
         let outputs_mask = outputs.is_power_of_two().then(|| outputs - 1);
         let (subs, sub_shift) = (plan.subs() as u32, 64 - plan.sub_bits);
@@ -4219,48 +4302,30 @@ impl<const K: usize> Phase1<K> {
                 Some((arg, array.to_data(), nulls))
             })
             .collect::<Vec<_>>();
-        // A row before its key and arguments: the bits of the arguments without nulls, as
-        // every row has a value.
-        let mut empty = vec![0u64; width];
+        // Start each argument row with the validity bits of non-null columns.
+        let mut empty = vec![0u64; words];
         for (arg, _, nulls) in &arg_data {
             if nulls.is_none() {
-                empty[K + arg.valid_word] |= 1 << arg.valid_shift;
+                empty[arg.valid_word] |= 1 << arg.valid_shift;
             }
         }
         let mut lo = 0;
         while lo < rows {
             let n = CHUNK.min(rows - lo);
-            let scratch = &mut self.raw_scratch[..n * width];
-            for row in scratch.chunks_exact_mut(width) {
-                // SAFETY: both are `width` words; a copy of a slice of a length known only
-                // here would call `memcpy` for each row.
-                unsafe { copy_row(empty.as_ptr(), row.as_mut_ptr(), width) };
-            }
-            for ((col, data), nulls) in plan.keys.iter().zip(key_data).zip(key_nulls) {
-                let offset = data.offset() + lo;
-                let buffer = &data.buffers()[0];
-                macro_rules! go {
-                    ($t:ty) => {{
-                        let values = &buffer.typed_data::<$t>()[offset..offset + n];
-                        for (row, value) in scratch.chunks_exact_mut(width).zip(values) {
-                            row[col.word] |= (*value as u64) << col.shift;
-                        }
-                    }};
-                }
-                match col.width {
-                    1 => go!(u8),
-                    2 => go!(u16),
-                    4 => go!(u32),
-                    _ => go!(u64),
-                }
-                if let Some(((word, shift), nulls)) = nulls {
-                    let value = !(u64::MAX >> (64 - 8 * col.width) << col.shift);
-                    for (i, row) in scratch.chunks_exact_mut(width).enumerate() {
-                        if nulls.is_null(lo + i) {
-                            row[col.word] &= value;
-                            row[*word] |= 1 << shift;
-                        }
-                    }
+            let hashes = if fuse {
+                &mut self.exchange_hashes[..n]
+            } else {
+                &mut self.exchange_hashes[lo..lo + n]
+            };
+            self.keys.resize(n, [0; K]);
+            pack_keys(&mut self.keys, inputs, lo, fuse.then_some(&mut *hashes));
+            let scratch = &mut self.raw_scratch[..n * words];
+            if words == 1 {
+                scratch.fill(empty[0]);
+            } else {
+                for row in scratch.chunks_exact_mut(words) {
+                    // SAFETY: both slices contain exactly `words` words.
+                    unsafe { copy_row(empty.as_ptr(), row.as_mut_ptr(), words) };
                 }
             }
             for (arg, data, nulls) in &arg_data {
@@ -4270,10 +4335,16 @@ impl<const K: usize> Phase1<K> {
                     macro_rules! go {
                         ($t:ty) => {{
                             let values = &buffer.typed_data::<$t>()[offset..offset + n];
-                            for (row, value) in
-                                scratch.chunks_exact_mut(width).zip(values)
-                            {
-                                row[K + arg.word] |= (*value as u64) << arg.shift;
+                            if words == 1 {
+                                for (row, value) in scratch.iter_mut().zip(values) {
+                                    *row |= (*value as u64) << arg.shift;
+                                }
+                            } else {
+                                for (row, value) in
+                                    scratch.chunks_exact_mut(words).zip(values)
+                                {
+                                    row[arg.word] |= (*value as u64) << arg.shift;
+                                }
                             }
                         }};
                     }
@@ -4285,21 +4356,18 @@ impl<const K: usize> Phase1<K> {
                     }
                 }
                 if let Some(nulls) = nulls {
-                    for (i, row) in scratch.chunks_exact_mut(width).enumerate() {
-                        row[K + arg.valid_word] |=
+                    for (i, row) in scratch.chunks_exact_mut(words).enumerate() {
+                        row[arg.valid_word] |=
                             (nulls.is_valid(lo + i) as u64) << arg.valid_shift;
                     }
                 }
             }
-            for (i, row) in scratch.chunks_exact(width).enumerate() {
-                let mut key = [0u64; K];
-                key.copy_from_slice(&row[..K]);
+            for (i, (key, &exchange)) in self.keys.iter().zip(hashes.iter()).enumerate() {
                 let sub = if subs == 1 {
                     0
                 } else {
-                    (hash_of(&key, false) >> sub_shift) as u32
+                    (hash_key(key) >> sub_shift) as u32
                 };
-                let exchange = self.exchange_hashes[lo + i];
                 let output = match outputs_mask {
                     Some(mask) => exchange & mask,
                     None => exchange % outputs,
@@ -4316,10 +4384,10 @@ impl<const K: usize> Phase1<K> {
                     skipped += 1;
                     continue;
                 }
-                // SAFETY: the scratch holds `n` rows of `width` words, and their partitions.
+                // SAFETY: the chunk holds `n` keys, argument rows of `words` words, and partitions.
                 unsafe {
                     let part = *self.scratch_parts.get_unchecked(i) as usize;
-                    self.push_raw(part, scratch.add(i * width), width);
+                    self.push_raw(part, self.keys[i], scratch.add(i * words), words);
                 }
             }
             self.bypassed(n, n - skipped);

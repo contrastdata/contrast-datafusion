@@ -285,6 +285,27 @@ impl<S: HashState> ChildHashing for HashStateChildHashing<'_, S> {
     }
 }
 
+/// Hash one non-null primitive as [`create_hashes`] does. Pass `None` for
+/// the first column and the previous column's hash for each subsequent one.
+/// Use this when reading the same value for another operation in the same loop.
+#[inline(always)]
+pub fn hash_primitive_value(
+    value: impl ArrowNativeType + HashValue,
+    state: &impl HashState,
+    previous: Option<u64>,
+) -> u64 {
+    if cfg!(feature = "force_hash_collisions") {
+        return 0;
+    }
+    if let Some(hash) = previous {
+        let mut hasher = state.seeded_state(hash).build_hasher();
+        value.hash_write(&mut hasher);
+        hasher.finish()
+    } else {
+        value.hash_one(state)
+    }
+}
+
 /// Builds hash values of PrimitiveArray and writes them into `hashes_buffer`
 /// If `rehash==true` this folds the existing hash into the hasher state
 /// and hashes only the new value (avoiding a separate combine step).
@@ -312,14 +333,13 @@ fn hash_array_primitive<T>(
     } else if rehash {
         for i in array.nulls().unwrap().valid_indices() {
             let value = unsafe { array.value_unchecked(i) };
-            let mut hasher = random_state.seeded_state(hashes_buffer[i]).build_hasher();
-            value.hash_write(&mut hasher);
-            hashes_buffer[i] = hasher.finish();
+            hashes_buffer[i] =
+                hash_primitive_value(value, random_state, Some(hashes_buffer[i]));
         }
     } else {
         for i in array.nulls().unwrap().valid_indices() {
             let value = unsafe { array.value_unchecked(i) };
-            hashes_buffer[i] = value.hash_one(random_state);
+            hashes_buffer[i] = hash_primitive_value(value, random_state, None);
         }
     }
 }
@@ -331,17 +351,17 @@ fn hash_array_primitive<T>(
 #[inline(always)]
 fn hash_prim_fresh_dense<N, S>(values: &[N], hashes: &mut [u64], state: &S)
 where
-    N: HashValue + Copy,
+    N: ArrowNativeType + HashValue,
     S: HashState,
 {
     const LANES: usize = 16;
     let (value_chunks, value_tail) = values.as_chunks::<LANES>();
     let (hash_chunks, hash_tail) = hashes.as_chunks_mut::<LANES>();
     for (h, v) in hash_chunks.iter_mut().zip(value_chunks) {
-        *h = v.map(|value| value.hash_one(state));
+        *h = v.map(|value| hash_primitive_value(value, state, None));
     }
     for (h, v) in hash_tail.iter_mut().zip(value_tail) {
-        *h = v.hash_one(state);
+        *h = hash_primitive_value(*v, state, None);
     }
 }
 
@@ -352,15 +372,12 @@ where
 #[inline(always)]
 fn hash_prim_rehash_dense<N, S>(values: &[N], hashes: &mut [u64], state: &S)
 where
-    N: HashValue + Copy,
+    N: ArrowNativeType + HashValue,
     S: HashState,
 {
     const LANES: usize = 8;
-    let rehash_one = |prev_hash: u64, value: N| {
-        let mut hasher = state.seeded_state(prev_hash).build_hasher();
-        value.hash_write(&mut hasher);
-        hasher.finish()
-    };
+    let rehash_one =
+        |prev_hash, value: N| hash_primitive_value(value, state, Some(prev_hash));
     let (value_chunks, value_tail) = values.as_chunks::<LANES>();
     let (hash_chunks, hash_tail) = hashes.as_chunks_mut::<LANES>();
     for (h, v) in hash_chunks.iter_mut().zip(value_chunks) {
@@ -2262,6 +2279,32 @@ mod tests {
         create_hashes([array], &random_state, &mut hashes2).unwrap();
 
         assert_eq!(hashes1, hashes2);
+    }
+
+    // Check the exchange contract independently of the value helper. Exercise
+    // both lane widths, their tails, and the scalar path for nullable columns.
+    #[test]
+    #[cfg(not(feature = "force_hash_collisions"))]
+    fn primitive_hashes_use_the_previous_column_as_seed() -> Result<()> {
+        let state = RandomState::with_seed(17);
+        let first = Int16Array::from_iter_values(-17..18);
+        for nullable in [false, true] {
+            let second = Int64Array::from_iter(
+                (-35..0).map(|i| (!nullable || i % 3 != 0).then_some(i)),
+            );
+            let mut hashes = vec![0; first.len()];
+            create_hashes([&first as &dyn Array, &second], &state, &mut hashes)?;
+            for (i, hash) in hashes.into_iter().enumerate() {
+                let seed = state.hash_one(first.value(i));
+                let expected = if second.is_valid(i) {
+                    state.seeded_state(seed).hash_one(second.value(i))
+                } else {
+                    seed
+                };
+                assert_eq!(hash, expected);
+            }
+        }
+        Ok(())
     }
 
     #[test]
