@@ -1686,6 +1686,66 @@ fn fused_sizing_keeps_both_key_layouts_aligned() -> Result<()> {
     Ok(())
 }
 
+/// Packing the exchange hash must agree with the ordinary partitioner for
+/// sliced inputs, including signed values sharing a word with another key.
+#[test]
+fn packed_keys_match_exchange_hashes() {
+    let rows = super::CHUNK * 2 + 7;
+    let arrays: Vec<ArrayRef> = vec![
+        Arc::new(Int8Array::from_iter_values((0..rows).map(|i| i as i8))),
+        Arc::new(UInt8Array::from_iter_values((0..rows).map(|i| i as u8))),
+        Arc::new(Int16Array::from_iter_values((0..rows).map(|i| -(i as i16)))),
+        Arc::new(UInt16Array::from_iter_values(
+            (0..rows).map(|i| !(i as u16)),
+        )),
+        Arc::new(Date32Array::from_iter_values(
+            (0..rows).map(|i| -(i as i32)),
+        )),
+        Arc::new(UInt32Array::from_iter_values(
+            (0..rows).map(|i| !(i as u32)),
+        )),
+        Arc::new(TimestampMicrosecondArray::from_iter_values(
+            (0..rows).map(|i| !(i as i64)),
+        )),
+        Arc::new(UInt64Array::from_iter_values(
+            (0..rows).map(|i| !(i as u64)),
+        )),
+    ];
+    for range in [0..5, 4..6, 5..7, 6..8, 7..8] {
+        let groups = arrays[range]
+            .iter()
+            .map(|array| array.slice(3, rows - 3))
+            .collect::<Vec<_>>();
+        let types = groups
+            .iter()
+            .map(|a| a.data_type().clone())
+            .collect::<Vec<_>>();
+        let (cols, _) = super::key_cols(&types, false, false).unwrap();
+        let inputs = cols
+            .iter()
+            .zip(&groups)
+            .map(|(col, array)| super::KeyInput::new(col, array))
+            .collect::<Vec<_>>();
+        let mut expected = vec![0; rows - 3];
+        create_hashes(
+            &groups,
+            REPARTITION_RANDOM_STATE.random_state(),
+            &mut expected,
+        )
+        .unwrap();
+        for (chunk, want) in expected.chunks(super::CHUNK).enumerate() {
+            let lo = chunk * super::CHUNK;
+            let mut hashes = vec![u64::MAX; want.len()];
+            let mut packed = vec![[u64::MAX; 2]; want.len()];
+            let mut keys = packed.clone();
+            super::pack_keys(&mut keys, &inputs, lo, None);
+            super::pack_keys(&mut packed, &inputs, lo, Some(&mut hashes));
+            assert_eq!(hashes, want);
+            assert_eq!(packed, keys);
+        }
+    }
+}
+
 /// Exercise both row formats across the split threshold, including table growth,
 /// null keys and a non-power-of-two exchange on a key subset.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
