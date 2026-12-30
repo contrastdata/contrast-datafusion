@@ -4311,14 +4311,13 @@ mod tests {
         }
 
         fn execute(&self, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
-            let batches = vec![Ok(self.batch.clone()); self.batches];
+            let batches = std::iter::repeat_n(self.batch.clone(), self.batches).map(Ok);
             let error = self.fails.then(|| exec_err!("bad data error"));
-            let stream = futures::stream::iter(batches.into_iter().chain(error)).then(
-                |batch| async {
+            let stream =
+                futures::stream::iter(batches.chain(error)).then(|batch| async move {
                     tokio::task::yield_now().await;
                     batch
-                },
-            );
+                });
             Box::pin(RecordBatchStreamAdapter::new(self.batch.schema(), stream))
         }
     }
