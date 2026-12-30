@@ -5,6 +5,9 @@
 //! Basic min/max functionality shared across DataFusion aggregate functions
 
 use arrow::array::{
+    Array, ArrowNativeTypeOp, ArrowPrimitiveType, AsArray, downcast_primitive,
+};
+use arrow::array::{
     ArrayRef, BinaryArray, BinaryViewArray, BooleanArray, Date32Array, Date64Array,
     Decimal32Array, Decimal64Array, Decimal128Array, Decimal256Array,
     DurationMicrosecondArray, DurationMillisecondArray, DurationNanosecondArray,
@@ -23,7 +26,9 @@ use datafusion_common::{
     DataFusionError, Result, ScalarValue, downcast_value, internal_err,
 };
 use datafusion_expr_common::accumulator::Accumulator;
-use std::{cmp::Ordering, mem::size_of_val};
+use std::{cmp::Ordering, mem::size_of_val, sync::Arc};
+
+use crate::running::running_values;
 
 macro_rules! choose_min_max {
     (min) => {
@@ -439,6 +444,54 @@ fn min_max_scalar_same_variant(
     Ok(result)
 }
 
+/// Replaces `current` with each value of `values` that it compares as `ordering` to, and
+/// returns what it is after each row. `None` for types without such a loop.
+fn running_min_max(
+    current: &mut ScalarValue,
+    values: &ArrayRef,
+    ordering: Ordering,
+) -> Result<Option<ArrayRef>> {
+    fn primitive<T: ArrowPrimitiveType>(
+        current: &mut ScalarValue,
+        values: &ArrayRef,
+        ordering: Ordering,
+    ) -> Result<Option<ArrayRef>> {
+        let start = current.to_array()?;
+        let mut best = start.as_primitive::<T>().iter().next().flatten();
+        let results = running_values::<T, T>(
+            values.as_primitive(),
+            best.is_some(),
+            values.data_type(),
+            |value| {
+                if let Some(value) = value
+                    && best.is_none_or(|best| best.compare(value) == ordering)
+                {
+                    best = Some(value);
+                }
+                Ok(best.unwrap_or_default())
+            },
+        )?;
+        *current = ScalarValue::new_primitive::<T>(best, values.data_type())?;
+        Ok(Some(Arc::new(results)))
+    }
+
+    macro_rules! helper {
+        ($t:ty) => {
+            primitive::<$t>(current, values, ordering)
+        };
+    }
+    // Intervals have an order of their own as scalars.
+    if current.data_type() != *values.data_type()
+        || matches!(values.data_type(), DataType::Interval(_))
+    {
+        return Ok(None);
+    }
+    downcast_primitive! {
+        values.data_type() => (helper),
+        _ => Ok(None),
+    }
+}
+
 /// An accumulator to compute the maximum value
 #[derive(Debug, Clone)]
 pub struct MaxAccumulator {
@@ -462,6 +515,10 @@ impl Accumulator for MaxAccumulator {
             min_max!(&self.max, delta, max);
         self.max = new_max?;
         Ok(())
+    }
+
+    fn update_batch_running(&mut self, values: &[ArrayRef]) -> Result<Option<ArrayRef>> {
+        running_min_max(&mut self.max, &values[0], Ordering::Less)
     }
 
     fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
@@ -507,6 +564,10 @@ impl Accumulator for MinAccumulator {
             min_max!(&self.min, delta, min);
         self.min = new_min?;
         Ok(())
+    }
+
+    fn update_batch_running(&mut self, values: &[ArrayRef]) -> Result<Option<ArrayRef>> {
+        running_min_max(&mut self.min, &values[0], Ordering::Greater)
     }
 
     fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
@@ -905,8 +966,7 @@ mod tests {
 
     #[test]
     fn min_max_scalar_float_uses_total_cmp_for_nan() -> Result<()> {
-        type F16 =
-            <arrow::datatypes::Float16Type as arrow::datatypes::ArrowPrimitiveType>::Native;
+        type F16 = <arrow::datatypes::Float16Type as ArrowPrimitiveType>::Native;
 
         let lhs = ScalarValue::Float64(Some(f64::NAN));
         let rhs = ScalarValue::Float64(Some(1.0));

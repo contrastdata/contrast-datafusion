@@ -1831,7 +1831,6 @@ impl ExecutionPlan for RepartitionExec {
                     rx,
                     reservation,
                     spill_readers,
-                    ..
                 } = state
                     .channels
                     .remove(&partition)

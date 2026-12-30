@@ -126,6 +126,20 @@ pub trait Accumulator: Send + Sync + Debug + std::any::Any {
     /// running sum.
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()>;
 
+    /// Adds the rows of `values` one after the other, and returns the result of
+    /// [`Self::evaluate`] after each of them.
+    ///
+    /// Window functions call this for frames that begin with the partition and grow to the
+    /// current row, such as the one of a running total, instead of calling
+    /// [`Self::update_batch`] and [`Self::evaluate`] for every row.
+    ///
+    /// Rows that a `FILTER` leaves out are passed as nulls, so only aggregates that ignore
+    /// nulls can implement this. The default returns `None`, which leaves the state as it
+    /// was. Whether an implementation does may depend on the types of `values` only.
+    fn update_batch_running(&mut self, _values: &[ArrayRef]) -> Result<Option<ArrayRef>> {
+        Ok(None)
+    }
+
     /// Returns an optional metric timed once per grouped adapter input batch.
     ///
     /// A grouped accumulator adapter uses this for aggregate-owned work it
