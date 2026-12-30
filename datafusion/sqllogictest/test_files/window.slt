@@ -1868,7 +1868,7 @@ physical_plan
 03)----CoalescePartitionsExec
 04)------AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1))]
 05)--------ProjectionExec: expr=[]
-06)----------AggregateExec: mode=FinalPartitioned, gby=[c1@0 as c1], aggr=[]
+06)----------AggregateExec: mode=FinalPartitioned, gby=[c1@0 as c1], aggr=[], counted_keys=[c1]
 07)------------RepartitionExec: partitioning=Hash([c1@0], 2), input_partitions=2
 08)--------------AggregateExec: mode=Partial, gby=[c1@0 as c1], aggr=[]
 09)----------------FilterExec: c13@1 != C2GT5KVyOPZpgKVl110TyZO0NcJ434, projection=[c1@0]

@@ -404,6 +404,96 @@ async fn fused_topk_respects_sort_and_projection_boundaries() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn an_aggregation_returns_no_strings_that_are_only_counted() -> Result<()> {
+    let text = |row: i64| match row % 700 {
+        0 => None,
+        1 => Some(String::new()),
+        text if text % 2 == 0 => Some(format!("s{text}")),
+        text => Some(format!("a string that no view holds {text}")),
+    };
+    let batch = RecordBatch::try_from_iter([
+        (
+            "grp",
+            Arc::new(Int64Array::from_iter_values((0..8192).map(|row| row % 5))) as _,
+        ),
+        (
+            "s",
+            Arc::new(StringArray::from_iter((0..8192).map(text))) as _,
+        ),
+    ])?;
+    let table = Arc::new(MemTable::try_new(batch.schema(), vec![vec![batch]; 4])?);
+    for (query, counted) in [
+        ("SELECT count(DISTINCT s) FROM t", true),
+        (
+            "SELECT count(*), count(s) FROM (SELECT DISTINCT s FROM t)",
+            true,
+        ),
+        (
+            "SELECT grp, count(DISTINCT s) FROM t GROUP BY grp ORDER BY grp",
+            true,
+        ),
+        (
+            "SELECT sum(n), count(s) FROM (SELECT s, count(*) AS n FROM t GROUP BY s)",
+            true,
+        ),
+        (
+            "SELECT count(s), max(s) FROM (SELECT DISTINCT s FROM t)",
+            false,
+        ),
+        (
+            "SELECT count(u) FROM (SELECT nullif(s, 's2') AS u FROM t GROUP BY s)",
+            false,
+        ),
+        (
+            "SELECT count(s) FILTER (WHERE s > 'b') FROM (SELECT DISTINCT s FROM t)",
+            false,
+        ),
+        // The filter is applied before the strings are grouped.
+        (
+            "SELECT count(s) FROM (SELECT DISTINCT s FROM t) WHERE length(s) > 12",
+            true,
+        ),
+        (
+            "SELECT count(s) FROM (SELECT s, count(*) AS n FROM t GROUP BY s) \
+             WHERE length(s) > n - 40",
+            false,
+        ),
+        ("SELECT s, count(s) FROM t GROUP BY s ORDER BY s", false),
+    ] {
+        for data_type in ["Utf8", "LargeUtf8", "Utf8View"] {
+            let mut reference = None;
+            for fused in [false, true] {
+                let mut config = SessionConfig::new().with_target_partitions(4);
+                config.options_mut().execution.fused_aggregation = fused;
+                let ctx = SessionContext::new_with_config(config);
+                ctx.register_table("strings", table.clone())?;
+                ctx.sql(&format!(
+                    "CREATE VIEW t AS SELECT grp, arrow_cast(s, '{data_type}') AS s FROM strings"
+                ))
+                .await?;
+                let plan = ctx.sql(query).await?.create_physical_plan().await?;
+                let text = displayable(plan.as_ref()).indent(true).to_string();
+                let batches =
+                    datafusion_physical_plan::collect(Arc::clone(&plan), ctx.task_ctx())
+                        .await?;
+                let rows = arrow::compute::concat_batches(&plan.schema(), &batches)?;
+                if let Some(expected) = &reference {
+                    assert_eq!(&rows, expected, "{query} {data_type}");
+                } else {
+                    reference = Some(rows);
+                }
+                assert_eq!(
+                    text.contains("counted_keys=["),
+                    counted && fused,
+                    "{query} {data_type}: {text}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Tests that TopK aggregation correctly handles UTF-8 (string) types in both grouping keys and aggregate values.
 ///
 /// The TopK optimization is designed to efficiently handle `GROUP BY ... ORDER BY aggregate LIMIT n` queries

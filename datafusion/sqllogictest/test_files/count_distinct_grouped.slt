@@ -177,7 +177,7 @@ physical_plan
 02)--AggregateExec: mode=FinalPartitioned, gby=[page@0 as page], aggr=[sum(alias2), count(alias1)]
 03)----RepartitionExec: partitioning=Hash([page@0], 4), input_partitions=4
 04)------AggregateExec: mode=Partial, gby=[page@0 as page], aggr=[sum(alias2), count(alias1)]
-05)--------AggregateExec: mode=FinalPartitioned, gby=[page@0 as page, alias1@1 as alias1], aggr=[count(1) as alias2]
+05)--------AggregateExec: mode=FinalPartitioned, gby=[page@0 as page, alias1@1 as alias1], aggr=[count(1) as alias2], counted_keys=[alias1]
 06)----------RepartitionExec: partitioning=Hash([page@0, alias1@1], 4), input_partitions=4
 07)------------AggregateExec: mode=Partial, gby=[page@0 as page, session_id@1 as alias1], aggr=[count(1) as alias2]
 08)--------------DataSourceExec: partitions=4, partition_sizes=[12, 12, 12, 11]
@@ -234,7 +234,7 @@ physical_plan
 02)--AggregateExec: mode=Final, gby=[], aggr=[sum(alias2), count(alias1)]
 03)----CoalescePartitionsExec
 04)------AggregateExec: mode=Partial, gby=[], aggr=[sum(alias2), count(alias1)]
-05)--------AggregateExec: mode=FinalPartitioned, gby=[alias1@0 as alias1], aggr=[count(1) as alias2]
+05)--------AggregateExec: mode=FinalPartitioned, gby=[alias1@0 as alias1], aggr=[count(1) as alias2], counted_keys=[alias1]
 06)----------RepartitionExec: partitioning=Hash([alias1@0], 4), input_partitions=4
 07)------------AggregateExec: mode=Partial, gby=[session_id@0 as alias1], aggr=[count(1) as alias2]
 08)--------------DataSourceExec: partitions=4, partition_sizes=[12, 12, 12, 11]
