@@ -85,6 +85,12 @@ use tokio::sync::Semaphore;
 #[cfg(test)]
 mod spill_tests;
 
+/// About how many runs the batches in memory are coalesced into at most.
+///
+/// Longer runs are slower to sort, as fewer of their rows fit in the CPU's caches. But
+/// a merge reads a row of each run in turn, and more runs than this do not fit either.
+const MAX_COALESCED_RUNS: usize = 256;
+
 struct ExternalSorterMetrics {
     /// metrics
     baseline: BaselineMetrics,
@@ -1000,14 +1006,18 @@ impl ExternalSorter {
     }
 
     /// Concatenates `batches` into fewer, larger runs, each bounded by
-    /// `sort_in_place_threshold_bytes`, to reduce merge fan-in. `self.reservation`
+    /// `sort_in_place_threshold_bytes`, or by what makes about
+    /// [`MAX_COALESCED_RUNS`], to reduce merge fan-in. `self.reservation`
     /// is resized to the coalesced footprint so the caller's per-run splits stay
     /// exact.
     fn coalesce_in_mem_batches_into_runs(
         &mut self,
         batches: Vec<RecordBatch>,
     ) -> Result<Vec<RecordBatch>> {
-        let target = self.sort_in_place_threshold_bytes.max(1);
+        let target = self
+            .sort_in_place_threshold_bytes
+            .max(self.reservation.size() / MAX_COALESCED_RUNS)
+            .max(1);
         let mut runs: Vec<RecordBatch> = Vec::new();
         let mut group: Vec<RecordBatch> = Vec::new();
         let mut group_bytes = 0usize;
@@ -3313,6 +3323,41 @@ mod tests {
             "The sort should have returned all memory used back to the memory manager"
         );
 
+        Ok(())
+    }
+
+    /// However many batches there are, about [`MAX_COALESCED_RUNS`] runs are merged at
+    /// most, even if they are larger than `sort_in_place_threshold_bytes`.
+    #[tokio::test]
+    async fn test_coalesces_many_batches_into_few_runs() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+        let mut sorter = ExternalSorter::new(
+            0,
+            Arc::clone(&schema),
+            [PhysicalSortExpr::new_default(Arc::new(Column::new("a", 0)))].into(),
+            64, // batch_size
+            0,  // sort_spill_reservation_bytes
+            1,  // sort_in_place_threshold_bytes
+            SpillCompression::Uncompressed,
+            &ExecutionPlanMetricsSet::new(),
+            Arc::new(RuntimeEnv::default()),
+        )?;
+        let num_batches = 8 * MAX_COALESCED_RUNS as i32;
+        for batch in 0..num_batches {
+            let values = Int32Array::from_iter_values(batch * 64..(batch + 1) * 64);
+            let batch =
+                RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(values)])?;
+            sorter.insert_batch(batch).await?;
+        }
+
+        let batches = std::mem::take(&mut sorter.in_mem_batches);
+        let runs = sorter.coalesce_in_mem_batches_into_runs(batches)?;
+
+        let count = runs.len();
+        assert!((2..=MAX_COALESCED_RUNS).contains(&count), "{count} runs");
+        let rows = concat_batches(&schema, &runs)?;
+        let values = as_primitive_array::<Int32Type>(rows.column(0))?.values();
+        assert!(values.iter().copied().eq(0..num_batches * 64));
         Ok(())
     }
 
