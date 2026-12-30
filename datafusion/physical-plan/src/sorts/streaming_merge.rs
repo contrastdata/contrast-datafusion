@@ -562,8 +562,8 @@ mod tests {
             Field::new("input", DataType::Int32, false),
             Field::new("row", DataType::Int32, false),
         ]));
-        // Codes tell places in the first 393 KB of a row.
-        let long = "x".repeat(450_000);
+        // Codes tell places in the first 917 KB of a row.
+        let long = "x".repeat(950_000);
         let long = |end: &str| Some(format!("{long}{end}"));
         let short = |value: &str| Some(value.to_string());
         let equal = || vec![(Some(1), short("same")); 5];
