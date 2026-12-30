@@ -129,7 +129,7 @@ mod tests {
     fn sums_equal_those_of_cast_values() -> Result<()> {
         for length in [0, 1, 7, 8, 9, 1000, 8192, 70_001] {
             let values = values(length);
-            let some = |index: usize| (index % 3 != 0).then_some(());
+            let some = |index: usize| (!index.is_multiple_of(3)).then_some(());
             let arrays: Vec<ArrayRef> = vec![
                 Arc::new(Int16Array::from_iter_values(
                     values.iter().map(|value| *value as i16),
