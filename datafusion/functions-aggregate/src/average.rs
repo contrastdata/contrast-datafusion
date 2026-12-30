@@ -41,6 +41,7 @@ use datafusion_functions_aggregate_common::aggregate::groups_accumulator::lanes:
 use datafusion_functions_aggregate_common::aggregate::groups_accumulator::nulls::{
     filtered_null_mask, set_nulls,
 };
+use datafusion_functions_aggregate_common::running::running_values;
 use datafusion_functions_aggregate_common::sliding::SlidingFloatSum;
 use datafusion_functions_aggregate_common::utils::DecimalAverager;
 use datafusion_macros::user_doc;
@@ -639,6 +640,22 @@ impl Accumulator for AvgAccumulator {
         Ok(())
     }
 
+    fn update_batch_running(&mut self, values: &[ArrayRef]) -> Result<Option<ArrayRef>> {
+        let averages = running_values::<Float64Type, Float64Type>(
+            values[0].as_primitive(),
+            self.count > 0,
+            &DataType::Float64,
+            |value| {
+                if let Some(value) = value {
+                    *self.sum.get_or_insert(0.) += value;
+                    self.count += 1;
+                }
+                Ok(self.sum.unwrap_or_default() / self.count as f64)
+            },
+        )?;
+        Ok(Some(Arc::new(averages)))
+    }
+
     fn evaluate(&mut self) -> Result<ScalarValue> {
         // In sliding-window mode `retract_batch` can bring `count` back to 0
         // while `sum` remains `Some(..)` (possibly zero or a floating-point
@@ -870,6 +887,26 @@ where
             self.sum = Some(add_avg_sum::<S, S>(v, x));
         }
         Ok(())
+    }
+
+    fn update_batch_running(&mut self, values: &[ArrayRef]) -> Result<Option<ArrayRef>> {
+        let averages = running_values::<I, O>(
+            values[0].as_primitive(),
+            self.count > 0,
+            &self.return_data_type,
+            |value| {
+                if let Some(value) = value {
+                    let sum = self.sum.unwrap_or_default();
+                    self.sum = Some(add_avg_sum::<I, S>(sum, value));
+                    self.count += 1;
+                }
+                match self.sum {
+                    Some(sum) if self.count > 0 => (self.avg_fn)(sum, self.count),
+                    _ => Ok(O::Native::default()),
+                }
+            },
+        )?;
+        Ok(Some(Arc::new(averages)))
     }
 
     fn evaluate(&mut self) -> Result<ScalarValue> {

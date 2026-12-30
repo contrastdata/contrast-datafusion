@@ -34,10 +34,12 @@ use datafusion_expr::{
 use datafusion_functions_aggregate_common::accumulator::DecimalSumState;
 use datafusion_functions_aggregate_common::aggregate::groups_accumulator::prim_op::PrimitiveGroupsAccumulator;
 use datafusion_functions_aggregate_common::aggregate::sum_distinct::DistinctSumAccumulator;
+use datafusion_functions_aggregate_common::running::running_values;
 use datafusion_functions_aggregate_common::sliding::SlidingFloatSum;
 use datafusion_macros::user_doc;
 use datafusion_physical_expr::expressions::{CastExpr, Column};
 use std::mem::{size_of, size_of_val};
+use std::sync::Arc;
 
 make_udaf_expr_and_func!(
     Sum,
@@ -493,6 +495,23 @@ impl<T: ArrowNumericType> Accumulator for SumAccumulator<T> {
             *v = v.add_wrapping(x);
         }
         Ok(())
+    }
+
+    fn update_batch_running(&mut self, values: &[ArrayRef]) -> Result<Option<ArrayRef>> {
+        let values = values[0].as_primitive::<T>();
+        let sums = running_values::<T, T>(
+            values,
+            self.sum.is_some(),
+            &self.data_type,
+            |value| {
+                if let Some(value) = value {
+                    let sum = self.sum.unwrap_or_default().add_wrapping(value);
+                    self.sum = Some(sum);
+                }
+                Ok(self.sum.unwrap_or_default())
+            },
+        )?;
+        Ok(Some(Arc::new(sums)))
     }
 
     fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {

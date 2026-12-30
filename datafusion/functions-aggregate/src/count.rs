@@ -4,7 +4,7 @@
 
 use arrow::{
     array::{Array, ArrayRef, AsArray, BooleanArray, Int64Array, PrimitiveArray},
-    buffer::BooleanBuffer,
+    buffer::{BooleanBuffer, NullBuffer},
     compute,
     datatypes::{
         DataType, Date32Type, Date64Type, Decimal32Type, Decimal64Type, Decimal128Type,
@@ -612,6 +612,27 @@ impl Accumulator for CountAccumulator {
         let array = &values[0];
         self.count += (array.len() - null_count_for_multiple_cols(values)) as i64;
         Ok(())
+    }
+
+    fn update_batch_running(&mut self, values: &[ArrayRef]) -> Result<Option<ArrayRef>> {
+        let nulls = values
+            .iter()
+            .map(|values| values.logical_nulls())
+            .fold(None, |all, nulls| {
+                NullBuffer::union(all.as_ref(), nulls.as_ref())
+            });
+        let mut add = |counted: bool| {
+            self.count += i64::from(counted);
+            self.count
+        };
+        let counts: Int64Array = match nulls {
+            Some(nulls) => nulls.iter().map(add).collect::<Vec<_>>().into(),
+            None => (0..values[0].len())
+                .map(|_| add(true))
+                .collect::<Vec<_>>()
+                .into(),
+        };
+        Ok(Some(Arc::new(counts)))
     }
 
     fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {

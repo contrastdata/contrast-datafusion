@@ -3392,10 +3392,14 @@ mod tests {
         use crate::windows::bounded_window_agg_exec::{
             BoundedWindowAggStream, evaluate_one_partition,
         };
-        use arrow::array::{ArrayRef, Float64Array, Int32Array, Int64Array, StringArray};
+        use arrow::array::{
+            Array, ArrayRef, AsArray, BooleanArray, Float64Array, Int32Array, Int64Array,
+            StringArray,
+        };
         use arrow::compute::concat_batches;
         use datafusion_expr::window_state::PartitionBatchState;
         use datafusion_functions_aggregate::array_agg::array_agg_udaf;
+        use datafusion_functions_aggregate::average::avg_udaf;
         use datafusion_functions_aggregate::min_max::{max_udaf, min_udaf};
         use datafusion_functions_window::lead_lag::{lag_udwf, lead_udwf};
         use datafusion_functions_window::nth_value::first_value_udwf;
@@ -3404,8 +3408,10 @@ mod tests {
         use datafusion_functions_window::{
             cume_dist::cume_dist_udwf, ntile::ntile_udwf, rank::percent_rank_udwf,
         };
+        use datafusion_physical_expr::expressions::cast;
         use datafusion_physical_expr::window::{
-            PartitionBatches, PartitionWindowAggStates, WindowEvalContext,
+            PartitionBatches, PartitionWindowAggStates, PlainAggregateWindowExpr,
+            WindowEvalContext,
         };
 
         /// A noop observer, to force the buffered path
@@ -3934,6 +3940,136 @@ mod tests {
                     "batch size {batch_size}"
                 );
             }
+            Ok(())
+        }
+
+        /// Running aggregates against a new accumulator for each row, updated with the
+        /// rows of its frame at once
+        #[tokio::test]
+        async fn running_aggregates_match_an_accumulator_per_row() -> Result<()> {
+            let input = input()?;
+            let keys = [col("k1", &schema())?, col("k2", &schema())?]
+                .iter()
+                .map(|e| e.evaluate(&input)?.into_array(input.num_rows()))
+                .collect::<Result<Vec<_>>>()?;
+            let partitions = arrow::compute::partition(&keys)?.ranges();
+
+            let v = || col("v", &schema());
+            let cast_v =
+                |to| -> Result<Arc<dyn PhysicalExpr>> { cast(v()?, &schema(), to) };
+            let args: Vec<Arc<dyn PhysicalExpr>> = vec![
+                v()?,
+                cast_v(DataType::Float64)?,
+                cast_v(DataType::Decimal128(10, 2))?,
+                cast_v(DataType::Utf8)?,
+                lit(ScalarValue::Int64(Some(1))),
+            ];
+            let mut compared = 0;
+            for (udaf, arg) in
+                [sum_udaf(), avg_udaf(), count_udaf(), min_udaf(), max_udaf()]
+                    .iter()
+                    .flat_map(|udaf| args.iter().map(move |arg| (udaf, arg)))
+            {
+                let arg_type = arg.data_type(&schema())?;
+                let (is_sum, is_avg) = (udaf.name() == "sum", udaf.name() == "avg");
+                if (is_sum || is_avg) && arg_type == DataType::Utf8
+                    || is_avg && arg_type == DataType::Int64
+                {
+                    continue;
+                }
+                for units in [
+                    WindowFrameUnits::Rows,
+                    WindowFrameUnits::Range,
+                    WindowFrameUnits::Groups,
+                ] {
+                    for (order_by, filter) in [
+                        (&["o"][..], None),
+                        (&["o"][..], Some(positive_v()?)),
+                        (&["o", "f"][..], None),
+                    ] {
+                        let frame = Arc::new(WindowFrame::new_bounds(
+                            units,
+                            WindowFrameBound::Preceding(ScalarValue::UInt64(None)),
+                            WindowFrameBound::CurrentRow,
+                        ));
+                        let expr = expr_with_filter(
+                            WindowFunctionDefinition::AggregateUDF(Arc::clone(udaf)),
+                            vec![Arc::clone(arg)],
+                            order_by,
+                            frame,
+                            false,
+                            filter.clone(),
+                        )?;
+
+                        let order_values: Vec<ArrayRef> = order_by
+                            .iter()
+                            .map(|name| Arc::clone(input.column_by_name(name).unwrap()))
+                            .collect();
+                        let values =
+                            arg.evaluate(&input)?.into_array(input.num_rows())?;
+                        let kept = match &filter {
+                            Some(filter) => {
+                                filter.evaluate(&input)?.into_array(input.num_rows())?
+                            }
+                            None => {
+                                Arc::new(BooleanArray::from(vec![true; input.num_rows()]))
+                                    as ArrayRef
+                            }
+                        };
+                        let mut expected = vec![];
+                        for rows in &partitions {
+                            for row in rows.clone() {
+                                let is_peer = |other: usize| {
+                                    order_values.iter().all(|column| {
+                                        column.slice(row, 1).to_data()
+                                            == column.slice(other, 1).to_data()
+                                    })
+                                };
+                                let end = match units {
+                                    WindowFrameUnits::Rows => row + 1,
+                                    _ => (row + 1..rows.end)
+                                        .find(|&other| !is_peer(other))
+                                        .unwrap_or(rows.end),
+                                };
+                                let mut accumulator = expr
+                                    .as_any()
+                                    .downcast_ref::<PlainAggregateWindowExpr>()
+                                    .unwrap()
+                                    .get_aggregate_expr()
+                                    .create_accumulator()?;
+                                let len = end - rows.start;
+                                accumulator.update_batch(&[arrow::compute::filter(
+                                    &values.slice(rows.start, len),
+                                    kept.slice(rows.start, len).as_boolean(),
+                                )?])?;
+                                expected.push(accumulator.evaluate()?);
+                            }
+                        }
+                        let expected = ScalarValue::iter_to_array(expected)?;
+
+                        let actual =
+                            expr.evaluate_partitions(&input, &partitions)?.unwrap();
+                        assert_eq!(&actual, &expected, "{}", expr.name());
+                        // Rows of one partition in several batches
+                        for (chunk, observer) in [(1, false), (7, true), (250, true)] {
+                            let out = run(
+                                vec![Arc::clone(&expr)],
+                                chunks(&input, chunk),
+                                observer,
+                            )
+                            .await?;
+                            assert_eq!(
+                                out.column(out.num_columns() - 1),
+                                &expected,
+                                "{} in batches of {chunk}",
+                                expr.name()
+                            );
+                        }
+                        compared += 1;
+                    }
+                }
+            }
+            assert_eq!(compared, 21 * 9);
             Ok(())
         }
 
