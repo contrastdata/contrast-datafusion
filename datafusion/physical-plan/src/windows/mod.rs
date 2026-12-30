@@ -5,11 +5,11 @@
 //! Physical expressions for window functions
 
 mod bounded_window_agg_exec;
+#[cfg(test)]
+mod frame_tests;
 mod partition_spill;
 #[cfg(feature = "proto")]
 mod proto;
-#[cfg(test)]
-mod running_tests;
 mod utils;
 mod window_agg_exec;
 

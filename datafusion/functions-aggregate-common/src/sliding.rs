@@ -13,8 +13,12 @@
 use std::collections::VecDeque;
 use std::fmt::{Debug, Formatter};
 use std::mem::{size_of, size_of_val};
+use std::ops::Range;
 
-use arrow::array::{Array, ArrayRef};
+use arrow::array::{
+    Array, ArrayRef, ArrowPrimitiveType, NullBufferBuilder, PrimitiveArray,
+};
+use arrow::buffer::NullBuffer;
 use arrow::compute::concat;
 use datafusion_common::{DataFusionError, Result, ScalarValue, internal_err};
 use datafusion_expr_common::accumulator::Accumulator;
@@ -102,6 +106,45 @@ impl SlidingFloatSum {
         self.error += (self.sum - (sum - added)) + (value - added);
         self.sum = sum;
     }
+}
+
+/// Moves `state` over `frames` for [`Accumulator::update_sliding`] and returns `value` of each.
+///
+/// `add` and `remove` take the rows that enter and leave a frame, in this order, except for the
+/// rows that are NULL in `nulls`. `clear` empties the state.
+#[expect(clippy::too_many_arguments)]
+pub fn slide<O: ArrowPrimitiveType, S>(
+    nulls: Option<&NullBuffer>,
+    held: &Range<usize>,
+    frames: &[Range<usize>],
+    state: &mut S,
+    clear: impl Fn(&mut S),
+    add: impl Fn(&mut S, usize),
+    remove: impl Fn(&mut S, usize),
+    value: impl Fn(&S, &Range<usize>) -> Result<Option<O::Native>>,
+) -> Result<PrimitiveArray<O>> {
+    let nulls = nulls.filter(|nulls| nulls.null_count() > 0);
+    let is_valid = |row: &usize| nulls.is_none_or(|nulls| nulls.is_valid(*row));
+    let mut results: Vec<O::Native> = Vec::with_capacity(frames.len());
+    let mut validity = NullBufferBuilder::new(frames.len());
+    let mut held = held.clone();
+    for frame in frames {
+        if frame.start >= held.end {
+            clear(state);
+            held = frame.start..frame.start;
+        }
+        for row in (held.end..frame.end).filter(is_valid) {
+            add(state, row);
+        }
+        for row in (held.start..frame.start).filter(is_valid) {
+            remove(state, row);
+        }
+        held = frame.clone();
+        let value = value(state, frame)?;
+        validity.append(value.is_some());
+        results.push(value.unwrap_or_default());
+    }
+    Ok(PrimitiveArray::new(results.into(), validity.finish()))
 }
 
 /// The arguments of an aggregate in the rows of a frame, the oldest first.

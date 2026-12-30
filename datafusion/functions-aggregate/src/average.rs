@@ -42,13 +42,14 @@ use datafusion_functions_aggregate_common::aggregate::groups_accumulator::nulls:
     filtered_null_mask, set_nulls,
 };
 use datafusion_functions_aggregate_common::running::running_primitive;
-use datafusion_functions_aggregate_common::sliding::SlidingFloatSum;
+use datafusion_functions_aggregate_common::sliding::{SlidingFloatSum, slide};
 use datafusion_functions_aggregate_common::utils::DecimalAverager;
 use datafusion_macros::user_doc;
 use log::debug;
 use std::fmt::Debug;
 use std::marker::PhantomData;
 use std::mem::{size_of, size_of_val};
+use std::ops::Range;
 use std::sync::Arc;
 
 make_udaf_expr_and_func!(
@@ -748,6 +749,30 @@ impl Accumulator for SlidingFloatAvgAccumulator {
         ))
     }
 
+    fn supports_sliding_update(&self) -> bool {
+        true
+    }
+
+    fn update_sliding(
+        &mut self,
+        values: &[ArrayRef],
+        held: &Range<usize>,
+        frames: &[Range<usize>],
+    ) -> Result<ArrayRef> {
+        let values = values[0].as_primitive::<Float64Type>();
+        let results = slide::<Float64Type, _>(
+            values.nulls(),
+            held,
+            frames,
+            &mut self.sum,
+            |sum| *sum = SlidingFloatSum::default(),
+            |sum, row| sum.add(values.value(row)),
+            |sum, row| sum.subtract(values.value(row)),
+            |sum, _| Ok(sum.value().map(|total| total / sum.count() as f64)),
+        )?;
+        Ok(Arc::new(results))
+    }
+
     fn size(&self) -> usize {
         size_of_val(self)
     }
@@ -972,6 +997,45 @@ where
         )?;
         self.sum = state.map(|(sum, _)| sum);
         self.count = state.map_or(0, |(_, count)| count);
+        Ok(Arc::new(
+            averages.with_data_type(self.return_data_type.clone()),
+        ))
+    }
+
+    fn supports_sliding_update(&self) -> bool {
+        true
+    }
+
+    fn update_sliding(
+        &mut self,
+        values: &[ArrayRef],
+        held: &Range<usize>,
+        frames: &[Range<usize>],
+    ) -> Result<ArrayRef> {
+        let values = values[0].as_primitive::<I>();
+        let mut state = (self.sum.unwrap_or_default(), self.count);
+        let averages = slide::<O, _>(
+            values.nulls(),
+            held,
+            frames,
+            &mut state,
+            |state| *state = (S::Native::default(), 0),
+            |(sum, count), row| {
+                *sum = add_avg_sum::<I, S>(*sum, values.value(row));
+                *count += 1;
+            },
+            |(sum, count), row| {
+                *sum = sub_avg_sum::<I, S>(*sum, values.value(row));
+                *count -= 1;
+            },
+            |(sum, count), _| {
+                (*count > 0)
+                    .then(|| (self.avg_fn)(*sum, *count))
+                    .transpose()
+            },
+        )?;
+        self.sum = (state.1 > 0).then_some(state.0);
+        self.count = state.1;
         Ok(Arc::new(
             averages.with_data_type(self.return_data_type.clone()),
         ))

@@ -8,13 +8,16 @@
 mod min_max_bytes;
 mod min_max_struct;
 
-use arrow::array::{ArrayRef, ArrowPrimitiveType, downcast_primitive};
+use arrow::array::{
+    Array, ArrayRef, ArrowNativeTypeOp, ArrowPrimitiveType, AsArray, downcast_primitive,
+};
 use arrow::datatypes::{DataType, FieldRef, Float16Type, Float32Type, Float64Type};
 use datafusion_common::float_semantics::{float_gt, float_lt};
 use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::stats::Precision;
 use datafusion_common::{ColumnStatistics, Result, exec_err, internal_err};
 use datafusion_functions_aggregate_common::aggregate::groups_accumulator::prim_op::PrimitiveGroupsAccumulator;
+use datafusion_functions_aggregate_common::sliding::slide;
 use datafusion_physical_expr::expressions;
 use std::cmp::Ordering;
 use std::fmt::Debug;
@@ -31,7 +34,8 @@ use datafusion_expr::{GroupsAccumulator, StatisticsArgs};
 use datafusion_macros::user_doc;
 use std::collections::VecDeque;
 use std::mem::{size_of, size_of_val};
-use std::ops::Deref;
+use std::ops::{Deref, Range};
+use std::sync::Arc;
 
 fn get_min_max_result_type(input_types: &[DataType]) -> Result<Vec<DataType>> {
     // make sure that the input types only has one element.
@@ -294,9 +298,18 @@ impl AggregateUDFImpl for Max {
         &self,
         args: AccumulatorArgs,
     ) -> Result<Box<dyn Accumulator>> {
-        Ok(Box::new(SlidingMaxAccumulator::try_new(
-            args.return_field.data_type(),
-        )?))
+        let data_type = args.return_field.data_type();
+        macro_rules! primitive {
+            ($t:ty) => {
+                Ok(Box::new(SlidingPrimitiveExtreme::<$t, true>::new(
+                    data_type,
+                )))
+            };
+        }
+        downcast_primitive! {
+            data_type => (primitive),
+            _ => Ok(Box::new(SlidingMaxAccumulator::try_new(data_type)?)),
+        }
     }
 
     fn is_descending(&self) -> Option<bool> {
@@ -330,6 +343,147 @@ impl AggregateUDFImpl for Max {
     fn distinct_handling(&self) -> DistinctHandling {
         // `MAX` is idempotent: duplicates cannot change the maximum.
         DistinctHandling::Insensitive
+    }
+}
+
+/// The rows of a frame that are its largest (`MAX`) or smallest value or become it once the rows
+/// before them leave. Their values descend, or ascend for the smallest.
+#[derive(Debug)]
+struct FrameExtremes<N, const MAX: bool> {
+    /// The number of each row, counted from the first one ever added, and its value
+    candidates: VecDeque<(u64, N)>,
+    added: u64,
+    removed: u64,
+}
+
+impl<N: ArrowNativeTypeOp, const MAX: bool> FrameExtremes<N, MAX> {
+    fn clear(&mut self) {
+        self.candidates.clear();
+        self.removed = self.added;
+    }
+
+    #[inline]
+    fn add(&mut self, value: N) {
+        while let Some((_, last)) = self.candidates.back()
+            && !(if MAX {
+                last.is_gt(value)
+            } else {
+                last.is_lt(value)
+            })
+        {
+            self.candidates.pop_back();
+        }
+        self.candidates.push_back((self.added, value));
+        self.added += 1;
+    }
+
+    /// Takes out the oldest row.
+    #[inline]
+    fn remove(&mut self) {
+        self.removed += 1;
+        if let Some((row, _)) = self.candidates.front()
+            && *row < self.removed
+        {
+            self.candidates.pop_front();
+        }
+    }
+
+    #[inline]
+    fn value(&self) -> Option<N> {
+        self.candidates.front().map(|(_, value)| *value)
+    }
+}
+
+/// `MAX` or `MIN` over frames whose start moves, for primitive types.
+struct SlidingPrimitiveExtreme<T: ArrowPrimitiveType, const MAX: bool> {
+    extremes: FrameExtremes<T::Native, MAX>,
+    data_type: DataType,
+}
+
+impl<T: ArrowPrimitiveType, const MAX: bool> SlidingPrimitiveExtreme<T, MAX> {
+    fn new(data_type: &DataType) -> Self {
+        Self {
+            extremes: FrameExtremes {
+                candidates: VecDeque::new(),
+                added: 0,
+                removed: 0,
+            },
+            data_type: data_type.clone(),
+        }
+    }
+}
+
+impl<T: ArrowPrimitiveType, const MAX: bool> Debug for SlidingPrimitiveExtreme<T, MAX> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SlidingPrimitiveExtreme")
+            .field("max", &MAX)
+            .field("data_type", &self.data_type)
+            .field("extremes", &self.extremes)
+            .finish()
+    }
+}
+
+impl<T: ArrowPrimitiveType, const MAX: bool> Accumulator
+    for SlidingPrimitiveExtreme<T, MAX>
+{
+    fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        for value in values[0].as_primitive::<T>().iter().flatten() {
+            self.extremes.add(value);
+        }
+        Ok(())
+    }
+
+    fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        // Rows leave in the order they came, and NULLs were not added.
+        for _ in 0..values[0].len() - values[0].null_count() {
+            self.extremes.remove();
+        }
+        Ok(())
+    }
+
+    fn supports_retract_batch(&self) -> bool {
+        true
+    }
+
+    fn supports_sliding_update(&self) -> bool {
+        true
+    }
+
+    fn update_sliding(
+        &mut self,
+        values: &[ArrayRef],
+        held: &Range<usize>,
+        frames: &[Range<usize>],
+    ) -> Result<ArrayRef> {
+        let values = values[0].as_primitive::<T>();
+        let results = slide::<T, _>(
+            values.nulls(),
+            held,
+            frames,
+            &mut self.extremes,
+            |extremes| extremes.clear(),
+            |extremes, row| extremes.add(values.value(row)),
+            |extremes, _| extremes.remove(),
+            |extremes, _| Ok(extremes.value()),
+        )?;
+        Ok(Arc::new(results.with_data_type(self.data_type.clone())))
+    }
+
+    fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
+        self.update_batch(states)
+    }
+
+    fn state(&mut self) -> Result<Vec<ScalarValue>> {
+        Ok(vec![self.evaluate()?])
+    }
+
+    fn evaluate(&mut self) -> Result<ScalarValue> {
+        ScalarValue::new_primitive::<T>(self.extremes.value(), &self.data_type)
+    }
+
+    fn size(&self) -> usize {
+        size_of_val(self)
+            + self.extremes.candidates.capacity() * size_of::<(u64, T::Native)>()
     }
 }
 
@@ -527,9 +681,18 @@ impl AggregateUDFImpl for Min {
         &self,
         args: AccumulatorArgs,
     ) -> Result<Box<dyn Accumulator>> {
-        Ok(Box::new(SlidingMinAccumulator::try_new(
-            args.return_field.data_type(),
-        )?))
+        let data_type = args.return_field.data_type();
+        macro_rules! primitive {
+            ($t:ty) => {
+                Ok(Box::new(SlidingPrimitiveExtreme::<$t, false>::new(
+                    data_type,
+                )))
+            };
+        }
+        downcast_primitive! {
+            data_type => (primitive),
+            _ => Ok(Box::new(SlidingMinAccumulator::try_new(data_type)?)),
+        }
     }
 
     fn is_descending(&self) -> Option<bool> {

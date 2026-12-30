@@ -7,6 +7,7 @@
 use arrow::array::ArrayRef;
 use datafusion_common::{Result, ScalarValue, instant::Instant, internal_err};
 use std::fmt::Debug;
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -448,5 +449,34 @@ pub trait Accumulator: Send + Sync + Debug + std::any::Any {
         _starts: &[usize],
     ) -> Result<ArrayRef> {
         internal_err!("update_running is not implemented for this accumulator")
+    }
+
+    /// Whether [`Self::update_sliding`] is implemented for this accumulator.
+    fn supports_sliding_update(&self) -> bool {
+        false
+    }
+
+    /// Moves the accumulator over `frames`, ranges of rows of `values`, and
+    /// returns, as one array, what [`Self::evaluate`] returns for each of them.
+    ///
+    /// The state holds the rows `held` of `values` before the call, and those of
+    /// the last frame after it. If no row ever leaves the frames, `held` may miss
+    /// older rows that are no longer in `values`. Neither the starts nor the ends of the frames go
+    /// back, from `held` on. The state is emptied before a frame that starts at
+    /// or after the end of the one before it, so that one call can evaluate many
+    /// window partitions.
+    ///
+    /// This evaluates window frames such as `ROWS BETWEEN 6 PRECEDING AND
+    /// CURRENT ROW` without calls of [`Self::update_batch`],
+    /// [`Self::retract_batch`] and [`Self::evaluate`] for each row. It is called
+    /// only if [`Self::supports_sliding_update`] returns true. NULLs are as in
+    /// [`Self::update_running`].
+    fn update_sliding(
+        &mut self,
+        _values: &[ArrayRef],
+        _held: &Range<usize>,
+        _frames: &[Range<usize>],
+    ) -> Result<ArrayRef> {
+        internal_err!("update_sliding is not implemented for this accumulator")
     }
 }

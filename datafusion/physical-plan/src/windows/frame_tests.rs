@@ -2,8 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-//! Aggregates over frames that start with their partition and end with the current row, against
-//! the same aggregate computed anew for each frame.
+//! Aggregates over window frames, against the same aggregate computed anew for each frame.
 
 use std::sync::Arc;
 
@@ -43,6 +42,74 @@ enum Operator {
     Whole,
 }
 
+/// The bounds of a frame as offsets from the current row or its value of `ts`; `start` is `None`
+/// if the frame starts with its partition.
+#[derive(Debug, Clone, Copy)]
+struct Frame {
+    units: WindowFrameUnits,
+    start: Option<i64>,
+    end: i64,
+}
+
+const FRAMES: [Frame; 14] = {
+    use WindowFrameUnits::{Range, Rows};
+    const fn frame(units: WindowFrameUnits, start: Option<i64>, end: i64) -> Frame {
+        Frame { units, start, end }
+    }
+    [
+        frame(Rows, None, 0),
+        frame(Range, None, 0),
+        frame(Rows, None, -3),
+        frame(Rows, None, 2),
+        frame(Range, None, 3),
+        frame(Rows, Some(-6), 0),
+        frame(Rows, Some(0), 0),
+        frame(Rows, Some(-1), 2),
+        frame(Rows, Some(-4), -2),
+        frame(Rows, Some(2), 4),
+        frame(Range, Some(-5), 0),
+        frame(Range, Some(-2), 3),
+        frame(Range, Some(-6), -4),
+        frame(Range, Some(3), 5),
+    ]
+};
+
+impl Frame {
+    fn window_frame(&self) -> WindowFrame {
+        let value = |offset: Option<i64>| match self.units {
+            WindowFrameUnits::Rows => ScalarValue::UInt64(offset.map(|o| o as u64)),
+            _ => ScalarValue::Int64(offset),
+        };
+        let bound = |offset: i64| match offset {
+            0 => WindowFrameBound::CurrentRow,
+            ..0 => WindowFrameBound::Preceding(value(Some(-offset))),
+            _ => WindowFrameBound::Following(value(Some(offset))),
+        };
+        let start = match self.start {
+            Some(start) => bound(start),
+            None => WindowFrameBound::Preceding(value(None)),
+        };
+        WindowFrame::new_bounds(self.units, start, bound(self.end))
+    }
+
+    /// Whether the frame of a row holds another row of its partition. `distance` is how many rows
+    /// later that one is, and `ts` and `other` are their values, whose NULLs come first.
+    fn holds(&self, distance: i64, ts: Option<i64>, other: Option<i64>) -> bool {
+        match (self.units, ts, other) {
+            (WindowFrameUnits::Rows, _, _) => {
+                self.start.is_none_or(|start| start <= distance) && distance <= self.end
+            }
+            // NULLs are peers of each other alone.
+            (_, None, other) => other.is_none(),
+            (_, Some(_), None) => self.start.is_none(),
+            (_, Some(ts), Some(other)) => {
+                self.start.is_none_or(|start| ts + start <= other)
+                    && other <= ts + self.end
+            }
+        }
+    }
+}
+
 fn schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
         Field::new("k", DataType::Int64, true),
@@ -58,7 +125,7 @@ fn schema() -> SchemaRef {
 /// `ts` repeats, and about one value in `null_in` is NULL, or none if it is 0.
 fn rows(rng: &mut StdRng, max_partition: usize, null_in: u32) -> RecordBatch {
     let (mut k, mut ts) = (vec![], vec![]);
-    for key in 0..12 {
+    for key in 0..6 {
         let mut times: Vec<Option<i64>> = (0..rng.random_range(1..=max_partition))
             .map(|_| (!rng.random_ratio(1, 12)).then(|| rng.random_range(0..30)))
             .collect();
@@ -104,7 +171,7 @@ fn expected(
     expr: &Arc<dyn WindowExpr>,
     batch: &RecordBatch,
     partitioned: bool,
-    units: WindowFrameUnits,
+    frame: &Frame,
     filtered: bool,
 ) -> Result<ArrayRef> {
     let value = |column: usize, row: usize| {
@@ -113,13 +180,15 @@ fn expected(
     };
     let values = (0..batch.num_rows())
         .map(|row| {
-            let frame = (0..batch.num_rows()).filter(|other| {
-                (!partitioned || value(0, *other) == value(0, row))
-                    && (*other <= row
-                        || (units == WindowFrameUnits::Range
-                            && value(1, *other) == value(1, row)))
+            let partition: Vec<_> = (0..batch.num_rows())
+                .filter(|other| !partitioned || value(0, *other) == value(0, row))
+                .collect();
+            let position = partition.iter().position(|other| *other == row).unwrap();
+            let rows = partition.iter().enumerate().filter(|(other, idx)| {
+                let distance = *other as i64 - position as i64;
+                frame.holds(distance, value(1, row), value(1, **idx))
             });
-            let frame = UInt64Array::from_iter_values(frame.map(|row| row as u64));
+            let frame = UInt64Array::from_iter_values(rows.map(|(_, idx)| *idx as u64));
             let mut frame = take_record_batch(batch, &frame)?;
             if filtered {
                 let keep = frame.column(5).as_boolean().clone();
@@ -148,7 +217,7 @@ fn split(rng: &mut StdRng, batch: &RecordBatch, max_batch: usize) -> Vec<RecordB
 }
 
 #[tokio::test]
-async fn running_frames_match_frames_computed_anew() -> Result<()> {
+async fn frames_match_frames_computed_anew() -> Result<()> {
     let functions: Vec<(Arc<AggregateUDF>, &str)> = [
         (sum_udaf(), vec!["i", "f", "d"]),
         (avg_udaf(), vec!["f", "d"]),
@@ -166,7 +235,7 @@ async fn running_frames_match_frames_computed_anew() -> Result<()> {
     let schema = schema();
     let sort = |name: &str| PhysicalSortExpr::new_default(col(name, &schema).unwrap());
 
-    for seed in 0..12u64 {
+    for seed in 0..6u64 {
         let mut rng = StdRng::seed_from_u64(seed);
         let sorted = rows(
             &mut rng,
@@ -183,7 +252,7 @@ async fn running_frames_match_frames_computed_anew() -> Result<()> {
         let by_time = take_record_batch(&sorted, &UInt64Array::from(by_time))?;
 
         for operator in [Operator::Bounded, Operator::BoundedLinear, Operator::Whole] {
-            for units in [WindowFrameUnits::Rows, WindowFrameUnits::Range] {
+            for bounds in FRAMES {
                 for (partitioned, filtered) in
                     [(true, false), (true, true), (false, false), (false, true)]
                 {
@@ -197,11 +266,7 @@ async fn running_frames_match_frames_computed_anew() -> Result<()> {
                     } else {
                         &sorted
                     };
-                    let frame = Arc::new(WindowFrame::new_bounds(
-                        units,
-                        WindowFrameBound::Preceding(ScalarValue::Null),
-                        WindowFrameBound::CurrentRow,
-                    ));
+                    let frame = Arc::new(bounds.window_frame());
                     let partition_by = if partitioned {
                         vec![col("k", &schema)?]
                     } else {
@@ -263,11 +328,11 @@ async fn running_frames_match_frames_computed_anew() -> Result<()> {
                     for (idx, expr) in exprs.iter().enumerate() {
                         let actual = output.column(schema.fields().len() + idx);
                         let expected =
-                            expected(expr, input, partitioned, units, filtered)?;
+                            expected(expr, input, partitioned, &bounds, filtered)?;
                         assert_eq!(
                             actual.as_ref(),
                             expected.as_ref(),
-                            "{} {operator:?} {units:?} partitioned {partitioned} \
+                            "{} {operator:?} {bounds:?} partitioned {partitioned} \
                              filtered {filtered} seed {seed} batches of {max_batch}\n{}",
                             expr.name(),
                             pretty_format_columns(

@@ -38,6 +38,8 @@
 //! - `sorted running sum+max rows-frame N partitions` / `sorted running
 //!   sum+max N partitions`: running totals with a ROWS frame and with the
 //!   default RANGE frame, which has to find the peers of each row.
+//! - `sorted sliding sum+max 7-rows-frame N partitions`: a moving frame, whose
+//!   start leaves rows behind.
 //! - `sorted count N partitions`: control; input sorted by partition key,
 //!   as `Sorted` mode requires, so finished partitions are pruned eagerly
 //!   and the state maps stay small.
@@ -155,6 +157,15 @@ fn running_rows_frame() -> WindowFrame {
     WindowFrame::new_bounds(
         WindowFrameUnits::Rows,
         WindowFrameBound::Preceding(ScalarValue::UInt64(None)),
+        WindowFrameBound::CurrentRow,
+    )
+}
+
+/// `ROWS BETWEEN 6 PRECEDING AND CURRENT ROW`
+fn sliding_rows_frame() -> WindowFrame {
+    WindowFrame::new_bounds(
+        WindowFrameUnits::Rows,
+        WindowFrameBound::Preceding(ScalarValue::UInt64(Some(6))),
         WindowFrameBound::CurrentRow,
     )
 }
@@ -396,6 +407,19 @@ fn bounded_window_benchmark(c: &mut Criterion) {
                 ),
             );
         }
+    }
+
+    for n_partitions in [1, 2_000] {
+        run_case(
+            format!("sorted sliding sum+max 7-rows-frame {n_partitions} partitions"),
+            window_exec(
+                sorted_batches(n_partitions),
+                InputOrderMode::Sorted,
+                vec![sort_expr("pk"), sort_expr("ts")],
+                &sliding_rows_frame(),
+                &[sum(), max()],
+            ),
+        );
     }
 
     // Control: the same query over partition-sorted input, where finished

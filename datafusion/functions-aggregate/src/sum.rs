@@ -35,10 +35,11 @@ use datafusion_functions_aggregate_common::accumulator::DecimalSumState;
 use datafusion_functions_aggregate_common::aggregate::groups_accumulator::prim_op::PrimitiveGroupsAccumulator;
 use datafusion_functions_aggregate_common::aggregate::sum_distinct::DistinctSumAccumulator;
 use datafusion_functions_aggregate_common::running::running_primitive;
-use datafusion_functions_aggregate_common::sliding::SlidingFloatSum;
+use datafusion_functions_aggregate_common::sliding::{SlidingFloatSum, slide};
 use datafusion_macros::user_doc;
 use datafusion_physical_expr::expressions::{CastExpr, Column};
 use std::mem::{size_of, size_of_val};
+use std::ops::Range;
 use std::sync::Arc;
 
 make_udaf_expr_and_func!(
@@ -601,6 +602,38 @@ impl<T: ArrowNumericType> Accumulator for SlidingSumAccumulator<T> {
     fn supports_retract_batch(&self) -> bool {
         true
     }
+
+    fn supports_sliding_update(&self) -> bool {
+        true
+    }
+
+    fn update_sliding(
+        &mut self,
+        values: &[ArrayRef],
+        held: &Range<usize>,
+        frames: &[Range<usize>],
+    ) -> Result<ArrayRef> {
+        let values = values[0].as_primitive::<T>();
+        let mut state = (self.sum, self.count);
+        let sums = slide::<T, _>(
+            values.nulls(),
+            held,
+            frames,
+            &mut state,
+            |state| *state = (T::Native::usize_as(0), 0),
+            |(sum, count), row| {
+                *sum = sum.add_wrapping(values.value(row));
+                *count += 1;
+            },
+            |(sum, count), row| {
+                *sum = sum.sub_wrapping(values.value(row));
+                *count -= 1;
+            },
+            |(sum, count), _| Ok((*count > 0).then_some(*sum)),
+        )?;
+        (self.sum, self.count) = state;
+        Ok(Arc::new(sums.with_data_type(self.data_type.clone())))
+    }
 }
 
 /// [`SlidingSumAccumulator`] of floating-point values, whose subtraction is not exact.
@@ -630,6 +663,30 @@ impl Accumulator for SlidingFloatSumAccumulator {
 
     fn evaluate(&mut self) -> Result<ScalarValue> {
         Ok(ScalarValue::Float64(self.sum.value()))
+    }
+
+    fn supports_sliding_update(&self) -> bool {
+        true
+    }
+
+    fn update_sliding(
+        &mut self,
+        values: &[ArrayRef],
+        held: &Range<usize>,
+        frames: &[Range<usize>],
+    ) -> Result<ArrayRef> {
+        let values = values[0].as_primitive::<Float64Type>();
+        let results = slide::<Float64Type, _>(
+            values.nulls(),
+            held,
+            frames,
+            &mut self.sum,
+            |sum| *sum = SlidingFloatSum::default(),
+            |sum, row| sum.add(values.value(row)),
+            |sum, row| sum.subtract(values.value(row)),
+            |sum, _| Ok(sum.value()),
+        )?;
+        Ok(Arc::new(results))
     }
 
     fn size(&self) -> usize {

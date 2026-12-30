@@ -3,6 +3,7 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use std::any::Any;
+use std::borrow::Cow;
 use std::fmt::Debug;
 use std::ops::Range;
 use std::sync::Arc;
@@ -314,7 +315,9 @@ pub trait AggregateWindowExpr: WindowExpr {
         let sort_options: Vec<_> = self.order_by().iter().map(|o| o.options).collect();
         if let Some(frame) = self.running_frame() {
             let mut accumulator = self.get_accumulator()?;
-            if supports_running(accumulator.as_ref(), &values, filter_mask) {
+            if accumulator.supports_running_update()
+                && can_exclude_rows(&values, filter_mask)
+            {
                 let starts: Vec<_> =
                     partitions.iter().map(|p| p.start - offset).collect();
                 let results =
@@ -338,8 +341,35 @@ pub trait AggregateWindowExpr: WindowExpr {
         } else {
             num_rows
         });
+        // Frames of rows of `batch`, if the accumulator takes them all at once
+        let mut sliding = {
+            let accumulator = self.get_accumulator()?;
+            (!is_constant
+                && accumulator.supports_sliding_update()
+                && can_exclude_rows(&values, filter_mask))
+            .then(|| (accumulator, Vec::with_capacity(num_rows)))
+        };
         for partition in partitions {
             let (start, len) = (partition.start - offset, partition.len());
+            if let Some((_, frames)) = &mut sliding {
+                let order_bys: Vec<ArrayRef> =
+                    order_bys.iter().map(|c| c.slice(start, len)).collect();
+                let mut window_frame_ctx = WindowFrameContext::new(
+                    Arc::clone(self.get_window_frame()),
+                    sort_options.clone(),
+                );
+                let mut last_range = Range { start: 0, end: 0 };
+                for idx in 0..len {
+                    last_range = window_frame_ctx.calculate_range(
+                        &order_bys,
+                        &last_range,
+                        len,
+                        idx,
+                    )?;
+                    frames.push(start + last_range.start..start + last_range.end);
+                }
+                continue;
+            }
             let values: Vec<ArrayRef> =
                 values.iter().map(|v| v.slice(start, len)).collect();
             let filter_mask = filter_mask.map(|mask| mask.slice(start, len));
@@ -376,6 +406,15 @@ pub trait AggregateWindowExpr: WindowExpr {
                 )?);
                 last_range = cur_range;
             }
+        }
+        if let Some((mut accumulator, frames)) = sliding {
+            return update_sliding(
+                &mut accumulator,
+                &values,
+                filter_mask,
+                &(0..0),
+                &frames,
+            );
         }
         if results.is_empty() {
             return Ok(new_empty_array(self.field()?.data_type()));
@@ -533,7 +572,8 @@ pub trait AggregateWindowExpr: WindowExpr {
         if let Some(frame) = self.running_frame()
             && last_range.end == idx
             && idx < length
-            && supports_running(accumulator.as_ref(), &values, filter_mask)
+            && accumulator.supports_running_update()
+            && can_exclude_rows(&values, filter_mask)
         {
             let columns: Vec<_> = order_by_columns
                 .iter()
@@ -581,9 +621,18 @@ pub trait AggregateWindowExpr: WindowExpr {
         }
         let order_bys = get_orderby_values(order_by_columns);
 
-        // We iterate on each row to perform a running calculation.
-        let mut row_wise_results: Vec<ScalarValue> =
-            Vec::with_capacity(length.saturating_sub(idx));
+        // The accumulator takes all frames at once if it can.
+        let is_sliding = accumulator.supports_sliding_update()
+            && can_exclude_rows(&values, filter_mask);
+        let held = last_range.clone();
+        let mut frames = vec![];
+        // Otherwise we iterate on each row to perform a running calculation.
+        let mut row_wise_results: Vec<ScalarValue> = vec![];
+        if is_sliding {
+            frames.reserve(length.saturating_sub(idx));
+        } else {
+            row_wise_results.reserve(length.saturating_sub(idx));
+        }
         let is_causal = self.get_window_frame().is_causal();
         // These ordering arrays do not change during this evaluation. Compare
         // their last/most-recent rows lazily once, since comparator setup can
@@ -608,17 +657,23 @@ pub trait AggregateWindowExpr: WindowExpr {
             {
                 break;
             }
-            let value = self.get_aggregate_result_inside_range(
-                last_range,
-                &cur_range,
-                &values,
-                accumulator,
-                filter_mask,
-            )?;
+            if is_sliding {
+                frames.push(cur_range.clone());
+            } else {
+                row_wise_results.push(self.get_aggregate_result_inside_range(
+                    last_range,
+                    &cur_range,
+                    &values,
+                    accumulator,
+                    filter_mask,
+                )?);
+            }
             // Update last range
             *last_range = cur_range;
-            row_wise_results.push(value);
             idx += 1;
+        }
+        if !frames.is_empty() {
+            return update_sliding(accumulator, &values, filter_mask, &held, &frames);
         }
 
         if row_wise_results.is_empty() {
@@ -642,22 +697,55 @@ pub enum RunningFrame {
     ToLastPeer,
 }
 
-/// Whether [`update_running`] can evaluate `accumulator` over `values`.
-fn supports_running(
-    accumulator: &dyn Accumulator,
-    values: &[ArrayRef],
-    filter_mask: Option<&BooleanArray>,
-) -> bool {
-    // An excluded row becomes NULL, which these types cannot hold.
+/// Whether [`exclude_rows`] can make the rows of `values` that `filter_mask` excludes NULL.
+fn can_exclude_rows(values: &[ArrayRef], filter_mask: Option<&BooleanArray>) -> bool {
+    // These types cannot hold a NULL in any row.
     let can_exclude = |value: &ArrayRef| {
         !matches!(
             value.data_type(),
             DataType::Null | DataType::Union(..) | DataType::RunEndEncoded(..)
         )
     };
-    accumulator.supports_running_update()
-        && !values.is_empty()
-        && (filter_mask.is_none() || values.iter().all(can_exclude))
+    !values.is_empty() && (filter_mask.is_none() || values.iter().all(can_exclude))
+}
+
+/// `values` with NULLs in the rows that `filter_mask` excludes.
+fn exclude_rows<'a>(
+    values: &'a [ArrayRef],
+    filter_mask: Option<&BooleanArray>,
+) -> Result<Cow<'a, [ArrayRef]>> {
+    let Some(mask) = filter_mask else {
+        return Ok(Cow::Borrowed(values));
+    };
+    let kept = match mask.nulls() {
+        Some(nulls) => mask.values() & nulls.inner(),
+        None => mask.values().clone(),
+    };
+    let excluded = BooleanArray::new(!&kept, None);
+    values
+        .iter()
+        .map(|value| Ok(nullif(value.as_ref(), &excluded)?))
+        .collect::<Result<Vec<_>>>()
+        .map(Cow::Owned)
+}
+
+/// Calls [`Accumulator::update_sliding`] with the rows that `filter_mask`
+/// excludes as NULLs.
+fn update_sliding(
+    accumulator: &mut Box<dyn Accumulator>,
+    values: &[ArrayRef],
+    filter_mask: Option<&BooleanArray>,
+    held: &Range<usize>,
+    frames: &[Range<usize>],
+) -> Result<ArrayRef> {
+    let values = exclude_rows(values, filter_mask)?;
+    let results = accumulator.update_sliding(&values, held, frames)?;
+    assert_eq_or_internal_err!(
+        results.len(),
+        frames.len(),
+        "a sliding aggregate must have one result for each frame"
+    );
+    Ok(results)
 }
 
 /// Calls [`Accumulator::update_running`] with the rows that `filter_mask`
@@ -668,21 +756,8 @@ fn update_running(
     filter_mask: Option<&BooleanArray>,
     starts: &[usize],
 ) -> Result<ArrayRef> {
-    let results = match filter_mask {
-        None => accumulator.update_running(values, starts)?,
-        Some(mask) => {
-            let kept = match mask.nulls() {
-                Some(nulls) => mask.values() & nulls.inner(),
-                None => mask.values().clone(),
-            };
-            let excluded = BooleanArray::new(!&kept, None);
-            let values = values
-                .iter()
-                .map(|value| Ok(nullif(value.as_ref(), &excluded)?))
-                .collect::<Result<Vec<_>>>()?;
-            accumulator.update_running(&values, starts)?
-        }
-    };
+    let values = exclude_rows(values, filter_mask)?;
+    let results = accumulator.update_running(&values, starts)?;
     assert_eq_or_internal_err!(
         results.len(),
         values[0].len(),

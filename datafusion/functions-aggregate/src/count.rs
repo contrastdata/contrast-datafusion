@@ -49,6 +49,7 @@ use datafusion_functions_aggregate_common::aggregate::{
     groups_accumulator::lanes::{LANES, MAX_LANED_GROUPS, count_lanes, lanes_for},
 };
 use datafusion_functions_aggregate_common::running::runs;
+use datafusion_functions_aggregate_common::sliding::slide;
 use datafusion_macros::user_doc;
 use datafusion_physical_expr::expressions;
 use datafusion_physical_expr_common::binary_map::OutputType;
@@ -56,7 +57,7 @@ use std::{
     collections::HashSet,
     fmt::Debug,
     mem::{size_of, size_of_val},
-    ops::BitAnd,
+    ops::{BitAnd, Range},
     sync::Arc,
 };
 
@@ -652,10 +653,7 @@ impl Accumulator for CountAccumulator {
         starts: &[usize],
     ) -> Result<ArrayRef> {
         let len = values[0].len();
-        let nulls = values.iter().fold(None, |nulls, value| {
-            NullBuffer::union(nulls.as_ref(), value.logical_nulls().as_ref())
-        });
-        let nulls = nulls.filter(|nulls| nulls.null_count() > 0);
+        let nulls = any_null(values).filter(|nulls| nulls.null_count() > 0);
         let mut counts = Vec::with_capacity(len);
         for (anew, run) in runs(len, starts) {
             if anew {
@@ -675,6 +673,36 @@ impl Accumulator for CountAccumulator {
         }
         Ok(Arc::new(Int64Array::from(counts)))
     }
+
+    fn supports_sliding_update(&self) -> bool {
+        true
+    }
+
+    fn update_sliding(
+        &mut self,
+        values: &[ArrayRef],
+        held: &Range<usize>,
+        frames: &[Range<usize>],
+    ) -> Result<ArrayRef> {
+        let counts = slide::<Int64Type, _>(
+            any_null(values).as_ref(),
+            held,
+            frames,
+            &mut self.count,
+            |count| *count = 0,
+            |count, _| *count += 1,
+            |count, _| *count -= 1,
+            |count, _| Ok(Some(*count)),
+        )?;
+        Ok(Arc::new(counts))
+    }
+}
+
+/// The rows in which any of `values` is NULL, which `COUNT` leaves out.
+fn any_null(values: &[ArrayRef]) -> Option<NullBuffer> {
+    values.iter().fold(None, |nulls, value| {
+        NullBuffer::union(nulls.as_ref(), value.logical_nulls().as_ref())
+    })
 }
 
 /// An accumulator to compute the counts of [`PrimitiveArray<T>`].
