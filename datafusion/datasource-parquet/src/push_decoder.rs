@@ -39,7 +39,7 @@ use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::metrics::ArrowReaderMetrics;
 use parquet::arrow::arrow_reader::{
     ArrowPredicate, ArrowReaderMetadata, ParquetRecordBatchReader, RowFilter,
-    RowSelectionPolicy,
+    RowSelection, RowSelectionPolicy,
 };
 use parquet::arrow::async_reader::AsyncFileReader;
 use parquet::arrow::push_decoder::{
@@ -115,6 +115,8 @@ impl DecoderBuilderConfig<'_> {
 #[derive(Debug, Clone)]
 pub(crate) struct RgPlanEntry {
     pub(crate) rg_index: usize,
+    /// The rows to read of the row group; `None` for all of them.
+    pub(crate) selection: Option<RowSelection>,
     /// `true` when static pruning proved every row of this RG satisfies the
     /// predicate, so the per-row `RowFilter` can be skipped as a no-op.
     pub(crate) fully_matched: bool,
@@ -135,9 +137,6 @@ pub(crate) struct InitialDecoderState {
     pub(crate) decoder: ParquetPushDecoder,
     /// The per-row-group plan, in the physical scan order the decoder reads.
     pub(crate) rg_plan: VecDeque<RgPlanEntry>,
-    /// Whether a row selection is live for this scan. Runtime row-group
-    /// pruning is disabled when it is (see the opener for why).
-    pub(crate) has_row_selection: bool,
     /// Whether the freshly built decoder carries a real (non-empty)
     /// [`RowFilter`]. `false` when the first row group is fully matched and
     /// the filter was suppressed at open time.
@@ -1014,13 +1013,11 @@ impl PushDecoderStreamState {
         let decoder = self.decoder.take().expect("decoder present");
         let mut builder = decoder.into_builder().map_err(DataFusionError::from)?;
         // Filter-only rebuilds preserve the decoder's remaining selections.
-        // Runtime pruning is disabled for scans with selections, so pruned
-        // plans can be rebuilt from row-group indexes alone.
         if pruned_count > 0 {
             let selections = self
                 .rg_plan
                 .iter()
-                .map(|e| RowGroupSelection::new(e.rg_index, None))
+                .map(|e| RowGroupSelection::new(e.rg_index, e.selection.clone()))
                 .collect();
             builder = builder.with_row_group_selections(selections);
         }
@@ -1251,6 +1248,7 @@ mod tests {
             .into_iter()
             .map(|rg_index| RgPlanEntry {
                 rg_index,
+                selection: None,
                 fully_matched: false,
                 bytes: 100 * (rg_index as u64 + 1),
             })

@@ -722,11 +722,6 @@ impl ParquetAccessPlan {
         row_group_meta_data: &[RowGroupMetaData],
     ) -> Result<PreparedAccessPlan> {
         assert_eq!(row_group_meta_data.len(), self.row_groups.len());
-        // Keep the scan policies that previously depended on the presence of
-        // an overall selection, even when its partial groups are all empty.
-        // Local selections no longer require these restrictions to keep row
-        // offsets valid; enabling reordering and runtime pruning with selections
-        // is left to a follow-up (#24358).
         let has_row_selection = self
             .row_groups
             .iter()
@@ -773,10 +768,7 @@ impl ParquetAccessPlan {
                 fully_matched,
             });
         }
-        Ok(PreparedAccessPlan {
-            has_row_selection: has_row_selection && !row_groups.is_empty(),
-            row_groups,
-        })
+        Ok(PreparedAccessPlan { row_groups })
     }
 }
 
@@ -793,9 +785,6 @@ pub(crate) struct PreparedRowGroup {
 #[derive(Debug)]
 pub(crate) struct PreparedAccessPlan {
     pub(crate) row_groups: Vec<PreparedRowGroup>,
-    /// Preserve the existing reordering and dynamic-pruning eligibility policy.
-    /// This can remain true after an empty selection's group is removed.
-    pub(crate) has_row_selection: bool,
 }
 
 impl PreparedAccessPlan {
@@ -817,7 +806,6 @@ impl PreparedAccessPlan {
     /// dynamic filter converges only as fast as disk order allows.
     ///
     /// Gracefully skips reordering when:
-    /// - There are row selections (preserve the existing scan-order policy)
     /// - 0 or 1 row groups (nothing to reorder)
     /// - The leading sort expression is not a simple column reference
     /// - Statistics are unavailable
@@ -827,12 +815,6 @@ impl PreparedAccessPlan {
         file_metadata: &ParquetMetaData,
         arrow_schema: &Schema,
     ) -> Result<Self> {
-        // Preserve the current policy for scans with page or external selections.
-        if self.has_row_selection {
-            debug!("Skipping RG reorder: row_selection present");
-            return Ok(self);
-        }
-
         // Nothing to reorder
         if self.row_groups.len() <= 1 {
             return Ok(self);
@@ -1066,7 +1048,6 @@ mod test {
             .prepare(&ROW_GROUP_METADATA)
             .unwrap();
         assert_eq!(plan.row_group_indexes(), vec![0, 1, 2, 3]);
-        assert!(!plan.has_row_selection);
         assert!(
             plan.row_groups
                 .iter()
@@ -1080,7 +1061,6 @@ mod test {
             .prepare(&ROW_GROUP_METADATA)
             .unwrap();
         assert!(plan.row_groups.is_empty());
-        assert!(!plan.has_row_selection);
     }
 
     #[test]
@@ -1099,7 +1079,6 @@ mod test {
         .prepare(&ROW_GROUP_METADATA)
         .unwrap();
         assert_eq!(plan.row_group_indexes(), vec![1, 2, 3]);
-        assert!(plan.has_row_selection);
         assert_eq!(
             plan.row_groups[0].selection,
             RowGroupSelection::new(1, None)
@@ -1116,7 +1095,6 @@ mod test {
 
     fn scan_plan(indexes: Vec<usize>) -> PreparedAccessPlan {
         PreparedAccessPlan {
-            has_row_selection: false,
             row_groups: indexes
                 .into_iter()
                 .map(|index| PreparedRowGroup {
@@ -1567,14 +1545,14 @@ mod test {
         );
     }
 
-    /// Preserve the existing scan order when selections are present.
+    /// Each selection stays with its row group.
     #[test]
-    fn reorder_by_statistics_skips_when_row_selection_present() {
+    fn reorder_by_statistics_moves_row_selections() {
         let metadata = parquet_metadata_with_int_mins(&[50, 10]);
-        let selection = RowSelection::from(vec![RowSelector::select(100)]);
+        let selection =
+            RowSelection::from(vec![RowSelector::skip(1), RowSelector::select(99)]);
         let mut plan = scan_plan(vec![0, 1]);
-        plan.row_groups[0].selection = RowGroupSelection::new(0, Some(selection));
-        plan.has_row_selection = true;
+        plan.row_groups[0].selection = RowGroupSelection::new(0, Some(selection.clone()));
 
         let result = plan
             .reorder_by_statistics(
@@ -1584,7 +1562,9 @@ mod test {
             )
             .unwrap();
 
-        assert_eq!(result.row_group_indexes(), vec![0, 1]);
+        assert_eq!(result.row_group_indexes(), vec![1, 0]);
+        assert_eq!(result.row_groups[0].selection.selection(), None);
+        assert_eq!(result.row_groups[1].selection.selection(), Some(&selection));
     }
 
     /// One row group means nothing to reorder.
@@ -1863,7 +1843,6 @@ mod test {
         .unwrap();
         assert_eq!(prepared.row_group_indexes(), vec![0]);
         assert!(prepared.row_groups[0].selection.selection().is_none());
-        assert!(prepared.has_row_selection);
     }
 
     #[test]
