@@ -34,7 +34,7 @@ use self::scan_state::{ScanAndReturn, ScanState};
 
 pub use builder::FileStreamBuilder;
 pub use metrics::{FileStreamMetrics, StartableTime};
-pub use work_source::{FileFeed, SharedWorkSource, WorkObserver};
+pub use work_source::{DerivedOnce, FileFeed, SharedWorkSource, WorkObserver};
 
 /// A stream that iterates record batch by record batch, file over file.
 pub struct FileStream {

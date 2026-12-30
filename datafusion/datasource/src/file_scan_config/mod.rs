@@ -804,8 +804,6 @@ impl DataSource for FileScanConfig {
 
         let source = self.file_source.with_batch_size(batch_size);
 
-        let morselizer = source.create_morselizer(object_store, self, partition)?;
-
         // Extract the shared work source from the sibling state if it exists.
         // This allows multiple sibling streams to steal work from a single
         // shared queue of unopened files.
@@ -813,6 +811,16 @@ impl DataSource for FileScanConfig {
             .as_ref()
             .and_then(|state| state.downcast_ref::<SharedWorkSource>())
             .cloned();
+
+        let morselizer = match &shared_work_source {
+            Some(shared) => source.create_sibling_morselizer(
+                object_store,
+                self,
+                partition,
+                shared.derived(),
+            )?,
+            None => source.create_morselizer(object_store, self, partition)?,
+        };
 
         let max_lookahead = context
             .session_config()

@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use crate::common::spawn_buffered;
+use crate::common::execute_buffered;
 use crate::execution_plan::LimitBehavior;
 use crate::limit::LimitStream;
 use crate::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
@@ -399,9 +399,8 @@ impl ExecutionPlan for SortPreservingMergeExec {
                 };
                 let receivers = (0..input_partitions)
                     .map(|partition| {
-                        let stream =
-                            self.input.execute(partition, Arc::clone(&context))?;
-                        Ok(spawn_buffered(stream, buffer))
+                        let context = Arc::clone(&context);
+                        execute_buffered(&self.input, partition, context, buffer)
                     })
                     .collect::<Result<_>>()?;
 

@@ -39,9 +39,10 @@ const MIN_GROUPS: usize = 1 << 14;
 /// The groups of a partition of each aggregation, by the hash of its plan.
 static GROUPS: LazyLock<Mutex<HashMap<u64, usize>>> = LazyLock::new(Default::default);
 
-/// Whether most tasks of the last fused run of each partial aggregation left it, by the
+/// Where the tasks of the last fused run of each partial aggregation ended up, by the
 /// hash of its plan: see [`GroupCounts::fused_left`].
-static FUSED_LEFT: LazyLock<Mutex<HashMap<u64, bool>>> = LazyLock::new(Default::default);
+static FUSED_LEFT: LazyLock<Mutex<HashMap<u64, FusedLeft>>> =
+    LazyLock::new(Default::default);
 
 /// The same by the shape of the plan, which leaves out the literals that choose rows and
 /// the data its leaves read: see [`GroupCounts::fused_left_shape`].
@@ -50,6 +51,32 @@ static FUSED_LEFT_SHAPE: LazyLock<Mutex<HashMap<u64, bool>>> =
 
 /// Hashes plans, with one seed for the whole process.
 static PLAN_HASHER: LazyLock<DefaultHashBuilder> = LazyLock::new(Default::default);
+
+/// Where the tasks of a fused aggregation that began in the partial aggregation of its plan
+/// ended up.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct FusedLeft {
+    /// Whether most of them left it.
+    pub(super) left: bool,
+    /// The rows that all of them sent on, if they stayed although that was not many fewer
+    /// than they read: the next run begins past it, to see whether it sends on about as few.
+    pub(super) tries: Option<usize>,
+    /// Whether a run did that. Its outcome stands.
+    tried: bool,
+}
+
+/// Changes what `map` keeps under `key`.
+fn update<V: Default>(
+    map: &Mutex<HashMap<u64, V>>,
+    key: u64,
+    change: impl FnOnce(&mut V),
+) {
+    let mut map = map.lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() >= MAX_ENTRIES && !map.contains_key(&key) {
+        map.clear();
+    }
+    change(map.entry(key).or_default());
+}
 
 /// The [`GroupCounts`] of one [`AggregateExec`], shared with its streams. A
 /// copy of the plan, which may differ from it (in its children, expressions
@@ -110,10 +137,10 @@ impl GroupCounts {
         })
     }
 
-    /// Whether most tasks of the last fused aggregation over `agg`, a partial
-    /// aggregation, began in it and left it, if one did. A fused run of the same plan
-    /// then begins past it, where the tasks ended up the last time.
-    pub(super) fn fused_left(&self, agg: &AggregateExec) -> Option<bool> {
+    /// Where the tasks of the last fused aggregation over `agg`, a partial aggregation,
+    /// that began in it ended up, if one did. If most left it, a fused run of the same plan
+    /// begins past it.
+    pub(super) fn fused_left(&self, agg: &AggregateExec) -> Option<FusedLeft> {
         let key = self.key(agg);
         let left = FUSED_LEFT.lock().unwrap_or_else(|e| e.into_inner());
         left.get(&key).copied()
@@ -132,16 +159,30 @@ impl GroupCounts {
     /// Records whether most tasks of a fused aggregation over `agg` left it, by its
     /// plan and by its shape.
     pub(super) fn record_fused_left(&self, agg: &AggregateExec, most_left: bool) {
-        for (map, key) in [
-            (&FUSED_LEFT, self.key(agg)),
-            (&FUSED_LEFT_SHAPE, self.shape_key(agg)),
-        ] {
-            let mut left = map.lock().unwrap_or_else(|e| e.into_inner());
-            if left.len() >= MAX_ENTRIES && !left.contains_key(&key) {
-                left.clear();
-            }
-            left.insert(key, most_left);
-        }
+        update(&FUSED_LEFT_SHAPE, self.shape_key(agg), |left| {
+            *left = most_left;
+        });
+        update(&FUSED_LEFT, self.key(agg), |ended| ended.left = most_left);
+    }
+
+    /// Records that the tasks of a fused aggregation over `agg` stayed in it although they
+    /// sent on `rows` rows, not many fewer than they read. Once a run began past it for that,
+    /// this does nothing.
+    pub(super) fn record_fused_tries(&self, agg: &AggregateExec, rows: usize) {
+        update(&FUSED_LEFT, self.key(agg), |ended| {
+            ended.tries = (!ended.tried && !ended.left).then_some(rows);
+        });
+    }
+
+    /// Records whether a run that began past `agg` to see how many rows it sends on did well.
+    pub(super) fn record_fused_tried(&self, agg: &AggregateExec, well: bool) {
+        update(&FUSED_LEFT, self.key(agg), |ended| {
+            *ended = FusedLeft {
+                left: well,
+                tries: None,
+                tried: true,
+            };
+        });
     }
 
     /// The groups an earlier run of `agg` reached in a partition, if enough

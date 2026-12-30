@@ -34,7 +34,7 @@ use datafusion_physical_expr::expressions::{
 use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
 use parquet::basic::{ConvertedType, Type as PhysicalType};
-use parquet::file::metadata::{FileMetaData, ParquetMetaData, ParquetMetaDataBuilder};
+use parquet::file::metadata::{FileMetaData, ParquetMetaData};
 use parquet::schema::types::{SchemaDescriptor, Type, TypePtr};
 
 /// The string columns of a file that the scan reads as bytes.
@@ -169,14 +169,10 @@ impl ByteStrings {
             Arc::new(SchemaDescriptor::new(Arc::new(root))),
             file.column_orders().cloned(),
         );
-        // The decoder needs the offset index to skip pages; the page index
-        // that holds it is shared.
-        let metadata = ParquetMetaDataBuilder::new(file)
-            .set_row_groups(metadata.row_groups().to_vec())
-            .set_page_index(metadata.page_index().cloned())
-            .build();
+        // The decoder needs the page locations to skip pages, which the copy
+        // shares.
         ArrowReaderMetadata::try_new(
-            Arc::new(metadata),
+            Arc::new(metadata.with_file_metadata(file)),
             options.clone().with_schema(Arc::clone(&self.decode_schema)),
         )
         .map_err(Into::into)

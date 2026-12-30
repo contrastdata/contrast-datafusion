@@ -82,7 +82,7 @@ use datafusion_physical_expr_common::distinct_views::distinct_view_counts;
 use futures::StreamExt;
 use futures::future::BoxFuture;
 use parking_lot::Mutex;
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
 use super::aggregate_hash_table::{AggregateHashTable, PartialMarker};
 use super::group_counts::GroupCounts;
@@ -93,7 +93,9 @@ use super::pool_share::PoolShare;
 use super::skip_partial::SkipAggregationProbe;
 use super::{AggregateExec, AggregateMode};
 use crate::aggregates::order::GroupClusteringMode;
-use crate::metrics::{BaselineMetrics, Count, MetricBuilder, Time};
+use crate::metrics::{
+    BaselineMetrics, Count, ExecutionPlanMetricsSet, MetricBuilder, Time,
+};
 use crate::repartition::distributor_channels::{
     DistributionReceiver, DistributionSender, channels,
 };
@@ -795,6 +797,7 @@ pub(super) fn try_plan(agg: &AggregateExec, context: &TaskContext) -> Option<Fus
 
     // The states of groups with a null key column go to partitions of their own.
     let begins_own = cfg.own && cfg.preagg == Preagg::Auto && null_keys.is_some();
+    let ended = partial.group_counts.fused_left(partial);
     // When the ordinary table kept the groups last time, routing wide
     // states through phase two again saves little work. With many outputs the
     // exchange between the ordinary operators costs more than that: it cuts what
@@ -803,7 +806,7 @@ pub(super) fn try_plan(agg: &AggregateExec, context: &TaskContext) -> Option<Fus
         && cfg.remembers
         && (has_decimal || (strings > 1 && *outputs < STRINGS_STAY_FUSED_OUTPUTS))
         && extrema.is_empty()
-        && partial.group_counts.fused_left(partial) == Some(false)
+        && ended.is_some_and(|ended| !ended.left && ended.tries.is_none())
     {
         return None;
     }
@@ -1855,7 +1858,7 @@ struct Shared {
     /// hold no more than half.
     fallback_bytes: usize,
     side: Mutex<SideMap>,
-    error: Mutex<Option<String>>,
+    error: Mutex<Option<Arc<DataFusionError>>>,
     /// The memory of the tables of phase 1 and of the rows of the partitions.
     reservation: MemoryReservation,
     /// The memory of the arenas that the tasks hold: it cannot spill, as rows point to them.
@@ -1874,7 +1877,23 @@ struct Shared {
     remember: Option<Arc<dyn ExecutionPlan>>,
     own_left: AtomicUsize,
     own_stayed: AtomicUsize,
+    /// The tasks that sent on all their rows, the rows they read, and those they sent on.
+    sent_all: AtomicUsize,
+    read: AtomicUsize,
+    sent: AtomicUsize,
+    /// If this run begins past the partial aggregation to see whether that is as good, the rows
+    /// that the last run sent on.
+    tries: Option<usize>,
+    /// The rows sent on, for each row read, from which on the next run sees that: that of
+    /// `skip_partial_aggregation_uncached_ratio_threshold`.
+    tries_from: f64,
 }
+
+/// A run that begins past the partial aggregation of the plan does as well if it sends on at most
+/// this many hundredths of the rows that one that stayed in it sent on. It spares the tables of
+/// the partial aggregation, which cost about as much as to send on a third more. Rows with a
+/// group that came shortly before cost it nothing more, as they find it in the table of phase 1.
+const TRIED_WELL_PERCENT: usize = 130;
 
 impl Shared {
     /// Records that a task that began in the partial aggregation of the plan ended, and
@@ -1895,6 +1914,43 @@ impl Shared {
         let others = other.load(Ordering::Acquire);
         let most_left = if left { mine > others } else { others > mine };
         agg.group_counts.record_fused_left(agg, most_left);
+    }
+
+    /// Records the rows that a task of one of the `inputs` partitions read and sent on, all it
+    /// was to. The last task sees whether the next run is to begin past the partial aggregation
+    /// of the plan although the tasks stayed in it, or if this one did, whether that was as good.
+    ///
+    /// A task leaves that aggregation once its own rows show that it reduces them little. Of an
+    /// input in many partitions none may read enough to tell, and all together aggregate most
+    /// rows for nothing.
+    fn sent_all(&self, inputs: usize, read: usize, sent: usize) {
+        let Some(partial) = &self.remember else {
+            return;
+        };
+        let Some(agg) = partial.downcast_ref::<AggregateExec>() else {
+            return;
+        };
+        let read = self.read.fetch_add(read, Ordering::AcqRel) + read;
+        let sent = self.sent.fetch_add(sent, Ordering::AcqRel) + sent;
+        if self.sent_all.fetch_add(1, Ordering::AcqRel) + 1 < inputs {
+            return;
+        }
+        // Rows that go to disk, or to the final aggregation of the plan, cost more.
+        let held = !self.spilling.load(Ordering::Acquire)
+            && !self.fallback.load(Ordering::Acquire);
+        if let Some(before) = self.tries {
+            let most = before.saturating_mul(TRIED_WELL_PERCENT) / 100;
+            agg.group_counts
+                .record_fused_tried(agg, held && sent <= most);
+        } else if held
+            && self.own_stayed.load(Ordering::Acquire)
+                > self.own_left.load(Ordering::Acquire)
+            && sent > CACHED_GROUPS
+            && self.tries_from < 1.0
+            && sent as f64 >= self.tries_from * read as f64
+        {
+            agg.group_counts.record_fused_tries(agg, sent);
+        }
     }
 
     fn request_spill(&self) -> bool {
@@ -1975,22 +2031,34 @@ struct Run {
     started: OnceLock<Instant>,
     /// The tasks of phase 1. Dropped, they stop.
     tasks: Mutex<Vec<SpawnedTask<()>>>,
-    /// The tasks of phase 1 until an output partition is first read. Like the exchange's
-    /// own, they read their input only then: what it waits for, such as the dynamic filter
-    /// of a hash join that reads the output after its other side, is in place by then.
+    /// The tasks of phase 1 if there was no runtime to start them in, until an output
+    /// partition is first read.
     pending: Mutex<Vec<BoxFuture<'static, ()>>>,
+    /// Lets each task of phase 1 read its input, once an output partition is first read. Like
+    /// the exchange's own, they execute it at once, which starts what is below where it can,
+    /// but read it only then: what it waits for, such as the dynamic filter of a hash join
+    /// that reads the output after its other side, is in place by then.
+    begin: Mutex<Vec<oneshot::Sender<()>>>,
 }
 
 impl Run {
-    /// Starts the tasks of phase 1, unless they have started.
+    /// Lets the tasks of phase 1 read their input, unless they do.
     fn start(&self) {
-        let pending = std::mem::take(&mut *self.pending.lock());
-        if !pending.is_empty() {
+        let begin = std::mem::take(&mut *self.begin.lock());
+        if !begin.is_empty() {
             self.started();
-            self.tasks
-                .lock()
-                .extend(pending.into_iter().map(SpawnedTask::spawn));
+            self.spawn();
+            for begin in begin {
+                begin.send(()).ok();
+            }
         }
+    }
+
+    fn spawn(&self) {
+        let pending = std::mem::take(&mut *self.pending.lock());
+        self.tasks
+            .lock()
+            .extend(pending.into_iter().map(SpawnedTask::spawn));
     }
 
     fn started(&self) -> Instant {
@@ -2021,6 +2089,19 @@ struct Phase1Metrics {
     partitioned: Count,
     /// The rows aggregated in the partial aggregation of the plan.
     own: Count,
+}
+
+impl Phase1Metrics {
+    fn new(metrics: &ExecutionPlanMetricsSet, partition: usize) -> Self {
+        let counter = |name| MetricBuilder::new(metrics).global_counter(name);
+        Self {
+            time: MetricBuilder::new(metrics).subset_time("fused_phase1_time", partition),
+            rows: counter("fused_input_rows"),
+            passed: counter("fused_passed_rows"),
+            partitioned: counter("fused_partitioned_rows"),
+            own: counter("fused_own_rows"),
+        }
+    }
 }
 
 /// Counts an output stream that is dropped, done or not, and stops the tasks of phase 1 with
@@ -2060,10 +2141,9 @@ impl Drop for Done {
         if let Some(shared) = self.shared.take()
             && !self.finished
         {
-            shared
-                .error
-                .lock()
-                .get_or_insert_with(|| "a fused aggregation task stopped early".into());
+            shared.error.lock().get_or_insert_with(|| {
+                Arc::new(exec_datafusion_err!("a task stopped early"))
+            });
         }
         if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
             self.stage.send_if_modified(|stage| {
@@ -2115,6 +2195,19 @@ impl Fused {
         });
         let (senders, receivers) = channels::<RecordBatch>(plan.outputs);
         let senders: Arc<[_]> = senders.into();
+        // Where most tasks of the last run of the plan left the partial aggregation, or would
+        // have done as well to, the tasks of this one begin past it.
+        let remember =
+            (plan.begins_own && plan.tuning.remembers).then(|| Arc::clone(&plan.partial));
+        let (ended, shape_left) = remember
+            .as_ref()
+            .and_then(|partial| partial.downcast_ref::<AggregateExec>())
+            .map_or((None, None), |agg| {
+                (
+                    agg.group_counts.fused_left(agg),
+                    agg.group_counts.fused_left_shape(agg),
+                )
+            });
         let shared = Arc::new_cyclic(|weak| Shared {
             parts: (0..partitions).map(|_| Mutex::new(vec![])).collect(),
             raw_parts: (0..partitions).map(|_| Mutex::new(vec![])).collect(),
@@ -2139,28 +2232,24 @@ impl Fused {
             fallback: AtomicBool::new(false),
             stage: Arc::new(stage_sender),
             receivers: Mutex::new(receivers.into_iter().map(Some).collect()),
-            remember: (plan.begins_own && plan.tuning.remembers)
-                .then(|| Arc::clone(&plan.partial)),
+            remember,
             own_left: AtomicUsize::new(0),
             own_stayed: AtomicUsize::new(0),
+            sent_all: AtomicUsize::new(0),
+            read: AtomicUsize::new(0),
+            sent: AtomicUsize::new(0),
+            tries: ended.and_then(|ended| ended.tries),
+            tries_from: context
+                .session_config()
+                .options()
+                .execution
+                .skip_partial_aggregation_uncached_ratio_threshold,
         });
-        // Where most tasks of the last run of the plan left the partial aggregation, the
-        // tasks of this one begin past it.
-        let (left, shape_left) = shared
-            .remember
-            .as_ref()
-            .and_then(|partial| partial.downcast_ref::<AggregateExec>())
-            .map_or((None, None), |agg| {
-                (
-                    agg.group_counts.fused_left(agg),
-                    agg.group_counts.fused_left_shape(agg),
-                )
-            });
         // A shape match or a large distinct count can overstate how many
         // groups a task sees. Allow a reducing table to grow within the
         // projected headroom. An exact observation takes precedence.
-        let start = match left {
-            Some(true) => Phase1Start::Partition,
+        let start = match ended {
+            Some(ended) if ended.left || ended.tries.is_some() => Phase1Start::Partition,
             None if plan.tuning.priors
                 && (shape_left == Some(true) || plan.many_groups) =>
             {
@@ -2170,17 +2259,9 @@ impl Fused {
         };
         let remaining = Arc::new(AtomicUsize::new(inputs));
         let mut pending: Vec<BoxFuture<'static, ()>> = vec![];
+        let mut begin = vec![];
         for partition in 0..inputs {
-            let metrics = Phase1Metrics {
-                time: MetricBuilder::new(&agg.metrics)
-                    .subset_time("fused_phase1_time", partition),
-                rows: MetricBuilder::new(&agg.metrics).global_counter("fused_input_rows"),
-                passed: MetricBuilder::new(&agg.metrics)
-                    .global_counter("fused_passed_rows"),
-                partitioned: MetricBuilder::new(&agg.metrics)
-                    .global_counter("fused_partitioned_rows"),
-                own: MetricBuilder::new(&agg.metrics).global_counter("fused_own_rows"),
-            };
+            let metrics = agg.metrics.clone();
             let mut guard = Done {
                 remaining: Arc::clone(&remaining),
                 shared: Some(Arc::clone(&shared)),
@@ -2191,19 +2272,28 @@ impl Fused {
             let plan = Arc::clone(plan);
             let batch_size = context.session_config().batch_size().max(1);
             let shared = Arc::clone(&shared);
-            let own = match start {
-                Phase1Start::Partition => None,
-                Phase1Start::Partial(limit) => {
-                    Own::new(&plan, context, partition, limit)?
-                }
-            };
             let context = Arc::clone(context);
+            let (sender, begun) = oneshot::channel();
+            begin.push(sender);
             pending.push(Box::pin(async move {
                 let failed = Arc::clone(&shared);
-                let input = plan.input.execute(partition, context);
-                let result = match input.map(|input| (input, plan.k)) {
+                // Each task executes its input and makes its own table, so that this is done
+                // on as many cores as there are tasks.
+                let input = plan.input.execute(partition, Arc::clone(&context));
+                if begun.await.is_err() {
+                    return;
+                }
+                let metrics = Phase1Metrics::new(&metrics, partition);
+                let own = match start {
+                    Phase1Start::Partition => Ok(None),
+                    Phase1Start::Partial(limit) => {
+                        Own::new(&plan, &context, partition, limit)
+                    }
+                };
+                drop(context);
+                let result = match own.and_then(|own| Ok((own, input?))) {
                     Err(error) => Err(error),
-                    Ok((input, k)) => match k {
+                    Ok((own, input)) => match plan.k {
                         1 => {
                             phase1::<1>(
                                 plan,
@@ -2255,7 +2345,7 @@ impl Fused {
                     },
                 };
                 if let Err(error) = result {
-                    failed.error.lock().get_or_insert_with(|| error.to_string());
+                    failed.error.lock().get_or_insert_with(|| Arc::new(error));
                 }
                 drop(failed);
                 guard.finished = true;
@@ -2270,7 +2360,11 @@ impl Fused {
             started: OnceLock::new(),
             tasks: Mutex::new(vec![]),
             pending: Mutex::new(pending),
+            begin: Mutex::new(begin),
         });
+        if tokio::runtime::Handle::try_current().is_ok() {
+            created.spawn();
+        }
         let mut taken = vec![false; plan.outputs];
         if let Some(taken) = taken.get_mut(partition) {
             *taken = true;
@@ -2340,7 +2434,7 @@ impl Fused {
             }
             drop((final_agg, context));
             if let Some(error) = run.shared.error.lock().clone() {
-                return Err(exec_datafusion_err!("fused aggregation: {error}"));
+                return Err(DataFusionError::Shared(error).context("fused aggregation"));
             }
             phase1_wall.set_max(run.started().elapsed().as_micros() as usize);
             let elapsed = baseline.elapsed_compute().clone();
@@ -2566,7 +2660,7 @@ fn states_stream(
             }
         }
         if let Some(error) = shared.error.lock().clone() {
-            return Err(exec_datafusion_err!("fused aggregation: {error}"));
+            return Err(DataFusionError::Shared(error).context("fused aggregation"));
         }
         let mut batches = vec![];
         side_groups(
@@ -2961,7 +3055,8 @@ fn state_ops<'a>(plan: &FusedPlan, states: &'a [Option<ArrayRef>]) -> Vec<Op<'a>
 ///
 /// Where most tasks of the last run of the same plan left, those of the next begin past it
 /// ([`Tuning::remembers`]): what a task aggregates before it leaves costs more than it
-/// would in the table of phase 1. Where the plan has not run, but the last run of one of its
+/// would in the table of phase 1. Where they stayed, but sent on many of their rows, the next
+/// run does so once to compare: see [`Shared::sent_all`]. Where the plan has not run, but the last run of one of its
 /// shape left, or the statistics of the input put its groups well past the cache, a task
 /// continues past the cache only while the table reduces enough rows and fits
 /// its budget ([`Tuning::priors`]).
@@ -4915,6 +5010,7 @@ async fn phase1<const K: usize>(
     metrics: Phase1Metrics,
 ) -> Result<()> {
     let time = metrics.time.clone();
+    let (read, sent) = (metrics.rows.clone(), metrics.partitioned.clone());
     let mut phase = Phase1::<K>::new(Arc::clone(&plan), Arc::clone(&shared), metrics);
     phase.began_own = own.is_some();
     phase.own = own;
@@ -4946,6 +5042,8 @@ async fn phase1<const K: usize>(
             phase.sends();
         }
         phase.flush_all();
+        let inputs = plan.input.output_partitioning().partition_count();
+        shared.sent_all(inputs, read.value(), sent.value());
         phase.fallback
     };
     if sends {

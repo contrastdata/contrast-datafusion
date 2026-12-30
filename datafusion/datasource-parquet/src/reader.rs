@@ -5,7 +5,7 @@
 //! [`ParquetFileReaderFactory`] and [`DefaultParquetFileReaderFactory`] for
 //! low level control of parquet file readers
 
-use crate::ParquetFileMetrics;
+use crate::ParquetReadMetrics;
 use crate::metadata::DFParquetMetadata;
 use arrow::datatypes::SchemaRef;
 use bytes::Bytes;
@@ -221,7 +221,7 @@ impl ParquetFileReaderFactory for DefaultParquetFileReaderFactory {
         metadata_size_hint: Option<usize>,
         metrics: &ExecutionPlanMetricsSet,
     ) -> datafusion_common::Result<Box<dyn AsyncFileReader + Send>> {
-        let file_metrics = ParquetFileMetrics::new(
+        let file_metrics = ParquetReadMetrics::new(
             partition_index,
             partitioned_file.object_meta.location.as_ref(),
             metrics,
@@ -278,7 +278,7 @@ impl ParquetFileReaderFactory for CachedParquetFileReaderFactory {
         metadata_size_hint: Option<usize>,
         metrics: &ExecutionPlanMetricsSet,
     ) -> datafusion_common::Result<Box<dyn AsyncFileReader + Send>> {
-        let file_metrics = ParquetFileMetrics::new(
+        let file_metrics = ParquetReadMetrics::new(
             partition_index,
             partitioned_file.object_meta.location.as_ref(),
             metrics,
@@ -315,7 +315,7 @@ impl ParquetFileReaderFactory for CachedParquetFileReaderFactory {
 /// optimizations can be done either at the object store level or by providing
 /// a custom implementation of [`ParquetFileReaderFactory`].
 pub struct ParquetFileReader {
-    file_metrics: ParquetFileMetrics,
+    file_metrics: ParquetReadMetrics,
     store: Arc<dyn ObjectStore>,
     partitioned_file: PartitionedFile,
     metadata_cache: Option<Arc<FileMetadataCache>>,
@@ -332,12 +332,12 @@ impl ParquetFileReader {
     /// [`CachedParquetFileReaderFactory`] does), and
     /// [`Self::with_metadata_hint`] to set the size hint.
     pub fn new(
-        file_metrics: ParquetFileMetrics,
+        file_metrics: impl Into<ParquetReadMetrics>,
         store: Arc<dyn ObjectStore>,
         partitioned_file: PartitionedFile,
     ) -> Self {
         Self {
-            file_metrics,
+            file_metrics: file_metrics.into(),
             store,
             partitioned_file,
             metadata_cache: None,
@@ -346,7 +346,7 @@ impl ParquetFileReader {
     }
 
     /// Returns the metrics tracked while reading this file.
-    pub fn file_metrics(&self) -> &ParquetFileMetrics {
+    pub fn file_metrics(&self) -> &ParquetReadMetrics {
         &self.file_metrics
     }
 

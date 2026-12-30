@@ -1201,6 +1201,13 @@ impl ParquetMorselizer {
             false => Vec::new(),
         };
         literal_columns.extend(stats_constants);
+        // Only the columns that the scan reads tell its files' plans apart.
+        if !literal_columns.is_empty() {
+            let read = self
+                .file_plans
+                .read_columns(&self.projection, self.predicate.as_ref());
+            literal_columns.retain(|name, _| read.contains(name));
+        }
 
         let mut predicate = self.predicate.clone();
         if !literal_columns.is_empty() {
@@ -1298,13 +1305,7 @@ impl ParquetMorselizer {
             })?;
         }
 
-        // Replace any `input_file_name()` UDFs in the projection with a literal for this file.
-        let before_file_name = projection.clone();
-        projection = rewrite_input_file_name_in_projection(projection, &file_name)?;
-
-        // A projection that names the file is the file's own.
-        let shares_plan =
-            projection == before_file_name && partitioned_file.arrow_schema.is_none();
+        let shares_plan = partitioned_file.arrow_schema.is_none();
         // A range from the first page, which follows the 4-byte magic, to the
         // end of the file holds every row group: repartitioning gives such a
         // range to every file it does not split, and it is the file's only
@@ -1565,13 +1566,13 @@ impl MetadataLoadedParquetOpen {
         } = self;
 
         if let Some(plan) = plan {
-            return Ok(prepared.with_plan(
+            return prepared.with_plan(
                 plan,
                 file_in_parts,
                 reader_metadata,
                 options,
                 deferred_row_selection,
-            ));
+            );
         }
 
         // The partitions that open files of a schema at once wait for the
@@ -1588,13 +1589,13 @@ impl MetadataLoadedParquetOpen {
             let (reader_metadata, file_in_parts) = prepared
                 .reader_metadata_by_plan(&plan, Arc::clone(reader_metadata.metadata()))?;
             let options = plan.options.clone();
-            return Ok(prepared.with_plan(
+            return prepared.with_plan(
                 plan,
                 file_in_parts,
                 reader_metadata,
                 options,
                 deferred_row_selection,
-            ));
+            );
         }
 
         // Note about schemas: we are actually dealing with **3 different schemas** here:
@@ -1720,6 +1721,7 @@ impl MetadataLoadedParquetOpen {
         prepared.withdraw_stats_proof_of_absent_columns();
 
         let Some(plans) = plans.as_ref() else {
+            prepared.name_file()?;
             let pruning = Arc::new(FilePruning::new(
                 prepared.predicate.as_ref(),
                 &physical_file_schema,
@@ -1760,13 +1762,13 @@ impl MetadataLoadedParquetOpen {
             }
             None => None,
         };
-        Ok(prepared.with_plan(
+        prepared.with_plan(
             plan,
             file_in_parts,
             reader_metadata,
             options,
             deferred_row_selection,
-        ))
+        )
     }
 }
 
@@ -1779,14 +1781,15 @@ impl PreparedParquetOpen {
         reader_metadata: ArrowReaderMetadata,
         options: ArrowReaderOptions,
         deferred_row_selection: Option<RowSelection>,
-    ) -> FiltersPreparedParquetOpen {
+    ) -> Result<FiltersPreparedParquetOpen> {
         self.predicate.clone_from(&plan.predicate);
         self.projection = plan.projection.clone();
+        self.name_file()?;
         self.physical_file_schema = Arc::clone(&plan.physical_file_schema);
         self.withdraw_stats_proof_of_absent_columns();
         let pruning = plan.pruning(&self.predicate_creation_errors);
         let pruned_file = file_in_parts.as_ref().map(|file| file.pruned(&pruning));
-        FiltersPreparedParquetOpen {
+        Ok(FiltersPreparedParquetOpen {
             loaded: MetadataLoadedParquetOpen {
                 prepared: self,
                 reader_metadata,
@@ -1797,7 +1800,16 @@ impl PreparedParquetOpen {
             },
             pruning,
             pruned_file,
-        }
+        })
+    }
+
+    /// Replaces each `input_file_name()` of the projection by the file's name,
+    /// the one thing in it that the files of one schema do not share.
+    fn name_file(&mut self) -> Result<()> {
+        let projection = mem::replace(&mut self.projection, ProjectionExprs::new([]));
+        self.projection =
+            rewrite_input_file_name_in_projection(projection, &self.file_name)?;
+        Ok(())
     }
 }
 
@@ -9521,6 +9533,52 @@ mod test {
             for i in 0..file_names.len() {
                 assert_eq!(file_names.value(i), path);
             }
+        }
+
+        #[tokio::test]
+        async fn files_that_name_themselves_or_hold_other_constants_share_a_plan() {
+            let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("value", DataType::Int64, false),
+                Field::new("unread", DataType::Int64, false),
+            ]));
+            let projection = ProjectionExprs::new([
+                ProjectionExpr::new(Arc::new(Column::new("value", 0)), "value"),
+                ProjectionExpr::new(input_file_name_expr(), "file_name"),
+            ]);
+            let morselizer = ParquetMorselizerBuilder::new()
+                .with_store(Arc::clone(&store))
+                .with_schema(Arc::clone(&schema))
+                .with_projection(projection)
+                .build();
+            for (constant, path) in [(7, "a.parquet"), (8, "b.parquet")] {
+                let batch = RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(Int64Array::from(vec![1, 2, constant])),
+                        Arc::new(Int64Array::from(vec![constant; 3])),
+                    ],
+                )
+                .unwrap();
+                let (size, statistics) = write_parquet_with_collected_statistics(
+                    Arc::clone(&store),
+                    path,
+                    batch,
+                    &schema,
+                )
+                .await;
+                let file = PartitionedFile::new(path, size as u64)
+                    .with_statistics(Arc::new(statistics));
+                let mut stream = open_file(&morselizer, file).await.unwrap();
+                let batch = stream.next().await.unwrap().unwrap();
+                let names = batch.column(1).as_string::<i32>();
+                assert!(names.iter().all(|name| name == Some(path)));
+                let values = batch
+                    .column(0)
+                    .as_primitive::<arrow::datatypes::Int64Type>();
+                assert_eq!(values.values(), &[1, 2, constant]);
+            }
+            assert_eq!(morselizer.file_plans.len(), 1);
         }
 
         #[tokio::test]

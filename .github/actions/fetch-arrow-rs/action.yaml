@@ -22,13 +22,15 @@ runs:
   steps:
     - name: Fetch the arrow-rs fork
       shell: bash
-      # The fork is public (contrastdata/contrast-arrow-rs); ARROW_RS_REF is the tag of its
-      # `lakeserve` line that this branch builds against.
+      # The fork is public (contrastdata/contrast-arrow-rs); ARROW_RS_REF is the commit of
+      # its `lakeserve` branch that this branch builds against.
       env:
-        ARROW_RS_REF: contrast-60.1.0-1
+        ARROW_RS_REF: adf2b6d6200232e504c13224c6d02b3a61bf18a6
       run: |
         set -euo pipefail
         cd "$GITHUB_WORKSPACE/.."
-        git clone --quiet --depth 1 --branch "$ARROW_RS_REF" \
-          https://github.com/contrastdata/contrast-arrow-rs.git arrow-rs
+        git init --quiet arrow-rs
+        git -C arrow-rs fetch --quiet --depth 1 \
+          https://github.com/contrastdata/contrast-arrow-rs.git "$ARROW_RS_REF"
+        git -C arrow-rs checkout --quiet FETCH_HEAD
         ls -d arrow-rs/parquet

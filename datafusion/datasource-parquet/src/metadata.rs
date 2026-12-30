@@ -307,7 +307,7 @@ impl<'a> DFParquetMetadata<'a> {
             // column chunk.
             if page_index_policy == PageIndexPolicy::Skip
                 || Self::metadata_has_page_index(cached_metadata.as_ref())
-                || !Self::file_has_page_index(cached_metadata.as_ref())
+                || !file_has_page_index(cached_metadata.as_ref())
             {
                 return Ok(cached_metadata);
             }
@@ -351,16 +351,6 @@ impl<'a> DFParquetMetadata<'a> {
         metadata
             .page_index()
             .is_some_and(|page_index| page_index.is_complete())
-    }
-
-    /// Return true if the footer locates a column or offset index for any column chunk.
-    fn file_has_page_index(metadata: &ParquetMetaData) -> bool {
-        metadata.row_groups().iter().any(|row_group| {
-            row_group.columns().iter().any(|column| {
-                column.column_index_offset().is_some()
-                    || column.offset_index_offset().is_some()
-            })
-        })
     }
 
     /// Store `metadata` in the configured [`FileMetadataCache`], keyed by
@@ -1136,11 +1126,27 @@ fn has_any_exact_match(
     Some(combined_mask.has_true())
 }
 
+/// Return true if the footer locates a column or offset index for any column chunk.
+fn file_has_page_index(metadata: &ParquetMetaData) -> bool {
+    metadata.row_groups().iter().any(|row_group| {
+        row_group.columns().iter().any(|column| {
+            column.column_index_offset().is_some()
+                || column.offset_index_offset().is_some()
+        })
+    })
+}
+
 /// Wrapper to implement [`FileMetadata`] for [`ParquetMetaData`].
 pub struct CachedParquetMetaData(Arc<ParquetMetaData>);
 
 impl CachedParquetMetaData {
+    /// Reads of the file with metadata that is kept also keep where the pages
+    /// of the column chunks they read are, if the file does not record it:
+    /// see [`ParquetMetaData::learn_page_locations`].
     pub fn new(metadata: Arc<ParquetMetaData>) -> Self {
+        if !file_has_page_index(&metadata) {
+            metadata.learn_page_locations();
+        }
         Self(metadata)
     }
 
@@ -1359,6 +1365,39 @@ mod tests {
                 "{name}"
             );
             assert!(Arc::ptr_eq(&first, &second), "{name} was fetched anew");
+        }
+        Ok(())
+    }
+
+    /// A cached footer of a file without an offset index keeps the pages of the
+    /// chunks that a scan reads, by which the next one reads some rows.
+    #[test]
+    fn cached_footers_learn_where_pages_are() -> Result<()> {
+        use arrow::record_batch::RecordBatch;
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::properties::{EnabledStatistics, WriterProperties};
+
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+        let values = Int32Array::from_iter_values(0..10_000);
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(values)])?;
+        for indexed in [false, true] {
+            let properties = WriterProperties::builder()
+                .set_offset_index_disabled(!indexed)
+                .set_statistics_enabled(match indexed {
+                    true => EnabledStatistics::Page,
+                    false => EnabledStatistics::Chunk,
+                })
+                .build();
+            let mut bytes = vec![];
+            let mut writer =
+                ArrowWriter::try_new(&mut bytes, Arc::clone(&schema), Some(properties))?;
+            writer.write(&batch)?;
+            writer.close()?;
+            let footer = ParquetMetaDataReader::new()
+                .parse_and_finish(&bytes::Bytes::from(bytes))?;
+            let cached = CachedParquetMetaData::new(Arc::new(footer));
+            let learns = cached.parquet_metadata().learns_page_locations(0, 0);
+            assert_eq!(learns, !indexed);
         }
         Ok(())
     }

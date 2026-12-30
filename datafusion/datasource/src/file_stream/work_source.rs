@@ -2,16 +2,18 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+use std::any::Any;
 use std::cmp::Reverse;
 use std::collections::VecDeque;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Waker};
 
 use crate::PartitionedFile;
 use crate::file_groups::FileGroup;
 use crate::file_scan_config::FileScanConfig;
-use datafusion_common::DataFusionError;
+use arrow::datatypes::SchemaRef;
+use datafusion_common::{DataFusionError, Result, internal_datafusion_err};
 use parking_lot::Mutex;
 
 /// Source of work for `ScanState`.
@@ -132,6 +134,47 @@ pub(super) struct SharedWorkSourceInner {
     /// Whether files may still arrive, as [`SharedState::open`], read without
     /// the lock for the same check.
     open: AtomicBool,
+    /// What the streams derive of the scan alone, once for all of them.
+    derived: DerivedOnce,
+}
+
+/// What the partitions of one execution of a scan derive from the scan alone:
+/// the first to need it derives it for the others.
+#[derive(Debug, Default)]
+pub struct DerivedOnce {
+    projected_schema: OnceLock<SchemaRef>,
+    source: OnceLock<Arc<dyn Any + Send + Sync>>,
+}
+
+impl DerivedOnce {
+    /// The schema of the scan of `config`.
+    pub(crate) fn projected_schema(&self, config: &FileScanConfig) -> Result<SchemaRef> {
+        if let Some(schema) = self.projected_schema.get() {
+            return Ok(Arc::clone(schema));
+        }
+        let schema = config.projected_schema()?;
+        Ok(Arc::clone(self.projected_schema.get_or_init(|| schema)))
+    }
+
+    /// What the scan's [`FileSource`](crate::file::FileSource) keeps here, by
+    /// `derive` if it keeps nothing yet. A source keeps one value of one type.
+    pub fn of_source<T: Any + Send + Sync>(
+        &self,
+        derive: impl FnOnce() -> Result<T>,
+    ) -> Result<Arc<T>> {
+        let kept = |value: &Arc<dyn Any + Send + Sync>| {
+            Arc::clone(value).downcast::<T>().map_err(|_| {
+                internal_datafusion_err!(
+                    "a file source keeps values of two types with its scan"
+                )
+            })
+        };
+        if let Some(value) = self.source.get() {
+            return kept(value);
+        }
+        let derived = Arc::new(derive()?);
+        kept(self.source.get_or_init(|| derived))
+    }
 }
 
 impl SharedWorkSourceInner {
@@ -191,6 +234,7 @@ impl SharedWorkSource {
                 ahead_as_complete: false,
                 observer: None,
                 open: AtomicBool::new(false),
+                derived: DerivedOnce::default(),
             }),
         }
     }
@@ -212,6 +256,7 @@ impl SharedWorkSource {
                 observer: None,
                 queued: AtomicUsize::new(0),
                 open: AtomicBool::new(true),
+                derived: DerivedOnce::default(),
             }),
         };
         let feed = FileFeed {
@@ -250,6 +295,7 @@ impl SharedWorkSource {
                 ahead_as_complete: true,
                 observer,
                 open: AtomicBool::new(true),
+                derived: DerivedOnce::default(),
             }),
         };
         let feed = FileFeed {
@@ -317,6 +363,11 @@ impl SharedWorkSource {
             .collect();
         files.sort_by_key(|file| Reverse(file.scan_cost()));
         config.file_source.reorder_files(files)
+    }
+
+    /// What the streams derive of the scan alone, once for all of them.
+    pub(crate) fn derived(&self) -> &DerivedOnce {
+        &self.inner.derived
     }
 
     /// Pop the next file from the shared work queue.

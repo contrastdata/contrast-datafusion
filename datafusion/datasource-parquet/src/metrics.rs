@@ -118,6 +118,55 @@ pub struct ParquetFileMetrics {
     pub predicate_cache_records: Gauge,
 }
 
+/// The metrics of a [`ParquetFileReader`](super::ParquetFileReader): those of
+/// [`ParquetFileMetrics`] that reading a file adds to. The scan that opens the
+/// file has the others.
+#[derive(Debug, Clone)]
+pub struct ParquetReadMetrics {
+    /// See [`ParquetFileMetrics::bytes_scanned`].
+    pub bytes_scanned: Count,
+    /// See [`ParquetFileMetrics::scan_efficiency_ratio`].
+    pub scan_efficiency_ratio: RatioMetrics,
+}
+
+impl ParquetReadMetrics {
+    /// Create new metrics of a reader of the file `filename`.
+    pub fn new(
+        partition: usize,
+        filename: &str,
+        metrics: &ExecutionPlanMetricsSet,
+    ) -> Self {
+        let filename = Label::new("filename", Arc::<str>::from(filename));
+        Self::build(&MetricBuilder::new(metrics).with_label(filename), partition)
+    }
+
+    fn build(builder: &MetricBuilder, partition: usize) -> Self {
+        Self {
+            bytes_scanned: builder
+                .clone()
+                .with_type(MetricType::Summary)
+                .bytes_counter("bytes_scanned", partition),
+            scan_efficiency_ratio: builder
+                .clone()
+                .with_type(MetricType::Summary)
+                .ratio_metrics_with_strategy(
+                    "scan_efficiency_ratio",
+                    partition,
+                    RatioMergeStrategy::AddPartSetTotal,
+                ),
+        }
+    }
+}
+
+impl From<ParquetFileMetrics> for ParquetReadMetrics {
+    fn from(metrics: ParquetFileMetrics) -> Self {
+        Self {
+            bytes_scanned: metrics.bytes_scanned,
+            scan_efficiency_ratio: metrics.scan_efficiency_ratio,
+        }
+    }
+}
+
 /// Tracks how much of one file — or one byte range of a file — a scan has
 /// finished with, crediting [`ParquetFileMetrics`]'s `bytes_processed` as it goes.
 ///
@@ -217,10 +266,10 @@ impl ParquetFileMetrics {
             .with_type(MetricType::Summary)
             .pruning_metrics("page_index_pages_pruned", partition);
 
-        let bytes_scanned = builder
-            .clone()
-            .with_type(MetricType::Summary)
-            .bytes_counter("bytes_scanned", partition);
+        let ParquetReadMetrics {
+            bytes_scanned,
+            scan_efficiency_ratio,
+        } = ParquetReadMetrics::build(&builder, partition);
 
         let metadata_load_time = builder
             .clone()
@@ -230,15 +279,6 @@ impl ParquetFileMetrics {
         let files_ranges_pruned_statistics = MetricBuilder::new(file_metrics)
             .with_type(MetricType::Summary)
             .pruning_metrics("files_ranges_pruned_statistics", partition);
-
-        let scan_efficiency_ratio = builder
-            .clone()
-            .with_type(MetricType::Summary)
-            .ratio_metrics_with_strategy(
-                "scan_efficiency_ratio",
-                partition,
-                RatioMergeStrategy::AddPartSetTotal,
-            );
 
         // -----------------------
         // 'dev' level metrics

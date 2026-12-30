@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use crate::file_groups::FileGroupPartitioner;
 use crate::file_scan_config::FileScanConfig;
-use crate::file_stream::FileOpener;
+use crate::file_stream::{DerivedOnce, FileOpener};
 use crate::morsel::{FileOpenerMorselizer, Morselizer};
 #[expect(deprecated)]
 use crate::schema_adapter::SchemaAdapterFactory;
@@ -79,6 +79,19 @@ pub trait FileSource: Any + Send + Sync {
     ) -> Result<Box<dyn Morselizer>> {
         let opener = self.create_file_opener(object_store, base_config, partition)?;
         Ok(Box::new(FileOpenerMorselizer::new(opener)))
+    }
+
+    /// As [`Self::create_morselizer`], for one of the partitions of an
+    /// execution of the scan that share `derived`: a source whose partitions
+    /// derive much of the scan alone keeps it there for the others.
+    fn create_sibling_morselizer(
+        &self,
+        object_store: Arc<dyn ObjectStore>,
+        base_config: &FileScanConfig,
+        partition: usize,
+        _derived: &DerivedOnce,
+    ) -> Result<Box<dyn Morselizer>> {
+        self.create_morselizer(object_store, base_config, partition)
     }
 
     /// Returns the table schema for the overall table (including partition columns, if any)

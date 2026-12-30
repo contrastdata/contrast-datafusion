@@ -16,7 +16,9 @@ use crate::opener::ParquetMorselizer;
 use crate::opener::build_pruning_predicates;
 use crate::opener::build_virtual_columns_state;
 use crate::opener::condition::{ConditionRows, scan_hash};
-use crate::opener::{FileSchemaPlans, ScanInputs};
+use crate::opener::{
+    FileSchemaPlans, ScanFileSchemaPlans, ScanInputs, VirtualColumnsState,
+};
 use crate::row_filter::can_expr_be_pushed_down_with_schemas;
 use arrow_schema::Fields;
 use arrow_schema::extension::ExtensionType;
@@ -25,10 +27,10 @@ use datafusion_common::config::ConfigOptions;
 #[cfg(feature = "parquet_encryption")]
 use datafusion_common::config::EncryptionFactoryOptions;
 use datafusion_datasource::as_file_source;
-use datafusion_datasource::file_stream::FileOpener;
+use datafusion_datasource::file_stream::{DerivedOnce, FileOpener};
 use datafusion_datasource::morsel::Morselizer;
 
-use arrow::datatypes::TimeUnit;
+use arrow::datatypes::{SchemaRef, TimeUnit};
 use datafusion_common::Statistics;
 use datafusion_common::config::{ConfigField, TableParquetOptions, Visit};
 use datafusion_common::pruning::PrunableStatistics;
@@ -745,181 +747,28 @@ impl FileSource for ParquetSource {
         base_config: &FileScanConfig,
         partition: usize,
     ) -> datafusion_common::Result<Box<dyn Morselizer>> {
-        let expr_adapter_factory = base_config
-            .expr_adapter_factory
-            .clone()
-            .unwrap_or_else(|| Arc::new(DefaultPhysicalExprAdapterFactory) as _);
+        let reader_factory = self.reader_factory(object_store);
+        let derived = self.derive_scan(base_config, &reader_factory)?;
+        self.morselizer(reader_factory, base_config, partition, &derived)
+    }
 
-        let parquet_file_reader_factory =
-            self.parquet_file_reader_factory.clone().unwrap_or_else(|| {
-                Arc::new(DefaultParquetFileReaderFactory::new(object_store)) as _
-            });
-
-        #[cfg(feature = "parquet_encryption")]
-        let file_decryption_properties = self
-            .table_parquet_options()
-            .crypto
-            .file_decryption
-            .clone()
-            .map(FileDecryptionProperties::try_from)
-            .transpose()?
-            .map(Arc::new);
-
-        let coerce_int96 = self
-            .table_parquet_options
-            .global
-            .coerce_int96
-            .map(TimeUnit::from);
-        let coerce_int96_tz = self
-            .table_parquet_options
-            .global
-            .coerce_int96_tz
-            .as_ref()
-            .map(|tz| Arc::<str>::from(tz.as_str()));
-        if coerce_int96_tz.is_some() && coerce_int96.is_none() {
-            warn!(
-                "coerce_int96_tz is set but coerce_int96 is not; the timezone will be ignored"
-            );
+    fn create_sibling_morselizer(
+        &self,
+        object_store: Arc<dyn ObjectStore>,
+        base_config: &FileScanConfig,
+        partition: usize,
+        derived: &DerivedOnce,
+    ) -> datafusion_common::Result<Box<dyn Morselizer>> {
+        let reader_factory = self.reader_factory(object_store);
+        let derived =
+            derived.of_source(|| self.derive_scan(base_config, &reader_factory))?;
+        // The partitions of another copy of the scan may take files of one queue
+        // with this one's: its dynamic filters are its own.
+        if !derived.is_of(self) {
+            let derived = self.derive_scan(base_config, &reader_factory)?;
+            return self.morselizer(reader_factory, base_config, partition, &derived);
         }
-
-        // Validate virtual columns (extension-type allowlist) and, when
-        // pushdown is enabled, reject predicates that reference them. Both
-        // checks depend only on morselizer-level state, so we pay their cost
-        // once per scan partition rather than per file.
-        //
-        // Gating predicate validation on `pushdown_filters` is deliberate:
-        // when pushdown is off the predicate stays above the scan as a
-        // `FilterExec` and resolves virtual columns there; the row-filter
-        // ban only applies to the pushdown path.
-        // A scan whose filter it evaluates itself skips the granules that its
-        // static filter matches no row of, and one that reads every row it
-        // plans, without a limit, records them, by the rows' numbers.
-        let options = &self.table_parquet_options.global;
-        let condition_cache =
-            parquet_file_reader_factory.condition_cache().filter(|_| {
-                options.condition_cache
-                    && self.adaptive_row_filters()
-                    && self.predicate.is_some()
-            });
-        let virtual_columns = self.table_schema.virtual_columns();
-        let virtual_state = build_virtual_columns_state(
-            virtual_columns,
-            self.table_schema.file_schema(),
-            self.predicate.as_ref(),
-            self.pushdown_filters(),
-        )?;
-        let condition_rows = match &condition_cache {
-            Some(_) if base_config.limit.is_none() => Some(ConditionRows::try_new(
-                virtual_columns,
-                self.table_schema.file_schema(),
-                self.predicate.as_ref(),
-                self.pushdown_filters(),
-            )?),
-            _ => None,
-        };
-        // Only a TopK filter's hash reads the scan's files. Hashing all of
-        // them costs every partition of a scan of many files, so a predicate
-        // without a dynamic conjunct, which no TopK salts, skips it.
-        let dynamic = self.predicate.as_ref().is_some_and(|predicate| {
-            split_conjunction(predicate).iter().any(|conjunct| {
-                conjunct
-                    .downcast_ref::<DynamicFilterPhysicalExpr>()
-                    .is_some()
-            })
-        });
-        let condition_scan = condition_rows
-            .as_ref()
-            .filter(|_| options.condition_cache_top_k && dynamic)
-            .and_then(|_| {
-                scan_hash(
-                    base_config
-                        .file_groups
-                        .iter()
-                        .flat_map(|group| group.iter()),
-                    &self.projection,
-                )
-            });
-
-        let file_plans = self.file_plans.for_scan(ScanInputs {
-            table_schema: self.table_schema.clone(),
-            predicate: self.predicate.clone(),
-            projection: self.projection.clone(),
-            expr_adapter_factory: base_config.expr_adapter_factory.clone(),
-            coerce_int96,
-            coerce_int96_tz: coerce_int96_tz.clone(),
-            filters_in_scan: self.pushdown_filters() || self.adaptive_row_filters(),
-            enable_page_index: self.enable_page_index(),
-            max_in_list_size: self.max_in_list_size(),
-            enable_rle_to_dictionary: self
-                .table_parquet_options
-                .global
-                .enable_rle_to_dictionary,
-            schema_provider: self.schema_provider.clone(),
-        });
-        let predicate_creation_errors = MetricBuilder::new(self.metrics())
-            .with_category(MetricCategory::Rows)
-            .global_counter("num_predicate_creation_errors");
-
-        Ok(Box::new(ParquetMorselizer {
-            late_reads: Arc::default(),
-            partition_index: partition,
-            output_schema: Arc::new(
-                self.projection
-                    .project_schema(self.table_schema.table_schema())?,
-            ),
-            projection: self.projection.clone(),
-            batch_size: self
-                .batch_size
-                .expect("Batch size must set before creating ParquetMorselizer"),
-            limit: base_config.limit,
-            preserve_order: base_config.preserves_file_order(),
-            predicate: self.predicate.clone(),
-            table_schema: self.table_schema.clone(),
-            metadata_size_hint: self.metadata_size_hint,
-            metrics: self.metrics().clone(),
-            parquet_file_reader_factory,
-            schema_provider: self.schema_provider.clone(),
-            pushdown_filters: self.pushdown_filters(),
-            adaptive_row_filters: self.adaptive_row_filters().then(|| {
-                self.adaptive_filter_counts.set_verified_join_probe(
-                    self.table_parquet_options.global.verified_join_probe,
-                );
-                Arc::clone(&self.adaptive_filter_counts)
-            }),
-            reorder_filters: self.reorder_filters(),
-            force_filter_selections: self.force_filter_selections(),
-            enable_page_index: self.enable_page_index(),
-            enable_bloom_filter: self.bloom_filter_on_read(),
-            enable_row_group_stats_pruning: self.table_parquet_options.global.pruning,
-            coerce_int96,
-            coerce_int96_tz,
-            #[cfg(feature = "parquet_encryption")]
-            file_decryption_properties,
-            expr_adapter_factory,
-            #[cfg(feature = "parquet_encryption")]
-            encryption_factory: self.get_encryption_factory_with_config(),
-            max_predicate_cache_size: self.max_predicate_cache_size(),
-            max_in_list_size: self.max_in_list_size(),
-            enable_rle_to_dictionary: self
-                .table_parquet_options
-                .global
-                .enable_rle_to_dictionary,
-            row_group_range_assignment: self
-                .table_parquet_options
-                .global
-                .row_group_range_assignment,
-            statistics_bounds: self.statistics_bounds,
-            reverse_row_groups: self.reverse_row_groups,
-            sort_order_for_reorder: self.sort_order_for_reorder.clone(),
-            virtual_state,
-            file_plans,
-            predicate_creation_errors,
-            pruned_file_metrics: OnceLock::new(),
-            files_in_parts: Arc::default(),
-            condition_cache,
-            condition_rows,
-            condition_scan,
-        }))
+        self.morselizer(reader_factory, base_config, partition, &derived)
     }
 
     fn with_preferred_extremum(
@@ -1502,6 +1351,253 @@ impl FileSource for ParquetSource {
     }
 }
 
+/// What the partitions of a scan open its files with that depends on the scan
+/// alone.
+struct DerivedScan {
+    /// The plans of the source it was derived by, which its copies share.
+    source_plans: Arc<FileSchemaPlans>,
+    predicate: Option<Arc<dyn PhysicalExpr>>,
+    output_schema: SchemaRef,
+    coerce_int96_tz: Option<Arc<str>>,
+    virtual_state: Option<Arc<VirtualColumnsState>>,
+    /// Whether the scan skips the granules its filter matches no row of.
+    skips_granules: bool,
+    condition_rows: Option<ConditionRows>,
+    condition_scan: Option<u64>,
+    file_plans: Arc<ScanFileSchemaPlans>,
+}
+
+impl DerivedScan {
+    /// Whether it was derived by `source` or a copy of it with its filter.
+    fn is_of(&self, source: &ParquetSource) -> bool {
+        Arc::ptr_eq(&self.source_plans, &source.file_plans)
+            && match (&self.predicate, &source.predicate) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
+impl ParquetSource {
+    fn reader_factory(
+        &self,
+        object_store: Arc<dyn ObjectStore>,
+    ) -> Arc<dyn ParquetFileReaderFactory> {
+        self.parquet_file_reader_factory.clone().unwrap_or_else(|| {
+            Arc::new(DefaultParquetFileReaderFactory::new(object_store)) as _
+        })
+    }
+
+    /// What the partitions of the scan of `base_config` derive of it alone.
+    fn derive_scan(
+        &self,
+        base_config: &FileScanConfig,
+        reader_factory: &Arc<dyn ParquetFileReaderFactory>,
+    ) -> datafusion_common::Result<DerivedScan> {
+        let coerce_int96 = self
+            .table_parquet_options
+            .global
+            .coerce_int96
+            .map(TimeUnit::from);
+        let coerce_int96_tz = self
+            .table_parquet_options
+            .global
+            .coerce_int96_tz
+            .as_ref()
+            .map(|tz| Arc::<str>::from(tz.as_str()));
+        if coerce_int96_tz.is_some() && coerce_int96.is_none() {
+            warn!(
+                "coerce_int96_tz is set but coerce_int96 is not; the timezone will be ignored"
+            );
+        }
+
+        // Validate virtual columns (extension-type allowlist) and, when
+        // pushdown is enabled, reject predicates that reference them. Both
+        // checks depend only on morselizer-level state, so we pay their cost
+        // once per scan partition rather than per file.
+        //
+        // Gating predicate validation on `pushdown_filters` is deliberate:
+        // when pushdown is off the predicate stays above the scan as a
+        // `FilterExec` and resolves virtual columns there; the row-filter
+        // ban only applies to the pushdown path.
+        // A scan whose filter it evaluates itself skips the granules that its
+        // static filter matches no row of, and one that reads every row it
+        // plans, without a limit, records them, by the rows' numbers.
+        let options = &self.table_parquet_options.global;
+        let condition_cache = reader_factory.condition_cache().filter(|_| {
+            options.condition_cache
+                && self.adaptive_row_filters()
+                && self.predicate.is_some()
+        });
+        let virtual_columns = self.table_schema.virtual_columns();
+        let virtual_state = build_virtual_columns_state(
+            virtual_columns,
+            self.table_schema.file_schema(),
+            self.predicate.as_ref(),
+            self.pushdown_filters(),
+        )?;
+        let condition_rows = match &condition_cache {
+            Some(_) if base_config.limit.is_none() => Some(ConditionRows::try_new(
+                virtual_columns,
+                self.table_schema.file_schema(),
+                self.predicate.as_ref(),
+                self.pushdown_filters(),
+            )?),
+            _ => None,
+        };
+        // Only a TopK filter's hash reads the scan's files. Hashing all of
+        // them costs every partition of a scan of many files, so a predicate
+        // without a dynamic conjunct, which no TopK salts, skips it.
+        let dynamic = self.predicate.as_ref().is_some_and(|predicate| {
+            split_conjunction(predicate).iter().any(|conjunct| {
+                conjunct
+                    .downcast_ref::<DynamicFilterPhysicalExpr>()
+                    .is_some()
+            })
+        });
+        let condition_scan = condition_rows
+            .as_ref()
+            .filter(|_| options.condition_cache_top_k && dynamic)
+            .and_then(|_| {
+                scan_hash(
+                    base_config
+                        .file_groups
+                        .iter()
+                        .flat_map(|group| group.iter()),
+                    &self.projection,
+                )
+            });
+
+        let file_plans = self.file_plans.for_scan(ScanInputs {
+            table_schema: self.table_schema.clone(),
+            predicate: self.predicate.clone(),
+            projection: self.projection.clone(),
+            expr_adapter_factory: base_config.expr_adapter_factory.clone(),
+            coerce_int96,
+            coerce_int96_tz: coerce_int96_tz.clone(),
+            filters_in_scan: self.pushdown_filters() || self.adaptive_row_filters(),
+            enable_page_index: self.enable_page_index(),
+            max_in_list_size: self.max_in_list_size(),
+            enable_rle_to_dictionary: self
+                .table_parquet_options
+                .global
+                .enable_rle_to_dictionary,
+            schema_provider: self.schema_provider.clone(),
+        });
+
+        Ok(DerivedScan {
+            source_plans: Arc::clone(&self.file_plans),
+            predicate: self.predicate.clone(),
+            output_schema: Arc::new(
+                self.projection
+                    .project_schema(self.table_schema.table_schema())?,
+            ),
+            coerce_int96_tz,
+            virtual_state,
+            skips_granules: condition_cache.is_some(),
+            condition_rows,
+            condition_scan,
+            file_plans,
+        })
+    }
+
+    /// The opener of the files of a partition of the scan of `base_config`, of
+    /// which `derived` was derived.
+    fn morselizer(
+        &self,
+        parquet_file_reader_factory: Arc<dyn ParquetFileReaderFactory>,
+        base_config: &FileScanConfig,
+        partition: usize,
+        derived: &DerivedScan,
+    ) -> datafusion_common::Result<Box<dyn Morselizer>> {
+        let expr_adapter_factory = base_config
+            .expr_adapter_factory
+            .clone()
+            .unwrap_or_else(|| Arc::new(DefaultPhysicalExprAdapterFactory) as _);
+
+        #[cfg(feature = "parquet_encryption")]
+        let file_decryption_properties = self
+            .table_parquet_options()
+            .crypto
+            .file_decryption
+            .clone()
+            .map(FileDecryptionProperties::try_from)
+            .transpose()?
+            .map(Arc::new);
+
+        let coerce_int96 = self
+            .table_parquet_options
+            .global
+            .coerce_int96
+            .map(TimeUnit::from);
+        let predicate_creation_errors = MetricBuilder::new(self.metrics())
+            .with_category(MetricCategory::Rows)
+            .global_counter("num_predicate_creation_errors");
+        let condition_cache = parquet_file_reader_factory
+            .condition_cache()
+            .filter(|_| derived.skips_granules);
+
+        Ok(Box::new(ParquetMorselizer {
+            late_reads: Arc::default(),
+            partition_index: partition,
+            output_schema: Arc::clone(&derived.output_schema),
+            projection: self.projection.clone(),
+            batch_size: self
+                .batch_size
+                .expect("Batch size must set before creating ParquetMorselizer"),
+            limit: base_config.limit,
+            preserve_order: base_config.preserves_file_order(),
+            predicate: self.predicate.clone(),
+            table_schema: self.table_schema.clone(),
+            metadata_size_hint: self.metadata_size_hint,
+            metrics: self.metrics().clone(),
+            parquet_file_reader_factory,
+            schema_provider: self.schema_provider.clone(),
+            pushdown_filters: self.pushdown_filters(),
+            adaptive_row_filters: self.adaptive_row_filters().then(|| {
+                self.adaptive_filter_counts.set_verified_join_probe(
+                    self.table_parquet_options.global.verified_join_probe,
+                );
+                Arc::clone(&self.adaptive_filter_counts)
+            }),
+            reorder_filters: self.reorder_filters(),
+            force_filter_selections: self.force_filter_selections(),
+            enable_page_index: self.enable_page_index(),
+            enable_bloom_filter: self.bloom_filter_on_read(),
+            enable_row_group_stats_pruning: self.table_parquet_options.global.pruning,
+            coerce_int96,
+            coerce_int96_tz: derived.coerce_int96_tz.clone(),
+            #[cfg(feature = "parquet_encryption")]
+            file_decryption_properties,
+            expr_adapter_factory,
+            #[cfg(feature = "parquet_encryption")]
+            encryption_factory: self.get_encryption_factory_with_config(),
+            max_predicate_cache_size: self.max_predicate_cache_size(),
+            max_in_list_size: self.max_in_list_size(),
+            enable_rle_to_dictionary: self
+                .table_parquet_options
+                .global
+                .enable_rle_to_dictionary,
+            row_group_range_assignment: self
+                .table_parquet_options
+                .global
+                .row_group_range_assignment,
+            statistics_bounds: self.statistics_bounds,
+            reverse_row_groups: self.reverse_row_groups,
+            sort_order_for_reorder: self.sort_order_for_reorder.clone(),
+            virtual_state: derived.virtual_state.clone(),
+            file_plans: Arc::clone(&derived.file_plans),
+            predicate_creation_errors,
+            pruned_file_metrics: OnceLock::new(),
+            files_in_parts: Arc::default(),
+            condition_cache,
+            condition_rows: derived.condition_rows.clone(),
+            condition_scan: derived.condition_scan,
+        }))
+    }
+}
+
 #[cfg(feature = "proto")]
 impl ParquetSource {
     /// Reconstructs a `DataSourceExec` from a protobuf `ParquetScan`.
@@ -1768,6 +1864,33 @@ mod tests {
     fn all_distinct(fingerprints: &[Result<Fingerprint, NoFingerprint>]) {
         let distinct = fingerprints.iter().cloned().map(Result::unwrap);
         assert_eq!(distinct.collect::<HashSet<_>>().len(), fingerprints.len());
+    }
+
+    #[test]
+    fn partitions_derive_a_scan_once_and_copies_with_another_filter_apart() {
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, true)]));
+        let filter = |value: i32| -> Arc<dyn PhysicalExpr> { lit(value) };
+        let source = ParquetSource::new(schema).with_predicate(filter(1));
+        let config = FileScanConfigBuilder::new(
+            ObjectStoreUrl::local_filesystem(),
+            Arc::new(source.clone()),
+        )
+        .build();
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let factory = source.reader_factory(store);
+        let shared = DerivedOnce::default();
+        let derived = |source: &ParquetSource| {
+            shared
+                .of_source(|| source.derive_scan(&config, &factory))
+                .unwrap()
+        };
+        let first = derived(&source);
+        // The partitions run copies of the source, each with its batch size.
+        let sibling = source.with_batch_size(10);
+        let sibling = sibling.downcast_ref::<ParquetSource>().unwrap();
+        assert!(Arc::ptr_eq(&first, &derived(sibling)));
+        assert!(first.is_of(sibling));
+        assert!(!first.is_of(&source.clone().with_predicate(filter(2))));
     }
 
     #[test]

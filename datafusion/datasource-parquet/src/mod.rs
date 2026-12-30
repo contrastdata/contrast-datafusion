@@ -50,7 +50,8 @@ pub use access_plan::{
 pub use bloom_filter::BloomFilterStatistics;
 pub use bloom_filter_probe::bloom_filters_rule_out_file;
 pub use file_format::*;
-pub use metrics::ParquetFileMetrics;
+pub use metrics::{ParquetFileMetrics, ParquetReadMetrics};
+pub use opener::condition::condition_hash;
 pub use page_filter::PagePruningAccessPlanFilter;
 pub use reader::*; // Expose so downstream crates can use it
 pub use row_filter::build_row_filter;

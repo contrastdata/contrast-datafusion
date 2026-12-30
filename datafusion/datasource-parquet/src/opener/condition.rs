@@ -185,6 +185,17 @@ pub(super) fn condition_hashes(
     }
 }
 
+/// The hash that a [`ConditionKey`](datafusion_execution::cache::condition_cache::ConditionKey)
+/// has for the static conjuncts of `predicate` on a file whose reader evaluates it over
+/// `schema`; `None` if the cache keeps nothing of them.
+///
+/// Planning can tell from the entry how much of a file a scan with this filter still
+/// reads. The scan makes the hash itself from the predicate as adapted to the file: one
+/// adapted in another way finds no entry.
+pub fn condition_hash(predicate: &Arc<dyn PhysicalExpr>, schema: &Schema) -> Option<u64> {
+    condition_hashes(predicate, schema, None).fixed
+}
+
 /// The hash of a static conjunct over `schema`, as [`condition_hashes`] takes
 /// it; `None` if it is volatile, holds a dynamic filter, or a higher-order
 /// function, whose lambda reads its batch by position and so cannot run on the
@@ -329,17 +340,33 @@ fn selected_rows(access: &RowGroupAccess, rows: usize) -> usize {
 /// The rows of a row group of `rows` rows but those of the parts whose bits
 /// `unmatched` sets.
 fn part_selection(unmatched: &[u64], rows: usize) -> RowSelection {
-    let selectors = (0..parts(rows))
-        .map(|part| {
-            let len = PART_ROWS.min(rows - part * PART_ROWS);
-            if is_set(unmatched, part) {
-                RowSelector::skip(len)
-            } else {
-                RowSelector::select(len)
-            }
-        })
-        .collect::<Vec<_>>();
+    let mut selectors = vec![];
+    let mut row = 0;
+    while row < rows {
+        let part = row / PART_ROWS;
+        let skip = is_set(unmatched, part);
+        let end = rows.min(end_of_run(unmatched, part, skip) * PART_ROWS);
+        selectors.push(match skip {
+            true => RowSelector::skip(end - row),
+            false => RowSelector::select(end - row),
+        });
+        row = end;
+    }
     RowSelection::from(selectors)
+}
+
+/// The first index from `start` on whose bit is not `value`, which that of
+/// `start` is. The bits past the end of `bits` are not set.
+fn end_of_run(bits: &[u64], start: usize, value: bool) -> usize {
+    let mut index = start;
+    while let Some(&word) = bits.get(index / 64) {
+        let other = if value { !word } else { word } >> (index % 64);
+        if other != 0 {
+            return index + other.trailing_zeros() as usize;
+        }
+        index = (index / 64 + 1) * 64;
+    }
+    if value { index } else { usize::MAX / PART_ROWS }
 }
 
 fn is_set(bits: &[u64], index: usize) -> bool {
@@ -603,6 +630,7 @@ impl Stream for RecordingStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use object_store::ObjectMeta;
 
     #[test]
     fn parts_read_in_full() {
@@ -626,7 +654,6 @@ mod tests {
         use datafusion_execution::cache::condition_cache::{
             ConditionCache, ConditionKey,
         };
-        use object_store::ObjectMeta;
         use parquet::arrow::ArrowWriter;
         use parquet::arrow::arrow_reader::{
             ArrowPredicateFn, ArrowReaderOptions, ParquetRecordBatchReaderBuilder,
@@ -726,7 +753,6 @@ mod tests {
         use datafusion_execution::cache::condition_cache::{
             ConditionCache, ConditionKey,
         };
-        use object_store::ObjectMeta;
         use parquet::file::metadata::RowGroupMetaData;
         use parquet::schema::types::{SchemaDescriptor, Type};
 
@@ -773,5 +799,41 @@ mod tests {
             read_parts(&RowGroupAccess::Selection(selection), rows),
             vec![0b010]
         );
+    }
+
+    #[test]
+    fn selections_have_a_selector_for_each_run_of_parts() {
+        let selectors = |unmatched: &[u64], rows: usize| -> Vec<(bool, usize)> {
+            let selection = part_selection(unmatched, rows);
+            let each = (0..parts(rows)).map(|part| {
+                let len = PART_ROWS.min(rows - part * PART_ROWS);
+                (is_set(unmatched, part), len)
+            });
+            let mut expected: Vec<(bool, usize)> = vec![];
+            for (skip, len) in each {
+                match expected.last_mut() {
+                    Some((last, rows)) if *last == skip => *rows += len,
+                    _ => expected.push((skip, len)),
+                }
+            }
+            let selectors = selection.iter().map(|s| (s.skip, s.row_count));
+            let selectors = selectors.collect::<Vec<_>>();
+            assert_eq!(selectors, expected, "{unmatched:x?} {rows}");
+            selectors
+        };
+        let rows = 130 * PART_ROWS - 1;
+        assert_eq!(selectors(&[!0, !0, 0b11], rows), vec![(true, rows)]);
+        assert_eq!(selectors(&[0, 0, 0], rows), vec![(false, rows)]);
+        // Bits that are missing are not set.
+        assert_eq!(selectors(&[!0], rows).len(), 2);
+        assert_eq!(selectors(&[], rows), vec![(false, rows)]);
+        assert_eq!(selectors(&[1 << 63, 1, 0b10], rows).len(), 4);
+        for i in 0..200u64 {
+            let word = |salt: u64| {
+                let mixed = (i + salt).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                mixed & mixed.rotate_left((i % 64) as u32)
+            };
+            selectors(&[word(1), word(2), word(3)], rows - i as usize * 60);
+        }
     }
 }
