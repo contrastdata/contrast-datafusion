@@ -46,9 +46,18 @@ impl LimitedBatchCoalescer {
         target_batch_size: usize,
         fetch: Option<usize>,
     ) -> Self {
+        // Experiment only: batches of more rows than this pass uncopied.
+        static PASS: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+            std::env::var("EXP_PASS_ROWS")
+                .ok()
+                .and_then(|rows| rows.parse().ok())
+                .unwrap_or(usize::MAX)
+        });
         Self {
             inner: BatchCoalescer::new(schema, target_batch_size)
-                .with_biggest_coalesce_batch_size(Some(target_batch_size / 2)),
+                .with_biggest_coalesce_batch_size(Some(
+                    (target_batch_size / 2).min(*PASS),
+                )),
             total_rows: 0,
             fetch,
             finished: false,
