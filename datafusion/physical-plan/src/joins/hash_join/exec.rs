@@ -31,7 +31,7 @@ use crate::joins::hash_join::build_concat::{
 };
 use crate::joins::hash_join::build_lookup::BuildLookup;
 use crate::joins::hash_join::final_rows::FinalRows;
-use crate::joins::hash_join::inlist_builder::build_struct_inlist_values;
+use crate::joins::hash_join::inlist_builder::{build_struct_inlist_values, list_bytes};
 use crate::joins::hash_join::not_in::{NotIn, NotInBuild};
 use crate::joins::hash_join::parallel_build;
 use crate::joins::hash_join::shared_bounds::{
@@ -360,7 +360,9 @@ fn compact(column: &ArrayRef) -> ArrayRef {
 
 /// The bytes that the views of `array` need: the views, the strings that
 /// are not in them, and the nulls.
-fn view_bytes<T: ByteViewType + ?Sized>(array: &GenericByteViewArray<T>) -> usize {
+pub(super) fn view_bytes<T: ByteViewType + ?Sized>(
+    array: &GenericByteViewArray<T>,
+) -> usize {
     let nulls = array.nulls().map_or(0, |nulls| nulls.buffer().len());
     size_of_val(array.views().as_ref()) + array.total_buffer_bytes_used() + nulls
 }
@@ -6175,13 +6177,15 @@ fn build_in_memory(
         };
         let in_list_values = match listed {
             Some((values, copied)) => {
+                let listed = values.iter().map(|arr| list_bytes(arr)).sum::<usize>();
                 let size = values
                     .iter()
                     .map(|arr| arr.get_array_memory_size())
                     .sum::<usize>();
                 // The distinct keys are copies, held for the join's lifetime: charge
                 // them, or else use the hash table.
-                let charged = size <= config.optimizer.hash_join_inlist_pushdown_max_size
+                let charged = listed
+                    <= config.optimizer.hash_join_inlist_pushdown_max_size
                     && (!copied || reservation.try_grow(size).is_ok());
                 if charged && copied {
                     metrics.build_mem_used.add(size);
@@ -13331,6 +13335,43 @@ mod tests {
             &batches
         );
 
+        Ok(())
+    }
+
+    /// A few keys in buffers with room for many, as an operator below leaves them
+    /// for each batch it fills, are a short list still.
+    #[tokio::test]
+    async fn a_short_list_in_large_buffers_is_an_in_list() -> Result<()> {
+        let limit = SessionConfig::default()
+            .options()
+            .optimizer
+            .hash_join_inlist_pushdown_max_size;
+        let mut keys = Int32Array::builder(limit);
+        keys.append_slice(&[4, 6, 6_000_000]);
+        let keys: ArrayRef = Arc::new(keys.finish());
+        assert!(keys.get_array_memory_size() > limit);
+        let schema = Schema::new(vec![Field::new("b1", DataType::Int32, false)]);
+        let left = RecordBatch::try_new(Arc::new(schema), vec![keys])?;
+        let right = build_table(
+            ("a2", &vec![10, 20, 30]),
+            ("b1", &vec![4, 5, 6]),
+            ("c2", &vec![70, 80, 90]),
+        );
+        let on = vec![(
+            Arc::new(Column::new_with_schema("b1", &left.schema())?) as _,
+            Arc::new(Column::new_with_schema("b1", &right.schema())?) as _,
+        )];
+        let left =
+            TestMemoryExec::try_new_exec(&[vec![left.clone()]], left.schema(), None)?;
+        let right =
+            TestMemoryExec::try_new_exec(&[vec![right.clone()]], right.schema(), None)?;
+        let (join, dynamic_filter) =
+            hash_join_with_dynamic_filter(left, right, on, JoinType::Inner)?;
+        let batches =
+            common::collect(join.execute(0, Arc::new(TaskContext::default()))?).await?;
+        assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 2);
+        let filter = dynamic_filter.current()?.to_string();
+        assert!(filter.contains("IN (SET) ([4, 6, 6000000])"), "{filter}");
         Ok(())
     }
 

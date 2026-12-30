@@ -18,7 +18,7 @@ use crate::joins::PartitionMode;
 use crate::joins::hash_join::bloom::{BloomLookupExpr, BuildKeys, JoinBloomFilter};
 use crate::joins::hash_join::build_lookup::BuildLookup;
 use crate::joins::hash_join::exec::HASH_JOIN_SEED;
-use crate::joins::hash_join::inlist_builder::build_struct_fields;
+use crate::joins::hash_join::inlist_builder::{build_struct_fields, list_bytes};
 use crate::joins::hash_join::key_bitmap::KeyBitmap;
 use crate::joins::hash_join::not_in::NotIn;
 use crate::joins::hash_join::partitioned_hash_eval::{
@@ -851,7 +851,7 @@ impl SharedBuildAccumulator {
     /// and `hash_join_inlist_pushdown_max_distinct_values`).
     fn in_lists_fit<'a>(&self, lists: impl IntoIterator<Item = &'a dyn Array>) -> bool {
         let (values, bytes) = lists.into_iter().fold((0, 0), |(values, bytes), list| {
-            (values + list.len(), bytes + list.get_array_memory_size())
+            (values + list.len(), bytes + list_bytes(list))
         });
         values <= self.in_list_max_values && bytes <= self.in_list_max_size
     }

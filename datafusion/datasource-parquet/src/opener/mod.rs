@@ -2547,15 +2547,23 @@ impl RowGroupsPrunedParquetOpen {
         // recording a TopK, give it enough rows to tighten its bound first.
         let coalesce =
             plans.after_decoding.is_some() || !plans.dynamic_after_decoding.is_empty();
-        let batch_size = match (&recorder, top_k_fetch) {
-            (Some(r), Some(fetch)) if coalesce && r.observes_output() => {
-                prepared.batch_size.min(fetch)
+        // What is read before a dynamic filter arrives is not filtered by it.
+        // The exchanges above take a number of batches ahead, not of rows.
+        let full_batch = match &prepared.predicate {
+            Some(predicate) if awaits_dynamic_filter(predicate) => {
+                prepared.batch_size.min(MAX_ROWS_WHILE_PENDING)
             }
             _ => prepared.batch_size,
         };
+        let batch_size = match (&recorder, top_k_fetch) {
+            (Some(r), Some(fetch)) if coalesce && r.observes_output() => {
+                full_batch.min(fetch)
+            }
+            _ => full_batch,
+        };
         // Waiting for the cutoff can also delay reads of other columns.
         // Preserve that overlap for scans reading more than the sort key.
-        let delay_lookahead = batch_size < prepared.batch_size
+        let delay_lookahead = batch_size < full_batch
             && prepared.enable_page_index
             && prepared.parquet_file_reader_factory.files_ahead() == 1
             && plans.reads_one_leaf(reader_metadata.parquet_schema().num_columns());
@@ -2609,7 +2617,7 @@ impl RowGroupsPrunedParquetOpen {
             // metadata of a different RG than the decoder is about to yield.
             let decoder_config = DecoderBuilderConfig {
                 projection_mask: decoder_projection.projection_mask(),
-                batch_size: prepared.batch_size,
+                batch_size: full_batch,
                 arrow_reader_metrics: &arrow_reader_metrics,
                 force_filter_selections: prepared.force_filter_selections,
                 // Rows that filters after decoding drop do not count toward the limit.
@@ -2900,7 +2908,7 @@ impl RowGroupsPrunedParquetOpen {
                 // ahead then fixes the next file's page ranges too early.
                 // Give the sort up to one normal batch to refine the bound.
                 if delay_lookahead {
-                    rows_before_lookahead = prepared.batch_size;
+                    rows_before_lookahead = full_batch;
                 }
                 stream
                     .inspect_ok(move |batch| {
@@ -2932,6 +2940,10 @@ fn row_group_bytes(rg_meta: &RowGroupMetaData) -> u64 {
 }
 
 type ConstantColumns = HashMap<String, ScalarValue>;
+
+/// The most rows of a batch of a file that opens while a dynamic filter of the
+/// scan has still to arrive.
+const MAX_ROWS_WHILE_PENDING: usize = 8192;
 
 /// True when substituting `stats_constants` — the columns this file's
 /// statistics prove constant — is on its own enough to collapse `predicate`
@@ -5369,6 +5381,41 @@ mod test {
         let not_pushed_down = scan(false, false, &metrics);
         assert_eq!(scanned_rows(&not_pushed_down, &files[0]).await, rows);
         assert_eq!(checked.swap(0, Ordering::Relaxed), 0);
+    }
+
+    /// A file that opens before a dynamic filter arrives gives its rows in
+    /// batches of a bounded size: fewer are read that the filter would drop.
+    #[tokio::test]
+    async fn batches_are_bounded_while_a_dynamic_filter_is_pending() {
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let rows = 3 * MAX_ROWS_WHILE_PENDING;
+        let batch =
+            record_batch!(("a", Int32, (0..rows as i32).collect::<Vec<_>>())).unwrap();
+        let size =
+            write_parquet(Arc::clone(&store), "bounded.parquet", batch.clone()).await;
+        let always = || Arc::new(Literal::new(ScalarValue::Boolean(Some(true)))) as _;
+        let checking = logical2physical(&col("a").gt_eq(lit(0)), &batch.schema());
+        for (filter, batch_size, expected) in [
+            (always(), 2 * MAX_ROWS_WHILE_PENDING, MAX_ROWS_WHILE_PENDING),
+            (always(), 100, 100),
+            (
+                checking,
+                2 * MAX_ROWS_WHILE_PENDING,
+                2 * MAX_ROWS_WHILE_PENDING,
+            ),
+        ] {
+            let mut builder = ParquetMorselizerBuilder::new()
+                .with_store(Arc::clone(&store))
+                .with_schema(batch.schema())
+                .with_projection_indices(&[0])
+                .with_predicate(make_dynamic_expr(filter));
+            builder.batch_size = batch_size;
+            let file = PartitionedFile::new("bounded.parquet".to_string(), size as u64);
+            let mut stream = open_file(&builder.build(), file).await.unwrap();
+            assert_eq!(stream.next().await.unwrap().unwrap().num_rows(), expected);
+            let rest = count_batches_and_rows(stream).await.1;
+            assert_eq!(rest, rows - expected);
+        }
     }
 
     #[tokio::test]

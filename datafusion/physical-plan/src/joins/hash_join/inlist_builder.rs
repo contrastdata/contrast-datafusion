@@ -6,7 +6,8 @@
 
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, StructArray};
+use super::exec::view_bytes;
+use arrow::array::{Array, ArrayRef, AsArray, StructArray};
 use arrow::datatypes::{Field, FieldRef, Fields};
 use arrow_schema::DataType;
 use datafusion_common::Result;
@@ -64,11 +65,31 @@ pub(super) fn build_struct_inlist_values(
     Ok(Some(source_array))
 }
 
+/// The bytes that the keys of an IN list take, whatever the buffers that hold
+/// them have room for: a few keys may be a slice of a large array, or the rows
+/// that a filter left in buffers made for a whole batch.
+pub(super) fn list_bytes(keys: &dyn Array) -> usize {
+    match keys.data_type() {
+        DataType::Utf8View => view_bytes(keys.as_string_view()),
+        DataType::BinaryView => view_bytes(keys.as_binary_view()),
+        DataType::Struct(_) => {
+            let nulls = keys.nulls().map_or(0, |nulls| nulls.len().div_ceil(8));
+            let columns = keys.as_struct().columns().iter();
+            nulls + columns.map(|column| list_bytes(column)).sum::<usize>()
+        }
+        _ => keys
+            .to_data()
+            .get_slice_memory_size()
+            .unwrap_or_else(|_| keys.get_array_memory_size()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use arrow::array::{
         DictionaryArray, Int8Array, Int32Array, StringArray, StringDictionaryBuilder,
+        StringViewArray,
     };
 
     #[test]
@@ -141,5 +162,17 @@ mod tests {
 
         assert_eq!(result.len(), 3);
         assert_eq!(result.data_type(), dict_array.data_type());
+    }
+
+    #[test]
+    fn a_list_takes_the_bytes_of_its_keys() {
+        let numbers = Int32Array::from_iter_values(0..100_000).slice(7, 3);
+        assert_eq!(list_bytes(&numbers), 12);
+        let text = "a string too long for its view";
+        let strings = StringViewArray::from_iter_values(vec![text; 1000]).slice(0, 3);
+        assert_eq!(list_bytes(&strings), 3 * (16 + text.len()));
+        let keys: Vec<ArrayRef> = vec![Arc::new(numbers), Arc::new(strings)];
+        let list = build_struct_inlist_values(&keys).unwrap().unwrap();
+        assert_eq!(list_bytes(&list), 12 + 3 * (16 + text.len()));
     }
 }
