@@ -3112,7 +3112,10 @@ fn slots_bytes(cap: usize, stride: usize) -> usize {
 /// allocated and trimmed at their actual size. Only requests to the pool
 /// are batched, across destinations and both raw and state rows.
 struct BlockCredit {
+    /// What the next request asks for, which doubles up to `most`: a task that takes many
+    /// blocks goes to the pool a few times, and one that takes few reserves little more.
     batch: usize,
+    most: usize,
     unused: usize,
 }
 
@@ -3122,12 +3125,12 @@ impl BlockCredit {
         // accounting, especially for concurrent small queries. The main and
         // null-key instances together can hold at most 1/8 of a task's
         // fallback allowance in unused credit (1/16 of a finite pool per run).
-        let batch = if inputs > 16 {
-            (4 * BLOCK_BYTES).min(fallback_bytes / 16)
-        } else {
-            0
-        };
-        Self { batch, unused: 0 }
+        let most = if inputs > 16 { fallback_bytes / 16 } else { 0 };
+        Self {
+            batch: (4 * BLOCK_BYTES).min(most),
+            most,
+            unused: 0,
+        }
     }
 
     /// Return false only when the pool refused the exact deficit. Even then
@@ -3145,6 +3148,7 @@ impl BlockCredit {
         if self.batch > needed {
             if pool.try_grow_optional(self.batch).is_ok() {
                 self.unused = self.batch - needed;
+                self.batch = (2 * self.batch).min(self.most);
                 return true;
             }
             // Don't repeatedly ask a busy pool for optional space.
@@ -3235,7 +3239,10 @@ struct Phase1<const K: usize> {
 }
 
 impl<const K: usize> Phase1<K> {
-    fn new(plan: Arc<FusedPlan>, shared: Arc<Shared>, metrics: Phase1Metrics) -> Self {
+    fn new(plan: &FusedPlan, shared: Arc<Shared>, metrics: Phase1Metrics) -> Self {
+        // A copy of its own: the task takes references to it many times per batch, which all
+        // tasks would otherwise count in one place.
+        let plan = Arc::new(plan.clone());
         let partitions = plan.partitions();
         let cap = plan.local_slots;
         let stride = plan.stride();
@@ -4807,10 +4814,10 @@ fn null_rows(
     metrics: Phase1Metrics,
 ) -> Box<dyn NullRows> {
     match plan.k {
-        1 => Box::new(Phase1::<1>::new(plan, shared, metrics)),
-        2 => Box::new(Phase1::<2>::new(plan, shared, metrics)),
-        3 => Box::new(Phase1::<3>::new(plan, shared, metrics)),
-        _ => Box::new(Phase1::<4>::new(plan, shared, metrics)),
+        1 => Box::new(Phase1::<1>::new(&plan, shared, metrics)),
+        2 => Box::new(Phase1::<2>::new(&plan, shared, metrics)),
+        3 => Box::new(Phase1::<3>::new(&plan, shared, metrics)),
+        _ => Box::new(Phase1::<4>::new(&plan, shared, metrics)),
     }
 }
 
@@ -4847,7 +4854,7 @@ async fn phase1<const K: usize>(
     metrics: Phase1Metrics,
 ) -> Result<()> {
     let time = metrics.time.clone();
-    let mut phase = Phase1::<K>::new(Arc::clone(&plan), Arc::clone(&shared), metrics);
+    let mut phase = Phase1::<K>::new(&plan, Arc::clone(&shared), metrics);
     phase.began_own = own.is_some();
     phase.own = own;
     while let Some(batch) = input.next().await.transpose()? {

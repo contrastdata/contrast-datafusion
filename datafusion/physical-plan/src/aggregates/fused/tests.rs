@@ -1170,6 +1170,27 @@ fn block_credit_only_charges_the_deficit() {
     assert_eq!(pool.reserved(), 0);
 }
 
+#[test]
+fn block_credit_asks_for_more_each_time_up_to_its_bound() {
+    use datafusion_execution::memory_pool::{
+        GreedyMemoryPool, MemoryConsumer, MemoryPool,
+    };
+
+    const KIB: usize = 1 << 10;
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 30));
+    let reservation = MemoryConsumer::new("blocks").register(&pool);
+    let mut credit = super::BlockCredit::new(48, 8 << 20);
+    let mut trips = vec![];
+    for _ in 0..120 {
+        let before = pool.reserved();
+        assert!(credit.reserve(&reservation, 16 * KIB, true));
+        if pool.reserved() != before {
+            trips.push((pool.reserved() - before) / KIB);
+        }
+    }
+    assert_eq!(trips, [64, 128, 256, 512, 512, 512]);
+}
+
 /// Spread the same batches over many inputs to exercise concurrent
 /// reservations, including a second phase-one table for rows with nulls.
 fn spread_inputs(case: &mut Case) {
