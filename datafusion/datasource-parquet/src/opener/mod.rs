@@ -1539,12 +1539,10 @@ impl PreparedParquetOpen {
         metadata: Arc<ParquetMetaData>,
     ) -> Result<(ArrowReaderMetadata, Option<Arc<FileInParts>>)> {
         let Some(files) = &self.files_in_parts else {
-            let reader_metadata =
-                ArrowReaderMetadata::try_new(metadata, plan.options.clone())?;
-            return Ok((reader_metadata, None));
+            return Ok((plan.reader_metadata(metadata)?, None));
         };
-        let file = plan.file_in_parts(&self.partitioned_file.object_meta, |options| {
-            ArrowReaderMetadata::try_new(metadata, options.clone())
+        let file = plan.file_in_parts(&self.partitioned_file.object_meta, || {
+            plan.reader_metadata(metadata)
         })?;
         files.keep(&file);
         Ok((file.reader_metadata(), Some(file)))
@@ -1752,7 +1750,7 @@ impl MetadataLoadedParquetOpen {
         let file_in_parts = match &prepared.files_in_parts {
             Some(files) => {
                 let file = plan
-                    .file_in_parts(&prepared.partitioned_file.object_meta, |_| {
+                    .file_in_parts(&prepared.partitioned_file.object_meta, || {
                         Ok(reader_metadata.clone())
                     })?;
                 files.keep(&file);

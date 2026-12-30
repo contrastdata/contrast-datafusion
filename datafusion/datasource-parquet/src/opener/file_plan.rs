@@ -164,7 +164,7 @@ impl ScanFileSchemaPlans {
         let mut plans = self.plans.write();
         if let Some(existing) = plans.iter().find(|p| {
             p.is_for(
-                &plan.metadata,
+                plan.first.metadata(),
                 &plan.literals,
                 plan.provided_schema.as_ref(),
             )
@@ -185,8 +185,9 @@ impl ScanFileSchemaPlans {
 /// prunes them.
 #[derive(Debug)]
 pub(super) struct FileSchemaPlan {
-    /// The metadata of the first file with the schema.
-    metadata: Arc<ParquetMetaData>,
+    /// The reader metadata of the first file with the schema, whose Arrow schema
+    /// the others share.
+    first: ArrowReaderMetadata,
     /// The partition values and constant columns of the files.
     literals: HashMap<String, ScalarValue>,
     /// The Arrow schema that the scan's schema provider gave the files.
@@ -224,7 +225,7 @@ impl FileSchemaPlan {
         pruning_options: PruningOptions,
     ) -> Self {
         Self {
-            metadata: Arc::clone(reader_metadata.metadata()),
+            first: reader_metadata.clone(),
             literals,
             provided_schema,
             options,
@@ -250,13 +251,23 @@ impl FileSchemaPlan {
         literals: &HashMap<String, ScalarValue>,
         provided_schema: Option<&SchemaRef>,
     ) -> bool {
+        let first = self.first.metadata().as_ref();
         self.literals == *literals
             && self.provided_schema.as_ref() == provided_schema
-            && (std::ptr::eq(self.metadata.as_ref(), metadata)
-                || (self.metadata.file_metadata().schema_descr().root_schema()
+            && (std::ptr::eq(first, metadata)
+                || (first.file_metadata().schema_descr().root_schema()
                     == metadata.file_metadata().schema_descr().root_schema()
-                    && embedded_arrow_schema(&self.metadata)
-                        == embedded_arrow_schema(metadata)))
+                    && embedded_arrow_schema(first) == embedded_arrow_schema(metadata)))
+    }
+
+    /// The reader metadata of the file with `metadata`, which opens by the plan:
+    /// that of the plan's first file but for the footer, as converting the schema
+    /// of many columns again for each file takes long.
+    pub(super) fn reader_metadata(
+        &self,
+        metadata: Arc<ParquetMetaData>,
+    ) -> Result<ArrowReaderMetadata, ParquetError> {
+        self.first.try_with_metadata(metadata)
     }
 
     /// What the parts share of the file `object`, which opens in parts:
@@ -264,9 +275,7 @@ impl FileSchemaPlan {
     pub(super) fn file_in_parts(
         &self,
         object: &ObjectMeta,
-        reader_metadata: impl FnOnce(
-            &ArrowReaderOptions,
-        ) -> Result<ArrowReaderMetadata, ParquetError>,
+        reader_metadata: impl FnOnce() -> Result<ArrowReaderMetadata, ParquetError>,
     ) -> Result<Arc<FileInParts>, ParquetError> {
         let open = |files: &HashMap<Path, Weak<FileInParts>>| {
             files
@@ -279,7 +288,7 @@ impl FileSchemaPlan {
         }
         // Built without the lock, which the partitions opening the other files
         // of the schema take.
-        let mut file = FileInParts::new(object.clone(), reader_metadata(&self.options)?);
+        let mut file = FileInParts::new(object.clone(), reader_metadata()?);
         file.dropped = Some(Arc::clone(&self.dropped));
         let file = Arc::new(file);
         let mut files = self.in_parts.lock();
@@ -708,6 +717,11 @@ mod tests {
         assert!(Arc::ptr_eq(&kept, &found));
         assert!(Arc::ptr_eq(&kept, &plans.insert(plan(None))));
         assert_eq!(plans.len(), 1);
+        // The file keeps its footer and shares the schema of the plan's first file.
+        let footer = Arc::clone(reader_metadata().metadata());
+        let shared = found.reader_metadata(Arc::clone(&footer)).unwrap();
+        assert!(Arc::ptr_eq(shared.metadata(), &footer));
+        assert!(Arc::ptr_eq(shared.schema(), found.first.schema()));
         // A file that holds one value in a column has a plan of its own.
         let constant = HashMap::from([("a".to_string(), ScalarValue::Int32(Some(1)))]);
         assert!(
@@ -731,7 +745,7 @@ mod tests {
     fn the_parts_of_a_file_share_its_reader_metadata_and_pruning() {
         let plan = plan(None);
         let derived = std::cell::Cell::new(0);
-        let derive = |_: &ArrowReaderOptions| {
+        let derive = || {
             derived.set(derived.get() + 1);
             Ok(reader_metadata())
         };
@@ -828,7 +842,7 @@ mod tests {
         ));
         let plan = plan(Some(Arc::clone(&dynamic) as _));
         let file = plan
-            .file_in_parts(&object("a"), |_| Ok(reader_metadata()))
+            .file_in_parts(&object("a"), || Ok(reader_metadata()))
             .unwrap();
         let errors = Count::new();
         let before = plan.pruning(&errors);
