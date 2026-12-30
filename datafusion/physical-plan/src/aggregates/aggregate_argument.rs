@@ -8,11 +8,23 @@ use std::sync::Arc;
 
 use crate::PhysicalExpr;
 use arrow::array::{ArrayRef, BooleanArray};
-use arrow::datatypes::Schema;
+use arrow::datatypes::{DataType, Schema};
 use arrow::record_batch::RecordBatch;
 use datafusion_common::{Result, ScalarValue};
 use datafusion_expr::Accumulator;
 use datafusion_physical_expr::expressions::{CastExpr, Literal};
+
+/// The type of the values that `argument` casts, if it ends in a cast. `schema` is that of the
+/// columns that `argument` refers to.
+pub(in crate::aggregates) fn cast_from(
+    argument: &Arc<dyn PhysicalExpr>,
+    schema: &Schema,
+) -> Result<Option<DataType>> {
+    argument
+        .downcast_ref::<CastExpr>()
+        .map(|cast| cast.expr().data_type(schema))
+        .transpose()
+}
 
 /// Largest literal array, in bytes, that an [`AggregateArgument`] keeps for
 /// later batches.
@@ -49,19 +61,18 @@ impl AggregateArgument {
         Self { expr, literal }
     }
 
-    /// Drops the cast this argument ends in if `accumulator`, which takes only this
-    /// argument, reads the values before it just as well. `schema` is that of the batches.
+    /// Drops the cast this argument ends in, of values of type `from`, if `accumulator`,
+    /// which takes only this argument, reads those just as well.
     pub(in crate::aggregates) fn leave_cast_to(
         &mut self,
         accumulator: &dyn Accumulator,
-        schema: &Schema,
-    ) -> Result<()> {
+        from: &DataType,
+    ) {
         if let Some(cast) = self.expr.downcast_ref::<CastExpr>()
-            && accumulator.accepts_uncast(&cast.expr().data_type(schema)?)
+            && accumulator.accepts_uncast(from)
         {
             *self = Self::new(Arc::clone(cast.expr()));
         }
-        Ok(())
     }
 
     pub(in crate::aggregates) fn expr(&self) -> &Arc<dyn PhysicalExpr> {
