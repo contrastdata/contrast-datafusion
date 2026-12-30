@@ -19,6 +19,7 @@ use datafusion_common::{Result, ScalarValue, Statistics, exec_err, internal_err}
 use datafusion_execution::TaskContext;
 use datafusion_expr::physical_planning_context::{ScalarSubqueryResults, SubqueryIndex};
 use datafusion_physical_expr::PhysicalExpr;
+use datafusion_physical_expr::expressions::FilterRenewal;
 
 use crate::execution_plan::{CardinalityEffect, ExecutionPlan, PlanProperties};
 use crate::joins::utils::{OnceAsync, OnceFut};
@@ -222,6 +223,27 @@ impl ExecutionPlan for ScalarSubqueryExec {
             results: self.results.clone(),
             cache: Arc::clone(&self.cache),
         }))
+    }
+
+    fn renewed(
+        &self,
+        mut children: Vec<Arc<dyn ExecutionPlan>>,
+        renewal: &mut FilterRenewal,
+    ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        let subqueries = children.split_off(1);
+        let subqueries = self.subqueries.iter().zip(subqueries);
+        Ok(Some(Arc::new(Self {
+            input: children.swap_remove(0),
+            subqueries: subqueries
+                .map(|(subquery, plan)| ScalarSubqueryLink {
+                    plan,
+                    index: subquery.index,
+                })
+                .collect(),
+            subquery_future: Arc::default(),
+            results: renewal.results(&self.results),
+            cache: Arc::clone(&self.cache),
+        })))
     }
 
     fn execute(

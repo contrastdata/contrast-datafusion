@@ -803,8 +803,10 @@ impl FileSource for ParquetSource {
         renewal: &mut FilterRenewal,
     ) -> datafusion_common::Result<Option<Arc<dyn FileSource>>> {
         let predicate = self.predicate.as_ref();
+        let projection = self.projection.clone();
         Ok(Some(Arc::new(Self {
             predicate: predicate.map(|expr| renewal.expr(expr)).transpose()?,
+            projection: projection.try_map_exprs(|expr| renewal.expr(&expr))?,
             metrics: ExecutionPlanMetricsSet::new(),
             adaptive_filter_counts: Arc::default(),
             file_plans: Arc::default(),

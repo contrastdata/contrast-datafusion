@@ -44,6 +44,7 @@ use datafusion_common::{Result, Statistics, internal_err};
 use datafusion_common_runtime::JoinSet;
 use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion_execution::{SendableRecordBatchStream, SpillFile, TaskContext};
+use datafusion_physical_expr::expressions::FilterRenewal;
 use datafusion_physical_expr::{EquivalenceProperties, Partitioning, PhysicalExpr};
 use futures::stream::BoxStream;
 use futures::{Stream, StreamExt, TryStreamExt};
@@ -297,6 +298,15 @@ impl MaterializedCteBuffer {
 
     fn reset(&self) {
         *self.output.lock() = Arc::default();
+    }
+
+    /// The buffer that a copy of the plan has in place of this one. It has no
+    /// body until the [`MaterializedCteExec`] of the copy is made.
+    fn renewed(self: &Arc<Self>, renewal: &mut FilterRenewal) -> Arc<Self> {
+        renewal.shared(self, || Self {
+            scan_partitions: Mutex::new(self.scan_partitions.lock().clone()),
+            ..Self::new(self.id, self.name.clone())
+        })
     }
 
     /// Return a future that resolves once the body has been fully buffered.
@@ -586,6 +596,17 @@ impl ExecutionPlan for MaterializedCteExec {
         Ok(self)
     }
 
+    fn renewed(
+        &self,
+        mut children: Vec<Arc<dyn ExecutionPlan>>,
+        renewal: &mut FilterRenewal,
+    ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        let continuation = children.swap_remove(1);
+        let body = children.swap_remove(0);
+        let buffer = self.buffer.renewed(renewal);
+        Ok(Some(Arc::new(Self::new(body, continuation, buffer))))
+    }
+
     fn maintains_input_order(&self) -> Vec<bool> {
         vec![false, true]
     }
@@ -779,6 +800,23 @@ impl ExecutionPlan for MaterializedCteScanExec {
         _: ReplaceChildrenOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         Ok(self)
+    }
+
+    fn renewed(
+        &self,
+        _children: Vec<Arc<dyn ExecutionPlan>>,
+        renewal: &mut FilterRenewal,
+    ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        let buffer = self.buffer.as_ref();
+        Ok(Some(Arc::new(Self {
+            id: self.id,
+            name: self.name.clone(),
+            schema: Arc::clone(&self.schema),
+            statistics: self.statistics.clone(),
+            buffer: buffer.map(|buffer| buffer.renewed(renewal)),
+            metrics: ExecutionPlanMetricsSet::new(),
+            cache: Arc::clone(&self.cache),
+        })))
     }
 
     fn with_new_children(

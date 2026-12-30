@@ -527,9 +527,10 @@ pub trait ExecutionPlan: Any + Debug + DisplayAs + Send + Sync {
     }
 
     /// A copy of this node over `children` that shares no execution state
-    /// with it: metrics, what its partitions build and share, or dynamic
-    /// filters, which `renewal` replaces throughout the plan. `None` if the
-    /// node does not support it, which is the default.
+    /// with it: metrics, what its partitions build and share, or what it
+    /// shares with other nodes, such as dynamic filters and the results of
+    /// scalar subqueries, which `renewal` replaces throughout the plan. `None`
+    /// if the node does not support it, which is the default.
     ///
     /// Unlike [`Self::reset_state`], it leaves this node as it is, so that the
     /// two may run at once. See [`renewed_plan`].
@@ -2146,7 +2147,24 @@ pub fn reset_plan_states(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn Executi
 pub fn renewed_plan(
     plan: &Arc<dyn ExecutionPlan>,
 ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
-    renewed_node(plan.as_ref(), &mut FilterRenewal::default())
+    let mut renewal = FilterRenewal::default();
+    let Some(copy) = renewed_node(plan.as_ref(), &mut renewal)? else {
+        return Ok(None);
+    };
+    // A node may have left an expression as it was.
+    let mut shares_results = false;
+    if renewal.has_results() {
+        copy.apply(|node| {
+            node.apply_expressions(&mut |expr| {
+                shares_results = renewal.reads_replaced_results(expr)?;
+                Ok(match shares_results {
+                    true => TreeNodeRecursion::Stop,
+                    false => TreeNodeRecursion::Continue,
+                })
+            })
+        })?;
+    }
+    Ok((!shares_results).then_some(copy))
 }
 
 fn renewed_node(
@@ -2325,9 +2343,16 @@ mod tests {
 
     use super::*;
     use crate::buffer::BufferExec;
+    use crate::coalesce_partitions::CoalescePartitionsExec;
     use crate::display::DisplayableExecutionPlan;
     use crate::filter::FilterExec;
-    use crate::joins::{HashJoinExec, PartitionMode};
+    use crate::joins::utils::{ColumnIndex, JoinFilter};
+    use crate::joins::{HashJoinExec, NestedLoopJoinExec, PartitionMode};
+    use crate::materialized_cte::{
+        MaterializedCteBuffer, MaterializedCteExec, MaterializedCteScanExec,
+    };
+    use crate::projection::ProjectionExec;
+    use crate::scalar_subquery::{ScalarSubqueryExec, ScalarSubqueryLink};
     use crate::sorts::sort::SortExec;
     use crate::sorts::sort_preserving_merge::SortPreservingMergeExec;
     use crate::test::TestMemoryExec;
@@ -2337,8 +2362,15 @@ mod tests {
     use arrow::array::{AsArray, DictionaryArray, Int32Array, NullArray, RunArray};
     use arrow::compute::{SortOptions, concat_batches};
     use arrow::datatypes::{DataType, Field, Int32Type, Schema};
-    use datafusion_common::{JoinType, NullEquality};
-    use datafusion_physical_expr::expressions::{DynamicFilterPhysicalExpr, col, lit};
+    use datafusion_common::{JoinSide, JoinType, NullEquality};
+    use datafusion_expr::Operator;
+    use datafusion_expr::physical_planning_context::{
+        ScalarSubqueryResults, SubqueryIndex,
+    };
+    use datafusion_physical_expr::expressions::{
+        DynamicFilterPhysicalExpr, binary, col, lit,
+    };
+    use datafusion_physical_expr::scalar_subquery::ScalarSubqueryExpr;
     use datafusion_physical_expr::{LexOrdering, PhysicalSortExpr};
     use futures::future::try_join_all;
 
@@ -3595,6 +3627,123 @@ mod tests {
         // The plan that they are of is as it was.
         assert_eq!(shown(&plan), unused);
         assert_eq!(rows_returned(&plan), [None; 5]);
+        Ok(())
+    }
+
+    /// What reads the value of a scalar subquery, the only one of its plan.
+    fn subquery_value(results: &ScalarSubqueryResults) -> Arc<dyn PhysicalExpr> {
+        let (index, results) = (SubqueryIndex::new(0), results.clone());
+        Arc::new(ScalarSubqueryExpr::new(
+            DataType::Int32,
+            true,
+            index,
+            results,
+        ))
+    }
+
+    /// A query of a common table expression with the numbers from 0 to 99, four
+    /// times each, which a scalar subquery reads too. A filter, a projection
+    /// and a join read what the subquery returns, which is 97.
+    fn over_shared_rows() -> Result<Arc<dyn ExecutionPlan>> {
+        let numbers = crate::test::scan_partitioned(4);
+        let schema = numbers.schema();
+        let number = col("i", &schema)?;
+        let buffer = Arc::new(MaterializedCteBuffer::new(0, "numbers"));
+        let scan = || {
+            let scan = MaterializedCteScanExec::new(0, "numbers", Arc::clone(&schema), 2);
+            Arc::new(scan.bind(Arc::clone(&buffer))) as Arc<dyn ExecutionPlan>
+        };
+        let compared = |op, value| binary(Arc::clone(&number), op, value, &schema);
+
+        let results = ScalarSubqueryResults::new(1);
+        let one = FilterExec::try_new(compared(Operator::Eq, lit(97))?, scan())?;
+        let one = CoalescePartitionsExec::new(Arc::new(one)).with_fetch(Some(1));
+        let subquery = ScalarSubqueryLink {
+            plan: Arc::new(one),
+            index: SubqueryIndex::new(0),
+        };
+
+        let value = subquery_value(&results);
+        let above = compared(Operator::Gt, Arc::clone(&value))?;
+        let above = FilterExec::try_new(above, scan())?;
+        let less = compared(Operator::Minus, value)?;
+        let less = ProjectionExec::try_new([(less, "i".to_string())], Arc::new(above))?;
+        // The value is 97 for each pair, of which there are four and four.
+        let side = |side| ColumnIndex { index: 0, side };
+        let fields = ["a", "b"].map(|name| Field::new(name, DataType::Int32, true));
+        let pairs = Arc::new(Schema::new(fields.to_vec()));
+        let sum = binary(col("a", &pairs)?, Operator::Plus, col("b", &pairs)?, &pairs)?;
+        let same = binary(sum, Operator::Eq, subquery_value(&results), &pairs)?;
+        let columns = vec![side(JoinSide::Left), side(JoinSide::Right)];
+        let join = NestedLoopJoinExec::try_new(
+            Arc::new(CoalescePartitionsExec::new(scan())),
+            Arc::new(less),
+            Some(JoinFilter::new(same, columns, pairs)),
+            &JoinType::Inner,
+            None,
+        )?;
+        let query = ScalarSubqueryExec::new(Arc::new(join), vec![subquery], results);
+        let query = CoalescePartitionsExec::new(Arc::new(query));
+        let plan = MaterializedCteExec::new(numbers, Arc::new(query), buffer);
+        Ok(Arc::new(plan))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn copies_of_a_plan_share_no_rows_or_subquery_results() -> Result<()> {
+        let plan = over_shared_rows()?;
+        let unused = shown(&plan);
+        for _ in 0..3 {
+            let copies = (0..8)
+                .map(|_| Ok(renewed_plan(&plan)?.expect("the plan can be copied")))
+                .collect::<Result<Vec<_>>>()?;
+            let runs = copies.iter().map(|copy| {
+                assert_eq!(shown(copy), unused);
+                collect(Arc::clone(copy), Arc::new(TaskContext::default()))
+            });
+            for (rows, copy) in try_join_all(runs).await?.iter().zip(&copies) {
+                let rows = concat_batches(&copy.schema(), rows)?;
+                let mut pairs: Vec<_> = (0..rows.num_rows())
+                    .map(|row| {
+                        let value = |column: usize| {
+                            let column = rows.column(column);
+                            column.as_primitive::<Int32Type>().value(row)
+                        };
+                        (value(0), value(1))
+                    })
+                    .collect();
+                pairs.sort_unstable();
+                // 98 and 99 are 1 and 2 more than the value of the subquery.
+                let expected = [[(95, 2); 16], [(96, 1); 16]].concat();
+                assert_eq!(pairs, expected);
+                // Each ran the body itself, once.
+                let metrics = copy.metrics().expect("the body was buffered");
+                let buffered = metrics.sum_by_name("buffered_rows");
+                assert_eq!(buffered.map(|rows| rows.as_usize()), Some(400));
+            }
+        }
+        // The plan that they are of is as it was, and can run too.
+        assert_eq!(shown(&plan), unused);
+        let rows = collect(plan, Arc::new(TaskContext::default())).await?;
+        assert_eq!(rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 32);
+        Ok(())
+    }
+
+    #[test]
+    fn a_plan_whose_copy_would_read_its_subquery_results_is_not_copied() -> Result<()> {
+        let numbers = crate::test::scan_partitioned(1);
+        let results = ScalarSubqueryResults::new(1);
+        let by: LexOrdering =
+            [PhysicalSortExpr::new_default(subquery_value(&results))].into();
+        let sorted = |results| -> Result<Arc<dyn ExecutionPlan>> {
+            let sort = SortExec::new(by.clone(), Arc::clone(&numbers));
+            let subquery = ScalarSubqueryLink {
+                plan: Arc::clone(&numbers),
+                index: SubqueryIndex::new(0),
+            };
+            let plan = ScalarSubqueryExec::new(Arc::new(sort), vec![subquery], results);
+            Ok(Arc::new(plan))
+        };
+        assert!(renewed_plan(&sorted(results)?)?.is_none());
         Ok(())
     }
 
