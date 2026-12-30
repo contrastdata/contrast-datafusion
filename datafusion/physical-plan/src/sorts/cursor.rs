@@ -13,17 +13,21 @@ use arrow::array::{
 use arrow::buffer::{Buffer, OffsetBuffer, ScalarBuffer};
 use arrow::compute::SortOptions;
 use arrow::datatypes::ArrowNativeTypeOp;
-use arrow::row::{OwnedRow, Rows};
 use datafusion_execution::memory_pool::MemoryReservation;
+
+use crate::sorts::row_code::{RowCode, SharedRows};
 
 /// A comparable collection of values for use with [`Cursor`]
 ///
 /// This is a trait as there are several specialized implementations, such as for
-/// single columns or for normalized multi column keys ([`Rows`])
+/// single columns or for normalized multi column keys ([`RowValues`])
 pub trait CursorValues: Debug + Sync + Send {
     /// An owned copy of a single value, decoupled from any buffer that this
     /// `CursorValues` holds (e.g. a shared `Buffer`/`Rows`).
     type SingleRowValue: Send + Sync + Unpin;
+
+    /// What the merge keeps of a row to compare it without a cursor, or `()`.
+    type Code: MergeCode;
 
     fn len(&self) -> usize;
 
@@ -36,6 +40,29 @@ pub trait CursorValues: Debug + Sync + Send {
 
     /// Returns comparison of `l[l_idx]` and `r[r_idx]`
     fn compare(l: &Self, l_idx: usize, r: &Self, r_idx: usize) -> Ordering;
+
+    /// The code of the row at `idx` for the row before it, which may be the last
+    /// one of the values before these.
+    #[inline(always)]
+    fn code(&self, idx: usize) -> Self::Code {
+        let _ = idx;
+        Self::Code::EQUAL
+    }
+
+    /// Compares `l[l_idx]` and `r[r_idx]` if [`MergeCode::compare`] cannot tell,
+    /// as both have the code `code`. Returns the code of the greater one for the
+    /// lesser one, too.
+    #[inline(always)]
+    fn compare_same_code(
+        l: &Self,
+        l_idx: usize,
+        r: &Self,
+        r_idx: usize,
+        code: Self::Code,
+    ) -> (Ordering, Self::Code) {
+        let _ = code;
+        (Self::compare(l, l_idx, r, r_idx), Self::Code::EQUAL)
+    }
 
     /// Extract an owned copy of the value at `idx`.
     fn get_value(&self, idx: usize) -> Self::SingleRowValue;
@@ -50,6 +77,33 @@ pub trait CursorValues: Debug + Sync + Send {
     #[inline]
     fn set_offset(&mut self, offset: usize) {
         let _ = offset;
+    }
+}
+
+/// What a merge keeps of a row next to the number of its input.
+///
+/// It tells how the row compares to an earlier one, which is the same for all rows
+/// that the merge compares with each other.
+pub trait MergeCode: Copy + Debug + Send + Sync + Unpin {
+    /// The code of a row that is equal to the earlier one.
+    const EQUAL: Self;
+
+    /// The code of an input without more rows, which comes after all others.
+    const FINISHED: Self;
+
+    /// How two rows compare, if their codes tell. The order of two inputs without
+    /// more rows does not matter, but it is not `Equal`.
+    fn compare(self, other: Self) -> Option<Ordering>;
+}
+
+/// Leaves all comparisons to the cursors.
+impl MergeCode for () {
+    const EQUAL: Self = ();
+    const FINISHED: Self = ();
+
+    #[inline(always)]
+    fn compare(self, _: Self) -> Option<Ordering> {
+        None
     }
 }
 
@@ -111,6 +165,18 @@ impl<T: CursorValues> Cursor<T> {
         t
     }
 
+    /// The code of the current row for the one before it.
+    #[inline(always)]
+    pub fn code(&self) -> T::Code {
+        self.values.code(self.offset)
+    }
+
+    /// See [`CursorValues::compare_same_code`].
+    #[inline(always)]
+    pub fn compare_same_code(&self, other: &Self, code: T::Code) -> (Ordering, T::Code) {
+        T::compare_same_code(&self.values, self.offset, &other.values, other.offset, code)
+    }
+
     pub fn is_eq_to_prev_one(&self, prev_value: Option<&T::SingleRowValue>) -> bool {
         if self.offset > 0 {
             self.is_eq_to_prev_row()
@@ -158,48 +224,19 @@ impl<T: CursorValues> Ord for Cursor<T> {
     }
 }
 
-/// Implements [`CursorValues`] for [`Rows`]
+/// Implements [`CursorValues`] for rows in the row format
 ///
-/// Used for sorting when there are multiple columns in the sort key.
-///
-/// Caches `(ptr, len)` for the current row's serialized bytes so the merge hot
-/// path compares two `&[u8]` slices directly rather than paying a
-/// `Rows::row(idx)` offset lookup for each side of each compare. The pointer
-/// is into `rows`'s Arc-owned buffer heap, so it stays valid even when this
-/// struct is moved (e.g. written into a `Vec<Option<Cursor<..>>>` slot).
+/// Used for sorting when there are multiple columns in the sort key. The merge
+/// compares the [`RowCode`]s of rows, and reads the rows themselves only if these
+/// are the same.
 #[derive(Debug)]
 pub struct RowValues {
-    rows: Arc<Rows>,
+    rows: SharedRows,
 
-    /// Number of rows — snapshot of `rows.num_rows()`. Read on every
-    /// `Cursor::is_finished` / `advance` call.
-    len: usize,
-    /// Cached byte slice pointer for the current row.
-    current_ptr: *const u8,
-    /// Cached byte length for the current row.
-    current_len: usize,
-
-    /// The offset the cache was last refreshed for. Used by
-    /// [`CursorValues::compare`] to assert callers only compare at the
-    /// current offset (the narrowed contract this impl relies on).
-    ///
-    /// Gated on `debug_assertions` deliberately, not for tidiness: a plain
-    /// `debug_assert_eq!` would compile away on its own, but the field
-    /// itself would still widen `Cursor<RowValues>` — the struct the loser
-    /// tree shuffles on every comparison — by eight bytes in release. The
-    /// cfg keeps the release layout byte-identical.
-    #[cfg(debug_assertions)]
-    current_offset: usize,
-
-    /// Tracks for the memory used by in the `Rows` of this
+    /// Tracks for the memory used by in the `rows` of this
     /// cursor. Freed on drop
     _reservation: MemoryReservation,
 }
-
-// SAFETY: `current_ptr` points into `rows`'s Arc-owned buffer heap. `Rows`
-// is `Send + Sync`; the referenced bytes are read-only after construction.
-unsafe impl Send for RowValues {}
-unsafe impl Sync for RowValues {}
 
 impl RowValues {
     /// Create a new [`RowValues`] from `rows` and a `reservation`
@@ -209,125 +246,65 @@ impl RowValues {
     /// the caller accounts for `rows` elsewhere for its whole lifetime.
     ///
     /// Panics if the reservation is neither of those, or if `rows` is empty.
-    pub fn new(rows: Arc<Rows>, reservation: MemoryReservation) -> Self {
+    pub(super) fn new(rows: SharedRows, reservation: MemoryReservation) -> Self {
         assert!(
             reservation.size() == 0 || reservation.size() == rows.size(),
             "memory reservation mismatch"
         );
-        let len = rows.num_rows();
-        assert!(len > 0);
-        // Seed the cache for row 0. `current_ptr`, `current_len`, and (in
-        // debug builds) `current_offset` must always describe the same row;
-        // `Cursor::new` starts at offset 0 without calling `set_offset`, so
-        // it depends on this constructor having seeded exactly row 0.
-        // Extract raw ptr + length while the temporary `Row` is still alive.
-        // The pointer is into `rows`'s Arc buffer heap and stays valid.
-        let (current_ptr, current_len) = {
-            let row = rows.row(0);
-            let bytes: &[u8] = row.as_ref();
-            (bytes.as_ptr(), bytes.len())
-        };
+        assert!(rows.num_rows() > 0);
         Self {
             rows,
-            len,
-            current_ptr,
-            current_len,
-            #[cfg(debug_assertions)]
-            current_offset: 0,
             _reservation: reservation,
         }
     }
-
-    #[inline(always)]
-    fn current_slice(&self) -> &[u8] {
-        // SAFETY: `set_offset` (or `new` for offset 0) populated `current_ptr`
-        // / `current_len` from `rows.row(offset).as_ref()`, and the ptr is
-        // into `rows`'s Arc heap that stays alive as long as `self` does.
-        unsafe { std::slice::from_raw_parts(self.current_ptr, self.current_len) }
-    }
 }
 
-/// Note: this implementation deliberately narrows the [`CursorValues`]
-/// contract for [`CursorValues::compare`]: it only supports comparing the
-/// *current* offsets of `l` and `r` (as [`Cursor::cmp`] does), reading the
-/// cached slices instead of the passed indices. Debug builds assert this;
-/// callers needing arbitrary-index comparisons must not use `RowValues`.
 impl CursorValues for RowValues {
-    // Reuse arrow-row's own owned-row type: `Row::owned()` copies just that
-    // row's bytes out of the shared `Rows` buffer, with no `RowConverter`
-    // needed (unlike building a new single-row `Rows`, which would).
-    type SingleRowValue = OwnedRow;
+    type SingleRowValue = Box<[u8]>;
+    type Code = RowCode;
 
-    #[inline]
+    #[inline(always)]
     fn len(&self) -> usize {
-        self.len
+        self.rows.num_rows()
     }
 
-    // No inline hint on purpose: for the heavyweight `Rows` byte comparison the
-    // compiler's own choice wins — both `#[inline]` and `#[inline(never)]`
-    // measurably regress the multi-column merge path.
     fn eq(l: &Self, l_idx: usize, r: &Self, r_idx: usize) -> bool {
-        // Arbitrary indices (cross-batch); can't use the cache which only
-        // holds the current offset.
         l.rows.row(l_idx) == r.rows.row(r_idx)
     }
 
+    #[inline(always)]
     fn eq_to_previous(cursor: &Self, idx: usize) -> bool {
         assert!(idx > 0);
-        cursor.rows.row(idx) == cursor.rows.row(idx - 1)
+        cursor.rows.code(idx) == RowCode::EQUAL
     }
 
     fn compare(l: &Self, l_idx: usize, r: &Self, r_idx: usize) -> Ordering {
-        // Narrowed contract (see impl docs): merge callers always compare at
-        // the current offsets, so the cached slices are the requested rows.
-        // Debug builds verify the indices match the offsets the cache was
-        // refreshed for; zero cost in release.
-        //
-        // A finished cursor (`offset == len`) has `current_offset == len - 1`
-        // because `advance` skips the out-of-bounds `set_offset`; the assert
-        // would fire on it, intentionally — a finished cursor's stale cache
-        // must never be read, and `Cursor::advance` upholds that one layer up
-        // (the previous bounds-only assert rejected the same state).
-        #[cfg(debug_assertions)]
-        {
-            debug_assert_eq!(
-                l_idx, l.current_offset,
-                "RowValues::compare only supports the current offset"
-            );
-            debug_assert_eq!(
-                r_idx, r.current_offset,
-                "RowValues::compare only supports the current offset"
-            );
-        }
-        let _ = (l_idx, r_idx);
-        l.current_slice().cmp(r.current_slice())
+        l.rows.row(l_idx).cmp(r.rows.row(r_idx))
     }
 
     #[inline(always)]
-    fn set_offset(&mut self, offset: usize) {
-        // Refresh the cached byte-slice for the new row. Caller guarantees
-        // `offset < len`. `Rows::row(idx).as_ref()` returns `&[u8]` into the
-        // Arc-owned buffer heap, so the pointer we stow stays valid after
-        // the temporary `Row` drops.
-        let (ptr, len) = {
-            let row = self.rows.row(offset);
-            let bytes: &[u8] = row.as_ref();
-            (bytes.as_ptr(), bytes.len())
-        };
-        self.current_ptr = ptr;
-        self.current_len = len;
-        #[cfg(debug_assertions)]
-        {
-            self.current_offset = offset;
-        }
+    fn code(&self, idx: usize) -> RowCode {
+        self.rows.code(idx)
     }
 
-    fn get_value(&self, idx: usize) -> OwnedRow {
-        self.rows.row(idx).owned()
+    // Seldom needed, so it stays out of the merge's loop.
+    #[inline(never)]
+    fn compare_same_code(
+        l: &Self,
+        l_idx: usize,
+        r: &Self,
+        r_idx: usize,
+        code: RowCode,
+    ) -> (Ordering, RowCode) {
+        code.compare_rows(l.rows.row(l_idx), r.rows.row(r_idx))
     }
 
-    fn eq_to_single_row_value(l: &Self, l_idx: usize, r: &OwnedRow) -> bool {
-        l.rows.row(l_idx) == r.row()
+    fn get_value(&self, idx: usize) -> Box<[u8]> {
+        self.rows.row(idx).into()
+    }
+
+    fn eq_to_single_row_value(l: &Self, l_idx: usize, r: &Box<[u8]>) -> bool {
+        l.rows.row(l_idx) == r.as_ref()
     }
 }
 
@@ -381,6 +358,7 @@ impl<T: ArrowNativeTypeOp> PrimitiveValues<T> {
 impl<T: ArrowNativeTypeOp + Unpin> CursorValues for PrimitiveValues<T> {
     // Already `Copy`, so no buffer is retained by holding one.
     type SingleRowValue = T;
+    type Code = ();
 
     #[inline(always)]
     fn len(&self) -> usize {
@@ -450,6 +428,7 @@ impl<T: OffsetSizeTrait> ByteArrayValues<T> {
 
 impl<T: OffsetSizeTrait> CursorValues for ByteArrayValues<T> {
     type SingleRowValue = Box<[u8]>;
+    type Code = ();
 
     #[inline]
     fn len(&self) -> usize {
@@ -501,6 +480,7 @@ impl CursorArray for StringViewArray {
 
 impl CursorValues for StringViewArray {
     type SingleRowValue = Box<[u8]>;
+    type Code = ();
 
     fn len(&self) -> usize {
         self.views().len()
@@ -629,6 +609,7 @@ impl<T: CursorValues> ArrayValues<T> {
 impl<T: CursorValues> CursorValues for ArrayValues<T> {
     // `None` represents a null value.
     type SingleRowValue = Option<T::SingleRowValue>;
+    type Code = ();
 
     #[inline(always)]
     fn len(&self) -> usize {
@@ -753,15 +734,17 @@ mod tests {
     }
 
     /// Builds a `RowValues` cursor from a single string column, so tests can
-    /// drive the multi-column `Rows` path with concrete data.
+    /// drive the multi-column path with concrete data.
     fn new_row_values(strings: &[&str]) -> Cursor<RowValues> {
+        use crate::sorts::row_code::CodedRows;
         use arrow::array::{ArrayRef, StringArray};
         use arrow::datatypes::DataType;
         use arrow::row::{RowConverter, SortField};
 
         let array: ArrayRef = Arc::new(StringArray::from(strings.to_vec()));
         let converter = RowConverter::new(vec![SortField::new(DataType::Utf8)]).unwrap();
-        let rows = converter.convert_columns(&[array]).unwrap();
+        let mut rows = CodedRows::empty(&converter);
+        rows.convert(&converter, &[array], &mut None).unwrap();
 
         let memory_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1_000_000));
         let consumer = MemoryConsumer::new("test");
@@ -771,56 +754,26 @@ mod tests {
         Cursor::new(RowValues::new(Arc::new(rows), reservation))
     }
 
-    /// The `(current_ptr, current_len)` cache refreshed on `advance` must yield
-    /// exactly the same ordering as indexing the underlying `Rows` per compare.
-    /// Drives the cache across every offset of a multi-row batch.
     #[test]
-    fn test_row_values_cache_matches_rows_index() {
-        // Deliberately unsorted so the comparisons exercise <, >, and ==.
-        let a = new_row_values(&["banana", "apple", "cherry", "apple"]);
-        let b = new_row_values(&["apricot", "apple", "blueberry", "date"]);
-
-        // Reference comparison straight off the arrow `Rows`, no cache.
-        let expected: Vec<Ordering> = (0..4)
-            .map(|i| a.values.rows.row(i).cmp(&b.values.rows.row(i)))
-            .collect();
-
-        let mut a = a;
-        let mut b = b;
+    fn test_row_values() {
+        let mut a = new_row_values(&["apple", "apple", "banana", "cherry"]);
+        let mut b = new_row_values(&["apple", "apricot", "blueberry", "cherry"]);
         let mut got = Vec::with_capacity(4);
         for _ in 0..4 {
             got.push(a.cmp(&b));
             a.advance();
             b.advance();
         }
-        assert_eq!(got, expected);
+        use Ordering::{Equal, Less};
+        assert_eq!(got, [Equal, Less, Less, Equal]);
+        assert!(a.is_finished());
 
-        // "apple" appears at index 1 in both and index 3 in `a`: the cross-batch
-        // `eq` path (arbitrary indices, bypasses the cache) must still hold.
-        assert!(RowValues::eq(&a.values, 1, &b.values, 1));
-        assert!(RowValues::eq(&a.values, 3, &b.values, 1));
-        assert!(!RowValues::eq(&a.values, 0, &b.values, 0));
-    }
-
-    /// A single-row `Rows` batch: `new` caches row 0 up front, and it must not
-    /// index past the end.
-    #[test]
-    fn test_row_values_single_row_batch() {
-        let cursor = new_row_values(&["solo"]);
-        assert_eq!(cursor.values.len(), 1);
-        assert!(!cursor.is_finished());
-    }
-
-    /// Debug builds must reject callers passing indices other than the current
-    /// offset — the narrowed contract `RowValues::compare` relies on.
-    #[test]
-    #[cfg(debug_assertions)]
-    #[should_panic(expected = "only supports the current offset")]
-    fn test_row_values_compare_rejects_non_current_offset() {
-        let a = new_row_values(&["a", "b"]);
-        let b = new_row_values(&["a", "b"]);
-        // Both cursors are at offset 0; index 1 is in bounds but stale.
-        RowValues::compare(&a.values, 1, &b.values, 1);
+        assert!(RowValues::eq_to_previous(&a.values, 1));
+        assert!(!RowValues::eq_to_previous(&a.values, 2));
+        assert!(RowValues::eq(&a.values, 1, &b.values, 0));
+        assert!(!RowValues::eq(&a.values, 2, &b.values, 2));
+        let last = a.last_value();
+        assert!(RowValues::eq_to_single_row_value(&b.values, 3, &last));
     }
 
     #[test]

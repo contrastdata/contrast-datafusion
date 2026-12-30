@@ -5,6 +5,7 @@
 //! Merge that deals with an arbitrary size of streaming inputs.
 //! This is an order-preserving merge.
 
+use std::cmp::Ordering;
 use std::fmt::Debug;
 use std::future::poll_fn;
 use std::sync::Arc;
@@ -13,7 +14,7 @@ use std::task::{Context, Poll};
 use crate::SendableRecordBatchStream;
 use crate::metrics::BaselineMetrics;
 use crate::sorts::builder::BatchBuilder;
-use crate::sorts::cursor::{Cursor, CursorValues};
+use crate::sorts::cursor::{Cursor, CursorValues, MergeCode};
 use crate::sorts::stream::PartitionedStream;
 use crate::stream::{ObservedStream, RecordBatchStreamAdapter};
 
@@ -26,6 +27,16 @@ use futures::Stream;
 
 /// A fallible [`PartitionedStream`] of [`Cursor`] and [`RecordBatch`]
 type CursorStream<C> = Box<dyn PartitionedStream<Output = Result<(C, RecordBatch)>>>;
+
+/// An input in the loser tree
+#[derive(Debug, Clone, Copy)]
+struct Node<T> {
+    /// The input, or `usize::MAX` while the tree is built
+    stream: usize,
+    /// The code of the input's current row, for the row that it lost to. For the
+    /// winner, it is for the row that was returned before.
+    code: T,
+}
 
 /// Merges a stream of sorted cursors and record batches into a single sorted stream
 #[derive(Debug)]
@@ -68,7 +79,7 @@ pub(crate) struct SortPreservingMergeStream<C: CursorValues> {
     /// the root and so on.
     ///
     /// reference: <https://en.wikipedia.org/wiki/K-way_merge_algorithm#Tournament_Tree>
-    loser_tree: Vec<usize>,
+    loser_tree: Vec<Node<C::Code>>,
 
     /// Target batch size
     batch_size: usize,
@@ -265,7 +276,7 @@ impl<C: CursorValues> SortPreservingMergeStream<C> {
             // 3. loop until all streams have been exhausted
             while !self.is_exhausted() {
                 // 3.1. add loser_tree[0] (minimum) stream to pending record batch
-                let winner_stream = self.loser_tree[0];
+                let winner_stream = self.loser_tree[0].stream;
                 self.in_progress.push_row(winner_stream);
                 if self.max_batch_bytes.is_some() {
                     self.in_progress_bytes += self.avg_row_bytes[winner_stream];
@@ -328,7 +339,7 @@ impl<C: CursorValues> SortPreservingMergeStream<C> {
     ///
     /// Should only be called for valid adjusted tree, i.e. the initial tree or after [`Self::update_loser_tree`] call
     fn is_exhausted(&self) -> bool {
-        let winner = self.loser_tree[0];
+        let winner = self.loser_tree[0].stream;
 
         // Checking only the tree root suffices for valid tree
         // since the winner of the tree cannot be an exhausted stream for a valid tree
@@ -485,15 +496,63 @@ impl<C: CursorValues> SortPreservingMergeStream<C> {
         true
     }
 
-    /// Returns `true` if the cursor at index `a` is greater than at index `b`.
-    /// In an equality case, it compares the partition indices given.
-    #[inline]
-    fn is_gt(&self, a: usize, b: usize) -> bool {
-        match (&self.cursors[a], &self.cursors[b]) {
-            (None, _) => true,
-            (_, None) => false,
-            (Some(ac), Some(bc)) => ac.cmp(bc).then_with(|| a.cmp(&b)).is_gt(),
+    /// The input `stream` with its current row, which has not been compared since
+    /// the row before it was returned.
+    #[inline(always)]
+    fn node(&self, stream: usize) -> Node<C::Code> {
+        let code = match &self.cursors[stream] {
+            Some(cursor) => cursor.code(),
+            None => C::Code::FINISHED,
+        };
+        Node { stream, code }
+    }
+
+    /// Compares the current rows of two inputs. Returns the code of the greater one
+    /// for the other one, too.
+    ///
+    /// An input without more rows is greater than any other.
+    #[inline(always)]
+    fn compare(&self, a: &Node<C::Code>, b: &Node<C::Code>) -> (Ordering, C::Code) {
+        if let Some(order) = a.code.compare(b.code) {
+            let greater = if order.is_lt() { b.code } else { a.code };
+            return (order, greater);
         }
+        match (&self.cursors[a.stream], &self.cursors[b.stream]) {
+            (None, _) => (Ordering::Greater, a.code),
+            (_, None) => (Ordering::Less, b.code),
+            (Some(ac), Some(bc)) => ac.compare_same_code(bc, a.code),
+        }
+    }
+
+    /// Lets `winner` meet the input at `cmp_node`, and leaves the loser there.
+    ///
+    /// In an equality case, the input with the lower index wins.
+    #[inline(always)]
+    fn play(&mut self, cmp_node: usize, winner: &mut Node<C::Code>) {
+        let challenger = self.loser_tree[cmp_node];
+        let (order, code) = self.compare(winner, &challenger);
+        let is_gt = order
+            .then_with(|| winner.stream.cmp(&challenger.stream))
+            .is_gt();
+        self.finish_match(cmp_node, winner, challenger, is_gt, code);
+    }
+
+    /// Leaves the loser of a match at `cmp_node`, with its `code` for the winner's row.
+    #[inline(always)]
+    fn finish_match(
+        &mut self,
+        cmp_node: usize,
+        winner: &mut Node<C::Code>,
+        challenger: Node<C::Code>,
+        challenger_wins: bool,
+        code: C::Code,
+    ) {
+        let loser = if challenger_wins {
+            std::mem::replace(winner, challenger)
+        } else {
+            challenger
+        };
+        self.loser_tree[cmp_node] = Node { code, ..loser };
     }
 
     /// Returns `true` if partition `a` has been polled more often than `b` in
@@ -508,12 +567,6 @@ impl<C: CursorValues> SortPreservingMergeStream<C> {
             .cmp(&self.poll_count(b))
             .then_with(|| a.cmp(&b))
             .is_gt()
-    }
-
-    #[inline]
-    fn update_winner(&mut self, cmp_node: usize, winner: &mut usize, challenger: usize) {
-        self.loser_tree[cmp_node] = *winner;
-        *winner = challenger;
     }
 
     /// Find the leaf node index in the loser tree for the given cursor index
@@ -558,17 +611,16 @@ impl<C: CursorValues> SortPreservingMergeStream<C> {
     /// non exhausted input, if possible
     fn init_loser_tree(&mut self) {
         // Init loser tree
-        self.loser_tree = vec![usize::MAX; self.cursors.len()];
+        let unset = Node {
+            stream: usize::MAX,
+            code: C::Code::FINISHED,
+        };
+        self.loser_tree = vec![unset; self.cursors.len()];
         for i in 0..self.cursors.len() {
-            let mut winner = i;
+            let mut winner = self.node(i);
             let mut cmp_node = self.lt_leaf_node_index(i);
-            while cmp_node != 0 && self.loser_tree[cmp_node] != usize::MAX {
-                let challenger = self.loser_tree[cmp_node];
-                if self.is_gt(winner, challenger) {
-                    self.loser_tree[cmp_node] = winner;
-                    winner = challenger;
-                }
-
+            while cmp_node != 0 && self.loser_tree[cmp_node].stream != usize::MAX {
+                self.play(cmp_node, &mut winner);
                 cmp_node = self.lt_parent_node_index(cmp_node);
             }
             self.loser_tree[cmp_node] = winner;
@@ -593,26 +645,25 @@ impl<C: CursorValues> SortPreservingMergeStream<C> {
     /// - If the poll counts are equal but the challenger's index is smaller, the challenger is preferred.
     ///
     /// # Parameters
-    /// - `cmp_node`: The index of the comparison node in the loser tree where the tie-breaking is happening.
-    /// - `winner`: A mutable reference to the current winner, which may be updated based on the tie-breaking result.
+    /// - `winner`: The index of the current winner.
     /// - `challenger`: The index of the challenger being compared against the winner.
+    ///
+    /// Returns whether the challenger becomes the new winner.
     ///
     /// This function ensures fair selection among elements with equal values when tie-breaking mode is enabled,
     /// aiming to balance the polling across different partitions.
     #[inline]
-    fn handle_tie(&mut self, cmp_node: usize, winner: &mut usize, challenger: usize) {
+    fn handle_tie(&mut self, winner: usize, challenger: usize) -> bool {
         if !self.round_robin_tie_breaker_mode {
             self.round_robin_tie_breaker_mode = true;
             // Reset poll count for tie-breaker
             self.reset_poll_counts();
         }
         // Update poll count if the winner survives in the final match
-        if *winner == self.loser_tree[0] {
-            self.update_poll_count_on_the_same_value(*winner);
-            if self.is_poll_count_gt(*winner, challenger) {
-                self.update_winner(cmp_node, winner, challenger);
-            }
-        } else if challenger < *winner {
+        if winner == self.loser_tree[0].stream {
+            self.update_poll_count_on_the_same_value(winner);
+            self.is_poll_count_gt(winner, challenger)
+        } else {
             // If the winner doesn’t survive in the final match, it indicates that the original winner
             // has moved up in value, so the challenger now becomes the new winner.
             // This also means that we’re in a new round of the tie breaker,
@@ -621,7 +672,7 @@ impl<C: CursorValues> SortPreservingMergeStream<C> {
             // By the time we reach this code, both the new winner and the current challenger
             // have the same value, and neither has an updated polls count.
             // Therefore, we simply select the one with the smaller index.
-            self.update_winner(cmp_node, winner, challenger);
+            challenger < winner
         }
     }
 
@@ -632,54 +683,35 @@ impl<C: CursorValues> SortPreservingMergeStream<C> {
     /// If `enable_round_robin_tie_breaker` is true and a tie occurs at the final level, the
     /// tie-breaker logic will be applied to ensure fair selection among equal elements.
     fn update_loser_tree(&mut self) {
-        // Start with the current winner
-        let mut winner = self.loser_tree[0];
+        // Start with the current winner and its next row. All rows on its way to the
+        // root have lost to the row that it had before, so their codes are for that
+        // row, like the code of the next one.
+        let mut winner = self.node(self.loser_tree[0].stream);
 
         // Find the leaf node index of the winner in the loser tree.
-        let mut cmp_node = self.lt_leaf_node_index(winner);
+        let mut cmp_node = self.lt_leaf_node_index(winner.stream);
 
         // Traverse up the tree to adjust comparisons until reaching the root.
         while cmp_node > 1 {
-            let challenger = self.loser_tree[cmp_node];
-            if self.is_gt(winner, challenger) {
-                self.update_winner(cmp_node, &mut winner, challenger);
-            }
+            self.play(cmp_node, &mut winner);
             cmp_node = self.lt_parent_node_index(cmp_node);
         }
 
         if cmp_node == 1 {
-            let challenger = self.loser_tree[1];
             // If round-robin tie-breaker is enabled and we're at the final comparison (cmp_node == 1)
             if self.round_robin_tie_breaker_enabled() {
-                match (&self.cursors[winner], &self.cursors[challenger]) {
-                    (Some(ac), Some(bc)) => match ac.cmp(bc) {
-                        std::cmp::Ordering::Equal => {
-                            self.handle_tie(cmp_node, &mut winner, challenger);
-                        }
-                        std::cmp::Ordering::Greater => {
-                            // Ends of tie breaker
-                            self.round_robin_tie_breaker_mode = false;
-                            self.update_winner(cmp_node, &mut winner, challenger);
-                        }
-                        std::cmp::Ordering::Less => {
-                            // Ends of tie breaker
-                            self.round_robin_tie_breaker_mode = false;
-                        }
-                    },
-                    (None, _) => {
-                        // Challenger wins, update winner
-                        // Ends of tie breaker
-                        self.round_robin_tie_breaker_mode = false;
-                        self.update_winner(cmp_node, &mut winner, challenger);
-                    }
-                    (_, None) => {
-                        // Winner wins again
-                        // Ends of tie breaker
-                        self.round_robin_tie_breaker_mode = false;
-                    }
-                }
-            } else if self.is_gt(winner, challenger) {
-                self.update_winner(cmp_node, &mut winner, challenger);
+                let challenger = self.loser_tree[1];
+                let (order, code) = self.compare(&winner, &challenger);
+                let challenger_wins = if order.is_eq() {
+                    self.handle_tie(winner.stream, challenger.stream)
+                } else {
+                    // Ends of tie breaker
+                    self.round_robin_tie_breaker_mode = false;
+                    order.is_gt()
+                };
+                self.finish_match(1, &mut winner, challenger, challenger_wins, code);
+            } else {
+                self.play(1, &mut winner);
             }
         }
 
@@ -698,7 +730,6 @@ mod tests {
         MemoryConsumer, MemoryPool, UnboundedMemoryPool,
     };
     use futures::TryStreamExt;
-    use std::cmp::Ordering;
 
     #[derive(Debug)]
     struct EmptyPartitionedStream;
@@ -724,6 +755,7 @@ mod tests {
 
     impl CursorValues for DummyValues {
         type SingleRowValue = ();
+        type Code = ();
 
         fn len(&self) -> usize {
             0

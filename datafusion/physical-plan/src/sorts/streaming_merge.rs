@@ -322,8 +322,10 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use crate::sorts::sort::sort_batch;
 
-    use arrow::array::{ArrayRef, RecordBatch};
+    use arrow::array::{ArrayRef, Int64Array, RecordBatch};
+    use arrow::compute::concat_batches;
     use arrow::datatypes::{Field, Int32Type, Schema};
     use arrow_schema::SortOptions;
     use datafusion_common::Result;
@@ -433,6 +435,125 @@ mod tests {
         assert!(narrow_only.len() > 5, "{rows:?}");
         assert!(narrow_only.iter().all(|&rows| rows == 100), "{rows:?}");
         Ok(())
+    }
+
+    /// Merges sorted inputs with many equal keys and rows, and with keys that are
+    /// the same for long, in batches of all sizes.
+    #[tokio::test]
+    async fn test_merge_by_several_keys() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Utf8, true),
+            Field::new("c", DataType::Int64, false),
+            Field::new("input", DataType::Int32, false),
+            Field::new("row", DataType::Int32, false),
+        ]));
+        let mut seed = 42_u64;
+        let mut random = move |below: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) % below
+        };
+        for inputs in [1, 2, 3, 7, 16, 33] {
+            for options in 0..4 {
+                let options = |column: usize| {
+                    SortOptions::new((options + column) % 2 == 1, options >= 2)
+                };
+                let sort = ["a", "b", "c"]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(column, name)| {
+                        Ok(PhysicalSortExpr::new(col(name, &schema)?, options(column)))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let sort = LexOrdering::new(sort).unwrap();
+
+                let mut sorted = vec![];
+                for input in 0..inputs {
+                    // Some inputs have no rows.
+                    let rows = random(5) as usize * 60;
+                    let a = Int32Array::from_iter(
+                        (0..rows).map(|_| Some(random(4) as i32).filter(|a| *a > 0)),
+                    );
+                    let b = StringArray::from_iter((0..rows).map(|_| {
+                        let shared = "shared ".repeat(random(3) as usize * 5);
+                        (random(9) > 0).then(|| shared + &random(3).to_string())
+                    }));
+                    let c = Int64Array::from_iter_values(
+                        (0..rows).map(|_| random(3) as i64 - 1),
+                    );
+                    let batch = RecordBatch::try_new(
+                        Arc::clone(&schema),
+                        vec![
+                            Arc::new(a),
+                            Arc::new(b),
+                            Arc::new(c),
+                            Arc::new(Int32Array::from(vec![input; rows])),
+                            Arc::new(Int32Array::from(vec![0; rows])),
+                        ],
+                    )?;
+                    let batch = sort_batch(&batch, &sort, None)?;
+                    let mut columns = batch.columns().to_vec();
+                    columns[4] = Arc::new(Int32Array::from_iter_values(0..rows as i32));
+                    sorted.push(RecordBatch::try_new(Arc::clone(&schema), columns)?);
+                }
+                // The order of the inputs, and then the one in each input, decides
+                // between equal keys.
+                let all = concat_batches(&schema, &sorted)?;
+                let stable = stable_order(&sort, &schema)?;
+                let expected = sort_batch(&all, &stable, None)?;
+
+                for round_robin in [false, true] {
+                    let streams = sorted
+                        .iter()
+                        .map(|batch| {
+                            let mut batches = vec![];
+                            let mut start = 0;
+                            while start < batch.num_rows() {
+                                let len = (random(20) as usize).pow(2) / 3;
+                                let len = len.min(batch.num_rows() - start);
+                                batches.push(Ok(batch.slice(start, len)));
+                                start += len;
+                            }
+                            Box::pin(RecordBatchStreamAdapter::new(
+                                Arc::clone(&schema),
+                                futures::stream::iter(batches),
+                            )) as SendableRecordBatchStream
+                        })
+                        .collect();
+                    let merged = StreamingMergeBuilder::new()
+                        .with_streams(streams)
+                        .with_schema(Arc::clone(&schema))
+                        .with_expressions(&sort)
+                        .with_metrics(BaselineMetrics::new(
+                            &ExecutionPlanMetricsSet::new(),
+                            0,
+                        ))
+                        .with_batch_size(50)
+                        .with_round_robin_tie_breaker(round_robin)
+                        .with_bypass_mempool()
+                        .build()?;
+                    let merged = concat_batches(&schema, &collect(merged).await?)?;
+                    if round_robin {
+                        // Equal keys may come from the inputs in turns.
+                        assert_eq!(merged.columns()[..3], expected.columns()[..3]);
+                        let merged = sort_batch(&merged, &stable, None)?;
+                        assert_eq!(merged, expected);
+                    } else {
+                        assert_eq!(merged, expected);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `sort`, and then the input and the place in it.
+    fn stable_order(sort: &LexOrdering, schema: &Schema) -> Result<LexOrdering> {
+        let mut exprs = sort.to_vec();
+        for name in ["input", "row"] {
+            exprs.push(PhysicalSortExpr::new_default(col(name, schema)?));
+        }
+        Ok(LexOrdering::new(exprs).unwrap())
     }
 
     #[tokio::test]
