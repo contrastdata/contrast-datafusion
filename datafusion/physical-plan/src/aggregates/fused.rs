@@ -50,7 +50,7 @@
 //! The ordinary phase 2 path still accounts for its table after allocation. Only the
 //! optional shortcut for large partitions needs the pool's approval in advance.
 
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
@@ -162,6 +162,12 @@ pub(crate) struct Tuning {
     /// For tests: the rows of input after which a task of phase 1 acts as if the memory pool
     /// had refused it.
     pub(crate) fallback_after_rows: usize,
+    /// The groups with which the table of an ordinary final aggregation first hands over: see
+    /// `Handover`.
+    pub(crate) go_on_groups: usize,
+    /// The bytes of states from which on a run that went on with a final aggregation sees
+    /// whether their groups recur often.
+    pub(crate) recur_bytes: usize,
 }
 
 impl Default for Tuning {
@@ -183,6 +189,8 @@ impl Default for Tuning {
             replay_bytes: 64 << 20,
             compact: true,
             fallback_after_rows: usize::MAX,
+            go_on_groups: CACHED_GROUPS,
+            recur_bytes: 32 << 20,
         }
     }
 }
@@ -349,10 +357,24 @@ pub(super) struct TopKHint {
     pub(super) keep_ties: bool,
 }
 
+/// What the tasks of phase 1 read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Source {
+    /// Rows in any partition, which the plan aggregates, exchanges by their groups and
+    /// aggregates again. One run makes all the output partitions.
+    Exchanged,
+    /// The states of partial aggregations that ran elsewhere, all those of a group in one
+    /// partition. A run for each partition reads it and makes its groups.
+    States,
+}
+
 /// What the fused aggregation computes.
 #[derive(Debug, Clone)]
 pub(super) struct FusedPlan {
     input: Arc<dyn ExecutionPlan>,
+    source: Source,
+    /// The output partitions of the plan, which share its memory.
+    streams: usize,
     /// The partial aggregation of the plan, in which the tasks of phase 1 begin.
     partial: Arc<dyn ExecutionPlan>,
     schema: SchemaRef,
@@ -376,6 +398,7 @@ pub(super) struct FusedPlan {
     w: usize,
     /// The state word of the flags, if any aggregate needs one.
     flags_off: Option<usize>,
+    /// The output partitions a run makes.
     outputs: usize,
     sub_bits: u32,
     local_slots: usize,
@@ -399,6 +422,20 @@ pub(super) struct FusedPlan {
 }
 
 impl FusedPlan {
+    /// The tasks of phase 1 of a run.
+    fn tasks(&self) -> usize {
+        match self.source {
+            Source::Exchanged => self.input.output_partitioning().partition_count(),
+            Source::States => 1,
+        }
+    }
+    /// The tasks and streams that share the memory of the plan.
+    fn sharers(&self) -> usize {
+        match self.source {
+            Source::Exchanged => self.tasks(),
+            Source::States => self.streams,
+        }
+    }
     fn stride(&self) -> usize {
         self.kw() + self.w
     }
@@ -526,6 +563,20 @@ const STRINGS_STAY_FUSED_OUTPUTS: usize = 48;
 /// The fused plan of `agg`, a final aggregation, if the session asks for fused aggregation
 /// and `agg` and what is below it are of the shape and the types it handles.
 pub(super) fn try_plan(agg: &AggregateExec, context: &TaskContext) -> Option<FusedPlan> {
+    plan_of(agg, context, false)
+}
+
+/// The fused plan that goes on with `agg` from where its table grew past the cache, if `agg`
+/// reads all the rows of a group from one partition and is of the types that are handled.
+pub(super) fn try_go_on(agg: &AggregateExec, context: &TaskContext) -> Option<FusedPlan> {
+    plan_of(agg, context, true)
+}
+
+fn plan_of(
+    agg: &AggregateExec,
+    context: &TaskContext,
+    goes_on: bool,
+) -> Option<FusedPlan> {
     let session = context.session_config();
     // Rows hold addresses in 48 bits of a word, and values as their little-endian bytes.
     if !session.options().execution.fused_aggregation
@@ -540,23 +591,40 @@ pub(super) fn try_plan(agg: &AggregateExec, context: &TaskContext) -> Option<Fus
         .get_extension::<Tuning>()
         .map(|tuning| (*tuning).clone())
         .unwrap_or_default();
-    if agg.mode != AggregateMode::FinalPartitioned
-        || agg.group_clustering_mode != GroupClusteringMode::None
+    if agg.group_clustering_mode != GroupClusteringMode::None
         || agg.group_by().has_grouping_set()
         || agg.limit_options().is_some()
     {
         return None;
     }
-    let exchange = agg.input().downcast_ref::<RepartitionExec>()?;
-    if exchange.preserve_order() {
-        return None;
-    }
-    let Partitioning::Hash(hash_exprs, outputs) = exchange.partitioning() else {
-        return None;
+    let exchange = agg
+        .input()
+        .downcast_ref::<RepartitionExec>()
+        .filter(|_| agg.mode == AggregateMode::FinalPartitioned);
+    let exchanged = exchange.and_then(|exchange| {
+        exchange
+            .input()
+            .downcast_ref::<AggregateExec>()
+            .filter(|partial| partial.mode == AggregateMode::Partial)
+    });
+    let source = match agg.mode {
+        AggregateMode::FinalPartitioned if exchanged.is_some() => {
+            if goes_on {
+                return None;
+            }
+            Source::Exchanged
+        }
+        AggregateMode::Final | AggregateMode::FinalPartitioned if goes_on => {
+            Source::States
+        }
+        _ => return None,
     };
-    let partial = exchange.input().downcast_ref::<AggregateExec>()?;
-    if partial.mode != AggregateMode::Partial
-        || partial.group_clustering_mode != GroupClusteringMode::None
+    // The aggregation whose states phase 1 makes or reads.
+    let partial = match source {
+        Source::Exchanged => exchanged?,
+        Source::States => agg,
+    };
+    if partial.group_clustering_mode != GroupClusteringMode::None
         || partial.group_by().has_grouping_set()
         || partial.limit_options().is_some()
         || partial.aggr_expr().len() != agg.aggr_expr().len()
@@ -564,7 +632,19 @@ pub(super) fn try_plan(agg: &AggregateExec, context: &TaskContext) -> Option<Fus
         return None;
     }
     let input = Arc::clone(partial.input());
-    let input_schema = input.schema();
+    // The arguments of the aggregates, wherever they were evaluated, are of this schema.
+    let input_schema = match source {
+        Source::States => Arc::clone(&partial.input_schema),
+        Source::Exchanged => input.schema(),
+    };
+    let state_schema = match source {
+        Source::States => input.schema(),
+        Source::Exchanged => partial.schema(),
+    };
+    let key_schema = match source {
+        Source::States => &state_schema,
+        Source::Exchanged => &input_schema,
+    };
     let schema = Arc::clone(&agg.schema);
     let group_exprs = partial.group_by().input_exprs();
     if group_exprs.is_empty() || group_exprs.len() > 32 {
@@ -574,7 +654,7 @@ pub(super) fn try_plan(agg: &AggregateExec, context: &TaskContext) -> Option<Fus
     // Keys: each fixed-width column whole in one word, in order, followed by strings.
     let types = group_exprs
         .iter()
-        .map(|expr| expr.data_type(&input_schema).ok())
+        .map(|expr| expr.data_type(key_schema).ok())
         .collect::<Option<Vec<_>>>()?;
     if (types.iter().zip(schema.fields()))
         .any(|(data_type, field)| field.data_type() != data_type)
@@ -583,6 +663,11 @@ pub(super) fn try_plan(agg: &AggregateExec, context: &TaskContext) -> Option<Fus
     }
     let strings = types.iter().filter(|t| is_string(t)).count();
     if strings > 0 && !cfg.strings {
+        return None;
+    }
+    // A string beside other keys can recur in many groups. The ordinary table can hold it once
+    // for all of them, where phase 1 would copy it for each.
+    if source != Source::Exchanged && strings > 0 && group_exprs.len() > 1 {
         return None;
     }
     let string = strings != 0;
@@ -597,20 +682,39 @@ pub(super) fn try_plan(agg: &AggregateExec, context: &TaskContext) -> Option<Fus
         .map(|(keys, fixed)| (keys, fixed + string as usize))
         .filter(|(_, k)| *k <= 4);
 
-    let mut hash_cols = vec![];
-    for expr in hash_exprs {
-        let column = expr.downcast_ref::<Column>()?;
-        if column.index() >= group_exprs.len() {
-            return None;
+    let (hash_cols, outputs) = match (source, exchange) {
+        (Source::Exchanged, Some(exchange)) => {
+            let Partitioning::Hash(hash_exprs, outputs) = exchange.partitioning() else {
+                return None;
+            };
+            if exchange.preserve_order() {
+                return None;
+            }
+            let mut hash_cols = vec![];
+            for expr in hash_exprs {
+                let column = expr.downcast_ref::<Column>()?;
+                if column.index() >= group_exprs.len() {
+                    return None;
+                }
+                hash_cols.push(column.index());
+            }
+            (hash_cols, *outputs)
         }
-        hash_cols.push(column.index());
+        _ => ((0..group_exprs.len()).collect(), 1),
+    };
+    if source == Source::States
+        && !group_exprs.iter().enumerate().all(|(i, expr)| {
+            expr.downcast_ref::<Column>()
+                .is_some_and(|c| c.index() == i)
+        })
+    {
+        return None;
     }
     // The hash of a key with a string is made of the exchange's, which must be of all of it.
     if string && hash_cols != (0..group_exprs.len()).collect::<Vec<_>>() {
         return None;
     }
 
-    let state_schema = partial.schema();
     // Match the partial states consumed by the ordinary final operator
     // on fallback, in lockstep with their expressions.
     let mut states = state_schema.fields().iter().skip(group_exprs.len());
@@ -627,7 +731,10 @@ pub(super) fn try_plan(agg: &AggregateExec, context: &TaskContext) -> Option<Fus
         // but let CASE evaluate the argument only for selected rows. This
         // also turns a filtered count(*) into a count of non-null values.
         // The original partial table already filters the states it hands over.
-        let arg = if let Some(filter) = &partial.filter_expr()[i] {
+        let arg = if let Some(filter) = partial.filter_expr()[i]
+            .as_ref()
+            .filter(|_| source != Source::States)
+        {
             case(None, vec![(Arc::clone(filter), arg)], None).ok()?
         } else {
             arg
@@ -802,13 +909,21 @@ pub(super) fn try_plan(agg: &AggregateExec, context: &TaskContext) -> Option<Fus
     if null_keys.is_none() && (strings > 1 || !extrema.is_empty()) {
         return None;
     }
-    let raw = (cfg.raw && !string && extrema.is_empty())
+    // The map of the groups with null keys takes no states, and the least or greatest strings
+    // of the groups are copied like keys.
+    if source != Source::Exchanged && (null_keys.is_none() || !extrema.is_empty()) {
+        return None;
+    }
+    let raw = (cfg.raw && source != Source::States && !string && extrema.is_empty())
         .then(|| raw_plan(&aggs, &input_schema))
         .flatten()
         .filter(|raw| raw.words < w);
 
     // The states of groups with a null key column go to partitions of their own.
-    let begins_own = cfg.own && cfg.preagg == Preagg::Auto && null_keys.is_some();
+    let begins_own = source == Source::Exchanged
+        && cfg.own
+        && cfg.preagg == Preagg::Auto
+        && null_keys.is_some();
     let ended = partial.group_counts.fused_left(partial);
     // When the ordinary table kept the groups last time, routing wide
     // states through phase two again saves little work. With many outputs the
@@ -816,13 +931,12 @@ pub(super) fn try_plan(agg: &AggregateExec, context: &TaskContext) -> Option<Fus
     // each task has into a small batch for each of them.
     if begins_own
         && cfg.remembers
-        && (has_decimal || (strings > 1 && *outputs < STRINGS_STAY_FUSED_OUTPUTS))
+        && (has_decimal || (strings > 1 && outputs < STRINGS_STAY_FUSED_OUTPUTS))
         && extrema.is_empty()
         && ended.is_some_and(|ended| !ended.left && ended.tries.is_none())
     {
         return None;
     }
-    let outputs = *outputs;
     let topk = agg
         .fused_topk
         .filter(|hint| {
@@ -848,20 +962,33 @@ pub(super) fn try_plan(agg: &AggregateExec, context: &TaskContext) -> Option<Fus
     // table already evaluates just the selected rows. Avoid repacking its
     // states unless statistics put the groups past the cache and suggest
     // at least as many distinct keys as one task reads rows.
-    if cfg.priors && partial.filter_expr().iter().any(Option::is_some) {
+    if source != Source::States
+        && cfg.priors
+        && partial.filter_expr().iter().any(Option::is_some)
+    {
         let estimate = estimate.as_ref()?;
         let tasks = input.output_partitioning().partition_count().max(1);
         if !estimate.many_groups || estimate.groups? < estimate.rows.div_ceil(tasks) {
             return None;
         }
     }
+    let streams = agg
+        .properties()
+        .output_partitioning()
+        .partition_count()
+        .max(1);
     let sub_bits = cfg
         .partition_bits
-        .saturating_sub(outputs.next_power_of_two().trailing_zeros())
+        .saturating_sub(streams.next_power_of_two().trailing_zeros())
         .min(12);
     let mut plan = FusedPlan {
         input,
-        partial: Arc::clone(exchange.input()),
+        source,
+        streams,
+        partial: match (source, exchange) {
+            (Source::Exchanged, Some(exchange)) => Arc::clone(exchange.input()),
+            _ => Arc::new(partial.clone()),
+        },
         schema,
         state_schema,
         group_exprs,
@@ -2034,6 +2161,18 @@ impl Shared {
         self.request_spill()
     }
 
+    /// Has the final aggregation of the plan take the rows instead.
+    fn fall_back(&self) {
+        self.stage.send_if_modified(|stage| {
+            let running = *stage == Stage::Running;
+            if running {
+                self.fallback.store(true, Ordering::Release);
+                *stage = Stage::Fallback;
+            }
+            running
+        });
+    }
+
     fn request_spill(&self) -> bool {
         let mut started = false;
         self.stage.send_if_modified(|stage| {
@@ -2267,8 +2406,30 @@ impl Fused {
             return Ok(held);
         }
         let plan = &self.plan;
+        let tasks = 0..plan.input.output_partitioning().partition_count();
+        let created = self.start(agg, tasks, None, context)?;
+        let mut taken = vec![false; plan.outputs];
+        if let Some(taken) = taken.get_mut(partition) {
+            *taken = true;
+        }
+        *run = taken
+            .iter()
+            .any(|taken| !*taken)
+            .then(|| (Arc::clone(&created), taken));
+        Ok(created)
+    }
+
+    /// Starts a run whose tasks read the partitions `tasks` of the input.
+    fn start(
+        &self,
+        agg: &AggregateExec,
+        tasks: Range<usize>,
+        mut handed: Option<Handed>,
+        context: &Arc<TaskContext>,
+    ) -> Result<Arc<Run>> {
+        let plan = &self.plan;
         let partitions = plan.partitions() * (1 + plan.nulls.is_some() as usize);
-        let inputs = plan.input.output_partitioning().partition_count();
+        let inputs = tasks.len();
         let (stage_sender, stage) = watch::channel(if inputs == 0 {
             Stage::Done
         } else {
@@ -2296,7 +2457,7 @@ impl Fused {
             dropped: AtomicUsize::new(0),
             fallback_bytes: match context.memory_pool().memory_limit() {
                 MemoryLimit::Finite(limit) => {
-                    FALLBACK_BYTES.min(limit / 2 / inputs.max(1))
+                    FALLBACK_BYTES.min(limit / 2 / plan.sharers().max(1))
                 }
                 MemoryLimit::Infinite | MemoryLimit::Unknown => FALLBACK_BYTES,
             },
@@ -2346,7 +2507,7 @@ impl Fused {
         let remaining = Arc::new(AtomicUsize::new(inputs));
         let mut pending: Vec<BoxFuture<'static, ()>> = vec![];
         let mut begin = vec![];
-        for partition in 0..inputs {
+        for partition in tasks {
             let metrics = agg.metrics.clone();
             let mut guard = Done {
                 remaining: Arc::clone(&remaining),
@@ -2359,13 +2520,20 @@ impl Fused {
             let batch_size = context.session_config().batch_size().max(1);
             let shared = Arc::clone(&shared);
             let context = Arc::clone(context);
+            let handed = handed.take();
             let (sender, begun) = oneshot::channel();
             begin.push(sender);
             pending.push(Box::pin(async move {
                 let failed = Arc::clone(&shared);
                 // Each task executes its input and makes its own table, so that this is done
                 // on as many cores as there are tasks.
-                let input = plan.input.execute(partition, Arc::clone(&context));
+                let (input, first) = match handed {
+                    Some(handed) => {
+                        (Ok(handed.input), Some((handed.states, handed.reservation)))
+                    }
+                    None => (plan.input.execute(partition, Arc::clone(&context)), None),
+                };
+                let input = input.map(|input| TaskInput { first, input });
                 if begun.await.is_err() {
                     return;
                 }
@@ -2451,14 +2619,6 @@ impl Fused {
         if tokio::runtime::Handle::try_current().is_ok() {
             created.spawn();
         }
-        let mut taken = vec![false; plan.outputs];
-        if let Some(taken) = taken.get_mut(partition) {
-            *taken = true;
-        }
-        *run = taken
-            .iter()
-            .any(|taken| !*taken)
-            .then(|| (Arc::clone(&created), taken));
         Ok(created)
     }
 
@@ -2469,6 +2629,17 @@ impl Fused {
         context: &Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
         let run = self.run(agg, partition, context)?;
+        self.stream(run, agg, partition, context)
+    }
+
+    /// The groups that `run` makes of output partition `partition`.
+    fn stream(
+        &self,
+        run: Arc<Run>,
+        agg: &AggregateExec,
+        partition: usize,
+        context: &Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream> {
         let plan = Arc::clone(&self.plan);
         let batch_size = context.session_config().batch_size().max(1);
         let baseline = BaselineMetrics::new(&agg.metrics, partition);
@@ -2481,6 +2652,11 @@ impl Fused {
         let direct_rows =
             MetricBuilder::new(&agg.metrics).global_counter("fused_direct_merge_rows");
         let final_agg = agg.clone();
+        // The output partition among those of the run.
+        let output = match plan.source {
+            Source::Exchanged => partition,
+            Source::States => 0,
+        };
         let context = Arc::clone(context);
         let reader = Reader {
             run: Arc::clone(&run),
@@ -2504,7 +2680,7 @@ impl Fused {
                 let input = states_stream(
                     Arc::clone(&run),
                     Arc::clone(&plan),
-                    partition,
+                    output,
                     batch_size,
                 );
                 let mut output = FinalHashAggregateStream::new_with_input(
@@ -2533,7 +2709,7 @@ impl Fused {
             // The rows without a null key column, then those with.
             for plan in std::iter::once(&plan).chain(&plan.nulls) {
                 let mut phase2 = Phase2::for_output(Arc::clone(plan), &held);
-                let first = plan.first_partition() + partition * subs;
+                let first = plan.first_partition() + output * subs;
                 // The strings of the groups carried from one part to the next.
                 let mut strings = vec![];
                 for part in first..first + subs {
@@ -2611,7 +2787,7 @@ impl Fused {
             side_groups(
                 &run.shared.side.lock(),
                 &plan,
-                partition,
+                output,
                 batch_size,
                 false,
                 &mut batches,
@@ -2625,6 +2801,37 @@ impl Fused {
         });
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
     }
+}
+
+/// What a task of phase 1 reads.
+struct TaskInput {
+    /// States that come first, if any, and their memory.
+    first: Option<(Option<RecordBatch>, MemoryReservation)>,
+    input: SendableRecordBatchStream,
+}
+
+/// What an ordinary aggregation hands over: see [`Handover`].
+pub(super) struct Handed {
+    /// The states of the groups its table held.
+    pub(super) states: Option<RecordBatch>,
+    /// The memory of `states`.
+    pub(super) reservation: MemoryReservation,
+    /// The rest of its input.
+    pub(super) input: SendableRecordBatchStream,
+}
+
+/// Goes on with partition `partition` of `agg`, of which `plan` is the fused plan, from where
+/// `handed` left it.
+pub(super) fn go_on(
+    plan: FusedPlan,
+    agg: &AggregateExec,
+    partition: usize,
+    context: &Arc<TaskContext>,
+    handed: Handed,
+) -> Result<SendableRecordBatchStream> {
+    let fused = Fused::new(plan);
+    let run = fused.start(agg, partition..partition + 1, Some(handed), context)?;
+    fused.stream(run, agg, partition, context)
 }
 
 /// The groups with null keys that the exchange would send to `partition`, as batches of results
@@ -3182,6 +3389,13 @@ const OWN_HIT_INVERSE: usize = 2;
 /// see whether they find their groups there.
 const OWN_TRY_ROWS: usize = 1 << 14;
 
+/// One group in this many tells how often the groups of states recur, once it has this many
+/// rows and the states take [`Tuning::recur_bytes`]. A run whose groups recur more often than
+/// [`MOST_RECUR`] times goes back to the final aggregation of the plan.
+const RECUR_SAMPLE: u64 = 1 << 10;
+const RECUR_ROWS: usize = 1 << 8;
+const MOST_RECUR: usize = 4;
+
 /// The rows after which a task in the partial aggregation of the plan first sees whether
 /// they start so many groups that it leaves: [`OWN_FIRST_PERMILLE`] in a thousand.
 const OWN_FIRST_ROWS: usize = 1 << 15;
@@ -3519,6 +3733,10 @@ struct Phase1<const K: usize> {
     table_bytes: usize,
     /// The rows of input so far.
     seen: usize,
+    /// The hashes of a sample of the groups sent as states, and their rows: see
+    /// [`Self::recurs`].
+    sample: HashSet<u64>,
+    sampled: usize,
 }
 
 impl<const K: usize> Phase1<K> {
@@ -3528,7 +3746,7 @@ impl<const K: usize> Phase1<K> {
         let stride = plan.stride();
         let table_bytes = slots_bytes(cap, stride) + partitions * 144;
         shared.reservation.grow(table_bytes);
-        let inputs = plan.input.output_partitioning().partition_count();
+        let inputs = plan.sharers();
         Self {
             block_credit: BlockCredit::new(inputs, shared.fallback_bytes),
             shared,
@@ -3572,6 +3790,8 @@ impl<const K: usize> Phase1<K> {
             judged: None,
             own: None,
             began_own: false,
+            sample: HashSet::new(),
+            sampled: 0,
             recheck_after: None,
             side: HashMap::new(),
             nulls: None,
@@ -3713,6 +3933,12 @@ impl<const K: usize> Phase1<K> {
         self.metrics.rows.add(rows);
         self.seen += rows;
         if self.own_batch(batch)? {
+            return Ok(());
+        }
+        if plan.source == Source::States {
+            self.exchange_hashes.clear();
+            self.states(batch)?;
+            self.recurs();
             return Ok(());
         }
         let groups = plan
@@ -3939,6 +4165,34 @@ impl<const K: usize> Phase1<K> {
             self.recheck_after = Some(own.rows.max(OWN_FIRST_ROWS));
         }
         own.reservation.resize(bytes);
+        self.states(&states)
+    }
+
+    /// Sees how often the groups of the states sent to the partitions recur, by the groups of
+    /// one hash in [`RECUR_SAMPLE`]: where that is often, a table of the groups takes much
+    /// less memory than their states do.
+    fn recurs(&mut self) {
+        if self.plan.source != Source::States || self.fallback || self.spilling {
+            return;
+        }
+        for hash in &self.exchange_hashes {
+            // The low bits chose the partition of the input.
+            if (hash >> 32) % RECUR_SAMPLE == 0 {
+                self.sampled += 1;
+                self.sample.insert(*hash);
+            }
+        }
+        if self.held >= self.plan.tuning.recur_bytes
+            && self.sampled >= RECUR_ROWS
+            && self.sampled > MOST_RECUR * self.sample.len()
+        {
+            self.shared.fall_back();
+        }
+    }
+
+    /// Sends a batch of states, as the partial aggregation of the plan makes them, to the
+    /// partitions of their groups.
+    fn states(&mut self, states: &RecordBatch) -> Result<()> {
         let plan = Arc::clone(&self.plan);
         let keys = plan.group_exprs.len();
         let mut columns = states.columns()[keys..].iter();
@@ -5141,7 +5395,7 @@ fn aggregate_args(
 
 async fn phase1<const K: usize>(
     plan: Arc<FusedPlan>,
-    mut input: SendableRecordBatchStream,
+    TaskInput { first, mut input }: TaskInput,
     own: Option<Own>,
     shared: Arc<Shared>,
     senders: &[DistributionSender<RecordBatch>],
@@ -5153,6 +5407,13 @@ async fn phase1<const K: usize>(
     let mut phase = Phase1::<K>::new(Arc::clone(&plan), Arc::clone(&shared), metrics);
     phase.began_own = own.is_some();
     phase.own = own;
+    if let Some((states, reservation)) = first {
+        if let Some(states) = states {
+            let _timer = time.timer();
+            phase.states(&states)?;
+        }
+        drop(reservation);
+    }
     while let Some(batch) = input.next().await.transpose()? {
         let sends = {
             let _timer = time.timer();
@@ -5196,8 +5457,7 @@ async fn phase1<const K: usize>(
             phase.sends();
         }
         phase.flush_all();
-        let inputs = plan.input.output_partitioning().partition_count();
-        shared.sent_all(inputs, read.value(), sent.value());
+        shared.sent_all(plan.tasks(), read.value(), sent.value());
         phase.fallback
     };
     if sends {
@@ -6785,7 +7045,8 @@ mod spill {
             {
                 return None;
             }
-            let (limit, target) = limits(context, plan.outputs, plan.tuning.replay_bytes);
+            let outputs = plan.streams;
+            let (limit, target) = limits(context, outputs, plan.tuning.replay_bytes);
             Some(Self {
                 layout: OnceLock::new(),
                 limit,
@@ -6795,8 +7056,9 @@ mod spill {
                     disk,
                     metrics: SpillMetrics::new(metrics, 0),
                     target,
-                    whole: share(limit, plan.outputs),
-                    capacity: (limit / 8 / (2 * plan.partitions())).clamp(512, 64 << 10),
+                    whole: share(limit, outputs),
+                    capacity: (limit / 8 / (2 * plan.subs() * outputs))
+                        .clamp(512, 64 << 10),
                 }),
             })
         }

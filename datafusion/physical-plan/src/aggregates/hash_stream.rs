@@ -28,6 +28,7 @@ use super::aggregate_hash_table::{
     AggregateHashTable, ClusteredAggregateTableMetrics, FinalMarker, PartialMarker,
     PartialSkipMarker, SingleMarker,
 };
+use super::fused;
 use super::group_counts::GroupCounts;
 use super::grouping_set_states::GroupingSetStates;
 use super::order::GroupClusteringMode;
@@ -360,6 +361,73 @@ pub(crate) struct FinalHashAggregateStream {
     /// Whether the aggregation is a single aggregation, whose spilled partitions are aggregated
     /// by its final counterpart.
     single: bool,
+    /// Whether to hand over to the fused aggregation, until that is decided.
+    handover: Option<Box<Handover>>,
+    /// The fused aggregation that goes on, once it took over.
+    fused: Option<SendableRecordBatchStream>,
+}
+
+/// Where the table of a final aggregation grows past the cache while most of its
+/// input starts new groups, each row costs a cache miss or more there. The fused aggregation
+/// partitions such rows first, to aggregate each partition in the cache: the table then hands
+/// it its groups, as states, and the rest of the input. An aggregation of fewer groups, or one
+/// that spilled, never gets to that.
+struct Handover {
+    agg: AggregateExec,
+    context: Arc<TaskContext>,
+    /// The rows and the groups when the table was last looked at, and the rows since.
+    rows: usize,
+    groups: usize,
+    /// The groups at which to look at the table again.
+    look_at: usize,
+}
+
+/// The table hands over where at least one row in this many since the last look, when it held
+/// half as many groups, starts a group.
+const HANDOVER_INVERSE: usize = 2;
+/// The groups past which a table that reduces its input more than that stays for good.
+const HANDOVER_MOST: usize = 32 * CACHED_GROUPS;
+
+impl Handover {
+    fn new(agg: &AggregateExec, context: &Arc<TaskContext>) -> Option<Box<Self>> {
+        let on = context
+            .session_config()
+            .options()
+            .execution
+            .fused_aggregation
+            && agg.group_by().is_single()
+            && agg.limit_options().is_none();
+        on.then(|| {
+            Box::new(Self {
+                agg: agg.clone(),
+                context: Arc::clone(context),
+                rows: 0,
+                groups: 0,
+                look_at: context
+                    .session_config()
+                    .get_extension::<fused::Tuning>()
+                    .map_or(CACHED_GROUPS, |tuning| tuning.go_on_groups),
+            })
+        })
+    }
+
+    /// Counts `rows` more rows, with which the table holds `groups` groups. Returns whether it
+    /// hands over now, and `None` once it never will.
+    fn after(&mut self, rows: usize, groups: usize) -> Option<bool> {
+        self.rows += rows;
+        if groups <= self.look_at {
+            return Some(false);
+        }
+        if (groups - self.groups) * HANDOVER_INVERSE >= self.rows {
+            return Some(true);
+        }
+        (groups < HANDOVER_MOST).then(|| {
+            self.rows = 0;
+            self.groups = groups;
+            self.look_at = 2 * groups;
+            false
+        })
+    }
 }
 
 /// A reservation that passes from one aggregation of spilled partitions to the next.
@@ -1082,7 +1150,9 @@ impl FinalHashAggregateStream {
         debug_assert_eq!(agg.group_clustering_mode, GroupClusteringMode::None);
 
         let input = agg.input.execute(partition, Arc::clone(context))?;
-        Self::new_with_input(agg, context, partition, input)
+        let mut stream = Self::new_with_input(agg, context, partition, input)?;
+        stream.handover = Handover::new(agg, context);
+        Ok(stream)
     }
 
     /// Builds the stream over `input` instead of executing the plan's input.
@@ -1315,6 +1385,8 @@ impl FinalHashAggregateStream {
             reclaimer,
             states: None,
             single: false,
+            handover: None,
+            fused: None,
         })
     }
 
@@ -1340,6 +1412,14 @@ impl FinalHashAggregateStream {
             let (hash_table, spill_context) =
                 self.consume_input((hash_table, spill_context)).await?;
             self.close_input();
+            if let Some(mut stream) = self.fused.take() {
+                drop((hash_table, spill_context));
+                // It counts its output itself.
+                while let Some(batch) = stream.next().await.transpose()? {
+                    emitter.emit(batch).await;
+                }
+                return Ok(());
+            }
 
             match spill_context {
                 // - If spilled before, perform merging spill runs
@@ -1390,6 +1470,48 @@ impl FinalHashAggregateStream {
             );
             self.input = states.into_stream(input);
         }
+    }
+
+    /// After `rows` rows, hands the table's groups and the rest of the input over to the fused
+    /// aggregation if that does better: see [`Handover`]. Returns whether it did.
+    fn hands_over(&mut self, table: &mut FinalTable, rows: usize) -> Result<bool> {
+        let Some(handover) = &mut self.handover else {
+            return Ok(false);
+        };
+        match handover.after(rows, table.building_group_count()) {
+            Some(false) => return Ok(false),
+            Some(true) => {}
+            None => {
+                self.handover = None;
+                return Ok(false);
+            }
+        }
+        let Some(handover) = self.handover.take() else {
+            return Ok(false);
+        };
+        let Some(plan) = fused::try_go_on(&handover.agg, &handover.context) else {
+            return Ok(false);
+        };
+        let states = table.take_state_batch()?;
+        let reservation = self.reservation.take();
+        reservation.resize(states.as_ref().map_or(0, get_record_batch_memory_size));
+        let input_schema = self.input.schema();
+        let input = std::mem::replace(
+            &mut self.input,
+            Box::pin(EmptyRecordBatchStream::new(input_schema)),
+        );
+        self.fused = Some(fused::go_on(
+            plan,
+            &handover.agg,
+            self.partition,
+            &handover.context,
+            fused::Handed {
+                states,
+                reservation,
+                input,
+            },
+        )?);
+        Ok(true)
     }
 
     fn close_input(&mut self) {
@@ -1599,6 +1721,12 @@ impl FinalHashAggregateStream {
                     .as_ref()
                     .is_some_and(PartitionSpill::any_spilled);
             if self.hit_soft_group_limit(hash_table) && !spilled {
+                break;
+            }
+            if spilled {
+                self.handover = None;
+            }
+            if self.hands_over(hash_table, batch.num_rows())? {
                 break;
             }
 
