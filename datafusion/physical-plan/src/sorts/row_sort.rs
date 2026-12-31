@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-//! Sorts batches by several keys in the row format.
+//! Sorts batches by packed keys, or by several keys in the row format.
 
 use std::sync::Arc;
 
@@ -12,6 +12,8 @@ use arrow::datatypes::{DataType, Schema};
 use arrow::row::{RowConverter, Rows, SortField};
 use datafusion_common::Result;
 use datafusion_physical_expr_common::sort_expr::LexOrdering;
+
+use crate::sorts::packed_sort::{PackedKeys, can_pack};
 
 /// Whether [`sort_to_indices`] compares rows of `expr` in the row format.
 ///
@@ -43,6 +45,15 @@ fn has_row_format<'a>(data_types: impl ExactSizeIterator<Item = &'a DataType>) -
 
 /// The indices that sort the rows of `columns`. Equal rows are in any order.
 pub(super) fn sort_to_indices(columns: &[SortColumn]) -> Result<UInt32Array> {
+    if columns
+        .iter()
+        .all(|column| can_pack(column.values.data_type()))
+        && let Some(keys) = PackedKeys::try_new(&[columns.to_vec()])?
+    {
+        let order = keys.into_sorter().finish();
+        let rows = order.rows(0..order.len());
+        return Ok(rows.into_iter().map(|(_, row)| row as u32).collect());
+    }
     if !has_row_format(columns.iter().map(|column| column.values.data_type())) {
         return Ok(lexsort_to_indices(columns, None)?);
     }
