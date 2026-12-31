@@ -608,7 +608,7 @@ impl ExternalSorter {
             // workspace so another sorter can start while this stream is alive.
             self.merge_pool.release_unused();
             self.merge_reservation.free();
-            self.in_mem_sort_stream(true, true).await
+            self.in_mem_sort_stream(true).await
         }
     }
 
@@ -728,13 +728,7 @@ impl ExternalSorter {
         // make spilling fail if another task consumes it or our share shrinks.
         self.merge_reservation.free();
 
-        let mut sorted_stream = self
-            .in_mem_sort_stream(
-                false,
-                // No coalescing on the spill path: it raises per-run peak memory.
-                false,
-            )
-            .await?;
+        let mut sorted_stream = self.in_mem_sort_stream(false).await?;
         // After `in_mem_sort_stream()` is constructed, all `in_mem_batches` is taken
         // to construct a globally sorted stream.
         assert_or_internal_err!(
@@ -851,12 +845,13 @@ impl ExternalSorter {
     ///
     ///   in_mem_batches
     /// ```
-    /// `coalesce_runs` merges buffered batches into fewer, larger sorted runs to
-    /// reduce merge fan-in. Disabled on the spill path to keep peak memory low.
+    /// Buffered batches are coalesced into fewer, larger runs to reduce the merge's fan-in.
+    /// Copying a run takes a small part of the buffered memory for a moment, on the spill path
+    /// too, where memory is short: a merge of one run per batch would hold the keys of all
+    /// buffered rows at once, which is more.
     async fn in_mem_sort_stream(
         &mut self,
         is_output_stream: bool,
-        coalesce_runs: bool,
     ) -> Result<SendableRecordBatchStream> {
         if self.in_mem_batches.is_empty() {
             let empty_stream =
@@ -905,8 +900,8 @@ impl ExternalSorter {
         // sort are left as one run per batch: the row-format merge of many small
         // runs beats sorting a few large runs with that comparator.
         let batches = std::mem::take(&mut self.in_mem_batches);
-        let coalesce_runs = coalesce_runs
-            && (self.expr.len() == 1 || sorts_by_rows(&self.expr, &self.schema)?);
+        let coalesce_runs =
+            self.expr.len() == 1 || sorts_by_rows(&self.expr, &self.schema)?;
         let runs = if coalesce_runs {
             self.coalesce_in_mem_batches_into_runs(batches)?
         } else {
