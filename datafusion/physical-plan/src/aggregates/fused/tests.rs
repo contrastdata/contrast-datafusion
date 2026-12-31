@@ -2845,6 +2845,60 @@ async fn fused_streams_reducing_partials_before_spilling() -> Result<()> {
     Ok(())
 }
 
+/// A short reducing prefix is followed by unique keys, with or without
+/// one hot key. The hot key keeps the local table active. Only the
+/// input that bypasses the table should invalidate the early sample.
+#[tokio::test]
+async fn fused_spills_after_a_reducing_prefix_stops_reducing() -> Result<()> {
+    for hot_key in [false, true] {
+        let mut case = null_keys(&[DataType::Int64], 4000, 1, u32::MAX)?;
+        case.aggregates.truncate(1); // COUNT(*)
+        case.tuning.probe_rows = 1000;
+        case.tuning.min_hit_inverse = if hot_key { 8 } else { 2 };
+        case.tuning.remembers = false;
+        case.rows = 320_000;
+        let mut next_key = 1000_i64;
+        for partition in &mut case.partitions {
+            let mut columns = partition[0].columns().to_vec();
+            partition.clear();
+            for batch in 0..80 {
+                columns[0] = Arc::new(Int64Array::from_iter_values((0..1000).map(|i| {
+                    if batch == 0 {
+                        i % 600
+                    } else if hot_key && i % 4 == 0 {
+                        0
+                    } else {
+                        next_key += 1;
+                        next_key
+                    }
+                })));
+                partition.push(RecordBatch::try_new(
+                    Arc::clone(&case.schema),
+                    columns.clone(),
+                )?);
+            }
+        }
+        let expected = run(&case.plan()?, &context(session(8192, None))).await?;
+        let task = limited(session(8192, Some(&case.tuning)), 4 << 20)?;
+        let plan = case.plan()?;
+        let ran = run(&plan, &task).await?;
+        assert!(ran.fused);
+        assert_eq!(rows_of(&plan, "fused_own_rows"), 4000);
+        if hot_key {
+            assert_eq!(rows_of(&plan, "fused_passed_rows"), 0);
+            assert_eq!(ran.fallbacks, case.outputs);
+        } else {
+            assert!(rows_of(&plan, "fused_passed_rows") > case.rows / 2);
+            assert_eq!(ran.fallbacks, 0);
+            assert!(plan.metrics().unwrap().spilled_bytes().unwrap_or(0) > 0);
+        }
+        assert_eq!(ran.partitions, expected.partitions);
+        assert_eq!(task.memory_pool().reserved(), 0);
+        assert_eq!(task.runtime_env().disk_manager.used_disk_space(), 0);
+    }
+    Ok(())
+}
+
 #[test]
 fn streaming_budget_includes_finished_tasks_and_largest_partial() -> Result<()> {
     let case = null_keys(&[DataType::Utf8View], 4000, 100, 10)?;
@@ -2871,6 +2925,12 @@ fn streaming_budget_includes_finished_tasks_and_largest_partial() -> Result<()> 
     assert!(spill.prefers_streaming(bytes, 2 * bytes));
     assert!(!spill.prefers_streaming(bytes, 2 * bytes - 1));
     assert!(!spill.prefers_streaming(bytes + 1, 4 * bytes));
+
+    // Another task can finish its reducing partial after the estimate
+    // was invalidated. Its sample cannot make streaming look safe again.
+    spill.invalidate_partial();
+    spill.observe_partial(4 * groups, groups, bytes);
+    assert!(!spill.prefers_streaming(0, 4 * bytes));
     Ok(())
 }
 
