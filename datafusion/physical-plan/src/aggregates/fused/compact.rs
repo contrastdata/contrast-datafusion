@@ -23,6 +23,7 @@ use datafusion_common::Result;
 use parking_lot::Mutex;
 
 use super::{FusedPlan, PartBuf, Phase2, Shared};
+use crate::coop::TimeSlice;
 use crate::metrics::{Count, Time};
 
 /// A round that frees less than one byte in this many held is the last.
@@ -114,6 +115,7 @@ pub(super) async fn compact(
         return Ok(());
     };
     let first = shared.handed.load(Ordering::Acquire);
+    let mut slice = TimeSlice::begin();
     for plan in std::iter::once(plan).chain(&plan.nulls) {
         let count = plan.partitions();
         for index in 0..count {
@@ -123,7 +125,7 @@ pub(super) async fn compact(
             timer.done();
             if compacted {
                 // The readers of other queries share the threads.
-                tokio::task::yield_now().await;
+                slice.give_way().await;
             }
         }
     }
