@@ -241,6 +241,7 @@ impl DecoderProjection {
                 None => reassign_expr_columns(expr, &input_schema),
             }
         })?;
+        drop(positions);
         let projector = rebased_projection.make_projector(&input_schema)?;
         let filter = filter
             .map(|filter| BatchFilter::try_new(filter, &stream_schema))
