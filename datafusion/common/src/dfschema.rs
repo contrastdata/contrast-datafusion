@@ -327,9 +327,9 @@ impl DFSchema {
             return;
         }
 
-        let self_fields: HashSet<(Option<&TableReference>, &FieldRef)> =
+        let self_fields: crate::HashSet<(Option<&TableReference>, &FieldRef)> =
             self.iter().collect();
-        let self_unqualified_names: HashSet<&str> = self
+        let self_unqualified_names: crate::HashSet<&str> = self
             .inner
             .fields
             .iter()

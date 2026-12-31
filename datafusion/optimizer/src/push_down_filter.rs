@@ -27,11 +27,9 @@
 //! [`PushDownLeafProjections`]: crate::extract_leaf_expressions::PushDownLeafProjections
 
 use datafusion_expr::logical_plan::MaterializedCtePlan;
-use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use arrow::datatypes::DataType;
-use indexmap::IndexSet;
 use itertools::Itertools;
 use log::{Level, debug, log_enabled};
 
@@ -40,8 +38,8 @@ use datafusion_common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
 };
 use datafusion_common::{
-    Column, DFSchema, Result, ScalarValue, assert_eq_or_internal_err, internal_err,
-    plan_err, qualified_name,
+    Column, DFSchema, HashMap, HashSet, IndexSet, Result, ScalarValue,
+    assert_eq_or_internal_err, internal_err, plan_err, qualified_name,
 };
 use datafusion_expr::expr::WindowFunction;
 use datafusion_expr::expr_rewriter::replace_col;
@@ -1024,7 +1022,7 @@ impl OptimizerRule for PushDownFilter {
                     }
                 }
 
-                let mut accum: HashSet<Column> = HashSet::new();
+                let mut accum = std::collections::HashSet::<Column>::new();
                 for predicate in predicates {
                     // collect all the Expr::Column in predicate recursively
                     accum.clear();

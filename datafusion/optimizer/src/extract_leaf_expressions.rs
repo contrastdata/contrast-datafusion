@@ -54,13 +54,14 @@
 //! [`PushDownFilter`]: crate::push_down_filter::PushDownFilter
 //! [`OptimizeProjections`]: crate::optimize_projections::OptimizeProjections
 
-use indexmap::{IndexMap, IndexSet};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use datafusion_common::alias::AliasGenerator;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion_common::{Column, DFSchema, Result, qualified_name};
+use datafusion_common::{
+    Column, DFSchema, HashMap, HashSet, IndexMap, IndexSet, Result, qualified_name,
+};
 use datafusion_expr::logical_plan::LogicalPlan;
 use datafusion_expr::{Expr, ExpressionPlacement, Projection};
 
@@ -312,11 +313,10 @@ fn extract_from_plan(
         .collect();
 
     // Build per-input column sets for routing expressions to the correct input
-    let input_column_sets: Vec<std::collections::HashSet<ColumnReference>> =
-        input_schemas
-            .iter()
-            .map(|schema| schema_columns(schema.as_ref()))
-            .collect();
+    let input_column_sets: Vec<HashSet<ColumnReference>> = input_schemas
+        .iter()
+        .map(|schema| schema_columns(schema.as_ref()))
+        .collect();
 
     // Transform expressions via map_expressions with routing
     let transformed = plan.map_expressions(|expr| {
@@ -370,7 +370,7 @@ fn extract_from_plan(
 /// in both sides of a join).
 fn find_owning_input(
     expr: &Expr,
-    input_column_sets: &[std::collections::HashSet<ColumnReference>],
+    input_column_sets: &[HashSet<ColumnReference>],
 ) -> Option<usize> {
     let mut found = None;
     for (idx, cols) in input_column_sets.iter().enumerate() {
@@ -390,7 +390,7 @@ fn find_owning_input(
 fn routing_extract(
     expr: Expr,
     extractors: &mut [LeafExpressionExtractor],
-    input_column_sets: &[std::collections::HashSet<ColumnReference>],
+    input_column_sets: &[HashSet<ColumnReference>],
 ) -> Result<Transformed<Expr>> {
     expr.transform_down(|e| {
         // Skip expressions already aliased with extracted expression pattern
@@ -618,8 +618,8 @@ struct LeafExpressionExtractor<'a> {
 impl<'a> LeafExpressionExtractor<'a> {
     fn new(input_schema: &'a DFSchema, alias_generator: &'a Arc<AliasGenerator>) -> Self {
         Self {
-            extracted: IndexMap::new(),
-            columns_needed: IndexSet::new(),
+            extracted: IndexMap::default(),
+            columns_needed: IndexSet::default(),
             input_schema,
             alias_generator,
         }
@@ -767,7 +767,7 @@ fn build_extraction_projection_impl(
         // every expression of `existing`, so the parent can still read each of
         // these names, and a pass-through column that carries one of them makes
         // the output schema ambiguous.
-        let output_names: std::collections::HashSet<&str> = existing
+        let output_names: HashSet<&str> = existing
             .schema
             .fields()
             .iter()
@@ -926,7 +926,7 @@ fn merge_would_duplicate_kept_expr(
     // Columns whose `KeepInPlace` definition must stay put; inlining one would
     // duplicate a compute-once expression. Plain columns, pushable exprs, and
     // literals are all cheap to duplicate, so only `KeepInPlace` counts.
-    let kept_columns: std::collections::HashSet<String> = child
+    let kept_columns: HashSet<String> = child
         .schema
         .iter()
         .zip(child.expr.iter())
@@ -946,7 +946,7 @@ fn merge_would_duplicate_kept_expr(
     // same kept column twice still inlines one copy, so count each pair at most
     // once per column.
     let mut usage: HashMap<String, usize> = HashMap::new();
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen: HashSet<String> = HashSet::new();
     for (expr, _alias) in pairs {
         seen.clear();
         for col in expr.column_refs() {
@@ -1328,14 +1328,14 @@ fn route_to_inputs(
     pairs: &[(Expr, String)],
     columns: &IndexSet<Column>,
     node: &LogicalPlan,
-    input_column_sets: &[std::collections::HashSet<ColumnReference>],
+    input_column_sets: &[HashSet<ColumnReference>],
     input_schemas: &[Arc<DFSchema>],
 ) -> Result<Option<Vec<ExtractionTarget>>> {
     let num_inputs = input_schemas.len();
     let mut per_input: Vec<ExtractionTarget> = (0..num_inputs)
         .map(|_| ExtractionTarget {
             pairs: vec![],
-            columns: IndexSet::new(),
+            columns: IndexSet::default(),
         })
         .collect();
 
@@ -1435,7 +1435,7 @@ fn try_push_into_inputs(
     // Build per-input schemas and column sets for routing
     let input_schemas: Vec<Arc<DFSchema>> =
         inputs.iter().map(|i| Arc::clone(i.schema())).collect();
-    let input_column_sets: Vec<std::collections::HashSet<ColumnReference>> =
+    let input_column_sets: Vec<HashSet<ColumnReference>> =
         input_schemas.iter().map(|s| schema_columns(s)).collect();
 
     // Route pairs and columns to the appropriate inputs
@@ -4001,7 +4001,7 @@ mod tests {
             vec![keep_in_place_udf(col("user")).alias("k"), col("id")],
             Arc::new(scan),
         )?;
-        let no_columns = IndexSet::new();
+        let no_columns = IndexSet::default();
 
         // One reference site: the merge inlines one copy, so it is free.
         let one_site = vec![(

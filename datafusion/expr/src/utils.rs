@@ -21,13 +21,12 @@ use datafusion_common::tree_node::{
 };
 use datafusion_common::utils::get_at_indices;
 use datafusion_common::{
-    Column, DFSchema, DFSchemaRef, DataFusionError, Diagnostic, HashMap, Result, Span,
-    TableReference, internal_err, plan_datafusion_err, plan_err,
+    Column, DFSchema, DFSchemaRef, DataFusionError, Diagnostic, HashMap, IndexSet,
+    Result, Span, TableReference, internal_err, plan_datafusion_err, plan_err,
 };
 
 #[cfg(not(feature = "sql"))]
 use crate::sql::{ExceptSelectItem, ExcludeSelectItem, Ident, ObjectName};
-use indexmap::IndexSet;
 #[cfg(feature = "sql")]
 use sqlparser::ast::{ExceptSelectItem, ExcludeSelectItem, Ident, ObjectName};
 
@@ -849,7 +848,7 @@ fn find_exprs_in_exprs<'a, F>(
 where
     F: Fn(&Expr) -> bool,
 {
-    let mut found = IndexSet::new();
+    let mut found = IndexSet::default();
     for expr in exprs {
         collect_exprs_in_expr(expr, test_fn, &mut found);
     }

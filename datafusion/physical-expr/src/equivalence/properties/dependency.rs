@@ -11,7 +11,7 @@ use crate::{LexOrdering, PhysicalSortExpr};
 
 use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
 
-use indexmap::{IndexMap, IndexSet};
+use datafusion_common::{IndexMap, IndexSet};
 use itertools::Itertools;
 
 // A list of sort expressions that can be calculated from a known set of
@@ -76,7 +76,7 @@ pub struct DependencyEnumerator<'a> {
 impl<'a> DependencyEnumerator<'a> {
     pub fn new() -> Self {
         Self {
-            seen: IndexMap::new(),
+            seen: IndexMap::default(),
         }
     }
 
@@ -265,7 +265,7 @@ pub fn referred_dependencies(
     source: &Arc<dyn PhysicalExpr>,
 ) -> Vec<Dependencies> {
     // Associate `PhysicalExpr`s with `PhysicalSortExpr`s that contain them:
-    let mut expr_to_sort_exprs = IndexMap::<_, Dependencies>::new();
+    let mut expr_to_sort_exprs = IndexMap::<_, Dependencies>::default();
     for sort_expr in dependency_map
         .keys()
         .filter(|sort_expr| expr_refers(source, &sort_expr.expr))

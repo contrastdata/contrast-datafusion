@@ -4,7 +4,6 @@
 
 //! Expression rewriter
 
-use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fmt::Debug;
 use std::sync::Arc;
@@ -16,7 +15,7 @@ use crate::{Expr, ExprSchemable, LogicalPlan};
 use datafusion_common::TableReference;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
-use datafusion_common::{Column, DFSchema, Result};
+use datafusion_common::{Column, DFSchema, HashMap, Result};
 
 mod guarantees;
 pub use guarantees::GuaranteeRewriter;

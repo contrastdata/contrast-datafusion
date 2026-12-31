@@ -18,13 +18,14 @@
 //! `false` so that later rules can prune the plan they filter.
 
 use super::utils::{is_false, is_null};
-use datafusion_common::{Column, DataFusionError, Result, ScalarValue, internal_err};
+use datafusion_common::{
+    Column, DataFusionError, IndexSet, Result, ScalarValue, internal_err,
+};
 use datafusion_expr::expr::InList;
 use datafusion_expr::utils::{
     conjunction, disjunction, split_binary_owned, split_conjunction_owned,
 };
 use datafusion_expr::{BinaryExpr, Expr, Operator, in_list, lit};
-use indexmap::IndexSet;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 

@@ -7,7 +7,9 @@
 //! and `FULL` to `LEFT`/`RIGHT`/`INNER`).
 use crate::push_down_filter::replace_cols_by_name;
 use crate::{OptimizerConfig, OptimizerRule};
-use datafusion_common::{Column, DFSchema, NullEquality, Result, qualified_name};
+use datafusion_common::{
+    Column, DFSchema, HashMap, NullEquality, Result, qualified_name,
+};
 use datafusion_expr::logical_plan::{Join, JoinType, LogicalPlan, Projection};
 use datafusion_expr::utils::conjunction;
 use datafusion_expr::{Expr, Filter, Operator};
@@ -15,7 +17,6 @@ use datafusion_expr::{Expr, Filter, Operator};
 use crate::optimizer::ApplyOrder;
 use datafusion_common::tree_node::Transformed;
 use datafusion_expr::expr::{BinaryExpr, Cast, InList, Like, TryCast};
-use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Attempt to simplify outer joins when filters make their null-padded

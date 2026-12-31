@@ -15,11 +15,10 @@ use crate::operator_statistics::{
 use datafusion_common::extensions::Extensions;
 use datafusion_common::stats::Precision;
 use datafusion_common::{
-    Result, Statistics, assert_eq_or_internal_err, assert_or_internal_err,
+    HashMap, Result, Statistics, assert_eq_or_internal_err, assert_or_internal_err,
 };
 use log::debug;
 use parking_lot::Mutex;
-use std::collections::HashMap;
 use std::ptr::from_ref;
 use std::sync::Arc;
 

@@ -56,7 +56,6 @@ use arrow_schema::Field;
 use datafusion_catalog::ScanArgs;
 use datafusion_catalog::information_schema::InformationSchemaProvider;
 use datafusion_common::Column;
-use datafusion_common::HashMap as DFHashMap;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::display::ToStringifiedPlan;
 use datafusion_common::format::ExplainAnalyzeCategories;
@@ -65,6 +64,7 @@ use datafusion_common::{
     DFSchema, DFSchemaRef, ScalarValue, Statistics, exec_err, internal_datafusion_err,
     internal_err, not_impl_err, plan_err,
 };
+use datafusion_common::{HashMap as DFHashMap, IndexSet};
 use datafusion_common::{
     TableReference, assert_eq_or_internal_err, assert_or_internal_err,
 };
@@ -114,7 +114,6 @@ use async_trait::async_trait;
 use datafusion_physical_plan::async_func::{AsyncFuncExec, AsyncMapper};
 use futures::future::BoxFuture;
 use futures::{StreamExt, TryStreamExt};
-use indexmap::IndexSet;
 use itertools::{Itertools, multiunzip};
 use log::debug;
 use tokio::sync::Mutex;
@@ -524,7 +523,7 @@ impl DefaultPhysicalPlanner {
     /// at its level and then recurses in order to handle nested subqueries.
     #[allow(clippy::allow_attributes, clippy::mutable_key_type)] // Subquery contains Arc with interior mutability but is intentionally used as hash key
     fn collect_scalar_subqueries(plan: &LogicalPlan) -> Vec<Subquery> {
-        let mut subqueries = IndexSet::new();
+        let mut subqueries = IndexSet::default();
         Self::visit_planning_level(plan, &mut |node| {
             for expr in node.expressions() {
                 expr.apply(|e| {

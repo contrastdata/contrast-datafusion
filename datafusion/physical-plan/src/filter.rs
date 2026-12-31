@@ -86,6 +86,9 @@ pub struct FilterExec {
     /// Whether `cache` holds a constant that only the statistics of the input
     /// show, which equal properties of another input do not vouch for
     constants_from_statistics: bool,
+    /// The columns that `predicate` leaves one value by the statistics of `input`, which a
+    /// filter made from this one with the same input and predicate has too
+    statistics_constants: Arc<[ConstExpr]>,
     /// The projection indices of the columns in the output schema of join
     projection: Option<ProjectionRef>,
     /// Target batch size for output batches
@@ -102,6 +105,16 @@ pub struct FilterExecBuilder {
     default_selectivity: u8,
     batch_size: usize,
     fetch: Option<usize>,
+    /// The filter that this one is made from, if any
+    from: Option<KnownConstants>,
+}
+
+/// The [`FilterExec::statistics_constants`] of a filter, and what they follow from.
+struct KnownConstants {
+    predicate: Arc<dyn PhysicalExpr>,
+    input: Arc<dyn ExecutionPlan>,
+    default_selectivity: u8,
+    constants: Arc<[ConstExpr]>,
 }
 
 impl FilterExecBuilder {
@@ -114,6 +127,7 @@ impl FilterExecBuilder {
             default_selectivity: FILTER_EXEC_DEFAULT_SELECTIVITY,
             batch_size: FILTER_EXEC_DEFAULT_BATCH_SIZE,
             fetch: None,
+            from: None,
         }
     }
 
@@ -199,10 +213,23 @@ impl FilterExecBuilder {
         can_project(&self.input.schema(), self.projection.as_deref())?;
 
         // Compute properties once with all parameters
+        let known = self.from.filter(|from| {
+            Arc::ptr_eq(&from.input, &self.input)
+                && Arc::ptr_eq(&from.predicate, &self.predicate)
+                && from.default_selectivity == self.default_selectivity
+        });
+        let statistics_constants = match known {
+            Some(known) => known.constants,
+            None => FilterExec::statistics_constants(
+                &self.input,
+                &self.predicate,
+                self.default_selectivity,
+            )?,
+        };
         let (cache, constants_from_statistics) = FilterExec::compute_properties(
             &self.input,
             &self.predicate,
-            self.default_selectivity,
+            &statistics_constants,
             self.projection.as_deref(),
         )?;
 
@@ -213,6 +240,7 @@ impl FilterExecBuilder {
             default_selectivity: self.default_selectivity,
             cache: Arc::new(cache),
             constants_from_statistics,
+            statistics_constants,
             projection: self.projection,
             batch_size: self.batch_size,
             fetch: self.fetch,
@@ -229,6 +257,12 @@ impl From<&FilterExec> for FilterExecBuilder {
             default_selectivity: exec.default_selectivity,
             batch_size: exec.batch_size,
             fetch: exec.fetch,
+            from: Some(KnownConstants {
+                predicate: Arc::clone(&exec.predicate),
+                input: Arc::clone(&exec.input),
+                default_selectivity: exec.default_selectivity,
+                constants: Arc::clone(&exec.statistics_constants),
+            }),
             // We could cache / copy over PlanProperties
             // here but that would require invalidating them in FilterExecBuilder::apply_projection, etc.
             // and currently every call to this method ends up invalidating them anyway.
@@ -290,6 +324,7 @@ impl FilterExec {
             default_selectivity: self.default_selectivity,
             cache: Arc::clone(&self.cache),
             constants_from_statistics: self.constants_from_statistics,
+            statistics_constants: Arc::clone(&self.statistics_constants),
             projection: self.projection.clone(),
             batch_size,
             fetch: self.fetch,
@@ -566,46 +601,23 @@ impl FilterExec {
     fn compute_properties(
         input: &Arc<dyn ExecutionPlan>,
         predicate: &Arc<dyn PhysicalExpr>,
-        default_selectivity: u8,
+        statistics_constants: &[ConstExpr],
         projection: Option<&[usize]>,
     ) -> Result<(PlanProperties, bool)> {
         // Combine the equal predicates with the input equivalence properties
         // to construct the equivalence properties:
-        let schema = input.schema();
-        let stats = Self::statistics_helper(
-            &schema,
-            Arc::unwrap_or_clone(
-                StatisticsContext::new()
-                    .compute(input.as_ref(), &StatisticsArgs::new())?,
-            ),
-            predicate,
-            default_selectivity,
-        )?;
         let mut eq_properties = input.equivalence_properties().clone();
         let (equal_pairs, _) = collect_columns_from_predicate_inner(predicate);
         for (lhs, rhs) in equal_pairs {
             eq_properties.add_equal_conditions(Arc::clone(lhs), Arc::clone(rhs))?
         }
-        // Add the columns that have only one viable value (singleton) after
-        // filtering to constants.
-        let constants = collect_columns(predicate)
-            .into_iter()
-            .filter(|column| stats.column_statistics[column.index()].is_singleton())
-            .map(|column| {
-                let value = stats.column_statistics[column.index()]
-                    .min_value
-                    .get_value();
-                let expr = Arc::new(column) as _;
-                ConstExpr::new(expr, AcrossPartitions::Uniform(value.cloned()))
-            })
-            .collect::<Vec<_>>();
         // This is for logical constant (for example: a = '1', then a could be marked as a constant)
         // to do: how to deal with multiple situation to represent = (for example c1 between 0 and 0)
         let predicate_constants = ConstExpr::collect_predicate_constants(
             input.equivalence_properties(),
             predicate,
         );
-        let constants_from_statistics = constants.iter().any(|constant| {
+        let constants_from_statistics = statistics_constants.iter().any(|constant| {
             !predicate_constants.contains(constant)
                 && input
                     .equivalence_properties()
@@ -614,7 +626,7 @@ impl FilterExec {
                     != Some(&constant.across_partitions)
         });
         // This is for statistics
-        eq_properties.add_constants(constants)?;
+        eq_properties.add_constants(statistics_constants.iter().cloned())?;
         eq_properties.add_constants(predicate_constants)?;
 
         let mut output_partitioning = input.output_partitioning().clone();
@@ -635,6 +647,35 @@ impl FilterExec {
             input.boundedness(),
         );
         Ok((properties, constants_from_statistics))
+    }
+
+    /// The columns of `predicate` that have only one viable value (singleton)
+    /// after filtering `input`, by its statistics.
+    fn statistics_constants(
+        input: &Arc<dyn ExecutionPlan>,
+        predicate: &Arc<dyn PhysicalExpr>,
+        default_selectivity: u8,
+    ) -> Result<Arc<[ConstExpr]>> {
+        let stats = Self::statistics_helper(
+            &input.schema(),
+            Arc::unwrap_or_clone(
+                StatisticsContext::new()
+                    .compute(input.as_ref(), &StatisticsArgs::new())?,
+            ),
+            predicate,
+            default_selectivity,
+        )?;
+        Ok(collect_columns(predicate)
+            .into_iter()
+            .filter(|column| stats.column_statistics[column.index()].is_singleton())
+            .map(|column| {
+                let value = stats.column_statistics[column.index()]
+                    .min_value
+                    .get_value();
+                let expr = Arc::new(column) as _;
+                ConstExpr::new(expr, AcrossPartitions::Uniform(value.cloned()))
+            })
+            .collect())
     }
 }
 
@@ -696,6 +737,7 @@ impl ExecutionPlan for FilterExec {
             default_selectivity: _,
             cache: _,
             constants_from_statistics: _,
+            statistics_constants: _,
             projection,
             batch_size: _,
             fetch,
@@ -1007,10 +1049,15 @@ impl ExecutionPlan for FilterExec {
             None
         } else {
             // Create a new FilterExec with the new predicate, preserving the projection
-            let (cache, constants_from_statistics) = Self::compute_properties(
+            let statistics_constants = Self::statistics_constants(
                 &filter_input,
                 &new_predicate,
                 self.default_selectivity,
+            )?;
+            let (cache, constants_from_statistics) = Self::compute_properties(
+                &filter_input,
+                &new_predicate,
+                &statistics_constants,
                 self.projection.as_deref(),
             )?;
             let new = FilterExec {
@@ -1020,6 +1067,7 @@ impl ExecutionPlan for FilterExec {
                 default_selectivity: self.default_selectivity,
                 cache: Arc::new(cache),
                 constants_from_statistics,
+                statistics_constants,
                 projection: self.projection.clone(),
                 batch_size: self.batch_size,
                 fetch: self.fetch,
@@ -1045,6 +1093,7 @@ impl ExecutionPlan for FilterExec {
             default_selectivity: self.default_selectivity,
             cache: Arc::clone(&self.cache),
             constants_from_statistics: self.constants_from_statistics,
+            statistics_constants: Arc::clone(&self.statistics_constants),
             projection: self.projection.clone(),
             batch_size: self.batch_size,
             fetch,
@@ -1070,6 +1119,7 @@ impl ExecutionPlan for FilterExec {
             // Derived plan properties, recomputed on decode.
             cache: _,
             constants_from_statistics: _,
+            statistics_constants: _,
             projection,
             batch_size,
             fetch,
@@ -2113,6 +2163,63 @@ mod tests {
             })
             .collect();
         assert_eq!(values, vec![2, 3, 4]);
+        Ok(())
+    }
+
+    /// A filter made from another with the same input and predicate takes over what the input's
+    /// statistics show of its columns, and one with another input or predicate does not.
+    #[test]
+    fn a_filter_made_from_another_has_the_properties_of_one_built_anew() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("b", DataType::Int32, false),
+        ]));
+        // The rows of `a` are from `min` to 10: `a >= 10` leaves one value of it.
+        let input = |min: i32| -> Arc<dyn ExecutionPlan> {
+            let a = ColumnStatistics {
+                min_value: Precision::Inexact(ScalarValue::Int32(Some(min))),
+                max_value: Precision::Inexact(ScalarValue::Int32(Some(10))),
+                ..Default::default()
+            };
+            Arc::new(StatisticsExec::new(
+                Statistics {
+                    num_rows: Precision::Inexact(100),
+                    total_byte_size: Precision::Absent,
+                    column_statistics: vec![a, ColumnStatistics::default()],
+                },
+                schema.as_ref().clone(),
+            ))
+        };
+        let at_least =
+            |value: i32| binary(col("a", &schema)?, Operator::GtEq, lit(value), &schema);
+        let (rows, last) = (input(0), at_least(10)?);
+        let filter =
+            FilterExecBuilder::new(Arc::clone(&last), Arc::clone(&rows)).build()?;
+        assert_eq!(filter.statistics_constants.len(), 1);
+
+        let made = FilterExecBuilder::from(&filter)
+            .apply_projection(Some(vec![1, 0]))?
+            .build()?;
+        let anew = FilterExecBuilder::new(last, rows)
+            .apply_projection(Some(vec![1, 0]))?
+            .build()?;
+        assert!(Arc::ptr_eq(
+            &made.statistics_constants,
+            &filter.statistics_constants
+        ));
+        assert!(made.properties().is_identical(anew.properties()));
+
+        let another = FilterExecBuilder::from(&filter)
+            .with_predicate(at_least(5)?)
+            .build()?;
+        assert!(another.statistics_constants.is_empty());
+        let another = FilterExecBuilder::from(&filter)
+            .with_input(Arc::new(EmptyExec::new(Arc::clone(&schema))))
+            .build()?;
+        assert!(!Arc::ptr_eq(
+            &another.statistics_constants,
+            &filter.statistics_constants
+        ));
         Ok(())
     }
 

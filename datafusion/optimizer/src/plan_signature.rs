@@ -3,11 +3,11 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use std::{
-    collections::hash_map::DefaultHasher,
-    hash::{Hash, Hasher},
+    hash::{BuildHasher, Hash, Hasher},
     num::NonZeroUsize,
 };
 
+use datafusion_common::hash_utils::QualityRandomState;
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_expr::LogicalPlan;
 
@@ -47,7 +47,7 @@ impl LogicalPlanSignature {
     /// the same [`LogicalPlanSignature`]s (due to hash implementation in
     /// [`LogicalPlan`]).
     pub fn new(plan: &LogicalPlan) -> Self {
-        let mut hasher = DefaultHasher::new();
+        let mut hasher = QualityRandomState::default().build_hasher();
         plan.hash(&mut hasher);
 
         Self {

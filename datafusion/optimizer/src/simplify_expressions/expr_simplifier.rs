@@ -10,7 +10,6 @@ use arrow::{
     record_batch::RecordBatch,
 };
 use std::borrow::Cow;
-use std::collections::HashSet;
 use std::ops::Not;
 use std::sync::Arc;
 use std::sync::LazyLock;
@@ -22,7 +21,7 @@ use datafusion_common::{
     DFSchema, DataFusionError, Result, ScalarValue, exec_datafusion_err, internal_err,
 };
 use datafusion_common::{
-    HashMap,
+    HashMap, HashSet, IndexSet,
     cast::{as_large_list_array, as_list_array},
     metadata::FieldMetadata,
     tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRewriter},
@@ -57,7 +56,6 @@ use crate::{
     simplify_expressions::udf_preimage::rewrite_with_preimage,
 };
 use datafusion_expr::expr_rewriter::rewrite_with_guarantees_map;
-use indexmap::IndexSet;
 use regex::{Error as RegexError, Regex, RegexBuilder};
 
 /// This structure handles API for expression simplification
