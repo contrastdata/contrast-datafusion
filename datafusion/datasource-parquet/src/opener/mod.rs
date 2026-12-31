@@ -2590,13 +2590,9 @@ impl RowGroupsPrunedParquetOpen {
                 prepared.partition_index,
                 &prepared.file_name,
             );
-        // The selections of the row groups the decoder reads, for a prefetch that
-        // reaches beyond what the decoder asks for; `None` when it reads them whole.
-        let mut planned_selections: Option<Vec<Option<RowSelection>>> = None;
         let InitialDecoderState {
             decoder,
             rg_plan,
-            has_row_selection,
             filter_installed,
             row_filter_context,
         } = {
@@ -2620,9 +2616,8 @@ impl RowGroupsPrunedParquetOpen {
             };
 
             let prepared_access_plan = prepare_access_plan(access_plan)?;
-            let has_row_selection = prepared_access_plan.has_row_selection;
-            // Move selections into the decoder, retaining only the metadata
-            // needed for pruning, filter toggles, and byte accounting.
+            // Move selections into the decoder, retaining what is needed for
+            // pruning, filter toggles, prefetching and byte accounting.
             let (selections, rg_plan): (Vec<_>, VecDeque<RgPlanEntry>) =
                 prepared_access_plan
                     .row_groups
@@ -2631,19 +2626,13 @@ impl RowGroupsPrunedParquetOpen {
                         let rg_index = rg.selection.row_group_index();
                         let entry = RgPlanEntry {
                             rg_index,
+                            selection: rg.selection.selection().cloned(),
                             bytes: row_group_bytes(&rg_metadata[rg_index]),
                             fully_matched: rg.fully_matched,
                         };
                         (rg.selection, entry)
                     })
                     .unzip();
-            if has_row_selection {
-                planned_selections = Some(
-                    (selections.iter())
-                        .map(|selection| selection.selection().cloned())
-                        .collect(),
-                );
-            }
 
             // Decide the initial row filter state based on the first RG to
             // read. If that RG is `fully_matched` the per-row predicate is
@@ -2711,7 +2700,6 @@ impl RowGroupsPrunedParquetOpen {
             InitialDecoderState {
                 decoder: builder.build()?,
                 rg_plan,
-                has_row_selection,
                 filter_installed,
                 row_filter_context,
             }
@@ -2763,30 +2751,27 @@ impl RowGroupsPrunedParquetOpen {
         // via the `DynamicFilterTracker` watch channel (#22460), so detecting
         // a threshold change is a single atomic load — not a tree walk per
         // RG check.
-        // Preserve the current policy for scans with selections. Enabling
-        // runtime pruning for them is separate from adopting the local API
-        // and is tracked in https://github.com/apache/datafusion/issues/24358.
         // A file that records its filter reads every row group it plans.
-        let row_group_pruner =
-            match (&prepared.predicate, rg_plan.len() > 1, has_row_selection) {
-                (Some(predicate), true, false)
-                    if !records_static
-                        && matches!(
-                            DynamicFilterTracking::classify(predicate),
-                            DynamicFilterTracking::Watching(_)
-                        ) =>
-                {
-                    Some(RowGroupPruner::new(
-                        Arc::clone(predicate),
-                        Arc::clone(&prepared.physical_file_schema),
-                        Arc::clone(reader_metadata.metadata()),
-                        prepared.predicate_creation_errors.clone(),
-                        prepared.file_metrics.predicate_evaluation_errors.clone(),
-                        prepared.max_in_list_size,
-                    ))
-                }
-                _ => None,
-            };
+        let row_group_pruner = match &prepared.predicate {
+            Some(predicate)
+                if rg_plan.len() > 1
+                    && !records_static
+                    && matches!(
+                        DynamicFilterTracking::classify(predicate),
+                        DynamicFilterTracking::Watching(_)
+                    ) =>
+            {
+                Some(RowGroupPruner::new(
+                    Arc::clone(predicate),
+                    Arc::clone(&prepared.physical_file_schema),
+                    Arc::clone(reader_metadata.metadata()),
+                    prepared.predicate_creation_errors.clone(),
+                    prepared.file_metrics.predicate_evaluation_errors.clone(),
+                    prepared.max_in_list_size,
+                ))
+            }
+            _ => None,
+        };
         let row_groups_pruned_dynamic = prepared
             .file_metrics
             .row_groups_pruned_dynamic_filter
@@ -2809,9 +2794,8 @@ impl RowGroupsPrunedParquetOpen {
         };
 
         let prefetch_plan = prefetch.as_ref().and_then(|prefetch| {
-            let mut selections = planned_selections.into_iter().flatten();
             let row_groups: Vec<_> = (rg_plan.iter())
-                .map(|entry| (entry.rg_index, selections.next().flatten()))
+                .map(|entry| (entry.rg_index, entry.selection.clone()))
                 .collect();
             let mut reach = prefetch.reach();
             // A limit may end the scan within the next row group.
@@ -7904,30 +7888,26 @@ mod test {
                 .update(logical2physical(&col("a").lt(lit(50i32)), &schema))
                 .unwrap();
 
-            // Apply the final predicate as the consumer would. Runtime
-            // pruning is best-effort, so RG1 may still be read when the
-            // selection disables it. RG2's unselected rows also satisfy
-            // this predicate and must never reach the consumer.
+            // Apply the final predicate as the consumer would. RG2's unselected
+            // rows also satisfy this predicate and must never reach the consumer.
             let remaining: Vec<i32> = collect_int32_values(stream)
                 .await
                 .into_iter()
                 .filter(|&value| value < 50)
                 .collect();
             if has_selection {
-                // Do not assert that runtime pruning is disabled: enabling it
-                // later must preserve these rows through decoder rebuilds.
                 // Replacing RG2's selection with None would also return 11/13,
                 // which satisfy the predicate but not the external selection.
                 assert_eq!(remaining, vec![10, 12]);
             } else {
                 assert_eq!(remaining, vec![10, 11, 12, 13]);
-                // Control case: prove the late update exercises runtime
-                // pruning rather than only the per-row filter.
-                assert_eq!(
-                    counter_metric_value(&metrics, "row_groups_pruned_dynamic_filter"),
-                    1
-                );
             }
+            // Prove the late update exercises runtime pruning rather than only
+            // the per-row filter.
+            assert_eq!(
+                counter_metric_value(&metrics, "row_groups_pruned_dynamic_filter"),
+                1
+            );
         }
     }
 

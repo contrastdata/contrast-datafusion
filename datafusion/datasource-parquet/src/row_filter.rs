@@ -66,6 +66,9 @@ use datafusion_common::Result;
 use datafusion_common::cast::as_boolean_array;
 use datafusion_common::float_semantics::canonicalize_batch_nans;
 use datafusion_common::tree_node::TreeNode;
+use datafusion_physical_expr::expressions::{
+    DynamicFilterPhysicalExpr, is_cheap_and_infallible,
+};
 use datafusion_physical_expr::utils::reassign_expr_columns;
 use datafusion_physical_expr::{PhysicalExpr, split_conjunction};
 
@@ -103,6 +106,8 @@ pub(crate) struct DatafusionArrowPredicate {
     projection_mask: ProjectionMask,
     /// Whether those columns may hold NaNs, see [`may_hold_nans`]
     nans: bool,
+    /// See [`takes_skipped_rows`]
+    takes_skipped_rows: bool,
     /// how many rows were filtered out by this predicate
     rows_pruned: metrics::Count,
     /// how many rows passed this predicate
@@ -131,6 +136,7 @@ impl DatafusionArrowPredicate {
             physical_expr,
             projection_mask: candidate.read_plan.projection_mask,
             nans: true,
+            takes_skipped_rows: false,
             rows_pruned,
             rows_matched,
             time,
@@ -173,6 +179,22 @@ impl ArrowPredicate for DatafusionArrowPredicate {
                 ))
             })
     }
+
+    fn takes_skipped_rows(&self) -> bool {
+        self.takes_skipped_rows
+    }
+}
+
+/// Whether the decoder may evaluate `expr` on rows that a scan does not select, such as
+/// deleted ones, too: that fails for none of them, and takes less time than to
+/// copy the others first if those are most. True of the filters that operators
+/// make at run time of such expressions, as those test for bounds and keys.
+fn takes_skipped_rows(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> bool {
+    if expr.is::<DynamicFilterPhysicalExpr>() {
+        return (expr.children().into_iter())
+            .all(|child| is_cheap_and_infallible(child, schema));
+    }
+    is_cheap_and_infallible(expr, schema)
 }
 
 /// A candidate expression for creating a `RowFilter`.
@@ -495,6 +517,8 @@ pub(crate) struct PrebuiltRowFilterCandidate {
     projection_mask: ProjectionMask,
     /// Whether those columns may hold NaNs, see [`may_hold_nans`].
     nans: bool,
+    /// See [`takes_skipped_rows`].
+    takes_skipped_rows: bool,
     /// Precomputed sum-of-compressed-bytes for the referenced columns across
     /// all row groups in the file. Used to sort predicates when
     /// `reorder_predicates` is enabled. Stable across row groups within a
@@ -550,6 +574,10 @@ pub(crate) fn prebuild_row_filter_candidates(
                 &candidate.read_plan.projected_schema,
             )?;
             Ok(PrebuiltRowFilterCandidate {
+                takes_skipped_rows: takes_skipped_rows(
+                    &physical_expr,
+                    &candidate.read_plan.projected_schema,
+                ),
                 physical_expr,
                 nans: may_hold_nans(metadata, &candidate.read_plan.projection_mask),
                 projection_mask: candidate.read_plan.projection_mask.clone(),
@@ -610,6 +638,7 @@ pub(crate) fn predicates_from_prebuilt(
                 physical_expr: Arc::clone(&candidate.physical_expr),
                 projection_mask: candidate.projection_mask.clone(),
                 nans: candidate.nans,
+                takes_skipped_rows: candidate.takes_skipped_rows,
                 rows_pruned: predicate_rows_pruned,
                 rows_matched: predicate_rows_matched,
                 time: time.clone(),
@@ -2174,5 +2203,61 @@ mod test {
         );
         assert_eq!(file_metrics.pushdown_rows_pruned.value(), 2);
         assert_eq!(file_metrics.pushdown_rows_matched.value(), 2);
+    }
+
+    /// A predicate is given rows that a scan does not select only if it fails for
+    /// none of them, and then the others are the same as without them.
+    #[test]
+    fn predicates_that_cannot_fail_take_skipped_rows() {
+        use parquet::arrow::arrow_reader::{RowSelection, RowSelector};
+
+        let rows = 1000;
+        let batch = RecordBatch::try_from_iter([(
+            "a",
+            Arc::new(Int32Array::from_iter_values(0..rows)) as _,
+        )])
+        .unwrap();
+        let mut file = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut file, batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let file = bytes::Bytes::from(file);
+
+        let schema = batch.schema();
+        let a = logical2physical(&col("a"), &schema);
+        let quotient = logical2physical(&(lit(5) / col("a")).lt(lit(1)), &schema);
+        let dynamic = |of: &Arc<dyn PhysicalExpr>, to: &Expr| {
+            let to = logical2physical(to, &schema);
+            Arc::new(DynamicFilterPhysicalExpr::new(vec![Arc::clone(of)], to)) as _
+        };
+        let less = col("a").lt(lit(500));
+        // Row 0, for which the quotient fails, is one of those left out.
+        for (expr, takes, kept) in [
+            (logical2physical(&less, &schema), true, 490),
+            (dynamic(&a, &less), true, 490),
+            (dynamic(&quotient, &lit(true)), false, 980),
+            (quotient, false, 975),
+        ] {
+            assert_eq!(takes_skipped_rows(&expr, &schema), takes, "{expr}");
+            let builder = ParquetRecordBatchReaderBuilder::try_new(file.clone()).unwrap();
+            let metrics = ExecutionPlanMetricsSet::new();
+            let filter = build_row_filter(
+                &expr,
+                &schema,
+                &Arc::clone(builder.metadata()),
+                false,
+                &ParquetFileMetrics::new(0, "skipped.parquet", &metrics),
+            );
+            let selection: Vec<_> = (0..rows / 50)
+                .flat_map(|_| [RowSelector::skip(1), RowSelector::select(49)])
+                .collect();
+            let reader = builder
+                .with_row_filter(filter.unwrap().unwrap())
+                .with_row_selection(RowSelection::from(selection))
+                .build()
+                .unwrap();
+            let read: usize = reader.map(|batch| batch.unwrap().num_rows()).sum();
+            assert_eq!(read, kept, "{expr}");
+        }
     }
 }
