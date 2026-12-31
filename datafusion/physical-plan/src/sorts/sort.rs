@@ -1415,18 +1415,42 @@ impl SortedRun {
         batches: Vec<RecordBatch>,
         reservation: MemoryReservation,
     ) -> Result<Option<SortedSpillFile>> {
-        // Each batch is sorted and its unsorted copy dropped in turn, so that sorting holds at
-        // most one batch more than the sorter did.
-        let mut sorted = Vec::with_capacity(batches.len());
-        for batch in batches {
+        // As in `ExternalSorter::in_mem_sort_stream`, keys that only the lexicographic
+        // comparator can sort stay one run per batch.
+        let batches_per_run =
+            if self.expr.len() == 1 || sorts_by_rows(&self.expr, &self.schema)? {
+                batches.len().div_ceil(MAX_COALESCED_RUNS).max(1)
+            } else {
+                1
+            };
+        // The batches of each run are sorted and their unsorted copies dropped in turn, so
+        // that sorting holds little more than the sorter did: one batch, or with more than
+        // `MAX_COALESCED_RUNS` of them, about two in `MAX_COALESCED_RUNS`.
+        let mut sorted = Vec::with_capacity(batches.len().div_ceil(batches_per_run));
+        let mut batches = batches.into_iter();
+        while let Some(first) = batches.next() {
+            let batch = if batches_per_run == 1 {
+                first
+            } else {
+                let run = std::iter::once(first)
+                    .chain(batches.by_ref().take(batches_per_run - 1))
+                    .collect::<Vec<_>>();
+                concat_batches(&self.schema, &run)?
+            };
             sorted.push(sort_batch(&batch, &self.expr, None)?);
         }
         let streams = sorted
             .into_iter()
-            .map(|batch| {
+            .map(|run| {
+                // The merge encodes the keys of a whole batch at once, so it gets a part
+                // of each run at a time.
+                let batch_size = self.batch_size;
+                let batches = (0..run.num_rows()).step_by(batch_size).map(move |start| {
+                    Ok(run.slice(start, batch_size.min(run.num_rows() - start)))
+                });
                 Box::pin(RecordBatchStreamAdapter::new(
                     Arc::clone(&self.schema),
-                    futures::stream::iter([Ok(batch)]),
+                    futures::stream::iter(batches),
                 )) as SendableRecordBatchStream
             })
             .collect();
@@ -3520,6 +3544,72 @@ mod tests {
         // Every byte the sorter and its runs held went back to the pool.
         drop(sorter);
         assert_eq!(runtime.memory_pool.reserved(), 0);
+        Ok(())
+    }
+
+    /// A reclaimed run is written in order from few and from many batches, by keys that can
+    /// be compared as rows and by ones that cannot.
+    #[tokio::test]
+    async fn test_reclaimed_batches_are_written_in_order() -> Result<()> {
+        let runtime = Arc::new(RuntimeEnv::default());
+        let list = DataType::new_list(DataType::Int32, true);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("b", DataType::Int32, false),
+            Field::new("c", list, true),
+        ]));
+        let key = |name: &str| {
+            Ok::<_, DataFusionError>(PhysicalSortExpr::new_default(col(name, &schema)?))
+        };
+        let rows = 50;
+        for keys in [vec!["b"], vec!["a", "b"], vec!["a", "c", "b"]] {
+            for num_batches in [1, 3, 256, 257, 3 * MAX_COALESCED_RUNS as i32 + 5] {
+                let batches = (0..num_batches)
+                    .map(|batch| {
+                        let number = |row: i32| ((batch * rows + row) * 7919) % 100_003;
+                        let b = Int32Array::from_iter_values((0..rows).map(number));
+                        let a = Int32Array::from_iter_values(
+                            b.values().iter().map(|b| b % 7),
+                        );
+                        let c = ListArray::from_iter_primitive::<Int32Type, _, _>(
+                            b.values().iter().map(|b| Some(vec![Some(b % 3)])),
+                        );
+                        let columns: Vec<ArrayRef> =
+                            vec![Arc::new(a), Arc::new(b), Arc::new(c)];
+                        Ok(RecordBatch::try_new(Arc::clone(&schema), columns)?)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let expr = LexOrdering::new(
+                    keys.iter()
+                        .map(|name| key(name))
+                        .collect::<Result<Vec<_>>>()?,
+                )
+                .unwrap();
+                let mut expected = concat_batches(&schema, &batches)?;
+                expected = sort_batch(&expected, &expr, None)?;
+
+                let metrics = ExecutionPlanMetricsSet::new();
+                let spill_manager = SpillManager::new(
+                    Arc::clone(&runtime),
+                    SpillMetrics::new(&metrics, 0),
+                    Arc::clone(&schema),
+                );
+                let run = SortedRun {
+                    schema: Arc::clone(&schema),
+                    expr,
+                    batch_size: 64,
+                    spill_manager: spill_manager.clone(),
+                    metrics: BaselineMetrics::new(&metrics, 0),
+                };
+                let reservation =
+                    MemoryConsumer::new("run").register(&runtime.memory_pool);
+                let file = run.write(batches, reservation).await?.unwrap();
+                let written = spill_manager.read_spill_as_stream(file.file, None)?;
+                let written = crate::common::collect(written).await?;
+                assert!(written.iter().all(|batch| batch.num_rows() <= 64));
+                assert_eq!(concat_batches(&schema, &written)?, expected);
+            }
+        }
         Ok(())
     }
 
