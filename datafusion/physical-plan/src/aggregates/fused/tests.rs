@@ -2935,7 +2935,9 @@ async fn fused_spills_after_a_reducing_prefix_stops_reducing() -> Result<()> {
             }
         }
         let expected = run(&case.plan()?, &context(session(8192, None))).await?;
-        let task = limited(session(8192, Some(&case.tuning)), 4 << 20)?;
+        // The hot key's rows are merged early, so the rest takes less.
+        let memory = if hot_key { 2 << 20 } else { 4 << 20 };
+        let task = limited(session(8192, Some(&case.tuning)), memory)?;
         let plan = case.plan()?;
         let ran = run(&plan, &task).await?;
         assert!(ran.fused);
