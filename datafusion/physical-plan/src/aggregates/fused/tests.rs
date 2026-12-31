@@ -2889,6 +2889,8 @@ async fn fused_spills_after_a_reducing_prefix_stops_reducing() -> Result<()> {
         case.tuning.probe_rows = 1000;
         case.tuning.min_hit_inverse = if hot_key { 8 } else { 2 };
         case.tuning.remembers = false;
+        // Compaction would keep the hot key's rows in memory.
+        case.tuning.compact = false;
         case.rows = 320_000;
         let mut next_key = 1000_i64;
         for partition in &mut case.partitions {
