@@ -31,7 +31,8 @@
 //!   yielded few groups and the memory pool allows it. A group of one raw row is
 //!   emitted from that row.
 //! - The rows of the partitions are reserved in the memory pool. When the pool refuses them,
-//!   phase 1 spills packed partitions and phase 2 reads them back one at a time. If a
+//!   phase 1 aggregates the partitions where they are (see [`compact`]). When that frees
+//!   little, it spills packed partitions and phase 2 reads them back one at a time. If a
 //!   separate null-key map is needed, disk is disabled, or the partial tables suggest
 //!   that the final groups fit alongside retained strings, the plan's final aggregation
 //!   streams partial states instead.
@@ -154,6 +155,8 @@ pub(crate) struct Tuning {
     /// Target rows per split in phase 2. A small projected working set can
     /// avoid splitting a larger partition. Zero disables splitting.
     pub(crate) split_rows: usize,
+    /// Whether partitions are aggregated in memory before any of them spills.
+    pub(crate) compact: bool,
     /// For tests: the rows of input after which a task of phase 1 acts as if the memory pool
     /// had refused it.
     pub(crate) fallback_after_rows: usize,
@@ -175,6 +178,7 @@ impl Default for Tuning {
             null_keys: true,
             raw: true,
             split_rows: 16 << 10,
+            compact: true,
             fallback_after_rows: usize::MAX,
         }
     }
@@ -1501,6 +1505,8 @@ struct PartBuf {
     bytes: usize,
     /// The strings its rows point to, once a task left it: freed with the last rows that do.
     strings: Option<Arc<HandedStrings>>,
+    /// Whether its rows are groups that a round of [`compact`] left.
+    compacted: bool,
 }
 
 /// The strings of a task's arena, and their reservation, from when the task leaves the rows
@@ -1867,6 +1873,10 @@ struct Shared {
     strings: MemoryReservation,
     spill: Option<spill::Spill>,
     spilling: AtomicBool,
+    /// Frees memory before rows spill, where rounds of aggregation can.
+    compaction: Option<compact::Compaction>,
+    /// The tasks of phase 1 that still read their input.
+    reading: AtomicUsize,
     /// Whether the tasks must send states to the original final aggregation.
     fallback: AtomicBool,
     stage: Arc<watch::Sender<Stage>>,
@@ -1954,6 +1964,22 @@ impl Shared {
         }
     }
 
+    /// Has the tasks free memory, when the pool refused one that did its part of `rounds` rounds
+    /// of compaction. Returns whether that will free some.
+    fn free_memory(&self, rounds: usize) -> bool {
+        if let Some(compaction) = &self.compaction
+            && !self.spilling.load(Ordering::Acquire)
+            && !self.fallback.load(Ordering::Acquire)
+        {
+            let tasks = self.reading.load(Ordering::Acquire);
+            let held = self.reservation.size();
+            if compaction.refused(rounds, held, tasks) == compact::Shortage::Compact {
+                return true;
+            }
+        }
+        self.request_spill()
+    }
+
     fn request_spill(&self) -> bool {
         let mut started = false;
         self.stage.send_if_modified(|stage| {
@@ -2007,7 +2033,8 @@ impl MemoryReclaimer for Reclaimer {
             return 0;
         };
         // Only while phase 1 runs: once it is done, phase 2 holds a partition at a time.
-        if !shared.request_spill() {
+        let rounds = shared.compaction.as_ref().map_or(0, |c| c.rounds());
+        if *shared.stage.borrow() != Stage::Running || !shared.free_memory(rounds) {
             return 0;
         }
         shared.reservation.size()
@@ -2230,6 +2257,11 @@ impl Fused {
                 .register(context.memory_pool()),
             spill: spill::Spill::new(plan, context, &agg.metrics),
             spilling: AtomicBool::new(false),
+            compaction: compact::Compaction::new(
+                plan,
+                MetricBuilder::new(&agg.metrics).global_counter("fused_compacted_rows"),
+            ),
+            reading: AtomicUsize::new(inputs),
             fallback: AtomicBool::new(false),
             stage: Arc::new(stage_sender),
             receivers: Mutex::new(receivers.into_iter().map(Some).collect()),
@@ -3424,6 +3456,8 @@ struct Phase1<const K: usize> {
     /// Whether this task sends its rows on as states rather than keeping them for phase 2.
     fallback: bool,
     spilling: bool,
+    /// The rounds of compaction that the task did its part of.
+    rounds: usize,
     block_credit: BlockCredit,
     /// The bytes of the blocks of the partitions.
     held: usize,
@@ -3449,6 +3483,7 @@ impl<const K: usize> Phase1<K> {
             over: false,
             fallback: false,
             spilling: false,
+            rounds: 0,
             held: 0,
             side_bytes: 0,
             table_bytes,
@@ -4663,7 +4698,7 @@ impl<const K: usize> Phase1<K> {
             self.over = true;
         }
         if self.over {
-            self.shared.request_spill();
+            self.shared.free_memory(self.rounds);
         }
         self.spilling |= self.shared.spilling.load(Ordering::Acquire);
         self.fallback = was || self.shared.fallback.load(Ordering::Acquire);
@@ -4731,10 +4766,24 @@ impl<const K: usize> Phase1<K> {
         Ok(batches)
     }
 
+    /// Whether, after a batch, the task is to do its part of a round of compaction.
+    fn compacts(&self) -> bool {
+        !self.spilling
+            && !self.fallback
+            && self
+                .shared
+                .compaction
+                .as_ref()
+                .is_some_and(|compaction| compaction.rounds() > self.rounds)
+    }
+
     /// Leaves the rows of the partitions to phase 2, or after the fallback to the final
     /// aggregations.
     fn hand_over(&mut self) {
         let shared = Arc::clone(&self.shared);
+        if let Some(compaction) = &shared.compaction {
+            self.rounds = compaction.rounds();
+        }
         let stride = self.plan.stride();
         let width = self.plan.k + self.plan.raw.as_ref().map_or(0, |raw| raw.words);
         let first = self.plan.first_partition();
@@ -5056,8 +5105,16 @@ async fn phase1<const K: usize>(
             spill::drain(&shared, &plan).await?;
         } else if sends {
             send_states(&mut phase, senders, batch_size, &time).await?;
+        } else if phase.compacts() {
+            // The groups of its table stay: they are few, and recur.
+            phase.hand_over();
+            if let Some(nulls) = &mut phase.nulls {
+                nulls.hand_over();
+            }
+            compact::compact(&shared, &plan, &time).await?;
         }
     }
+    shared.reading.fetch_sub(1, Ordering::AcqRel);
     let sends = {
         let _timer = time.timer();
         phase.end()?;
@@ -6543,6 +6600,8 @@ impl Phase2 {
         self.flush_raw(batch_size, batches)
     }
 }
+
+mod compact;
 
 mod spill {
     //! Spill packed partitions without materializing Arrow states. Each frame contains a

@@ -351,6 +351,7 @@ fn tuning(rng: &mut StdRng, rows: usize) -> Tuning {
         null_keys: true,
         raw: rng.random_range(0..4) != 0,
         split_rows: of(rng, &[0, 1, 50, 1000, 16 << 10]),
+        compact: rng.random_range(0..4) != 0,
         fallback_after_rows: match rng.random_range(0..5) {
             0 => 0,
             1 => rng.random_range(0..=rows),
@@ -2829,6 +2830,38 @@ async fn fused_spills_scrambled_sum_in_small_batches() -> Result<()> {
     assert!((1..256).contains(&metrics.spill_count().unwrap_or(0)));
     assert_eq!(context.memory_pool().reserved(), 0);
     assert_eq!(context.runtime_env().disk_manager.used_disk_space(), 0);
+    Ok(())
+}
+
+/// Rows that take many times the memory and groups that fit it stay in memory; groups that do not
+/// go to disk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fused_aggregates_partitions_before_spilling() -> Result<()> {
+    // One key column, without and with nulls.
+    for null_every in [u32::MAX, 5] {
+        for (groups, spills) in [(4_000, false), (1 << 50, true)] {
+            let mut case = null_keys(&[DataType::Int64], 80_000, groups, null_every)?;
+            case.tuning.own = false;
+            case.tuning.preagg = Preagg::Never;
+            let expected = run(&case.plan()?, &context(session(8192, None))).await?;
+            for compact in [true, false] {
+                case.tuning.compact = compact;
+                let context = limited(session(8192, Some(&case.tuning)), 3 << 19)?;
+                let plan = case.plan()?;
+                let ran = run(&plan, &context).await?;
+                assert!(ran.fused);
+                assert_eq!(ran.fallbacks, 0);
+                assert_eq!(ran.partitions, expected.partitions);
+                let spilled = plan.metrics().unwrap().spilled_bytes().unwrap_or(0);
+                assert_eq!(spilled > 0, spills || !compact, "{groups} groups");
+                if compact && !spills {
+                    assert!(rows_of(&plan, "fused_compacted_rows") > 40_000);
+                }
+                assert_eq!(context.memory_pool().reserved(), 0);
+                assert_eq!(context.runtime_env().disk_manager.used_disk_space(), 0);
+            }
+        }
+    }
     Ok(())
 }
 
