@@ -11,6 +11,7 @@ use arrow::datatypes::DataType;
 use arrow_schema::FieldRef;
 use datafusion_common::Result;
 use datafusion_common::tree_node::Transformed;
+use datafusion_physical_expr::Partitioning;
 use datafusion_physical_expr::aggregate::AggregateFunctionExpr;
 use datafusion_physical_expr::expressions::Column;
 use datafusion_physical_expr::physical_exprs_equal;
@@ -55,7 +56,10 @@ impl AggregateExec {
     pub(super) fn set_fused_topk(&mut self, hint: TopKHint) {
         self.fused_topk = Some(hint).filter(|hint| {
             (1..=1024).contains(&hint.fetch)
-                && self.mode == AggregateMode::FinalPartitioned
+                && matches!(
+                    self.mode,
+                    AggregateMode::FinalPartitioned | AggregateMode::SinglePartitioned
+                )
                 && self.limit_options().is_none()
                 && !self.group_by().has_grouping_set()
                 && self.group_clustering_mode == GroupClusteringMode::None
@@ -67,6 +71,66 @@ impl AggregateExec {
                         )
                 })
         });
+    }
+
+    /// This final aggregation of exchanged partial aggregations as one aggregation of the
+    /// rows, which are exchanged instead. `None` if it is of another shape.
+    pub fn over_exchanged_rows(&self) -> Result<Option<Self>> {
+        let Some(exchange) = self
+            .input
+            .downcast_ref::<RepartitionExec>()
+            .filter(|exchange| !exchange.preserve_order())
+        else {
+            return Ok(None);
+        };
+        let Some(partial) = exchange
+            .input()
+            .downcast_ref::<AggregateExec>()
+            .filter(|partial| partial.mode == AggregateMode::Partial)
+        else {
+            return Ok(None);
+        };
+        if self.mode != AggregateMode::FinalPartitioned
+            || partial.group_by().has_grouping_set()
+            || partial.group_by().is_true_no_grouping()
+            || self.limit_options().is_some()
+            || partial.limit_options().is_some()
+            || partial.group_clustering_mode != GroupClusteringMode::None
+        {
+            return Ok(None);
+        }
+        let keys = partial.group_by().input_exprs();
+        let Partitioning::Hash(by, partitions) = exchange.partitioning() else {
+            return Ok(None);
+        };
+        let Some(by) = by
+            .iter()
+            .map(|expr| {
+                let key = expr.downcast_ref::<Column>()?.index();
+                keys.get(key).filter(|key| key.is::<Column>()).cloned()
+            })
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Ok(None);
+        };
+        let rows = RepartitionExec::try_new(
+            Arc::clone(partial.input()),
+            Partitioning::Hash(by, *partitions),
+        )?;
+        let mut single = Self::try_new(
+            AggregateMode::SinglePartitioned,
+            Arc::clone(partial.group_by()),
+            partial.aggr_expr().to_vec(),
+            partial.filter_expr().to_vec(),
+            Arc::new(rows),
+            partial.input_schema(),
+        )?;
+        if single.schema != self.schema {
+            return Ok(None);
+        }
+        single.fused_topk = self.fused_topk;
+        single.counted_keys = self.counted_keys;
+        Ok(Some(single))
     }
 
     // ========================================================================

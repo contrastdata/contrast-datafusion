@@ -367,7 +367,7 @@ pub(crate) struct FinalHashAggregateStream {
     fused: Option<SendableRecordBatchStream>,
 }
 
-/// Where the table of a final aggregation grows past the cache while most of its
+/// Where the table of a final or single aggregation grows past the cache while most of its
 /// input starts new groups, each row costs a cache miss or more there. The fused aggregation
 /// partitions such rows first, to aggregate each partition in the cache: the table then hands
 /// it its groups, as states, and the rest of the input. An aggregation of fewer groups, or one
@@ -1248,6 +1248,7 @@ impl FinalHashAggregateStream {
         stream.schema = schema;
         stream.states = Some(GroupingSetStates::new(&counterpart.partial)?);
         stream.single = true;
+        stream.handover = Handover::new(agg, context);
         Ok(stream)
     }
 

@@ -8615,6 +8615,17 @@ mod tests {
         Ok(())
     }
 
+    /// `context` in a session that runs no fused aggregation.
+    fn without_fused(context: Arc<TaskContext>) -> Arc<TaskContext> {
+        let mut config = context.session_config().clone();
+        config.options_mut().execution.fused_aggregation = false;
+        Arc::new(
+            TaskContext::default()
+                .with_session_config(config)
+                .with_runtime(context.runtime_env()),
+        )
+    }
+
     /// `sum(b)` by `a` over 100 000 groups in a single aggregate whose plan is
     /// the same in every run, with a memory pool of `pool_size` bytes; returns
     /// what its stream reserved before it read a row.
@@ -8645,7 +8656,8 @@ mod tests {
             plan,
             Arc::clone(&schema),
         )?;
-        let context = new_spill_ctx(8192, pool_size);
+        // The fused aggregation, which takes over as the groups become many, has no such table.
+        let context = without_fused(new_spill_ctx(8192, pool_size));
         let stream = aggregate.execute(0, Arc::clone(&context))?;
         let reserved = context.memory_pool().reserved();
         collect(stream).await?;
