@@ -36,6 +36,7 @@ use crate::metrics::{
 use crate::projection::{ProjectionExec, make_with_child, update_ordering};
 use crate::repartition::RepartitionExec;
 use crate::sorts::IncrementalSortIterator;
+use crate::sorts::packed_sort::{GatherInOrder, PackedKeys, can_pack};
 use crate::sorts::row_sort::sorts_by_rows;
 use crate::sorts::streaming_merge::{SortedSpillFile, StreamingMergeBuilder};
 use crate::spill::get_record_batch_memory_size;
@@ -899,6 +900,20 @@ impl ExternalSorter {
             return Ok(self.observe_if_output(sorted_stream, is_output_stream));
         }
 
+        // Rows whose keys pack into integers are sorted all at once, without a merge.
+        // The spill path keeps to short runs, as it is short of memory.
+        if coalesce_runs {
+            timer.stop();
+            let stream = self
+                .packed_sort_stream()
+                .with_elapsed_compute(elapsed_compute.clone())
+                .await?;
+            timer.restart();
+            if let Some(stream) = stream {
+                return Ok(self.observe_if_output(stream, is_output_stream));
+            }
+        }
+
         // Coalesce the buffered batches into fewer, larger runs to cut the merge
         // fan-in, where the cheap comparison of keys is dominated by the overhead
         // of each stream's cursor. Keys that only the lexicographic comparator can
@@ -941,6 +956,70 @@ impl ExternalSorter {
             .with_fetch(None)
             .with_reservation(self.merge_reservation.new_empty())
             .build()
+    }
+
+    /// Sorts all buffered batches by keys packed into integers (see [`PackedKeys`]) and
+    /// gathers each output batch from them when it is polled.
+    ///
+    /// Returns `None`, and leaves the batches as they are, if the keys do not fit or
+    /// there is not enough memory for them.
+    async fn packed_sort_stream(&mut self) -> Result<Option<SendableRecordBatchStream>> {
+        for sort_expr in &self.expr {
+            if !can_pack(&sort_expr.expr.data_type(&self.schema)?) {
+                return Ok(None);
+            }
+        }
+        let columns = self
+            .in_mem_batches
+            .iter()
+            .map(|batch| {
+                self.expr
+                    .iter()
+                    .map(|sort_expr| sort_expr.evaluate_to_sort_column(batch))
+                    .collect::<Result<Vec<_>>>()
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let Some(keys) = PackedKeys::try_new(&columns)? else {
+            return Ok(None);
+        };
+        drop(columns);
+
+        // What is reserved for a sorted copy of the batches usually covers the keys,
+        // as the output is gathered one batch at a time.
+        let mut counter = self.new_buffered_batches_counter();
+        let batches_size = self
+            .in_mem_batches
+            .iter()
+            .map(|batch| match counter.as_mut() {
+                Some(counter) => counter.count_batch(batch),
+                None => get_record_batch_memory_size(batch),
+            })
+            .sum::<usize>();
+        let workspace = keys.workspace_bytes();
+        let missing = (batches_size + workspace).saturating_sub(self.reservation.size());
+        if missing > 0 && self.reservation.try_grow_optional(missing).is_err() {
+            return Ok(None);
+        }
+
+        let mut sorter = keys.into_sorter();
+        while sorter.step() {
+            tokio::task::yield_now().await;
+        }
+        let order = sorter.finish();
+        let reservation = self.reservation.take();
+        reservation.resize(batches_size + workspace / 2);
+        let gather = GatherInOrder {
+            batches: std::mem::take(&mut self.in_mem_batches),
+            order,
+            next_row: 0,
+            batch_size: self.batch_size,
+            reservation,
+            elapsed_compute: self.metrics.baseline.elapsed_compute().clone(),
+        };
+        Ok(Some(Box::pin(RecordBatchStreamAdapter::new(
+            Arc::clone(&self.schema),
+            futures::stream::iter(gather),
+        ))))
     }
 
     /// Sort runs concurrently, returning their streams in input order.
@@ -3115,10 +3194,11 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn sort_execution_initializes_and_resets_concurrency() -> Result<()> {
         let batch = record_batch!(
-            ("a", Int32, [2, 1, 2, 1]),
+            ("a", Utf8, ["2", "1", "2", "1"]),
             ("payload", Utf8, ["b", "a", "d", "c"])
         )?;
-        // Distinct payloads make equal-key ordering across runs observable.
+        // String keys are sorted in runs. Distinct payloads make equal-key ordering
+        // across runs observable.
         let runs = vec![batch.slice(0, 2), batch.slice(2, 2)];
         let input =
             TestMemoryExec::try_new_exec(&[runs.clone(), runs], batch.schema(), None)?;
@@ -3135,7 +3215,7 @@ mod tests {
         let output =
             collect_partitioned(Arc::new(sort.clone()), Arc::clone(&context)).await?;
         let expected = record_batch!(
-            ("a", Int32, [1, 1, 2, 2]),
+            ("a", Utf8, ["1", "1", "2", "2"]),
             ("payload", Utf8, ["a", "c", "b", "d"])
         )?;
         assert_eq!(output.len(), 2);

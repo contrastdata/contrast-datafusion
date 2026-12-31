@@ -300,7 +300,9 @@ fn offset_overflow_error() -> DataFusionError {
     DataFusionError::ArrowError(Box::new(ArrowError::OffsetOverflowError(0)), None)
 }
 
-fn retry_interleave<T, F>(
+/// Calls `interleave` with the number of rows to emit, and with half as many as long
+/// as the offsets of the result overflow. Returns the number that worked.
+pub(super) fn retry_interleave<T, F>(
     mut rows_to_emit: usize,
     total_rows: usize,
     mut interleave: F,
