@@ -14,17 +14,72 @@ use arrow::array::{
 use arrow::buffer::{Buffer, ScalarBuffer};
 use arrow::datatypes::ByteViewType;
 use datafusion_common::Result;
+use datafusion_common::hash_utils::RandomState;
 use datafusion_common::utils::memory::estimate_peak_capacity;
 use datafusion_common::utils::split_vec_min_alloc;
 use datafusion_expr::GroupSelection;
 use datafusion_physical_expr_common::group_hash_table::{
     PREFETCH_ABOVE_BYTES, PREFETCH_DISTANCE,
 };
+use hashbrown::hash_table::{Entry, HashTable};
+use std::hash::BuildHasher;
 use std::marker::PhantomData;
 use std::mem::{replace, size_of};
 use std::sync::Arc;
 
 const BYTE_VIEW_MAX_BLOCK_SIZE: usize = 2 * 1024 * 1024;
+
+/// The fewest long values worth sharing: the bytes of fewer take little memory.
+const SHARE_FROM: usize = 16 * 1024;
+/// About how many long values are sampled to estimate how many repeat.
+const SHARE_SAMPLE: usize = 16 * 1024;
+/// The fewest long values looked up before the builder judges whether sharing them still pays.
+const SHARE_TRIAL: usize = 64 * 1024;
+
+/// Finds the long values that a [`ByteViewGroupValueBuilder`] already stores, so that a new group
+/// with an equal one points at its bytes rather than copy them.
+///
+/// The columns of a composite key often repeat one by one where the key does not: a report by
+/// product, store and day has a product's name in thousands of groups. A lookup costs more than
+/// a copy, so values are shared only once memory runs out, by [`GroupColumn::share_repeated`].
+struct SharedValues {
+    /// For each distinct value, 32 bits of its hash and the group that stores it.
+    groups: HashTable<(u32, u32)>,
+    random_state: RandomState,
+    /// The values looked up, and how many when the next check is due.
+    lookups: usize,
+    check_after: usize,
+    /// The bytes not copied since the table was made.
+    saved_bytes: usize,
+}
+
+impl SharedValues {
+    fn new() -> Self {
+        Self {
+            groups: HashTable::new(),
+            random_state: RandomState::default(),
+            lookups: 0,
+            check_after: SHARE_TRIAL,
+            saved_bytes: 0,
+        }
+    }
+
+    /// The most bytes the table takes while it grows to `values` distinct values: its slots, at
+    /// most seven in eight of a power of two of them full, beside half as many it had before.
+    fn size_to_hold(values: usize) -> usize {
+        let slots = (values.saturating_mul(8) / 7).next_power_of_two();
+        slots.saturating_mul(size_of::<(u32, u32)>() + 1) / 2 * 3
+    }
+
+    /// Whether sharing has saved more memory than the table takes, or is not to be judged yet.
+    fn pays(&mut self) -> bool {
+        if self.lookups < self.check_after {
+            return true;
+        }
+        self.check_after = self.lookups * 2;
+        self.saved_bytes > self.groups.allocation_size()
+    }
+}
 
 /// An implementation of [`GroupColumn`] for binary view and utf8 view types.
 ///
@@ -65,6 +120,15 @@ pub struct ByteViewGroupValueBuilder<B: ByteViewType> {
     /// Nulls
     nulls: NullBufferBuilder,
 
+    /// How many values longer than a view holds were appended
+    long_values: usize,
+
+    /// The distinct long values, while equal ones share their bytes
+    shared: Option<Box<SharedValues>>,
+
+    /// Whether views may share bytes, so that the order of the views is not that of the bytes
+    shares: bool,
+
     /// phantom data so the type requires `<B>`
     _phantom: PhantomData<B>,
 }
@@ -83,6 +147,9 @@ impl<B: ByteViewType> ByteViewGroupValueBuilder<B> {
             completed: Vec::new(),
             max_block_size: BYTE_VIEW_MAX_BLOCK_SIZE,
             nulls: NullBufferBuilder::empty(),
+            long_values: 0,
+            shared: None,
+            shares: false,
             _phantom: PhantomData {},
         }
     }
@@ -249,25 +316,145 @@ impl<B: ByteViewType> ByteViewGroupValueBuilder<B> {
             // Inline value: the view is already self-contained, push as-is.
             self.views.push(view);
         } else {
-            // Non-inline value: copy the buffer data and construct a new view
-            // that points into our own buffers, reusing the source prefix.
+            // Non-inline value: copy the buffer data, unless an equal value is
+            // stored, and construct a new view that points into our own
+            // buffers, reusing the source prefix.
             let src = ByteView::from(view);
-            self.ensure_in_progress_big_enough(len as usize);
-            let new_buffer_index = self.completed.len() as u32;
-            let new_offset = self.in_progress.len() as u32;
             let src_buf = &array.data_buffers()[src.buffer_index as usize];
-            self.in_progress.extend_from_slice(
-                &src_buf[src.offset as usize..(src.offset + src.length) as usize],
-            );
-            let new_view = ByteView {
-                length: src.length,
-                prefix: src.prefix,
-                buffer_index: new_buffer_index,
-                offset: new_offset,
+            let value = &src_buf[src.offset as usize..(src.offset + src.length) as usize];
+            self.long_values += 1;
+            if self.shared.is_some()
+                && let Some(stored) = self.find_or_share(self.views.len(), view, value)
+            {
+                self.views.push(stored);
+                return;
             }
-            .as_u128();
+            let new_view = self.store(src, value);
             self.views.push(new_view);
         }
+    }
+
+    /// Copies `value`, whose view elsewhere is `src`, into the blocks; returns its view here.
+    fn store(&mut self, src: ByteView, value: &[u8]) -> u128 {
+        self.ensure_in_progress_big_enough(value.len());
+        let new_buffer_index = self.completed.len() as u32;
+        let new_offset = self.in_progress.len() as u32;
+        self.in_progress.extend_from_slice(value);
+        ByteView {
+            length: src.length,
+            prefix: src.prefix,
+            buffer_index: new_buffer_index,
+            offset: new_offset,
+        }
+        .as_u128()
+    }
+
+    /// The view of a stored value equal to `value`, whose view elsewhere is `view`. If there is
+    /// none, `group`, which is about to store it, is the one found from now on.
+    #[inline(never)]
+    fn find_or_share(&mut self, group: usize, view: u128, value: &[u8]) -> Option<u128> {
+        let group = u32::try_from(group).ok()?;
+        // Dropped if it does not pay: the values that repeat too rarely are copied again.
+        let mut shared = self.shared.take()?;
+        if !shared.pays() {
+            return None;
+        }
+        shared.lookups += 1;
+        let tag = (shared.random_state.hash_one(value) >> 32) as u32;
+        // The length and the first four bytes.
+        let head = view as u64;
+        let found = shared.groups.entry(
+            table_hash(tag),
+            |&(other, stored)| {
+                other == tag
+                    && self.views[stored as usize] as u64 == head
+                    && self.value(stored as usize) == value
+            },
+            |&(tag, _)| table_hash(tag),
+        );
+        let stored = match found {
+            Entry::Occupied(entry) => Some(self.views[entry.get().1 as usize]),
+            Entry::Vacant(entry) => {
+                entry.insert((tag, group));
+                None
+            }
+        };
+        if stored.is_some() {
+            shared.saved_bytes += value.len();
+            self.shares = true;
+        }
+        self.shared = Some(shared);
+        stored
+    }
+
+    /// The bytes that sharing the long values would save and how many distinct ones there are,
+    /// estimated from those whose hash falls in a sample: all the equal ones or none of them.
+    fn estimate_repeated(&self) -> (usize, usize) {
+        let one_in = (self.long_values / SHARE_SAMPLE).max(1).next_power_of_two();
+        let random_state = RandomState::default();
+        let mut sampled: HashTable<u64> = HashTable::new();
+        let mut repeated_bytes = 0;
+        for (group, &view) in self.views.iter().enumerate() {
+            if view as u32 <= 12 {
+                continue;
+            }
+            let value = self.value(group);
+            let hash = random_state.hash_one(value);
+            // Not the bits that place the hash in the table.
+            if (hash >> 32) as usize & (one_in - 1) != 0 {
+                continue;
+            }
+            match sampled.entry(hash, |&other| other == hash, |&hash| hash) {
+                Entry::Occupied(_) => repeated_bytes += value.len(),
+                Entry::Vacant(entry) => {
+                    entry.insert(hash);
+                }
+            }
+        }
+        (repeated_bytes * one_in, sampled.len() * one_in)
+    }
+
+    fn share_repeated_inner(&mut self, room: &mut dyn FnMut(usize) -> bool) -> bool {
+        if self.shared.is_some() || self.shares || self.long_values < SHARE_FROM {
+            return false;
+        }
+        let (saved, distinct) = self.estimate_repeated();
+        let table = SharedValues::size_to_hold(distinct);
+        // Little to save, or the table takes most of it.
+        if saved < self.size() / 4 || saved < table.saturating_mul(2) || !room(table) {
+            return false;
+        }
+
+        // The values move into new blocks in the order of the old ones, which go one by one.
+        // The estimate holds for all of them, not for the first, which may repeat only later.
+        let mut shared = SharedValues::new();
+        shared.check_after = usize::MAX;
+        self.shared = Some(Box::new(shared));
+        let mut blocks = std::mem::take(&mut self.completed);
+        blocks.push(Buffer::from_vec(std::mem::take(&mut self.in_progress)));
+        let mut current = 0;
+        for group in 0..self.views.len() {
+            let view = self.views[group];
+            if view as u32 <= 12 {
+                continue;
+            }
+            let src = ByteView::from(view);
+            let block = src.buffer_index as usize;
+            while current < block {
+                blocks[current] = Buffer::from_vec(Vec::<u8>::new());
+                current += 1;
+            }
+            let start = src.offset as usize;
+            let value = &blocks[block][start..start + src.length as usize];
+            self.views[group] = match self.find_or_share(group, view, value) {
+                Some(stored) => stored,
+                None => self.store(src, value),
+            };
+        }
+        if let Some(shared) = &mut self.shared {
+            shared.check_after = shared.lookups * 2;
+        }
+        self.shares
     }
 
     fn ensure_in_progress_big_enough(&mut self, value_len: usize) {
@@ -402,8 +589,13 @@ impl<B: ByteViewType> ByteViewGroupValueBuilder<B> {
 
     fn values_preserving_inner(&self, selection: GroupSelection<'_>) -> Result<ArrayRef> {
         selection.validate_num_groups(self.len())?;
+        Ok(self.copy_values(selection.iter()).build_inner())
+    }
+
+    /// A builder of the values at `groups`, each with bytes of its own.
+    fn copy_values(&self, groups: impl Iterator<Item = usize>) -> Self {
         let mut selected = Self::new().with_max_block_size(self.max_block_size);
-        for index in selection.iter() {
+        for index in groups {
             let is_null = self.nulls.is_null(index);
             selected.nulls.append(!is_null);
             if is_null {
@@ -419,11 +611,12 @@ impl<B: ByteViewType> ByteViewGroupValueBuilder<B> {
                 let buffer_index = selected.completed.len() as u32;
                 let offset = selected.in_progress.len() as u32;
                 selected.in_progress.extend_from_slice(value);
+                selected.long_values += 1;
                 make_view(value, buffer_index, offset)
             };
             selected.views.push(view);
         }
-        Ok(selected.build_inner())
+        selected
     }
 
     fn build_inner(self) -> ArrayRef {
@@ -469,6 +662,18 @@ impl<B: ByteViewType> ByteViewGroupValueBuilder<B> {
             let cur_builder = replace(self, new_builder);
             return cur_builder.build_inner();
         }
+
+        // The bytes of views that share them do not split where the views do:
+        // copy the values of both parts.
+        if self.shares {
+            let num_groups = self.len();
+            let taken = self.copy_values(0..n);
+            let rest = self.copy_values(n..num_groups);
+            *self = rest;
+            return taken.build_inner();
+        }
+        // The groups that store the values shift.
+        self.shared = None;
 
         // The `n < len` case
         // Take n for nulls
@@ -623,6 +828,13 @@ impl<B: ByteViewType> ByteViewGroupValueBuilder<B> {
     }
 }
 
+/// The hash that [`SharedValues`] finds a value at, from the 32 bits it keeps of the value's: the
+/// table takes the slot from the low bits and a tag from the high ones.
+#[inline]
+fn table_hash(kept: u32) -> u64 {
+    (kept as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+}
+
 impl<B: ByteViewType> GroupColumn for ByteViewGroupValueBuilder<B> {
     fn equal_to(&self, lhs_row: usize, array: &ArrayRef, rhs_row: usize) -> bool {
         self.equal_to_inner(lhs_row, array, rhs_row)
@@ -691,6 +903,9 @@ impl<B: ByteViewType> GroupColumn for ByteViewGroupValueBuilder<B> {
             + self.views.capacity() * size_of::<u128>()
             + self.in_progress.capacity() * size_of::<u8>()
             + buffers_size
+            + self.shared.as_ref().map_or(0, |shared| {
+                size_of::<SharedValues>() + shared.groups.allocation_size()
+            })
             + size_of::<Self>()
     }
 
@@ -706,11 +921,17 @@ impl<B: ByteViewType> GroupColumn for ByteViewGroupValueBuilder<B> {
             .saturating_sub(room)
             .div_ceil(self.max_block_size)
             .saturating_mul(self.max_block_size);
+        // The table of shared values doubles, beside the old one, once it is full.
+        let shared = self.shared.as_ref().map_or(0, |shared| {
+            let full = shared.groups.len() + num_rows > shared.groups.capacity();
+            usize::from(full) * 2 * shared.groups.allocation_size()
+        });
         self.size() - self.views.capacity() * size_of::<u128>()
             + estimate_peak_capacity(self.views.capacity(), len) * size_of::<u128>()
             - self.nulls.allocated_size()
             + self.nulls.allocated_size_to_hold(len)
             + blocks
+            + shared
     }
 
     fn build(self: Box<Self>) -> ArrayRef {
@@ -724,6 +945,16 @@ impl<B: ByteViewType> GroupColumn for ByteViewGroupValueBuilder<B> {
     fn take_n(&mut self, n: usize) -> ArrayRef {
         self.take_n_inner(n)
     }
+
+    fn share_repeated(&mut self, room: &mut dyn FnMut(usize) -> bool) -> bool {
+        self.share_repeated_inner(room)
+    }
+
+    fn share_from_start(&mut self) {
+        if self.is_empty() {
+            self.shared = Some(Box::new(SharedValues::new()));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -735,6 +966,9 @@ mod tests {
         ArrayRef, AsArray, BooleanBufferBuilder, NullBufferBuilder, StringViewArray,
     };
     use arrow::datatypes::StringViewType;
+    use datafusion_expr::GroupSelection;
+    use rand::rngs::StdRng;
+    use rand::{Rng, SeedableRng};
 
     use super::GroupColumn;
 
@@ -746,6 +980,175 @@ mod tests {
 
     fn to_vec(buf: &BooleanBufferBuilder) -> Vec<bool> {
         (0..buf.len()).map(|i| buf.get_bit(i)).collect()
+    }
+
+    /// `rows` values, one in `nulls` of them NULL and the others out of `distinct` ones, of
+    /// which one in four fits a view.
+    fn values(rng: &mut StdRng, rows: usize, distinct: usize, nulls: u32) -> ArrayRef {
+        let value = |id: usize| match id % 4 {
+            0 => format!("short {id}"),
+            _ => format!("a value too long for a view, number {id}"),
+        };
+        Arc::new(StringViewArray::from_iter((0..rows).map(|_| {
+            (!rng.random_ratio(1, nulls)).then(|| value(rng.random_range(0..distinct)))
+        })))
+    }
+
+    fn builder() -> ByteViewGroupValueBuilder<StringViewType> {
+        ByteViewGroupValueBuilder::new().with_max_block_size(4096)
+    }
+
+    fn strings(array: &ArrayRef) -> Vec<Option<String>> {
+        let array = array.as_string_view();
+        array.iter().map(|v| v.map(str::to_owned)).collect()
+    }
+
+    #[test]
+    fn equal_long_values_share_their_bytes_once_asked() {
+        let mut rng = StdRng::seed_from_u64(1);
+        let mut builder = builder();
+        let mut expected = vec![];
+        let mut append = |builder: &mut ByteViewGroupValueBuilder<StringViewType>| {
+            let array = values(&mut rng, 1000, 500, 10);
+            let rows: Vec<usize> = (0..array.len()).collect();
+            builder.vectorized_append(&array, &rows).unwrap();
+            expected.extend(strings(&array));
+        };
+        for _ in 0..100 {
+            append(&mut builder);
+        }
+        let copied = builder.size();
+        assert!(!builder.share_repeated(&mut |_| false));
+        assert_eq!(builder.size(), copied);
+
+        let mut asked = 0;
+        assert!(builder.share_repeated(&mut |bytes| {
+            asked += bytes;
+            true
+        }));
+        assert!(asked >= builder.shared.as_ref().unwrap().groups.allocation_size());
+        assert!(builder.size() * 2 < copied);
+        assert!(!builder.share_repeated(&mut |_| true));
+
+        // The values appended later share the same bytes.
+        let bytes = |builder: &ByteViewGroupValueBuilder<StringViewType>| {
+            builder.completed.iter().map(|b| b.len()).sum::<usize>()
+                + builder.in_progress.len()
+        };
+        let shared = bytes(&builder);
+        for _ in 0..20 {
+            append(&mut builder);
+        }
+        assert_eq!(bytes(&builder), shared);
+        assert_eq!(strings(&Box::new(builder).build()), expected);
+    }
+
+    /// A column that shared its bytes does not claim to again, so that who asks spills next.
+    #[test]
+    fn values_that_repeat_only_later_are_shared_once() {
+        let mut builder = builder();
+        let names = 2 * super::SHARE_TRIAL;
+        let all = StringViewArray::from_iter_values(
+            (0..names).map(|id| format!("a value too long for a view, number {id}")),
+        );
+        let array: ArrayRef = Arc::new(all);
+        let rows: Vec<usize> = (0..names).collect();
+        for _ in 0..4 {
+            builder.vectorized_append(&array, &rows).unwrap();
+        }
+        let copied = builder.size();
+        assert!(builder.share_repeated(&mut |_| true));
+        assert!(builder.shares && builder.size() < copied);
+        assert!(!builder.share_repeated(&mut |_| true));
+        let actual = Box::new(builder).build();
+        for round in 0..4 {
+            assert_eq!(&actual.slice(round * names, names), &array);
+        }
+    }
+
+    #[test]
+    fn values_that_do_not_repeat_are_not_shared() {
+        let distinct = |from: usize| -> ArrayRef {
+            Arc::new(StringViewArray::from_iter_values((0..1000).map(|id| {
+                format!("a value too long for a view, distinct {}", from + id)
+            })))
+        };
+        let rows: Vec<usize> = (0..1000).collect();
+        let mut builder = builder();
+        for batch in 0..100 {
+            builder
+                .vectorized_append(&distinct(batch * 1000), &rows)
+                .unwrap();
+        }
+        let size = builder.size();
+        assert!(!builder.share_repeated(&mut |_| panic!("needs no room")));
+        assert_eq!(builder.size(), size);
+
+        // A column that follows one that shared its bytes stops looking.
+        let mut next = self::builder();
+        next.share_from_start();
+        for batch in 0..100 {
+            next.vectorized_append(&distinct(batch * 1000), &rows)
+                .unwrap();
+        }
+        assert!(next.shared.is_none() && !next.shares);
+    }
+
+    #[test]
+    fn shared_values_agree_with_the_values_appended() {
+        for seed in 0..40 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let mut builder = builder();
+            if rng.random_bool(0.3) {
+                builder.share_from_start();
+            }
+            let distinct = rng.random_range(1..4000);
+            let mut expected: Vec<Option<String>> = vec![];
+            for _ in 0..rng.random_range(5..60) {
+                match rng.random_range(0..12) {
+                    0 if !expected.is_empty() => {
+                        let n = rng.random_range(1..=expected.len());
+                        let rest = expected.split_off(n);
+                        assert_eq!(strings(&builder.take_n(n)), expected);
+                        expected = rest;
+                    }
+                    1 if !expected.is_empty() => {
+                        let picked: Vec<usize> =
+                            (0..expected.len()).filter(|i| i % 3 == 1).collect();
+                        let selection =
+                            GroupSelection::try_from_indices(&picked, expected.len())
+                                .unwrap();
+                        assert_eq!(
+                            strings(&builder.values_preserving(selection).unwrap()),
+                            picked
+                                .iter()
+                                .map(|&i| expected[i].clone())
+                                .collect::<Vec<_>>()
+                        );
+                    }
+                    2 | 3 => {
+                        builder.share_repeated(&mut |_| true);
+                    }
+                    _ => {
+                        let nulls = if rng.random_bool(0.5) { 7 } else { u32::MAX };
+                        let array = values(&mut rng, 3000, distinct, nulls);
+                        let rows: Vec<usize> =
+                            (0..3000).filter(|_| rng.random_bool(0.8)).collect();
+                        let all = strings(&array);
+                        let before = expected.len();
+                        expected.extend(rows.iter().map(|&row| all[row].clone()));
+                        builder.vectorized_append(&array, &rows).unwrap();
+
+                        let groups: Vec<usize> = (before..expected.len()).collect();
+                        let mut equal = make_true_buffer(rows.len());
+                        builder.vectorized_equal_to(&groups, &array, &rows, &mut equal);
+                        assert!(to_vec(&equal).iter().all(|equal| *equal));
+                    }
+                }
+                assert_eq!(builder.len(), expected.len());
+            }
+            assert_eq!(strings(&Box::new(builder).build()), expected);
+        }
     }
 
     #[test]

@@ -471,6 +471,19 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
         self.state.building().group_values.len()
     }
 
+    /// Has the groups hold equal values of a key column once if that takes much less memory;
+    /// `reservation` grows ahead by what it needs meanwhile. Returns whether the table shrank.
+    pub(in crate::aggregates) fn share_repeated_values(
+        &mut self,
+        reservation: &MemoryReservation,
+    ) -> bool {
+        let group_values = &mut self.state.building_mut().group_values;
+        let shared = group_values
+            .share_repeated(&mut |bytes| reservation.try_grow_ahead(bytes).is_ok());
+        reservation.backed(usize::MAX);
+        shared
+    }
+
     /// Takes every intermediate aggregate state and resets the table so it can
     /// continue accumulating raw input.
     ///

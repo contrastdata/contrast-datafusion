@@ -574,4 +574,110 @@ mod tests {
         assert_eq!(actual, expected);
         Ok(())
     }
+
+    /// Final states of 100 000 groups `(name, id)`, whose names of 300 bytes come from `names`
+    /// distinct ones, aggregated in `memory` bytes; returns the groups by id and the spills.
+    #[cfg(not(feature = "force_hash_collisions"))]
+    async fn aggregate_named(
+        names: i64,
+        memory: usize,
+    ) -> Result<(Vec<(i64, String, i64)>, usize)> {
+        use arrow::array::{AsArray, StringViewArray};
+        use arrow::datatypes::Int64Type;
+        use datafusion_execution::memory_pool::GreedyMemoryPool;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("name", DataType::Utf8View, false),
+            Field::new("id", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let group_by = PhysicalGroupBy::new_single(vec![
+            (col("name", &schema)?, "name".to_string()),
+            (col("id", &schema)?, "id".to_string()),
+        ]);
+        let aggregates = vec![Arc::new(
+            AggregateExprBuilder::new(count_udaf(), vec![col("v", &schema)?])
+                .schema(Arc::clone(&schema))
+                .alias("n")
+                .build()?,
+        )];
+        let states = AggregateExec::try_new(
+            AggregateMode::Partial,
+            group_by.clone(),
+            aggregates.clone(),
+            vec![None],
+            TestMemoryExec::try_new_exec(&[vec![]], Arc::clone(&schema), None)?,
+            Arc::clone(&schema),
+        )?
+        .schema();
+        // Every group comes twice.
+        let batches = (0..200i64)
+            .map(|batch| {
+                let ids = (batch % 100 * 1000)..(batch % 100 + 1) * 1000;
+                RecordBatch::try_new(
+                    Arc::clone(&states),
+                    vec![
+                        Arc::new(StringViewArray::from_iter_values(
+                            ids.clone().map(|id| format!("{:0300}", id * 7919 % names)),
+                        )),
+                        Arc::new(ids.collect::<Int64Array>()),
+                        Arc::new(Int64Array::from(vec![1; 1000])),
+                    ],
+                )
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let final_agg = Arc::new(AggregateExec::try_new(
+            AggregateMode::Final,
+            group_by.as_final(),
+            aggregates,
+            vec![None],
+            TestMemoryExec::try_new_exec(&[batches], states, None)?,
+            schema,
+        )?);
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::new(GreedyMemoryPool::new(memory)))
+            .build_arc()?;
+        let context = Arc::new(
+            TaskContext::default()
+                .with_session_config(SessionConfig::new().with_batch_size(1024))
+                .with_runtime(runtime),
+        );
+        let mut groups = vec![];
+        for batch in collect(final_agg.execute(0, context)?).await? {
+            let names = batch.column(0).as_string_view();
+            let ids = batch.column(1).as_primitive::<Int64Type>();
+            let counts = batch.column(2).as_primitive::<Int64Type>();
+            for row in 0..batch.num_rows() {
+                let name = names.value(row).to_string();
+                groups.push((ids.value(row), name, counts.value(row)));
+            }
+        }
+        groups.sort();
+        let spills = final_agg
+            .metrics()
+            .and_then(|metrics| metrics.spill_count())
+            .unwrap_or(0);
+        Ok((groups, spills))
+    }
+
+    /// A table that runs out of memory holds each of its repeated strings once and goes on; one
+    /// whose strings do not repeat, or that does not fit even so, spills.
+    #[cfg(not(feature = "force_hash_collisions"))]
+    #[tokio::test]
+    async fn a_table_shares_its_repeated_strings_before_it_spills() -> Result<()> {
+        for (names, memory, spills) in [
+            (1000, usize::MAX, false),
+            (1000, 24 << 20, false),
+            (1000, 3 << 20, true),
+            (100_000, 24 << 20, true),
+        ] {
+            let (groups, spilled) = aggregate_named(names, memory).await?;
+            let expected: Vec<_> = (0..100_000)
+                .map(|id| (id, format!("{:0300}", id * 7919 % names), 2))
+                .collect();
+            assert!(groups == expected, "{names} names in {memory} bytes");
+            assert_eq!(spilled > 0, spills, "{names} names in {memory} bytes");
+        }
+        Ok(())
+    }
 }

@@ -396,6 +396,10 @@ impl GroupValues for PackedGroupValues {
     fn clear_shrink(&mut self, num_rows: usize) {
         self.values.clear_shrink(num_rows);
     }
+
+    fn share_repeated(&mut self, room: &mut dyn FnMut(usize) -> bool) -> bool {
+        self.values.share_repeated(room)
+    }
 }
 
 impl<K: TableKey> GroupValuesPacked<K> {
