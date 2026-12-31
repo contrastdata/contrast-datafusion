@@ -366,6 +366,8 @@ enum Source {
     /// The states of partial aggregations that ran elsewhere, all those of a group in one
     /// partition. A run for each partition reads it and makes its groups.
     States,
+    /// As [`Source::States`], but the rows themselves.
+    Rows,
 }
 
 /// What the fused aggregation computes.
@@ -426,14 +428,14 @@ impl FusedPlan {
     fn tasks(&self) -> usize {
         match self.source {
             Source::Exchanged => self.input.output_partitioning().partition_count(),
-            Source::States => 1,
+            Source::States | Source::Rows => 1,
         }
     }
     /// The tasks and streams that share the memory of the plan.
     fn sharers(&self) -> usize {
         match self.source {
             Source::Exchanged => self.tasks(),
-            Source::States => self.streams,
+            Source::States | Source::Rows => self.streams,
         }
     }
     fn stride(&self) -> usize {
@@ -617,12 +619,16 @@ fn plan_of(
         AggregateMode::Final | AggregateMode::FinalPartitioned if goes_on => {
             Source::States
         }
+        AggregateMode::Single | AggregateMode::SinglePartitioned if goes_on => {
+            Source::Rows
+        }
         _ => return None,
     };
     // The aggregation whose states phase 1 makes or reads.
     let partial = match source {
         Source::Exchanged => exchanged?,
         Source::States => agg,
+        Source::Rows => agg.final_counterpart().ok()?.partial.as_ref(),
     };
     if partial.group_clustering_mode != GroupClusteringMode::None
         || partial.group_by().has_grouping_set()
@@ -635,15 +641,15 @@ fn plan_of(
     // The arguments of the aggregates, wherever they were evaluated, are of this schema.
     let input_schema = match source {
         Source::States => Arc::clone(&partial.input_schema),
-        Source::Exchanged => input.schema(),
+        Source::Exchanged | Source::Rows => input.schema(),
     };
     let state_schema = match source {
         Source::States => input.schema(),
-        Source::Exchanged => partial.schema(),
+        Source::Exchanged | Source::Rows => partial.schema(),
     };
     let key_schema = match source {
         Source::States => &state_schema,
-        Source::Exchanged => &input_schema,
+        Source::Exchanged | Source::Rows => &input_schema,
     };
     let schema = Arc::clone(&agg.schema);
     let group_exprs = partial.group_by().input_exprs();
@@ -841,7 +847,10 @@ fn plan_of(
             if strings > 1 {
                 return None;
             }
-            let final_expr = &agg.aggr_expr()[i];
+            let final_expr = match source {
+                Source::Rows => &agg.final_counterpart().ok()?.aggregate.aggr_expr()[i],
+                Source::Exchanged | Source::States => &agg.aggr_expr()[i],
+            };
             // AVG can require a Decimal256 sum even with a Decimal128 result.
             let (
                 DataType::Decimal128(_, input_scale),
@@ -2651,11 +2660,14 @@ impl Fused {
             MetricBuilder::new(&agg.metrics).global_counter("fused_fallbacks");
         let direct_rows =
             MetricBuilder::new(&agg.metrics).global_counter("fused_direct_merge_rows");
-        let final_agg = agg.clone();
+        let final_agg = match plan.source {
+            Source::Rows => agg.final_counterpart()?.aggregate.as_ref().clone(),
+            Source::Exchanged | Source::States => agg.clone(),
+        };
         // The output partition among those of the run.
         let output = match plan.source {
             Source::Exchanged => partition,
-            Source::States => 0,
+            Source::States | Source::Rows => 0,
         };
         let context = Arc::clone(context);
         let reader = Reader {

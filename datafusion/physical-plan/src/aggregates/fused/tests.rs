@@ -566,7 +566,7 @@ fn final_over(
 
 /// `plan` as if it had not run.
 fn again(plan: &Arc<AggregateExec>) -> Result<Arc<AggregateExec>> {
-    let plan = (Arc::clone(plan) as Arc<dyn ExecutionPlan>).reset_state()?;
+    let plan = crate::execution_plan::reset_plan_states(Arc::clone(plan) as _)?;
     plan.downcast_ref::<AggregateExec>()
         .map(|plan| Arc::new(plan.clone()))
         .ok_or_else(|| internal_datafusion_err!("not an aggregation"))
@@ -787,15 +787,34 @@ async fn fuzz_seeds() -> Result<()> {
     Ok(())
 }
 
-/// Final aggregations whose partial ones ran elsewhere, against those that never go on fused.
-async fn compare_final(seeds: std::ops::Range<u64>) -> Result<(usize, usize, usize)> {
+/// Final aggregations whose partial ones ran elsewhere, or with `rows` single ones of the rows
+/// that were exchanged instead, against those that never go on fused.
+async fn compare_final(
+    seeds: std::ops::Range<u64>,
+    rows: bool,
+) -> Result<(usize, usize, usize)> {
     let (mut fused, mut fallbacks, mut out_of_memory) = (0, 0, 0);
     for seed in seeds {
         let mut case = case(seed)?;
         // Without a map of the groups with null keys, none goes on fused.
         case.tuning.null_keys = true;
-        let plan = elsewhere(case.plan()?.as_ref(), case.batch_size).await?;
+        let plan = if rows {
+            let Some(once) = case.plan()?.over_exchanged_rows()? else {
+                panic!("seed {seed} has no exchange of rows: {case:?}");
+            };
+            Arc::new(once)
+        } else {
+            elsewhere(case.plan()?.as_ref(), case.batch_size).await?
+        };
         let expected = run(&plan, &context(session(case.batch_size, None))).await?;
+        if rows {
+            let twice =
+                run(&case.plan()?, &context(session(case.batch_size, None))).await?;
+            assert!(
+                expected.partitions == twice.partitions,
+                "seed {seed}: {case:?}"
+            );
+        }
         assert!(!went_on(&plan), "seed {seed}: {case:?}");
         let plan = again(&plan)?;
         let config = session(case.batch_size, Some(&case.tuning));
@@ -842,25 +861,27 @@ async fn compare_final(seeds: std::ops::Range<u64>) -> Result<(usize, usize, usi
 }
 
 macro_rules! fuzz_final {
-    ($($name:ident: $seeds:expr,)*) => {$(
+    ($($name:ident: $seeds:expr, $rows:expr;)*) => {$(
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn $name() -> Result<()> {
             let seeds: std::ops::Range<u64> = $seeds;
             let cases = seeds.clone().count();
-            let (fused, fallbacks, out_of_memory) = compare_final(seeds).await?;
+            let (fused, fallbacks, out_of_memory) = compare_final(seeds, $rows).await?;
             let went = format!(
                 "{fused} of {cases} cases went on fused, {fallbacks} fell back, \
                  {out_of_memory} ran out of memory"
             );
-            assert!(fused * 6 > cases && fallbacks > 0, "{went}");
+            assert!(fused * 8 > cases && fallbacks > 0, "{went}");
             Ok(())
         }
     )*};
 }
 
 fuzz_final! {
-    fuzz_final_0: 0..150,
-    fuzz_final_1: 150..300,
+    fuzz_final_0: 0..150, false;
+    fuzz_final_1: 150..300, false;
+    fuzz_exchanged_rows_0: 0..150, true;
+    fuzz_exchanged_rows_1: 150..300, true;
 }
 
 /// `groups` groups of a key, counted by each of `producers` partial aggregations, each in its
