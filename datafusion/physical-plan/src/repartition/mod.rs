@@ -1525,7 +1525,7 @@ impl BatchPartitioner {
 /// ```
 ///
 /// An input that splits its batches among many outputs has few rows of each for any one of them.
-/// It gathers some batches first (see [`InputGatherer`]), so that the inputs seldom wait for each
+/// It gathers some batches first (see `InputGatherer`), so that the inputs seldom wait for each
 /// other at the coalescers.
 ///
 /// # Spilling Architecture
