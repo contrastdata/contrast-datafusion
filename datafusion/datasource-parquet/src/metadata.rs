@@ -10,7 +10,7 @@ use crate::{Int96Coercer, apply_file_schema_type_coercions};
 use arrow::array::{Array, ArrayRef, BooleanArray};
 use arrow::compute::kernels::cmp::eq;
 use arrow::compute::{and, sum};
-use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
+use arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef, TimeUnit};
 use bytes::Bytes;
 use datafusion_common::encryption::FileDecryptionProperties;
 use datafusion_common::stats::Precision;
@@ -30,7 +30,9 @@ use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore};
 use parquet::DecodeResult;
 use parquet::arrow::arrow_reader::statistics::StatisticsConverter;
-use parquet::arrow::{ProjectionMask, parquet_to_arrow_schema};
+use parquet::arrow::{
+    PARQUET_FIELD_ID_META_KEY, ProjectionMask, parquet_to_arrow_schema,
+};
 use parquet::basic::{ColumnOrder, LogicalType, SortOrder, Type as PhysicalType};
 #[cfg(doc)]
 use parquet::file::metadata::ParquetMetaDataReader;
@@ -40,7 +42,7 @@ use parquet::file::metadata::{
     RowGroupMetaData, SortingColumn,
 };
 use parquet::file::statistics::Statistics as ParquetStatistics;
-use parquet::schema::types::{ColumnDescriptor, SchemaDescriptor};
+use parquet::schema::types::{ColumnDescriptor, SchemaDescriptor, TypePtr};
 use std::any::Any;
 use std::ops::Range;
 use std::sync::Arc;
@@ -164,9 +166,9 @@ pub struct DFParquetMetadata<'a> {
     /// `None` means the effective policy is chosen automatically, see
     /// [`DFParquetMetadata::effective_page_index_policy`].
     page_index_policy: Option<PageIndexPolicy>,
-    /// The root columns whose page index is loaded, by name, or `None` for all, see
+    /// The root columns whose page index is loaded, or `None` for all, see
     /// [`DFParquetMetadata::with_page_index_columns`].
-    page_index_columns: Option<&'a [String]>,
+    page_index_columns: Option<&'a [FieldRef]>,
     /// timeunit to coerce INT96 timestamps to
     pub coerce_int96: Option<TimeUnit>,
     /// Optional timezone applied to INT96-coerced timestamps.
@@ -250,15 +252,17 @@ impl<'a> DFParquetMetadata<'a> {
         self
     }
 
-    /// Load the page index of the root columns named `columns` only, or of all
-    /// columns if `None` or if the file lacks one of them.
+    /// Load the page index of the root columns `columns` only, or of all columns if
+    /// `None` or if the file lacks one of them. A field with a Parquet field ID is
+    /// the file's column of that ID, if its columns have IDs, and otherwise that of
+    /// its name.
     ///
     /// The page index of a wide file is many times larger than its footer, and
     /// a scan uses that of the columns it reads. The metadata, also as the
     /// cache keeps it, then has the page index of these columns and of those
     /// asked for earlier: [`ParquetMetaData::offset_index`] and
     /// [`ParquetMetaData::column_index`] are `None` for the others.
-    pub fn with_page_index_columns(mut self, columns: Option<&'a [String]>) -> Self {
+    pub fn with_page_index_columns(mut self, columns: Option<&'a [FieldRef]>) -> Self {
         self.page_index_columns = columns;
         self
     }
@@ -369,19 +373,31 @@ impl<'a> DFParquetMetadata<'a> {
         };
         let schema = metadata.file_metadata().schema_descr();
         let roots = schema.root_schema().get_fields();
-        // A reader may find a column by other means than its name. Then every
-        // column's index is loaded, as the reader would not find it cached.
-        if !columns
-            .iter()
-            .all(|column| roots.iter().any(|root| root.name() == column))
-        {
-            return ColumnChunkMask::all();
-        }
-        let named = |leaf: &usize| {
-            let root = schema.get_column_root(*leaf);
-            columns.iter().any(|column| column == root.name())
+        let id_of = |root: &TypePtr| {
+            let info = root.get_basic_info();
+            info.has_id().then(|| info.id())
         };
-        let leaves = (0..schema.num_columns()).filter(named).collect::<Vec<_>>();
+        let has_ids = roots.iter().any(|root| id_of(root).is_some());
+        let root_of = |field: &FieldRef| {
+            let id = field
+                .metadata()
+                .get(PARQUET_FIELD_ID_META_KEY)
+                .filter(|_| has_ids)
+                .and_then(|id| id.parse::<i32>().ok());
+            roots.iter().position(|root| match id {
+                Some(id) => id_of(root) == Some(id),
+                None => root.name() == field.name(),
+            })
+        };
+        // A reader may find a column by other means. Then every column's index is
+        // loaded, as the reader would not find it cached.
+        let Some(read) = columns.iter().map(root_of).collect::<Option<HashSet<_>>>()
+        else {
+            return ColumnChunkMask::all();
+        };
+        let leaves = (0..schema.num_columns())
+            .filter(|leaf| read.contains(&schema.get_column_root_idx(*leaf)))
+            .collect::<Vec<_>>();
         if leaves.len() == schema.num_columns() {
             return ColumnChunkMask::all();
         }
@@ -1534,14 +1550,17 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let named = |columns: &[usize]| {
-            columns.iter().map(|i| format!("c{i}")).collect::<Vec<_>>()
+            columns
+                .iter()
+                .map(|i| Arc::new(Field::new(format!("c{i}"), DataType::Int32, false)))
+                .collect::<Vec<FieldRef>>()
         };
 
         // With a hint that covers the footer, the page index too, or neither.
         for hint in [Some(8), Some(2000), Some(bytes.len()), None] {
             let cache: Arc<FileMetadataCache> =
                 Arc::new(DefaultCache::<Path, CachedFileMetadataEntry>::new(1 << 20));
-            let fetch = async |columns: Option<&[String]>, policy| {
+            let fetch = async |columns: Option<&[FieldRef]>, policy| {
                 DFParquetMetadata::new(&store, &object)
                     .with_metadata_size_hint(hint)
                     .with_file_metadata_cache(Some(Arc::clone(&cache)))
@@ -1569,10 +1588,56 @@ mod tests {
         // A column that the file has under another name, if at all.
         let unknown = DFParquetMetadata::new(&store, &object)
             .with_page_index_policy(Some(PageIndexPolicy::Optional))
-            .with_page_index_columns(Some(&["c1".to_string(), "d".to_string()]))
+            .with_page_index_columns(Some(&[
+                Arc::new(Field::new("c1", DataType::Int32, false)),
+                Arc::new(Field::new("d", DataType::Int32, false)),
+            ]))
             .fetch_metadata()
             .await?;
         assert_eq!(indexed(&unknown), [0, 1, 2, 3, 4, 5]);
+        Ok(())
+    }
+
+    /// A column that a table renamed is the file's of its field ID, also if the file
+    /// has another of the new name.
+    #[tokio::test]
+    async fn test_fetch_metadata_finds_page_index_columns_by_field_id() -> Result<()> {
+        use arrow::record_batch::RecordBatch;
+        use object_store::memory::InMemory;
+        use object_store::{ObjectStoreExt, PutPayload};
+        use parquet::arrow::ArrowWriter;
+
+        let field = |name: &str, id: &str| {
+            Arc::new(Field::new(name, DataType::Int32, false).with_metadata(
+                [(PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string())].into(),
+            ))
+        };
+        let schema = Arc::new(Schema::new(vec![field("a", "1"), field("b", "2")]));
+        let values: ArrayRef = Arc::new(Int32Array::from_iter_values(0..10));
+        let batch =
+            RecordBatch::try_new(Arc::clone(&schema), vec![Arc::clone(&values), values])?;
+        let mut bytes = vec![];
+        let mut writer = ArrowWriter::try_new(&mut bytes, schema, None)?;
+        writer.write(&batch)?;
+        writer.close()?;
+        let store = InMemory::new();
+        let location = Path::from("renamed.parquet");
+        store.put(&location, PutPayload::from(bytes)).await?;
+        let object = store.head(&location).await?;
+        let indexed = async |read: FieldRef| -> Result<[bool; 2]> {
+            let metadata = DFParquetMetadata::new(&store, &object)
+                .with_page_index_policy(Some(PageIndexPolicy::Optional))
+                .with_page_index_columns(Some(&[read]))
+                .fetch_metadata()
+                .await?;
+            Ok([0, 1].map(|column| metadata.offset_index(0, column).is_some()))
+        };
+        assert_eq!(indexed(field("a", "2")).await?, [false, true]);
+        assert_eq!(indexed(field("renamed", "1")).await?, [true, false]);
+        // A field without an ID is found by name, and one the file lacks takes all.
+        let plain = Arc::new(Field::new("a", DataType::Int32, false));
+        assert_eq!(indexed(plain).await?, [true, false]);
+        assert_eq!(indexed(field("a", "3")).await?, [true, true]);
         Ok(())
     }
 
