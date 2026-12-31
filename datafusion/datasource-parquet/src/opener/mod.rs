@@ -451,10 +451,10 @@ enum ParquetOpenState {
     /// values before loading any parquet metadata
     PruneFile(Box<PreparedParquetOpen>),
     /// Loading Parquet metadata (in footer)
-    LoadMetadata(BoxFuture<'static, Result<MetadataLoadedParquetOpen>>),
+    LoadMetadata(BoxFuture<'static, Result<LoadedParquetMetadata>>),
     /// Specialize any filters for the actual file schema (only known after
     /// metadata is loaded)
-    PrepareFilters(Box<MetadataLoadedParquetOpen>),
+    PrepareFilters(Box<LoadedParquetMetadata>),
     /// Pruning Row Groups
     PruneWithStatistics(Box<FiltersPreparedParquetOpen>),
     /// Loading [Parquet Page Index](https://parquet.apache.org/docs/file-format/pageindex/)
@@ -592,6 +592,15 @@ struct PreparedParquetOpen {
 /// State of [`ParquetOpenState`]
 ///
 /// Result of loading parquet metadata after file-level pruning is complete.
+struct LoadedParquetMetadata {
+    prepared: PreparedParquetOpen,
+    metadata: Arc<ParquetMetaData>,
+    options: ArrowReaderOptions,
+    /// The rows chosen by the file's [`DeferredParquetRowSelection`], if any.
+    deferred_row_selection: Option<RowSelection>,
+}
+
+/// A file with its metadata, and how its columns decode to Arrow.
 struct MetadataLoadedParquetOpen {
     prepared: PreparedParquetOpen,
     reader_metadata: ArrowReaderMetadata,
@@ -621,8 +630,6 @@ struct FiltersPreparedParquetOpen {
 struct RowGroupsPrunedParquetOpen {
     prepared: FiltersPreparedParquetOpen,
     row_groups: RowGroupAccessPlanFilter,
-    /// Built lazily for external-selection index checks and reused by the stream.
-    decoder_read_plans: Option<DecoderReadPlans>,
     /// The row groups of the file that its range takes, before the predicate
     /// pruned any.
     part: ParquetAccessPlan,
@@ -637,7 +644,7 @@ struct ConditionState {
     recording: Option<(ConditionKey, Option<Arc<ConditionEntry>>)>,
 }
 
-/// Per-file projection and filter plans shared by index loading and decoding.
+/// The projection and filter plans that decode a file.
 struct DecoderReadPlans {
     projection: DecoderProjection,
     row_filter_context: Option<RowFilterContext>,
@@ -968,7 +975,7 @@ impl ParquetOpenState {
                 Ok(ParquetOpenState::LoadBloomFilters(future))
             }
             ParquetOpenState::PruneWithBloomFilters(loaded) => {
-                let mut prepared_row_groups = loaded.prune_bloom_filters();
+                let prepared_row_groups = loaded.prune_bloom_filters();
                 if prepared_row_groups.row_groups.is_fully_pruned() {
                     return Ok(ParquetOpenState::Done);
                 }
@@ -1426,7 +1433,7 @@ impl PreparedParquetOpen {
     }
 
     /// Load parquet metadata after file-level pruning is complete.
-    async fn load(mut self) -> Result<MetadataLoadedParquetOpen> {
+    async fn load(mut self) -> Result<LoadedParquetMetadata> {
         // Don't load the page index yet. Since it is not stored inline in
         // the footer, loading the page index if it is not needed will do
         // unnecessary I/O. We decide later if it is needed to evaluate the
@@ -1463,44 +1470,20 @@ impl PreparedParquetOpen {
             options = options.with_schema(Arc::clone(&schema));
             self.provided_schema = Some(schema);
         }
-        let plan = self.file_plans.as_ref().and_then(|plans| {
-            plans.get(
-                &metadata,
-                &self.literal_columns,
-                self.provided_schema.as_ref(),
-            )
-        });
-        let (reader_metadata, file_in_parts) = match &plan {
-            Some(plan) => {
-                options = plan.options.clone();
-                self.reader_metadata_by_plan(plan, metadata)?
-            }
-            None => (
-                ArrowReaderMetadata::try_new(metadata, options.clone())?,
-                None,
-            ),
-        };
         metadata_timer.stop();
         drop(metadata_timer);
 
         let deferred_row_selection =
             match self.extensions.get::<DeferredParquetRowSelection>() {
-                Some(deferred) => {
-                    deferred
-                        .selector()
-                        .row_selection(reader_metadata.metadata())
-                        .await?
-                }
+                Some(deferred) => deferred.selector().row_selection(&metadata).await?,
                 None => None,
             };
 
-        Ok(MetadataLoadedParquetOpen {
+        Ok(LoadedParquetMetadata {
             prepared: self,
-            reader_metadata,
+            metadata,
             options,
             deferred_row_selection,
-            plan,
-            file_in_parts,
         })
     }
 
@@ -1540,63 +1523,46 @@ impl PreparedParquetOpen {
         metadata: Arc<ParquetMetaData>,
     ) -> Result<(ArrowReaderMetadata, Option<Arc<FileInParts>>)> {
         let Some(files) = &self.files_in_parts else {
-            let reader_metadata =
-                ArrowReaderMetadata::try_new(metadata, plan.options.clone())?;
-            return Ok((reader_metadata, None));
+            return Ok((plan.reader_metadata.with_metadata(metadata)?, None));
         };
-        let file = plan.file_in_parts(&self.partitioned_file.object_meta, |options| {
-            ArrowReaderMetadata::try_new(metadata, options.clone())
+        let file = plan.file_in_parts(&self.partitioned_file.object_meta, || {
+            plan.reader_metadata.with_metadata(metadata)
         })?;
         files.keep(&file);
         Ok((file.reader_metadata(), Some(file)))
     }
 }
 
-impl MetadataLoadedParquetOpen {
+impl LoadedParquetMetadata {
     /// Prepare file-schema coercions and pruning predicates once metadata is
     /// loaded.
     fn prepare_filters(self) -> Result<FiltersPreparedParquetOpen> {
-        let MetadataLoadedParquetOpen {
+        let Self {
             mut prepared,
-            mut reader_metadata,
+            metadata,
             mut options,
             deferred_row_selection,
-            plan,
-            file_in_parts,
         } = self;
 
-        if let Some(plan) = plan {
-            return prepared.with_plan(
-                plan,
-                file_in_parts,
-                reader_metadata,
-                options,
-                deferred_row_selection,
-            );
-        }
-
-        // The partitions that open files of a schema at once wait for the
-        // first to plan it rather than each plan it.
         let plans = prepared.file_plans.clone();
-        let _planning = plans.as_ref().map(|plans| plans.planning());
-        if let Some(plan) = plans.as_ref().and_then(|plans| {
-            plans.get(
-                reader_metadata.metadata(),
+        let planned = |prepared: &PreparedParquetOpen| {
+            plans.as_ref()?.get(
+                &metadata,
                 &prepared.literal_columns,
                 prepared.provided_schema.as_ref(),
             )
-        }) {
-            let (reader_metadata, file_in_parts) = prepared
-                .reader_metadata_by_plan(&plan, Arc::clone(reader_metadata.metadata()))?;
-            let options = plan.options.clone();
-            return prepared.with_plan(
-                plan,
-                file_in_parts,
-                reader_metadata,
-                options,
-                deferred_row_selection,
-            );
+        };
+        if let Some(plan) = planned(&prepared) {
+            return prepared.with_plan(plan, metadata, deferred_row_selection);
         }
+        // The partitions that open files of a schema at once wait for the
+        // first to plan it rather than each plan it.
+        let _planning = plans.as_ref().map(|plans| plans.planning());
+        if let Some(plan) = planned(&prepared) {
+            return prepared.with_plan(plan, metadata, deferred_row_selection);
+        }
+        let mut reader_metadata =
+            ArrowReaderMetadata::try_new(metadata, options.clone())?;
 
         // Note about schemas: we are actually dealing with **3 different schemas** here:
         // - The table schema as defined by the TableProvider.
@@ -1751,24 +1717,8 @@ impl MetadataLoadedParquetOpen {
             prepared.projection.clone(),
             prepared.pruning_options(),
         ));
-        let file_in_parts = match &prepared.files_in_parts {
-            Some(files) => {
-                let file = plan
-                    .file_in_parts(&prepared.partitioned_file.object_meta, |_| {
-                        Ok(reader_metadata.clone())
-                    })?;
-                files.keep(&file);
-                Some(file)
-            }
-            None => None,
-        };
-        prepared.with_plan(
-            plan,
-            file_in_parts,
-            reader_metadata,
-            options,
-            deferred_row_selection,
-        )
+        let metadata = Arc::clone(reader_metadata.metadata());
+        prepared.with_plan(plan, metadata, deferred_row_selection)
     }
 }
 
@@ -1777,11 +1727,12 @@ impl PreparedParquetOpen {
     fn with_plan(
         mut self,
         plan: Arc<FileSchemaPlan>,
-        file_in_parts: Option<Arc<FileInParts>>,
-        reader_metadata: ArrowReaderMetadata,
-        options: ArrowReaderOptions,
+        metadata: Arc<ParquetMetaData>,
         deferred_row_selection: Option<RowSelection>,
     ) -> Result<FiltersPreparedParquetOpen> {
+        let (reader_metadata, file_in_parts) =
+            self.reader_metadata_by_plan(&plan, metadata)?;
+        let options = plan.options.clone();
         self.predicate.clone_from(&plan.predicate);
         self.projection = plan.projection.clone();
         self.name_file()?;
@@ -1870,7 +1821,6 @@ impl FiltersPreparedParquetOpen {
             return Ok(RowGroupsPrunedParquetOpen {
                 prepared: self,
                 row_groups,
-                decoder_read_plans: None,
                 part,
                 condition: None,
             });
@@ -1967,7 +1917,6 @@ impl FiltersPreparedParquetOpen {
         Ok(RowGroupsPrunedParquetOpen {
             prepared: self,
             row_groups,
-            decoder_read_plans: None,
             part,
             condition,
         })
@@ -1988,7 +1937,7 @@ impl RowGroupsPrunedParquetOpen {
     ///
     /// 2. There is a page index for at least one predicate column (some
     ///    parquet writers do not write the page index).
-    fn should_load_page_index(&mut self) -> Result<bool> {
+    fn should_load_page_index(&self) -> Result<bool> {
         let row_groups = &self.row_groups;
         let parquet_metadata = self.prepared.loaded.reader_metadata.metadata();
         // External row selections need offset indexes to skip pages without
@@ -2010,35 +1959,16 @@ impl RowGroupsPrunedParquetOpen {
             })
             .peekable();
         if selected_row_groups.peek().is_some() {
-            // Resolve the actual decoder and row-filter projections once. Keep
-            // both plans for build_stream instead of constructing a separate
-            // combined projection solely for this index check.
-            let read_plans = match &self.decoder_read_plans {
-                Some(plans) => plans,
-                None => self.decoder_read_plans.insert(DecoderReadPlans::try_new(
-                    &self.prepared.loaded.prepared,
-                    &self.prepared.loaded.reader_metadata,
-                    self.prepared.loaded.plan.as_deref(),
-                    self.prepared.pruned_file.as_deref(),
-                    // Before page pruning: the rows read are among these.
-                    self.row_groups.access_plan(),
-                    // A file that records its filter builds its own plans
-                    // once it knows that it does.
-                    None,
-                )?),
-            };
+            // The columns of the projection and the predicate stand for what the
+            // decoder reads: its plans wait for the page index, which decides
+            // what they filter while decoding.
+            let (_, read) = self.scan_leaves();
             // Partial indexes are supported: only a column read from a row group
             // with a partial selection needs an offset index to benefit.
             if selected_row_groups.any(|idx| {
-                parquet_metadata
-                    .row_group(idx)
-                    .columns()
-                    .iter()
-                    .enumerate()
-                    .any(|(leaf_idx, column)| {
-                        read_plans.reads_leaf(leaf_idx)
-                            && column.offset_index_offset().is_some()
-                    })
+                let row_group = parquet_metadata.row_group(idx);
+                read.iter()
+                    .any(|&leaf| row_group.column(leaf).offset_index_offset().is_some())
             }) {
                 return Ok(true);
             }
@@ -2348,7 +2278,6 @@ impl RowGroupsPrunedParquetOpen {
         let RowGroupsPrunedParquetOpen {
             prepared,
             mut row_groups,
-            decoder_read_plans,
             part,
             condition,
         } = self;
@@ -2528,20 +2457,14 @@ impl RowGroupsPrunedParquetOpen {
 
         let arrow_reader_metrics = ArrowReaderMetrics::enabled();
 
-        // Reuse plans built for the external-selection index check. Other
-        // scans defer this work until the stream is built.
-        let plans = match decoder_read_plans {
-            // A file that records filters for its recorder.
-            Some(plans) if recorder.is_none() => plans,
-            _ => DecoderReadPlans::try_new(
-                &prepared,
-                &reader_metadata,
-                plan.as_deref(),
-                pruned_file.as_deref(),
-                &access_plan,
-                recorder.as_ref().zip(prepared.condition_rows.as_ref()),
-            )?,
-        };
+        let plans = DecoderReadPlans::try_new(
+            &prepared,
+            &reader_metadata,
+            plan.as_deref(),
+            pruned_file.as_deref(),
+            &access_plan,
+            recorder.as_ref().zip(prepared.condition_rows.as_ref()),
+        )?;
 
         // A normal output batch may take the whole file to fill. While
         // recording a TopK, give it enough rows to tighten its bound first.
@@ -2653,12 +2576,20 @@ impl RowGroupsPrunedParquetOpen {
             let decoder_metadata = match (&byte_strings, &file_in_parts, recording_state)
             {
                 (None, _, None) => reader_metadata.clone(),
-                (None, _, Some(state)) => ArrowReaderMetadata::try_new(
-                    Arc::clone(&file_metadata),
-                    options
-                        .clone()
-                        .with_virtual_columns(state.virtual_columns().to_vec())?,
-                )?,
+                (None, _, Some(state)) => {
+                    let numbered = |options: &ArrowReaderOptions| {
+                        ArrowReaderMetadata::try_new(
+                            Arc::clone(&file_metadata),
+                            options
+                                .clone()
+                                .with_virtual_columns(state.virtual_columns().to_vec())?,
+                        )
+                    };
+                    match &plan {
+                        Some(plan) => plan.numbered(&file_metadata, numbered)?,
+                        None => numbered(&options)?,
+                    }
+                }
                 (Some(columns), _, Some(state)) => columns.reader_metadata(
                     &file_metadata,
                     &options
@@ -3231,9 +3162,7 @@ async fn load_page_index<T: AsyncFileReader>(
                 }
             }
         };
-        let new_arrow_reader =
-            ArrowReaderMetadata::try_new(Arc::new(new_parquet_metadata), options)?;
-        Ok(new_arrow_reader)
+        Ok(reader_metadata.with_metadata(Arc::new(new_parquet_metadata))?)
     } else {
         // No need to load the page index again, just return the existing metadata
         Ok(reader_metadata)
@@ -3514,7 +3443,7 @@ mod test {
         let options = ArrowReaderOptions::new();
         let reader_metadata =
             ArrowReaderMetadata::try_new(Arc::new(metadata), options.clone()).unwrap();
-        let mut open = RowGroupsPrunedParquetOpen {
+        let open = RowGroupsPrunedParquetOpen {
             prepared: FiltersPreparedParquetOpen {
                 loaded: MetadataLoadedParquetOpen {
                     prepared,
@@ -3534,7 +3463,6 @@ mod test {
                 pruned_file: None,
             },
             row_groups: RowGroupAccessPlanFilter::new(plan.clone()),
-            decoder_read_plans: None,
             part: plan,
             condition: None,
         };
@@ -7561,6 +7489,8 @@ mod test {
                 .unwrap()
                 .load()
                 .await
+                .unwrap()
+                .prepare_filters()
                 .is_err()
         );
         opener.schema_provider = Some(Arc::new(EnumSchemaProvider::default()));
@@ -7572,9 +7502,9 @@ mod test {
                 .load()
                 .await
                 .unwrap();
-            assert!(Arc::ptr_eq(&original, loaded.reader_metadata.metadata()));
-            assert_eq!(loaded.reader_metadata.schema(), &schema);
+            assert!(Arc::ptr_eq(&original, &loaded.metadata));
             let prepared = loaded.prepare_filters().unwrap();
+            assert_eq!(prepared.loaded.reader_metadata.schema(), &schema);
             assert!(Arc::ptr_eq(
                 &original,
                 prepared.loaded.reader_metadata.metadata()
@@ -7613,7 +7543,8 @@ mod test {
             .load()
             .await
             .unwrap();
-        assert_eq!(loaded.reader_metadata.schema(), &schema);
+        let prepared = loaded.prepare_filters().unwrap();
+        assert_eq!(prepared.loaded.reader_metadata.schema(), &schema);
         let incompatible = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Float64, false),
             schema.field(1).clone(),
@@ -7624,6 +7555,8 @@ mod test {
             .unwrap()
             .load()
             .await
+            .unwrap()
+            .prepare_filters()
             .err()
             .unwrap();
         assert_contains!(err.to_string(), "Incompatible supplied Arrow schema");
@@ -7642,6 +7575,8 @@ mod test {
             .unwrap()
             .load()
             .await
+            .unwrap()
+            .prepare_filters()
             .err()
             .unwrap();
         assert_contains!(err.to_string(), "Incompatible supplied Arrow schema");
@@ -8440,7 +8375,7 @@ mod test {
             .with_column_index_policy(PageIndexPolicy::Skip)
             .with_offset_index_policy(PageIndexPolicy::Optional);
         let metadata = load_page_index(
-            loaded.reader_metadata,
+            ArrowReaderMetadata::try_new(loaded.metadata, loaded.options).unwrap(),
             &mut loaded.prepared.async_file_reader,
             options.clone(),
             all_page_index_masks(),

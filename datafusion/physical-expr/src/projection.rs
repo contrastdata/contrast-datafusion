@@ -10,11 +10,11 @@ use std::sync::Arc;
 use crate::PhysicalExpr;
 use crate::expressions::{CastExpr, Column, Literal};
 use crate::scalar_function::ScalarFunctionExpr;
-use crate::utils::collect_columns;
+use crate::utils::visit_columns;
 use datafusion_physical_expr_common::fingerprint::{Fingerprinter, NoFingerprint};
 
 use arrow::array::{RecordBatch, RecordBatchOptions};
-use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use datafusion_common::stats::{ColumnStatistics, Precision};
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion_common::{
@@ -393,12 +393,13 @@ impl ProjectionExprs {
     /// this function would return `[0, 1]`.
     /// Repeated indices are returned only once, and the order is ascending.
     pub fn column_indices(&self) -> Vec<usize> {
-        self.exprs
-            .iter()
-            .flat_map(|e| collect_columns(&e.expr).into_iter().map(|col| col.index()))
-            .sorted_unstable()
-            .dedup()
-            .collect_vec()
+        let mut indices = Vec::with_capacity(self.exprs.len());
+        for e in self.exprs.iter() {
+            visit_columns(&e.expr, |column| indices.push(column.index()));
+        }
+        indices.sort_unstable();
+        indices.dedup();
+        indices
     }
 
     /// Extract the ordered column indices for a column-only projection.
@@ -460,10 +461,19 @@ impl ProjectionExprs {
     ///
     /// Note that [`Field`] metadata are preserved from the input schema.
     pub fn project_schema(&self, input_schema: &Schema) -> Result<Schema> {
-        let fields: Result<Vec<Field>> = self
+        let fields: Result<Vec<FieldRef>> = self
             .exprs
             .iter()
             .map(|proj_expr| {
+                // A column under its own name is the input's field, but for the
+                // order of a dictionary, which a projection does not keep.
+                if let Some(column) = proj_expr.expr.downcast_ref::<Column>()
+                    && let Some(field) = input_schema.fields().get(column.index())
+                    && *field.name() == proj_expr.alias
+                    && field.dict_is_ordered() != Some(true)
+                {
+                    return Ok(Arc::clone(field));
+                }
                 let metadata = proj_expr
                     .expr
                     .return_field(input_schema)?
@@ -477,7 +487,7 @@ impl ProjectionExprs {
                 )
                 .with_metadata(metadata);
 
-                Ok(field)
+                Ok(Arc::new(field))
             })
             .collect();
 
@@ -1336,8 +1346,7 @@ impl ProjectionMapping {
                         "Input field name {matching_name} does not match with the projection expression {}",
                         col.name()
                     );
-                    let matching_column = Column::new(matching_name, idx);
-                    Ok(Transformed::yes(Arc::new(matching_column)))
+                    Ok(Transformed::no(e))
                 }
                 None => Ok(Transformed::no(e)),
             })

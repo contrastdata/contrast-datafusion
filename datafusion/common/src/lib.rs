@@ -14,6 +14,7 @@
 
 mod column;
 mod dfschema;
+mod field_index;
 mod functional_dependencies;
 mod join_type;
 mod param_value;

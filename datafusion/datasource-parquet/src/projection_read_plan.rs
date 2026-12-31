@@ -27,7 +27,7 @@ use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion, TreeNodeVisitor}
 use datafusion_functions::core::file_row_index::FileRowIndexFunc;
 use datafusion_functions::core::getfield::GetFieldFunc;
 use datafusion_physical_expr::expressions::{CastExpr, Column, Literal};
-use datafusion_physical_expr::utils::collect_columns;
+use datafusion_physical_expr::utils::visit_columns;
 use datafusion_physical_expr::{PhysicalExpr, ScalarFunctionExpr};
 
 use crate::nested_schema_pruning::{
@@ -563,19 +563,19 @@ pub(crate) fn build_projection_read_plan(
     // projection through the slower, name-resolving path. Any column whose
     // `index` does not line up with the file schema (a stale `Column` from an
     // earlier rewrite) falls through to that path, which resolves by name.
-    let projected_columns = exprs.iter().flat_map(collect_columns).collect::<Vec<_>>();
-    let all_resolvable_and_struct_free = projected_columns.iter().all(|col| {
-        file_schema
-            .fields()
-            .get(col.index())
-            .is_some_and(|f| f.name() == col.name() && !contains_struct(f.data_type()))
-    });
+    let mut root_indices = Vec::with_capacity(exprs.len());
+    let mut all_resolvable_and_struct_free = true;
+    for expr in &exprs {
+        visit_columns(expr, |col| {
+            all_resolvable_and_struct_free &=
+                file_schema.fields().get(col.index()).is_some_and(|f| {
+                    f.name() == col.name() && !contains_struct(f.data_type())
+                });
+            root_indices.push(col.index());
+        });
+    }
 
     if all_resolvable_and_struct_free {
-        let mut root_indices = projected_columns
-            .iter()
-            .map(|c| c.index())
-            .collect::<Vec<_>>();
         root_indices.sort_unstable();
         root_indices.dedup();
 

@@ -25,7 +25,7 @@ runs:
       # The fork is public (contrastdata/contrast-arrow-rs); ARROW_RS_REF is the commit of
       # its `lakeserve` branch that this branch builds against.
       env:
-        ARROW_RS_REF: c3d521acd084ea51b1a99e6c5a8175b8250bb24e
+        ARROW_RS_REF: cf41a690c7baeca13f195a6dc68979d351b23521
       run: |
         set -euo pipefail
         cd "$GITHUB_WORKSPACE/.."

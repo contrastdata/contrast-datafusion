@@ -12,6 +12,7 @@ use std::hash::Hash;
 use std::sync::{Arc, LazyLock};
 
 use crate::error::{_plan_err, _schema_err, DataFusionError, Result};
+use crate::field_index::FieldIndex;
 use crate::{
     Column, FunctionalDependencies, SchemaError, TableReference, field_not_found,
     unqualified_field_not_found,
@@ -96,7 +97,7 @@ pub type DFSchemaRef = Arc<DFSchema>;
 /// let schema: &Schema = df_schema.as_arrow();
 /// assert_eq!(schema.fields().len(), 1);
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct DFSchema {
     /// Inner Arrow schema reference.
     inner: SchemaRef,
@@ -105,6 +106,25 @@ pub struct DFSchema {
     field_qualifiers: Vec<Option<TableReference>>,
     /// Stores functional dependencies in the schema.
     functional_dependencies: FunctionalDependencies,
+    /// The places of the fields of `inner` by name. Replaced whenever `inner` is.
+    field_index: FieldIndex,
+}
+
+impl std::fmt::Debug for DFSchema {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            inner,
+            field_qualifiers,
+            functional_dependencies,
+            // Not of the schema, but of the lookups it had
+            field_index: _,
+        } = self;
+        f.debug_struct("DFSchema")
+            .field("inner", inner)
+            .field("field_qualifiers", field_qualifiers)
+            .field("functional_dependencies", functional_dependencies)
+            .finish()
+    }
 }
 
 impl DFSchema {
@@ -114,6 +134,7 @@ impl DFSchema {
             inner: Arc::new(Schema::new([])),
             field_qualifiers: vec![],
             functional_dependencies: FunctionalDependencies::empty(),
+            field_index: FieldIndex::default(),
         }
     }
 
@@ -152,6 +173,7 @@ impl DFSchema {
             inner: schema,
             field_qualifiers: qualifiers,
             functional_dependencies: FunctionalDependencies::empty(),
+            field_index: FieldIndex::default(),
         };
         dfschema.check_names()?;
         Ok(dfschema)
@@ -168,6 +190,7 @@ impl DFSchema {
             inner: schema,
             field_qualifiers: vec![None; field_count],
             functional_dependencies: FunctionalDependencies::empty(),
+            field_index: FieldIndex::default(),
         };
         dfschema.check_names()?;
         Ok(dfschema)
@@ -186,6 +209,7 @@ impl DFSchema {
             inner: schema.clone().into(),
             field_qualifiers: vec![Some(qualifier); schema.fields.len()],
             functional_dependencies: FunctionalDependencies::empty(),
+            field_index: FieldIndex::default(),
         };
         schema.check_names()?;
         Ok(schema)
@@ -200,6 +224,7 @@ impl DFSchema {
             inner: Arc::clone(schema),
             field_qualifiers: qualifiers,
             functional_dependencies: FunctionalDependencies::empty(),
+            field_index: FieldIndex::default(),
         };
         dfschema.check_names()?;
         Ok(dfschema)
@@ -221,6 +246,7 @@ impl DFSchema {
             inner: Arc::clone(&self.inner),
             field_qualifiers: qualifiers,
             functional_dependencies: self.functional_dependencies.clone(),
+            field_index: self.field_index.clone(),
         })
     }
 
@@ -301,6 +327,7 @@ impl DFSchema {
             inner: Arc::new(new_schema_with_metadata),
             field_qualifiers: new_qualifiers,
             functional_dependencies: FunctionalDependencies::empty(),
+            field_index: FieldIndex::default(),
         };
         new_self.check_names()?;
         Ok(new_self)
@@ -330,6 +357,7 @@ impl DFSchema {
         // The first of the schemas merged into an empty one has nothing to be compared with
         if self.inner.fields.is_empty() && self.inner.metadata.is_empty() {
             self.inner = Arc::clone(&other_schema.inner);
+            self.field_index = other_schema.field_index.clone();
             self.field_qualifiers
                 .clone_from(&other_schema.field_qualifiers);
             return;
@@ -366,6 +394,7 @@ impl DFSchema {
         let finished = schema_builder.finish();
         let finished_with_metadata = finished.with_metadata(metadata);
         self.inner = finished_with_metadata.into();
+        self.field_index = FieldIndex::default();
         self.field_qualifiers.extend(qualifiers);
     }
 
@@ -393,21 +422,20 @@ impl DFSchema {
         qualifier: Option<&TableReference>,
         name: &str,
     ) -> Option<usize> {
-        let mut matches = self
-            .iter()
-            .enumerate()
-            .filter(|(_, (q, f))| match (qualifier, q) {
-                // field to lookup is qualified.
-                // current field is qualified and not shared between relations, compare both
-                // qualifier and name.
-                (Some(q), Some(field_q)) => q.resolved_eq(field_q) && f.name() == name,
-                // field to lookup is qualified but current field is unqualified.
+        self.positions(name)
+            .find(|idx| match (qualifier, &self.field_qualifiers[*idx]) {
+                // The field to look up is qualified: compare its qualifier with that of the
+                // field of its name, which has to have one.
+                (Some(q), Some(field_q)) => q.resolved_eq(field_q),
                 (Some(_), None) => false,
-                // field to lookup is unqualified, no need to compare qualifier
-                (None, Some(_)) | (None, None) => f.name() == name,
+                // The field to look up is unqualified: no need to compare qualifiers.
+                (None, _) => true,
             })
-            .map(|(idx, _)| idx);
-        matches.next()
+    }
+
+    /// The places of the fields with the given name, whatever their qualifiers, in order.
+    fn positions<'a>(&'a self, name: &'a str) -> impl Iterator<Item = usize> + 'a {
+        self.field_index.positions(&self.inner.fields, name)
     }
 
     /// Find the index of the column with the given qualifier and name,
@@ -485,10 +513,7 @@ impl DFSchema {
 
     /// Find all fields that match the given name
     pub fn fields_with_unqualified_name(&self, name: &str) -> Vec<&FieldRef> {
-        self.fields()
-            .iter()
-            .filter(|field| field.name() == name)
-            .collect()
+        self.positions(name).map(|idx| self.field(idx)).collect()
     }
 
     /// Find all fields that match the given name and return them with their qualifier
@@ -496,15 +521,15 @@ impl DFSchema {
         &self,
         name: &str,
     ) -> Vec<(Option<&TableReference>, &FieldRef)> {
-        self.iter()
-            .filter(|(_, field)| field.name() == name)
+        self.positions(name)
+            .map(|idx| self.qualified_field(idx))
             .collect()
     }
 
     /// Find all fields that match the given name and convert to column
     pub fn columns_with_unqualified_name(&self, name: &str) -> Vec<Column> {
-        self.iter()
-            .filter(|(_, field)| field.name() == name)
+        self.positions(name)
+            .map(|idx| self.qualified_field(idx))
             .map(|(qualifier, field)| Column::new(qualifier.cloned(), field.name()))
             .collect()
     }
@@ -579,7 +604,7 @@ impl DFSchema {
 
     /// Find if the field exists with the given name
     pub fn has_column_with_unqualified_name(&self, name: &str) -> bool {
-        self.fields().iter().any(|field| field.name() == name)
+        self.positions(name).next().is_some()
     }
 
     /// Find if the field exists with the given qualified name
@@ -588,8 +613,8 @@ impl DFSchema {
         qualifier: &TableReference,
         name: &str,
     ) -> bool {
-        self.iter()
-            .any(|(q, f)| q.map(|q| q.eq(qualifier)).unwrap_or(false) && f.name() == name)
+        self.positions(name)
+            .any(|idx| self.field_qualifiers[idx].as_ref() == Some(qualifier))
     }
 
     /// Find if the field exists with the given qualified column
@@ -615,6 +640,10 @@ impl DFSchema {
     /// Use [DFSchema]::equivalent_names_and_types for stricter semantic type
     /// equivalence checking.
     pub fn logically_equivalent_names_and_types(&self, other: &Self) -> bool {
+        // Most rules leave a plan its schema
+        if std::ptr::eq(self, other) {
+            return true;
+        }
         if self.fields().len() != other.fields().len() {
             return false;
         }
@@ -853,6 +882,7 @@ impl DFSchema {
             field_qualifiers: vec![None; self.inner.fields.len()],
             inner: self.inner,
             functional_dependencies: self.functional_dependencies,
+            field_index: self.field_index,
         }
     }
 
@@ -863,6 +893,7 @@ impl DFSchema {
             field_qualifiers: vec![Some(qualifier); self.inner.fields.len()],
             inner: self.inner,
             functional_dependencies: self.functional_dependencies,
+            field_index: self.field_index,
         }
     }
 
@@ -1146,6 +1177,7 @@ impl TryFrom<SchemaRef> for DFSchema {
             inner: schema,
             field_qualifiers: vec![None; field_count],
             functional_dependencies: FunctionalDependencies::empty(),
+            field_index: FieldIndex::default(),
         };
         dfschema.check_names()?;
         Ok(dfschema)
@@ -1203,6 +1235,7 @@ impl ToDFSchema for Vec<Field> {
             inner: schema.into(),
             field_qualifiers: vec![None; field_count],
             functional_dependencies: FunctionalDependencies::empty(),
+            field_index: FieldIndex::default(),
         };
         Ok(dfschema)
     }
@@ -1689,6 +1722,7 @@ mod tests {
             inner: Arc::clone(&arrow_schema_ref),
             field_qualifiers: vec![None; arrow_schema_ref.fields.len()],
             functional_dependencies: FunctionalDependencies::empty(),
+            field_index: FieldIndex::default(),
         };
         let df_schema_ref = Arc::new(df_schema.clone());
 
@@ -1735,6 +1769,7 @@ mod tests {
             inner: Arc::clone(&schema),
             field_qualifiers: vec![None; schema.fields.len()],
             functional_dependencies: FunctionalDependencies::empty(),
+            field_index: FieldIndex::default(),
         };
 
         assert_eq!(df_schema.inner.metadata(), schema.metadata())
