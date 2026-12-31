@@ -17,10 +17,12 @@
 //! Phase 2 merges what a round leaves like the states that the tasks flushed, so the work of a
 //! round is work that phase 2 is spared.
 
+use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use datafusion_common::Result;
+use log::debug;
 use parking_lot::Mutex;
 
 use super::{FusedPlan, PartBuf, Phase2, Shared};
@@ -55,6 +57,21 @@ pub(super) struct Compaction {
     freed: AtomicUsize,
     /// The rows that rounds merged into others.
     merged: Count,
+}
+
+/// Without the bytes held, whose lock the caller has.
+impl fmt::Display for Compaction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "round {} freed {} bytes from {} of {} partitions for {} tasks",
+            self.rounds(),
+            self.freed.load(Ordering::Acquire),
+            self.done.load(Ordering::Acquire),
+            self.partitions,
+            self.handed.load(Ordering::Acquire),
+        )
+    }
 }
 
 /// What to do about memory that runs short.
@@ -108,13 +125,15 @@ impl Compaction {
             return if held <= *before + *before / 4 {
                 Shortage::Compact
             } else {
+                debug!("{self}: {held} bytes held now, so rows spill");
                 Shortage::Spill
             };
         }
-        if self.rounds() > 0
-            && self.freed.load(Ordering::Acquire) < *before / MIN_FREED_INVERSE
-        {
-            return Shortage::Spill;
+        if self.rounds() > 0 {
+            debug!("{self}: {held} bytes held now");
+            if self.freed.load(Ordering::Acquire) < *before / MIN_FREED_INVERSE {
+                return Shortage::Spill;
+            }
         }
         *before = held;
         self.freed.store(0, Ordering::Release);
