@@ -3194,10 +3194,11 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn sort_execution_initializes_and_resets_concurrency() -> Result<()> {
         let batch = record_batch!(
-            ("a", Int32, [2, 1, 2, 1]),
+            ("a", Utf8, ["2", "1", "2", "1"]),
             ("payload", Utf8, ["b", "a", "d", "c"])
         )?;
-        // Distinct payloads make equal-key ordering across runs observable.
+        // String keys are sorted in runs. Distinct payloads make equal-key ordering
+        // across runs observable.
         let runs = vec![batch.slice(0, 2), batch.slice(2, 2)];
         let input =
             TestMemoryExec::try_new_exec(&[runs.clone(), runs], batch.schema(), None)?;
@@ -3214,7 +3215,7 @@ mod tests {
         let output =
             collect_partitioned(Arc::new(sort.clone()), Arc::clone(&context)).await?;
         let expected = record_batch!(
-            ("a", Int32, [1, 1, 2, 2]),
+            ("a", Utf8, ["1", "1", "2", "2"]),
             ("payload", Utf8, ["a", "c", "b", "d"])
         )?;
         assert_eq!(output.len(), 2);

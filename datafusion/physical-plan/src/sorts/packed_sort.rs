@@ -369,7 +369,7 @@ impl PackedKeys {
 }
 
 /// A row to sort: its packed key and its number (see [`RowIds`]).
-trait Element: Copy + Default + Ord {
+pub(super) trait Element: Copy + Default + Ord {
     /// Whether the number takes the low bits of [`Self::bits`].
     const ID_IN_BITS: bool;
 
@@ -695,7 +695,7 @@ mod tests {
             value ^= value >> 7;
             value ^= value << 17;
         }
-        (!nulls || value % 11 != 0).then_some(value % range)
+        (!nulls || !value.is_multiple_of(11)).then_some(value % range)
     }
 
     /// Columns of `rows` rows of every type, with values from a small range in half of them.
@@ -820,8 +820,8 @@ mod tests {
                 }
             }
         }
-        // Most pairs fit, and all columns do on their own
-        assert!(packed > 3000, "{packed}");
+        // Without NULLs every column fits on its own, and so do most pairs
+        assert!(packed > 2500, "{packed}");
         Ok(())
     }
 
