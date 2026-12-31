@@ -27,10 +27,15 @@ use crate::coop::TimeSlice;
 use crate::metrics::{Count, Time};
 
 /// A round that frees less than one byte in this many held is the last.
-const MIN_FREED_INVERSE: usize = 4;
+///
+/// Each new row then costs the aggregation of up to this many rows again: some 200 ns of one
+/// core, that all cores share. Once rows go to disk, all that follow do too, and each is
+/// written and read again, which takes about as long on fast local disks and many times that on
+/// network storage. So a round pays while it frees even a small part of the memory.
+const MIN_FREED_INVERSE: usize = 8;
 /// A partition is aggregated again once its new rows are at least one for this many that the
-/// last time left. So each new row costs the aggregation of a few at most.
-const MIN_FRESH_INVERSE: usize = 2;
+/// last time left. Fewer could not free what makes a round worth it.
+const MIN_FRESH_INVERSE: usize = MIN_FREED_INVERSE;
 
 /// The rounds of one fused aggregation.
 pub(super) struct Compaction {

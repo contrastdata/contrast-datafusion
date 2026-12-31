@@ -2865,6 +2865,24 @@ async fn fused_aggregates_partitions_before_spilling() -> Result<()> {
     Ok(())
 }
 
+/// Groups that take most of the memory leave little room for new rows. A round frees less then,
+/// and still less work than writing the rows that follow to disk and reading them again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fused_keeps_groups_that_take_most_of_the_memory() -> Result<()> {
+    let mut case = null_keys(&[DataType::Int64], 400_000, 55_000, u32::MAX)?;
+    case.tuning.own = false;
+    case.tuning.preagg = Preagg::Never;
+    let expected = run(&case.plan()?, &context(session(8192, None))).await?;
+    let context = limited(session(8192, Some(&case.tuning)), 6 << 20)?;
+    let plan = case.plan()?;
+    let ran = run(&plan, &context).await?;
+    assert_eq!(ran.fallbacks, 0);
+    assert_eq!(ran.partitions, expected.partitions);
+    assert_eq!(plan.metrics().unwrap().spilled_bytes().unwrap_or(0), 0);
+    assert_eq!(context.memory_pool().reserved(), 0);
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fused_streams_reducing_partials_before_spilling() -> Result<()> {
     let mut case = null_keys(&[DataType::Int64], 400_000, 10_000, u32::MAX)?;
