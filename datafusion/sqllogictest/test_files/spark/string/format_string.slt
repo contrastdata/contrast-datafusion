@@ -1611,12 +1611,12 @@ Compact: 1234.5
 query T
 SELECT format_string('String: %s', arrow_cast(123.456, 'Decimal128(10, 3)'));
 ----
-String: 123456
+String: 123.456
 
 query T
 SELECT format_string('String: %S', arrow_cast(123.456, 'Decimal128(10, 3)'));
 ----
-String: 123456
+String: 123.456
 
 ## Decimal256 with various formats
 query T
@@ -1637,7 +1637,7 @@ Compact: 1234.5
 query T
 SELECT format_string('String: %s', arrow_cast(123.456, 'Decimal256(20, 3)'));
 ----
-String: 123456
+String: 123.456
 
 ## Time32Second with time formats
 query T
@@ -2426,7 +2426,7 @@ SELECT format_string('%s %,d %x', DATE '2024-01-01', DATE '2024-01-01', DATE '20
 ## Nested values
 query TTT
 SELECT format_string('%s', make_array(1, NULL, 3)), format_string('%s', named_struct('a', 1, 'b', make_array('x'))),
-  format_string('%s', MAP {'a': 1, 'b': NULL});
+  format_string('%s', map(make_array('a', 'b'), make_array(1, NULL)));
 ----
 [1,null,3] [1,[x]] keys: [a,b], values: [1,null]
 

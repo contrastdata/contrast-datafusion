@@ -2101,7 +2101,8 @@ fn internal_number(value: &ScalarValue) -> Option<ScalarValue> {
         ScalarValue::Date32(value) | ScalarValue::IntervalYearMonth(value) => {
             Some(ScalarValue::Int32(*value))
         }
-        ScalarValue::TimestampMicrosecond(value, _)
+        ScalarValue::Date64(value)
+        | ScalarValue::TimestampMicrosecond(value, _)
         | ScalarValue::DurationMicrosecond(value) => Some(ScalarValue::Int64(*value)),
         _ => None,
     }
