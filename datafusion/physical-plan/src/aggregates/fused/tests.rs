@@ -351,6 +351,8 @@ fn tuning(rng: &mut StdRng, rows: usize) -> Tuning {
         null_keys: true,
         raw: rng.random_range(0..4) != 0,
         split_rows: of(rng, &[0, 1, 50, 1000, 16 << 10]),
+        replay_bytes: of(rng, &[128 << 10, 1 << 20, 64 << 20]),
+        compact: rng.random_range(0..4) != 0,
         fallback_after_rows: match rng.random_range(0..5) {
             0 => 0,
             1 => rng.random_range(0..=rows),
@@ -2832,9 +2834,61 @@ async fn fused_spills_scrambled_sum_in_small_batches() -> Result<()> {
     Ok(())
 }
 
+/// Rows that take many times the memory and groups that fit it stay in memory; groups that do not
+/// go to disk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fused_aggregates_partitions_before_spilling() -> Result<()> {
+    // One key column, without and with nulls.
+    for null_every in [u32::MAX, 5] {
+        for (groups, spills) in [(4_000, false), (1 << 50, true)] {
+            let mut case = null_keys(&[DataType::Int64], 160_000, groups, null_every)?;
+            case.tuning.own = false;
+            case.tuning.preagg = Preagg::Never;
+            let expected = run(&case.plan()?, &context(session(8192, None))).await?;
+            for compact in [true, false] {
+                case.tuning.compact = compact;
+                let context = limited(session(8192, Some(&case.tuning)), 3 << 20)?;
+                let plan = case.plan()?;
+                let ran = run(&plan, &context).await?;
+                assert!(ran.fused);
+                assert_eq!(ran.fallbacks, 0);
+                assert_eq!(ran.partitions, expected.partitions);
+                let spilled = plan.metrics().unwrap().spilled_bytes().unwrap_or(0);
+                assert_eq!(spilled > 0, spills || !compact, "{groups} groups");
+                if compact && !spills {
+                    assert!(rows_of(&plan, "fused_compacted_rows") > 80_000);
+                }
+                assert_eq!(context.memory_pool().reserved(), 0);
+                assert_eq!(context.runtime_env().disk_manager.used_disk_space(), 0);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Groups that take most of the memory leave little room for new rows. A round frees less then,
+/// and still less work than writing the rows that follow to disk and reading them again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fused_keeps_groups_that_take_most_of_the_memory() -> Result<()> {
+    let mut case = null_keys(&[DataType::Int64], 400_000, 55_000, u32::MAX)?;
+    case.tuning.own = false;
+    case.tuning.preagg = Preagg::Never;
+    let expected = run(&case.plan()?, &context(session(8192, None))).await?;
+    let context = limited(session(8192, Some(&case.tuning)), 8 << 20)?;
+    let plan = case.plan()?;
+    let ran = run(&plan, &context).await?;
+    assert_eq!(ran.fallbacks, 0);
+    assert_eq!(ran.partitions, expected.partitions);
+    assert_eq!(plan.metrics().unwrap().spilled_bytes().unwrap_or(0), 0);
+    assert_eq!(context.memory_pool().reserved(), 0);
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fused_streams_reducing_partials_before_spilling() -> Result<()> {
-    let case = null_keys(&[DataType::Int64], 400_000, 10_000, u32::MAX)?;
+    let mut case = null_keys(&[DataType::Int64], 400_000, 10_000, u32::MAX)?;
+    // Compaction could keep the groups in memory.
+    case.tuning.compact = false;
     let expected = run(&case.plan()?, &context(session(8192, None))).await?;
     let context = limited(session(8192, Some(&case.tuning)), 4 << 20)?;
     let plan = case.plan()?;
@@ -2856,6 +2910,8 @@ async fn fused_spills_after_a_reducing_prefix_stops_reducing() -> Result<()> {
         case.tuning.probe_rows = 1000;
         case.tuning.min_hit_inverse = if hot_key { 8 } else { 2 };
         case.tuning.remembers = false;
+        // Compaction could keep the hot key's rows in memory.
+        case.tuning.compact = false;
         case.rows = 320_000;
         let mut next_key = 1000_i64;
         for partition in &mut case.partitions {
@@ -2879,7 +2935,9 @@ async fn fused_spills_after_a_reducing_prefix_stops_reducing() -> Result<()> {
             }
         }
         let expected = run(&case.plan()?, &context(session(8192, None))).await?;
-        let task = limited(session(8192, Some(&case.tuning)), 4 << 20)?;
+        // The hot key's rows are merged early, so the rest takes less.
+        let memory = if hot_key { 2 << 20 } else { 4 << 20 };
+        let task = limited(session(8192, Some(&case.tuning)), memory)?;
         let plan = case.plan()?;
         let ran = run(&plan, &task).await?;
         assert!(ran.fused);
@@ -3246,6 +3304,8 @@ async fn fused_repartitions_large_spills() -> Result<()> {
         case.tuning.partition_bits = 0;
         case.tuning.own = false;
         case.tuning.preagg = Preagg::Never;
+        // Compaction could keep the groups in memory.
+        case.tuning.compact = false;
         let expected = one_row_at_a_time(&case)?;
         let plan = case.plan()?;
         let context = limited(session(257, Some(&case.tuning)), 1 << 20)?;
@@ -3258,6 +3318,36 @@ async fn fused_repartitions_large_spills() -> Result<()> {
             assert_eq!(context.runtime_env().disk_manager.used_disk_space(), 0);
             assert_eq!(context.memory_pool().reserved(), 0);
         }
+    }
+    Ok(())
+}
+
+/// Partitions larger than a window are read whole where the pool has room, not split into
+/// files that hold their rows again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fused_reads_large_spills_whole_where_they_fit() -> Result<()> {
+    const ROWS: usize = 200_000;
+    for types in [
+        vec![DataType::Int64, DataType::Int64],
+        vec![DataType::Utf8View, DataType::Int64],
+    ] {
+        let mut case = null_keys(&types, ROWS, 1 << 50, 5)?;
+        case.tuning.partition_bits = 5;
+        case.tuning.own = false;
+        case.tuning.preagg = Preagg::Never;
+        case.tuning.replay_bytes = 128 << 10;
+        let expected = one_row_at_a_time(&case)?;
+        let plan = case.plan()?;
+        let context = limited(session(257, Some(&case.tuning)), 10 << 20)?;
+        let ran = run(&plan, &context).await?;
+        assert!(ran.fused);
+        assert_eq!(ran.fallbacks, 0);
+        assert_eq!(batches_to_sort_string(&ran.batches.concat()), expected);
+        let metrics = plan.metrics().unwrap();
+        let rows = metrics.spilled_rows().unwrap_or(0);
+        // The pool may be short of room for a few of them.
+        assert!(rows > ROWS / 2 && rows < ROWS + ROWS / 4, "{rows}");
+        assert_eq!(context.memory_pool().reserved(), 0);
     }
     Ok(())
 }
