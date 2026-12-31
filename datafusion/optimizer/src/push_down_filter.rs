@@ -1131,9 +1131,21 @@ impl OptimizerRule for PushDownFilter {
                 let predicates = split_conjunction_owned(filter.predicate);
                 let mut keep_predicates = vec![];
                 let mut push_predicates = vec![];
+                // Without group keys, and for an empty grouping set, the aggregate has a row
+                // even if its input has none, so a predicate below it does not remove the row.
+                let has_row_without_input = agg.group_expr.is_empty()
+                    || agg
+                        .group_expr
+                        .iter()
+                        .any(|expr| matches!(expr, Expr::GroupingSet(_)));
                 for expr in predicates {
                     let cols = expr.column_refs();
-                    if cols.iter().all(|c| group_expr_columns.contains(*c)) {
+                    let can_push = if cols.is_empty() {
+                        !has_row_without_input && !expr.is_volatile()
+                    } else {
+                        cols.iter().all(|c| group_expr_columns.contains(*c))
+                    };
+                    if can_push {
                         push_predicates.push(replace_cols_by_column(expr, &replace_map)?);
                     } else {
                         keep_predicates.push(expr);
@@ -1988,6 +2000,41 @@ mod tests {
         Filter: b > Int64(10)
           Aggregate: groupBy=[[test.a]], aggr=[[sum(test.b) AS b]]
             TableScan: test
+        "
+        )
+    }
+
+    /// An aggregate without group keys has a row whatever its input, so a predicate without columns
+    /// must remain above it.
+    #[test]
+    fn filter_on_constant_keep_ungrouped_agg() -> Result<()> {
+        let plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .aggregate(Vec::<Expr>::new(), vec![sum(col("b")).alias("b")])?
+            .project(vec![lit(1i64).alias("z")])?
+            .filter(col("z").eq(lit(2i64)))?
+            .build()?;
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Projection: Int64(1) AS z
+          Filter: Int64(1) = Int64(2)
+            Aggregate: groupBy=[[]], aggr=[[sum(test.b) AS b]]
+              TableScan: test
+        "
+        )
+    }
+
+    #[test]
+    fn filter_on_constant_move_grouped_agg() -> Result<()> {
+        let plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .aggregate(vec![col("a")], vec![sum(col("b")).alias("b")])?
+            .filter(lit(1i64).eq(lit(2i64)))?
+            .build()?;
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Aggregate: groupBy=[[test.a]], aggr=[[sum(test.b) AS b]]
+          TableScan: test, full_filters=[Int64(1) = Int64(2)]
         "
         )
     }
