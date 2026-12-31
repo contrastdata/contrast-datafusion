@@ -185,6 +185,7 @@ impl AdaptiveRowFilters {
     /// With a `recording` predicate, the file notes the rows its static
     /// conjuncts keep where its order of evaluation lets it: see
     /// [`FileFilters::records`].
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn file_filters<R, P>(
         &self,
         conjuncts: &[Arc<dyn PhysicalExpr>],
