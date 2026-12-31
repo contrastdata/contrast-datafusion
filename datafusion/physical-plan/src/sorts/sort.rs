@@ -3601,7 +3601,7 @@ mod tests {
         }
     }
 
-    impl std::fmt::Display for StoppingExpr {
+    impl fmt::Display for StoppingExpr {
         fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
             write!(f, "StoppingExpr")
         }
