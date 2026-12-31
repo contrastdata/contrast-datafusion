@@ -162,6 +162,17 @@ pub trait GroupValues: Send {
     ///
     /// [`EmitTo::First`]: datafusion_expr::EmitTo::First
     fn shrink_to_fit(&mut self) {}
+
+    /// Has equal values of a column share their bytes where that holds the same groups in much
+    /// less memory. An aggregation calls it once memory runs out, before it spills: until then
+    /// the lookups that find equal values would only cost time.
+    ///
+    /// `room` is asked for the bytes a column needs for that, on top of [`Self::size`]; a column
+    /// it refuses stays as it is. Returns whether any column shares more than before. The groups
+    /// keep their indices. The default does nothing.
+    fn share_repeated(&mut self, _room: &mut dyn FnMut(usize) -> bool) -> bool {
+        false
+    }
 }
 
 /// Return a specialized implementation of [`GroupValues`] for the given schema.

@@ -414,6 +414,13 @@ impl FinalTable {
         }
     }
 
+    fn share_repeated_values(&mut self, reservation: &MemoryReservation) -> bool {
+        match self {
+            Self::Rows(rows) => rows.table.share_repeated_values(reservation),
+            Self::States(table) => table.share_repeated_values(reservation),
+        }
+    }
+
     fn take_state_batch(&mut self) -> Result<Option<RecordBatch>> {
         match self {
             Self::Rows(rows) => rows.table.take_state_batch(),
@@ -518,12 +525,21 @@ struct ParkedTable {
 }
 
 impl ParkedTable {
-    /// Writes the rows gathered for spilled partitions, then spills partitions until the table
-    /// holds `bytes` fewer than both did, or nothing: what it keeps is reserved ahead before it
-    /// is copied, or every partition goes. A table of rows becomes a table of states first.
+    /// Has equal strings of the table held once, and if that does not free `bytes`, writes the
+    /// rows gathered for spilled partitions, then spills partitions until the table holds
+    /// `bytes` fewer than both did, or nothing: what it keeps is reserved ahead before it is
+    /// copied, or every partition goes. A table of rows becomes a table of states first.
     fn spill(mut self, bytes: usize) -> Result<Self> {
-        // A table of rows becomes a table of states, spilling its largest partitions first.
         let freed = self.hash_table.memory_size();
+        if self.hash_table.share_repeated_values(&self.reservation) {
+            let size = self.hash_table.memory_size();
+            self.reservation
+                .resize(size + self.partition_spill.gathered_bytes());
+            if freed.saturating_sub(size) >= bytes {
+                return Ok(self);
+            }
+        }
+        // A table of rows becomes a table of states, spilling its largest partitions first.
         self.hash_table
             .make_states(&mut self.partition_spill, &self.reservation)?;
         let bytes =
@@ -1557,7 +1573,10 @@ impl FinalHashAggregateStream {
                     && self.reservation.try_resize(wanted).is_err()
                 {
                     if hash_table.building_group_count() > 1 {
-                        self.spill_table(hash_table, context)?;
+                        // Equal strings held once may be enough to take the batch.
+                        if !hash_table.share_repeated_values(&self.reservation) {
+                            self.spill_table(hash_table, context)?;
+                        }
                         // Only the rows kept are routed again: those of partitions spilled
                         // before are in their files already.
                         input = batch;
@@ -1621,6 +1640,19 @@ impl FinalHashAggregateStream {
                         0,
                         "Final hash aggregate ran out of memory with no aggregated groups"
                     );
+
+                    // Equal strings held once may leave room for the next batch.
+                    if hash_table.share_repeated_values(&self.reservation)
+                        && self
+                            .reserve_for_table(
+                                hash_table,
+                                Some(spill_context),
+                                batch.num_rows(),
+                            )
+                            .is_ok()
+                    {
+                        continue;
+                    }
 
                     self.spill_table(hash_table, spill_context)?;
 
