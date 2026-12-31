@@ -254,8 +254,10 @@ SELECT format_string('Bool: %6b', true);
 Bool:   true
 
 ## Boolean with invalid ARGUMENT
-statement error
-SELECT format_string('Bool: %6b', 1)
+query T
+SELECT format_string('Bool: %6b', 1);
+----
+Bool:   true
 
 # ================================
 # String formatting tests
@@ -2389,3 +2391,47 @@ query T
 SELECT format_string('Large octal: %o', 9223372036854775807::BIGINT);
 ----
 Large octal: 777777777777777777777
+
+# ================================
+# Values as Java objects
+# ================================
+
+## Decimals keep their scale, and small ones have an exponent
+query TTT
+SELECT format_string('%s|%10s|%.2s', a, a, a), format_string('%.2f', a), format_string('%s', b)
+FROM (SELECT arrow_cast('1.50', 'Decimal128(3, 2)') AS a, arrow_cast('0.000000000100000000', 'Decimal128(38, 18)') AS b);
+----
+1.50|      1.50|1. 1.50 1.00000000E-10
+
+## Floats always have a fraction, or an exponent
+query T
+SELECT format_string('%s %s %s %s', 1e10::double, 1e-5::double, 100::double, 1234567.5::double);
+----
+1.0E10 1.0E-5 100.0 1234567.5
+
+## NULL has no type, and any other value is true
+query TT
+SELECT format_string('%d|%.2f|%5c|%b|%.2s', x, x, x, x, x), format_string('%b %B', 1.5, 'a')
+FROM (SELECT arrow_cast(NULL, 'Decimal128(3, 2)') AS x);
+----
+null|nu| null|false|nu true TRUE
+
+## Dates and timestamps are the numbers that Spark stores
+query TT
+SELECT format_string('%s %,d %x', DATE '2024-01-01', DATE '2024-01-01', DATE '2024-01-01'),
+  format_string('%d', arrow_cast('2024-01-01T01:02:03', 'Timestamp(Microsecond, None)'));
+----
+19723 19,723 4d0b 1704070923000000
+
+## Nested values
+query TTT
+SELECT format_string('%s', make_array(1, NULL, 3)), format_string('%s', named_struct('a', 1, 'b', make_array('x'))),
+  format_string('%s', MAP {'a': 1, 'b': NULL});
+----
+[1,null,3] [1,[x]] keys: [a,b], values: [1,null]
+
+## Widths and precisions count characters
+query T
+SELECT format_string('%4s|%-4s|%.1s|%S', 'é', 'é', 'éa', 'é');
+----
+   é|é   |é|É
