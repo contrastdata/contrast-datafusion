@@ -1528,9 +1528,10 @@ mod tests {
         let indexed = |metadata: &ParquetMetaData| {
             let index = |group, column| {
                 let of = |metadata: &ParquetMetaData| {
+                    let index = metadata.page_index();
                     (
-                        metadata.column_index(group, column).cloned(),
-                        metadata.offset_index(group, column).cloned(),
+                        index.and_then(|i| i.column_index(group, column).cloned()),
+                        index.and_then(|i| i.offset_index(group, column).cloned()),
                     )
                 };
                 match of(metadata) {
@@ -1607,11 +1608,13 @@ mod tests {
         use object_store::{ObjectStoreExt, PutPayload};
         use parquet::arrow::ArrowWriter;
 
-        let field = |name: &str, id: &str| {
-            Arc::new(Field::new(name, DataType::Int32, false).with_metadata(
-                [(PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string())].into(),
-            ))
-        };
+        let field =
+            |name: &str, id: &str| {
+                Arc::new(Field::new(name, DataType::Int32, false).with_metadata([(
+                    PARQUET_FIELD_ID_META_KEY.to_string(),
+                    id.to_string(),
+                )]))
+            };
         let schema = Arc::new(Schema::new(vec![field("a", "1"), field("b", "2")]));
         let values: ArrayRef = Arc::new(Int32Array::from_iter_values(0..10));
         let batch =
@@ -1723,8 +1726,8 @@ mod tests {
                 ArrowWriter::try_new(&mut bytes, Arc::clone(&schema), Some(properties))?;
             writer.write(&batch)?;
             writer.close()?;
-            let footer = ParquetMetaDataReader::new()
-                .parse_and_finish(&bytes::Bytes::from(bytes))?;
+            let footer =
+                ParquetMetaDataReader::new().parse_and_finish(&Bytes::from(bytes))?;
             let cached = CachedParquetMetaData::new(Arc::new(footer));
             let learns = cached.parquet_metadata().learns_page_locations(0, 0);
             assert_eq!(learns, !indexed);
