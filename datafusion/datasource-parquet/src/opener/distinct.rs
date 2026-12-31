@@ -13,13 +13,15 @@
 //!
 //! The values are decoded by the reader that decodes any page of the column,
 //! which is handed the dictionary as a data page of plain values, so that every
-//! type comes out as it does from the data pages.
+//! type comes out as it does from the data pages. A cache of decoded batches
+//! keeps them for the next scan, which then reads nothing of the row group.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use arrow::array::RecordBatch;
-use arrow::datatypes::DataType;
+use arrow::array::{Array, RecordBatch};
+use arrow::compute::cast;
+use arrow::datatypes::{DataType, Schema, SchemaRef};
 use bytes::Bytes;
 use datafusion_common::Result;
 use datafusion_physical_plan::metrics::Time;
@@ -34,6 +36,7 @@ use parquet::basic::Encoding;
 use parquet::column::page::{Page, PageIterator, PageMetadata, PageReader};
 use parquet::errors::{ParquetError, Result as ParquetResult};
 use parquet::file::metadata::{ColumnChunkMetaData, ParquetMetaData, RowGroupMetaData};
+use parquet::file::page_cache::{ArrayCache, BatchKey};
 use parquet::file::reader::{ChunkReader, Length};
 use parquet::file::serialized_reader::SerializedPageReader;
 
@@ -55,7 +58,11 @@ pub(super) struct Dictionaries {
     /// The leaf column the scan reads.
     column: usize,
     levels: FieldLevels,
+    /// The schema of the column alone.
+    schema: SchemaRef,
     row_groups: VecDeque<usize>,
+    /// Keeps the decoded values.
+    cache: Option<Arc<dyn ArrayCache>>,
 }
 
 impl Dictionaries {
@@ -68,6 +75,7 @@ impl Dictionaries {
         metadata: &ArrowReaderMetadata,
         projection: &DecoderProjection,
         access_plan: &mut ParquetAccessPlan,
+        cache: Option<Arc<dyn ArrayCache>>,
     ) -> Result<Option<Self>> {
         let file = metadata.metadata().file_metadata();
         let exact = file.created_by().is_some_and(|writer| {
@@ -108,11 +116,14 @@ impl Dictionaries {
             mask.clone(),
             Some(metadata.schema().fields()),
         )?;
+        let schema = Arc::new(Schema::new(vec![field.clone()]));
         Ok(Some(Self {
             metadata: metadata.clone(),
             column,
             levels,
+            schema,
             row_groups,
+            cache,
         }))
     }
 
@@ -140,6 +151,7 @@ impl Dictionaries {
             elapsed_compute,
             fetched: VecDeque::new(),
             values: None,
+            given: 0,
             _byte_progress: byte_progress,
         };
         futures::stream::try_unfold(state, |mut state| async move {
@@ -155,18 +167,44 @@ impl Dictionaries {
             .column(self.column)
     }
 
+    /// The place of the values of `row_group`'s dictionary in the cache: that of
+    /// a batch past the row group's end, where no read of its rows looks.
+    fn key(&self, row_group: usize) -> BatchKey {
+        BatchKey {
+            row_group,
+            column: self.column,
+            batch_size: self.rows(row_group),
+            batch: usize::MAX,
+        }
+    }
+
+    fn rows(&self, row_group: usize) -> usize {
+        let rows = self.metadata.metadata().row_group(row_group).num_rows();
+        usize::try_from(rows).unwrap_or(0)
+    }
+
+    /// The values of the dictionary of `row_group`, if the cache has them.
+    fn kept(&self, row_group: usize) -> Result<Option<RecordBatch>> {
+        let cache = self.cache.as_ref();
+        let Some(values) = cache.and_then(|cache| cache.get(&self.key(row_group))) else {
+            return Ok(None);
+        };
+        // A cache may give strings by their distinct ones, or for bytes.
+        let field = self.schema.field(0);
+        let values = match values.data_type() == field.data_type() {
+            true => values,
+            false => cast(&values, field.data_type())?,
+        };
+        let schema = Arc::clone(&self.schema);
+        Ok(Some(RecordBatch::try_new(schema, vec![values])?))
+    }
+
     /// The values of the dictionary of `row_group`, whose page `bytes` hold.
-    fn values(
-        &self,
-        row_group: usize,
-        bytes: Bytes,
-        batch_size: usize,
-    ) -> Result<ParquetRecordBatchReader> {
+    fn values(&self, row_group: usize, bytes: Bytes) -> Result<RecordBatch> {
         let chunk = self.chunk(row_group);
         let (start, _) = chunk.byte_range();
-        let rows = self.metadata.metadata().row_group(row_group).num_rows();
-        let rows = usize::try_from(rows).unwrap_or(0);
         let source = Arc::new(PageBytes { start, bytes });
+        let rows = self.rows(row_group);
         let page = SerializedPageReader::new(source, chunk, rows, None)?.next();
         let Some(Page::DictionaryPage {
             buf, num_values, ..
@@ -179,10 +217,11 @@ impl Dictionaries {
         };
         let nulls = nulls(chunk).unwrap_or(0).min(1);
         let nullable = chunk.column_descr().max_def_level() > 0;
+        let rows = num_values as usize + nulls as usize;
         let page = DictionaryAsRows {
             metadata: self.metadata.metadata(),
             row_group,
-            rows: num_values as usize + nulls as usize,
+            rows,
             page: Page::DataPage {
                 buf: match nullable {
                     true => with_levels(&buf, num_values, nulls > 0),
@@ -196,9 +235,15 @@ impl Dictionaries {
             },
         };
         let levels = &self.levels;
-        Ok(ParquetRecordBatchReader::try_new_with_row_groups(
-            levels, &page, batch_size, None,
-        )?)
+        let mut values =
+            ParquetRecordBatchReader::try_new_with_row_groups(levels, &page, rows, None)?;
+        let Some(values) = values.next().transpose()? else {
+            return Ok(RecordBatch::new_empty(Arc::clone(&self.schema)));
+        };
+        if let Some(cache) = &self.cache {
+            cache.offer(&self.key(row_group), values.column(0));
+        }
+        Ok(values)
     }
 }
 
@@ -282,8 +327,10 @@ struct DictionaryStream {
     elapsed_compute: Time,
     /// The pages fetched and not yet decoded, each with its row group.
     fetched: VecDeque<(usize, Bytes)>,
-    /// The values left of the dictionary being read.
-    values: Option<ParquetRecordBatchReader>,
+    /// The values of the dictionary being read, and how many of them the stream
+    /// has given.
+    values: Option<RecordBatch>,
+    given: usize,
     /// Credits the rest of the file's range as the stream is dropped.
     _byte_progress: Option<ByteProgress>,
 }
@@ -292,15 +339,24 @@ impl DictionaryStream {
     async fn next(&mut self) -> Result<Option<RecordBatch>> {
         loop {
             let timer = self.elapsed_compute.timer();
-            if let Some(values) = &mut self.values {
-                if let Some(batch) = values.next() {
-                    return self.projection.map(&batch?).map(Some);
+            if let Some(values) = &self.values {
+                let rows = (values.num_rows() - self.given).min(self.batch_size);
+                if rows > 0 {
+                    let batch = values.slice(self.given, rows);
+                    self.given += rows;
+                    return self.projection.map(&batch).map(Some);
                 }
                 self.values = None;
+                self.given = 0;
             }
             if let Some((row_group, page)) = self.fetched.pop_front() {
-                let values =
-                    self.dictionaries.values(row_group, page, self.batch_size)?;
+                self.values = Some(self.dictionaries.values(row_group, page)?);
+                continue;
+            }
+            if let Some(&row_group) = self.dictionaries.row_groups.front()
+                && let Some(values) = self.dictionaries.kept(row_group)?
+            {
+                self.dictionaries.row_groups.pop_front();
                 self.values = Some(values);
                 continue;
             }

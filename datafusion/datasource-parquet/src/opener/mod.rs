@@ -2494,7 +2494,17 @@ impl RowGroupsPrunedParquetOpen {
         // before the rows of the others.
         let dictionaries = match prepared.distinct_values && recorder.is_none() {
             true => {
-                Dictionaries::take(&reader_metadata, &plans.projection, &mut access_plan)?
+                let cache = prepared
+                    .parquet_file_reader_factory
+                    .page_cache(&prepared.partitioned_file);
+                let arrays = cache.and_then(|cache| cache.arrays());
+                let projection = &plans.projection;
+                Dictionaries::take(
+                    &reader_metadata,
+                    projection,
+                    &mut access_plan,
+                    arrays,
+                )?
             }
             false => None,
         };
@@ -3298,6 +3308,7 @@ mod test {
         ColumnChunkMetaData, FileMetaData, KeyValue, ParquetMetaData,
         ParquetMetaDataReader,
     };
+    use parquet::file::page_cache::{ArrayCache, BatchKey, PageCache};
     use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
     use parquet::file::writer::SerializedFileWriter;
     use parquet::schema::parser::parse_message_type;
@@ -3587,6 +3598,12 @@ mod test {
         /// Skip and record the granules the filter matches no row of in `cache`.
         fn with_condition_cache(mut self, cache: Arc<ConditionCache>) -> Self {
             self.condition_cache = Some(cache);
+            self
+        }
+
+        /// Set the most rows of a batch.
+        fn with_batch_size(mut self, batch_size: usize) -> Self {
+            self.batch_size = batch_size;
             self
         }
 
@@ -4168,6 +4185,76 @@ mod test {
         PartitionedFile::new("f.parquet", u64::try_from(size).unwrap())
     }
 
+    /// Keeps every batch offered to it, and gives strings by their distinct ones.
+    #[derive(Debug, Default)]
+    struct KeptBatches {
+        batches: std::sync::Mutex<HashMap<BatchKey, ArrayRef>>,
+        given: AtomicUsize,
+    }
+
+    impl ArrayCache for KeptBatches {
+        fn get(&self, key: &BatchKey) -> Option<ArrayRef> {
+            let batch = self.batches.lock().unwrap().get(key).cloned()?;
+            self.given.fetch_add(1, Ordering::Relaxed);
+            let DataType::Utf8View = batch.data_type() else {
+                return Some(batch);
+            };
+            let keyed = DataType::Dictionary(
+                Box::new(DataType::UInt8),
+                Box::new(DataType::Utf8View),
+            );
+            Some(arrow::compute::cast(&batch, &keyed).unwrap())
+        }
+
+        fn offer(&self, key: &BatchKey, batch: &ArrayRef) {
+            let mut batches = self.batches.lock().unwrap();
+            batches.insert(*key, Arc::clone(batch));
+        }
+    }
+
+    #[derive(Debug)]
+    struct KeepingReaderFactory {
+        inner: DefaultParquetFileReaderFactory,
+        kept: Arc<KeptBatches>,
+    }
+
+    impl ParquetFileReaderFactory for KeepingReaderFactory {
+        fn create_reader(
+            &self,
+            partition_index: usize,
+            partitioned_file: PartitionedFile,
+            metadata_size_hint: Option<usize>,
+            metrics: &ExecutionPlanMetricsSet,
+        ) -> Result<Box<dyn AsyncFileReader + Send>> {
+            self.inner.create_reader(
+                partition_index,
+                partitioned_file,
+                metadata_size_hint,
+                metrics,
+            )
+        }
+
+        fn page_cache(&self, _: &PartitionedFile) -> Option<Arc<dyn PageCache>> {
+            Some(Arc::new(KeptArrays(Arc::clone(&self.kept))))
+        }
+    }
+
+    /// A cache of no pages, only batches.
+    #[derive(Debug)]
+    struct KeptArrays(Arc<KeptBatches>);
+
+    impl PageCache for KeptArrays {
+        fn get(&self, _: u64) -> Option<Bytes> {
+            None
+        }
+
+        fn offer(&self, _: u64, _: &Bytes) {}
+
+        fn arrays(&self) -> Option<Arc<dyn ArrayCache>> {
+            Some(Arc::clone(&self.0) as _)
+        }
+    }
+
     #[tokio::test]
     async fn test_distinct_values_are_those_of_the_dictionaries() {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -4191,6 +4278,28 @@ mod test {
             assert_eq!(values, expected, "{field}");
             assert!(rows <= 4 * 101, "{field}: {rows} rows");
             assert_eq!(read_by_dictionary(&morselizer.metrics), 4, "{field}");
+
+            // A cache keeps them decoded for the next scan.
+            let kept = Arc::new(KeptBatches::default());
+            let factory = Arc::new(KeepingReaderFactory {
+                inner: DefaultParquetFileReaderFactory::new(Arc::clone(&store)),
+                kept: Arc::clone(&kept),
+            });
+            for given in [0, 4] {
+                let morselizer = ParquetMorselizerBuilder::new()
+                    .with_store(Arc::clone(&store))
+                    .with_schema(batch.schema())
+                    .with_projection_indices(&[index])
+                    .with_batch_size(7)
+                    .with_distinct_values(true)
+                    .with_parquet_file_reader_factory(Arc::clone(&factory) as _)
+                    .build();
+                let distinct = open_file(&morselizer, file.clone()).await.unwrap();
+                let (values, _) = printed_values(distinct).await;
+                assert_eq!(values, expected, "{field}");
+                assert_eq!(kept.given.load(Ordering::Relaxed), given, "{field}");
+                assert_eq!(kept.batches.lock().unwrap().len(), 4, "{field}");
+            }
         }
     }
 
