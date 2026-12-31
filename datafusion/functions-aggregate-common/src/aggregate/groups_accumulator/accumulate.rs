@@ -9,7 +9,7 @@
 use arrow::array::{Array, BooleanArray, BooleanBufferBuilder, PrimitiveArray};
 use arrow::buffer::NullBuffer;
 use arrow::datatypes::ArrowPrimitiveType;
-use datafusion_common::utils::memory::estimate_peak_capacity;
+use datafusion_common::utils::memory::GrowingSize;
 
 use crate::aggregate::groups_accumulator::nulls::filter_to_validity;
 use datafusion_common::Result;
@@ -155,13 +155,15 @@ impl NullState {
 
     /// return the most bytes the buffers of this null state hold while it grows
     /// to `total_num_groups` groups
-    pub fn size_for_groups(&self, total_num_groups: usize) -> usize {
+    pub fn size_for_groups(&self, total_num_groups: usize) -> GrowingSize {
         match &self.seen_values {
             // Seeing a null allocates a buffer for all the groups.
-            SeenValues::All { .. } => total_num_groups.div_ceil(8),
-            SeenValues::Some { values } => {
-                estimate_peak_capacity(values.capacity(), total_num_groups).div_ceil(8)
-            }
+            SeenValues::All { .. } => total_num_groups.div_ceil(8).into(),
+            SeenValues::Some { values } => GrowingSize::of_buffer(
+                values.capacity() / 8,
+                total_num_groups.div_ceil(8),
+                1,
+            ),
         }
     }
 

@@ -18,7 +18,7 @@ use arrow::array::{
 use arrow::compute::{max, min};
 use arrow::datatypes::{DataType, i256};
 use datafusion_common::hash_utils::RandomState;
-use datafusion_common::utils::memory::estimate_peak_capacity;
+use datafusion_common::utils::memory::GrowingSize;
 use datafusion_common::utils::split_vec_min_alloc;
 use datafusion_common::{Result, internal_err};
 use datafusion_execution::memory_pool::proxy::VecAllocExt;
@@ -40,13 +40,15 @@ fn span_limit(groups: usize) -> u64 {
 
 /// Vec can allocate at least four elements on its first push (eight for
 /// bytes), including after emission or shrink. Include both allocations.
-fn peak_elements<T>(capacity: usize, len: usize) -> usize {
-    let estimate = estimate_peak_capacity(capacity, len);
+fn growing_size<T>(capacity: usize, len: usize) -> GrowingSize {
     if capacity < len && len < 8 {
         let minimum = if size_of::<T>() == 1 { 8 } else { 4 };
-        estimate.max(capacity + minimum)
+        GrowingSize::new(
+            minimum.max(2 * len) * size_of::<T>(),
+            capacity * size_of::<T>(),
+        )
     } else {
-        estimate
+        GrowingSize::of_buffer(capacity, len, size_of::<T>())
     }
 }
 
@@ -502,14 +504,13 @@ where
             + self.dense.as_ref().map_or(0, DenseIndex::size)
     }
 
-    fn size_to_intern(&self, num_rows: usize) -> usize {
+    fn size_to_intern(&self, num_rows: usize) -> GrowingSize {
         // The table may index every value: it rebuilds from them once the dense
         // index gives up.
         let groups = self.values.len().saturating_add(num_rows);
         // Only a large table stores a hash per row. Otherwise the same
         // buffer holds at most one end per MIN_MEAN_RUN rows.
-        let scratch =
-            |len| peak_elements::<u64>(self.hashes.capacity(), len) * size_of::<u64>();
+        let scratch = |len| growing_size::<u64>(self.hashes.capacity(), len);
         let ends = scratch(num_rows / MIN_MEAN_RUN);
         let hashes = if matches!(self.table, Table::Large(_))
             || GroupTable::<T::Native>::bytes_to_hold(groups) > SMALL_TABLE_BYTES
@@ -518,23 +519,23 @@ where
         } else {
             ends
         };
-        let index_peak = match &self.dense {
+        let index = match &self.dense {
             None => self.table.size_to_hold(groups, self.expected_groups) + hashes,
             Some(dense) => {
                 // Either widen alongside the old slots, or drop them and
                 // replace the idle table. Runs may need fewer slots, so
                 // budget for either table near the small/large crossover.
-                let widen =
-                    dense.size() + span_limit(groups) as usize * size_of::<u32>() + ends;
+                let widen = dense.size()
+                    + span_limit(groups) as usize * size_of::<u32>()
+                    + ends.peak();
                 let rebuild =
                     Table::<T::Native>::replacement_size(groups, self.expected_groups);
-                self.table.size() + widen.max(rebuild + hashes)
+                (self.table.size() + widen.max(rebuild + hashes.peak())).into()
             }
         };
-        size_of::<Self>()
-            + index_peak
-            + peak_elements::<T::Native>(self.values.capacity(), groups)
-                * size_of::<T::Native>()
+        index
+            + growing_size::<T::Native>(self.values.capacity(), groups)
+            + size_of::<Self>()
     }
 
     fn size_to_reserve(&self, groups: usize) -> usize {
@@ -866,14 +867,16 @@ impl<N: ArrowNativeTypeOp + HashValue> Table<N> {
         if small <= SMALL_TABLE_BYTES {
             return small;
         }
-        let large = GroupHashTable::<(N, u32)>::default().size_to_hold(groups);
+        let large = GroupHashTable::<(N, u32)>::default()
+            .size_to_hold(groups)
+            .peak();
         let prior = GroupHashTable::<(N, u32)>::size_for_capacity(expected);
         large.max(prior).max(SMALL_TABLE_BYTES)
     }
 
     /// The most bytes the table holds while it grows to hold `groups` values,
     /// moving to the large table if they do not fit the small one.
-    fn size_to_hold(&self, groups: usize, expected: usize) -> usize {
+    fn size_to_hold(&self, groups: usize, expected: usize) -> GrowingSize {
         match self {
             Table::Small(table)
                 if GroupTable::<N>::bytes_to_hold(groups) <= SMALL_TABLE_BYTES =>
@@ -881,7 +884,7 @@ impl<N: ArrowNativeTypeOp + HashValue> Table<N> {
                 table.size_to_hold(groups)
             }
             Table::Small(table) => {
-                table.size() + Self::replacement_size(groups, expected)
+                GrowingSize::new(Self::replacement_size(groups, expected), table.size())
             }
             Table::Large(table) => table.size_to_hold(groups),
         }
@@ -980,14 +983,14 @@ impl<N: ArrowNativeTypeOp + HashValue> GroupTable<N> {
 
     /// The most bytes the table holds while it grows to hold `groups` values:
     /// its slots and, if it grows, the new ones it moves them to.
-    fn size_to_hold(&self, groups: usize) -> usize {
+    fn size_to_hold(&self, groups: usize) -> GrowingSize {
         let needed = groups.saturating_mul(2);
-        let slots = if needed <= self.slots.len() {
-            self.slots.capacity()
+        if needed <= self.slots.len() {
+            self.size().into()
         } else {
-            self.slots.capacity() + needed.next_power_of_two()
-        };
-        slots * size_of::<Slot<N>>()
+            let grown = needed.next_power_of_two() * size_of::<Slot<N>>();
+            GrowingSize::new(grown, self.size())
+        }
     }
 }
 
@@ -1021,7 +1024,7 @@ mod tests {
             padded.extend(batch.iter().copied());
             let array: ArrayRef =
                 Arc::new(PrimitiveArray::<T>::from_iter(padded).slice(1, batch.len()));
-            let limit = gv.size_to_intern(batch.len());
+            let limit = gv.size_to_intern(batch.len()).peak();
             gv.intern(&[array], &mut groups).unwrap();
             assert!(gv.size() <= limit, "batch {index}");
             let expected: Vec<usize> = batch
@@ -1122,7 +1125,7 @@ mod tests {
         for batch in 0..5 {
             let rows = (batch * 8192..(batch + 1) * 8192).map(|k| k * 1_000_003);
             let input: ArrayRef = Arc::new(Int64Array::from_iter_values(rows));
-            let limit = gv.size_to_intern(input.len());
+            let limit = gv.size_to_intern(input.len()).peak();
             gv.intern(&[input], &mut ids)?;
             assert!(gv.size() <= limit);
             assert_eq!(gv.hashes.len(), if batch < 4 { 0 } else { 8192 });
@@ -1214,7 +1217,7 @@ mod tests {
         for rows in [vec![0, 1_000_000], vec![1], (0..16384).collect()] {
             let input: ArrayRef =
                 Arc::new(PrimitiveArray::<Decimal128Type>::from_iter_values(rows));
-            let limit = gv.size_to_intern(input.len());
+            let limit = gv.size_to_intern(input.len()).peak();
             gv.intern(&[input], &mut groups)?;
             assert!(gv.size() <= limit);
             if gv.len() == 2 {
@@ -1254,7 +1257,7 @@ mod tests {
                 Arc::new(PrimitiveArray::<UInt64Type>::from_iter_values(
                     (0..rows).map(|i| u64::MAX - (i % 2) * (span - 1)),
                 ));
-            let before = gv.size_to_intern(input.len());
+            let before = gv.size_to_intern(input.len()).peak();
             let mut groups = vec![];
             gv.intern(&[input], &mut groups)?;
             assert_eq!(gv.dense.is_some(), expected);
@@ -1284,7 +1287,7 @@ mod tests {
         for start in [0, -100, 12000, 0, 1000000] {
             let input: ArrayRef =
                 Arc::new(Int64Array::from_iter_values(start..start + 8192));
-            let estimate = gv.size_to_intern(input.len());
+            let estimate = gv.size_to_intern(input.len()).peak();
             let old_slots = gv.dense.as_ref().map_or(0, DenseIndex::size);
             gv.intern(&[input], &mut vec![])?;
             assert!(
@@ -1546,7 +1549,7 @@ mod tests {
             let values: ArrayRef = Arc::new(Int64Array::from_iter_values(
                 (batch * 1000..(batch + 1) * 1000).map(|v| v * 7919),
             ));
-            let estimate = gv.size_to_intern(values.len());
+            let estimate = gv.size_to_intern(values.len()).peak();
             let before = parts(&gv);
             gv.intern(&[values], &mut groups)?;
             // A part that grows holds its old and new allocations at once.
@@ -1564,7 +1567,7 @@ mod tests {
             assert!(peak <= estimate, "{peak} > {estimate} in batch {batch}");
         }
         // With room for the rows, the estimate is the size.
-        assert_eq!(gv.size_to_intern(0), gv.size());
+        assert_eq!(gv.size_to_intern(0), gv.size().into());
         Ok(())
     }
 }

@@ -6,6 +6,7 @@
 
 use arrow::array::{ArrayRef, ArrowPrimitiveType, downcast_primitive};
 use arrow::datatypes::{DataType, SchemaRef};
+use datafusion_common::utils::memory::GrowingSize;
 use datafusion_common::{Result, not_impl_err};
 
 use datafusion_expr::{EmitTo, GroupSelection};
@@ -106,8 +107,8 @@ pub trait GroupValues: Send {
     /// Returns the most memory, in bytes, this [`GroupValues`] holds while it
     /// interns `num_rows` more rows, so that the memory can be reserved before
     /// it grows. Defaults to [`Self::size`].
-    fn size_to_intern(&self, _num_rows: usize) -> usize {
-        self.size()
+    fn size_to_intern(&self, _num_rows: usize) -> GrowingSize {
+        self.size().into()
     }
 
     /// The bytes [`Self::reserve_groups`] allocates for `groups` groups, to

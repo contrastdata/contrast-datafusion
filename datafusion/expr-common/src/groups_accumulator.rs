@@ -5,6 +5,7 @@
 //! Vectorized [`GroupsAccumulator`]
 
 use arrow::array::{ArrayRef, BooleanArray};
+use datafusion_common::utils::memory::GrowingSize;
 use datafusion_common::{Result, exec_err, not_impl_err, utils::split_vec_min_alloc};
 use std::sync::Arc;
 
@@ -386,13 +387,13 @@ pub trait GroupsAccumulator: Send + std::any::Any {
     /// Returns the most memory, in bytes, this accumulator holds while it grows
     /// to `total_num_groups` groups, so that the memory can be reserved before
     /// it grows. Defaults to [`Self::size`].
-    fn size_for_groups(&self, _total_num_groups: usize) -> usize {
-        self.size()
+    fn size_for_groups(&self, _total_num_groups: usize) -> GrowingSize {
+        self.size().into()
     }
 
     /// Returns the most memory held while merging states into `total_num_groups`
     /// groups. Defaults to the growth estimate for updating groups.
-    fn size_for_merge(&self, total_num_groups: usize) -> usize {
+    fn size_for_merge(&self, total_num_groups: usize) -> GrowingSize {
         self.size_for_groups(total_num_groups)
     }
 }

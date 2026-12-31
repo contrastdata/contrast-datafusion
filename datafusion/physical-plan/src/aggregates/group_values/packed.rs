@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef};
 use arrow::datatypes::{Field, Schema, SchemaRef};
-use datafusion_common::utils::memory::estimate_peak_capacity;
+use datafusion_common::utils::memory::GrowingSize;
 use datafusion_common::utils::split_vec_min_alloc;
 use datafusion_common::{Result, exec_datafusion_err, internal_err};
 use datafusion_execution::memory_pool::proxy::VecAllocExt;
@@ -377,7 +377,7 @@ impl GroupValues for PackedGroupValues {
         self.values.size()
     }
 
-    fn size_to_intern(&self, num_rows: usize) -> usize {
+    fn size_to_intern(&self, num_rows: usize) -> GrowingSize {
         self.values.size_to_intern(num_rows)
     }
 
@@ -544,15 +544,14 @@ impl<K: TableKey> GroupValues for GroupValuesPacked<K> {
             + self.hashes.allocated_size()
     }
 
-    fn size_to_intern(&self, num_rows: usize) -> usize {
+    fn size_to_intern(&self, num_rows: usize) -> GrowingSize {
         let groups = self.len.saturating_add(num_rows);
         // The keys apart, or those emitting places in the order of the groups.
-        let keys = estimate_peak_capacity(self.keys.capacity(), groups);
-        size_of::<Self>()
+        GrowingSize::of_buffer(self.keys.capacity(), groups, size_of::<K>())
             + self.map.size_to_hold(groups)
-            + keys * size_of::<K>()
-            + estimate_peak_capacity(self.batch.capacity(), num_rows) * size_of::<K>()
-            + estimate_peak_capacity(self.hashes.capacity(), num_rows) * size_of::<u64>()
+            + GrowingSize::of_buffer(self.batch.capacity(), num_rows, size_of::<K>())
+            + GrowingSize::of_buffer(self.hashes.capacity(), num_rows, size_of::<u64>())
+            + size_of::<Self>()
     }
 
     fn is_empty(&self) -> bool {

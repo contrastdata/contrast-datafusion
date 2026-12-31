@@ -15,7 +15,7 @@ use arrow::buffer::{Buffer, ScalarBuffer};
 use arrow::datatypes::ByteViewType;
 use datafusion_common::Result;
 use datafusion_common::hash_utils::RandomState;
-use datafusion_common::utils::memory::estimate_peak_capacity;
+use datafusion_common::utils::memory::GrowingSize;
 use datafusion_common::utils::split_vec_min_alloc;
 use datafusion_expr::GroupSelection;
 use datafusion_physical_expr_common::group_hash_table::{
@@ -909,7 +909,7 @@ impl<B: ByteViewType> GroupColumn for ByteViewGroupValueBuilder<B> {
             + size_of::<Self>()
     }
 
-    fn size_to_append(&self, num_rows: usize) -> usize {
+    fn size_to_append(&self, num_rows: usize) -> GrowingSize {
         let len = self.len().saturating_add(num_rows);
         // Values longer than a view holds are taken to be as long as the stored
         // ones on average; each block they fill is kept and a new one started.
@@ -921,17 +921,29 @@ impl<B: ByteViewType> GroupColumn for ByteViewGroupValueBuilder<B> {
             .saturating_sub(room)
             .div_ceil(self.max_block_size)
             .saturating_mul(self.max_block_size);
-        // The table of shared values doubles, beside the old one, once it is full.
-        let shared = self.shared.as_ref().map_or(0, |shared| {
-            let full = shared.groups.len() + num_rows > shared.groups.capacity();
-            usize::from(full) * 2 * shared.groups.allocation_size()
-        });
-        self.size() - self.views.capacity() * size_of::<u128>()
-            + estimate_peak_capacity(self.views.capacity(), len) * size_of::<u128>()
+        // The table of shared values, which every new value may be added to.
+        let (shared, shared_size) =
+            self.shared
+                .as_ref()
+                .map_or((GrowingSize::default(), 0), |shared| {
+                    let held = shared.groups.allocation_size();
+                    let grows = GrowingSize::of_hash_table(
+                        held,
+                        shared.groups.capacity(),
+                        shared.groups.len().saturating_add(num_rows),
+                        size_of::<(u32, u32)>(),
+                    );
+                    (grows, held)
+                });
+        let rest = self.size()
+            - self.views.capacity() * size_of::<u128>()
             - self.nulls.allocated_size()
+            - shared_size;
+        GrowingSize::of_buffer(self.views.capacity(), len, size_of::<u128>())
             + self.nulls.allocated_size_to_hold(len)
-            + blocks
             + shared
+            + blocks
+            + rest
     }
 
     fn build(self: Box<Self>) -> ArrayRef {

@@ -13,7 +13,7 @@ use arrow::array::{
 use arrow::compute::{filter_record_batch, prep_null_mask_filter};
 use arrow::datatypes::{DataType, SchemaRef};
 use arrow::record_batch::RecordBatch;
-use datafusion_common::utils::memory::estimate_peak_capacity;
+use datafusion_common::utils::memory::GrowingSize;
 use datafusion_common::{Result, internal_err};
 use datafusion_execution::memory_pool::proxy::VecAllocExt;
 use datafusion_execution::memory_pool::{MemoryLimit, MemoryPool, MemoryReservation};
@@ -417,18 +417,26 @@ impl<AggrMode> AggregateHashTable<AggrMode> {
             .accumulators
             .iter()
             .map(|acc| acc.accumulator.size_for_groups(groups))
-            .sum::<usize>();
-
-        acc + state.group_values.size_to_intern(interned)
-            + estimate_peak_capacity(state.batch_group_indices.capacity(), num_rows)
-                * size_of::<usize>()
-            + if state.count_rows {
-                estimate_peak_capacity(state.batch_group_counts.capacity(), num_rows)
-                    * size_of::<i64>()
-                    + num_rows * size_of::<i64>()
-            } else {
-                0
-            }
+            .sum::<GrowingSize>();
+        let counts = if state.count_rows {
+            GrowingSize::of_buffer(
+                state.batch_group_counts.capacity(),
+                num_rows,
+                size_of::<i64>(),
+            ) + num_rows * size_of::<i64>()
+        } else {
+            GrowingSize::default()
+        };
+        // The groups are interned, then each accumulator updates them.
+        let size = state.group_values.size_to_intern(interned)
+            + acc
+            + GrowingSize::of_buffer(
+                state.batch_group_indices.capacity(),
+                num_rows,
+                size_of::<usize>(),
+            )
+            + counts;
+        size.peak()
     }
 
     /// Allocates the groups an earlier run of `agg` reached ahead, once
@@ -961,7 +969,7 @@ impl HashAggregateAccumulator {
         self.accumulator.shrink_to_fit();
     }
 
-    pub(super) fn size_for_merge(&self, total_num_groups: usize) -> usize {
+    pub(super) fn size_for_merge(&self, total_num_groups: usize) -> GrowingSize {
         self.accumulator.size_for_merge(total_num_groups)
     }
 

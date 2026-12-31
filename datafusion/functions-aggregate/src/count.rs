@@ -17,7 +17,7 @@ use arrow::{
 };
 use datafusion_common::float_semantics::normalize_floats_for_equality;
 use datafusion_common::hash_utils::RandomState;
-use datafusion_common::utils::memory::estimate_peak_capacity;
+use datafusion_common::utils::memory::GrowingSize;
 use datafusion_common::utils::proxy::VecAllocExt;
 use datafusion_common::{
     HashMap, Result, ScalarValue, downcast_value, exec_err, internal_err, not_impl_err,
@@ -890,17 +890,19 @@ impl GroupsAccumulator for CountGroupsAccumulator {
         self.counts.allocated_size() + self.lanes.allocated_size()
     }
 
-    fn size_for_groups(&self, total_num_groups: usize) -> usize {
-        let counts = estimate_peak_capacity(self.counts.capacity(), total_num_groups);
-        let lanes =
-            estimate_peak_capacity(self.lanes.capacity(), lanes_for(total_num_groups));
-        (counts + lanes) * size_of::<i64>()
+    fn size_for_groups(&self, total_num_groups: usize) -> GrowingSize {
+        let size = size_of::<i64>();
+        GrowingSize::of_buffer(self.counts.capacity(), total_num_groups, size)
+            + GrowingSize::of_buffer(
+                self.lanes.capacity(),
+                lanes_for(total_num_groups),
+                size,
+            )
     }
 
-    fn size_for_merge(&self, total_num_groups: usize) -> usize {
-        (estimate_peak_capacity(self.counts.capacity(), total_num_groups)
-            + self.lanes.capacity())
-            * size_of::<i64>()
+    fn size_for_merge(&self, total_num_groups: usize) -> GrowingSize {
+        GrowingSize::of_buffer(self.counts.capacity(), total_num_groups, size_of::<i64>())
+            + self.lanes.allocated_size()
     }
 }
 

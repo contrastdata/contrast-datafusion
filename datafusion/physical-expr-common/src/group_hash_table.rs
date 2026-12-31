@@ -8,6 +8,7 @@
 
 use std::mem::{MaybeUninit, size_of};
 
+use datafusion_common::utils::memory::GrowingSize;
 use hashbrown::hash_table::HashTable;
 
 /// Tags read at once, as one word.
@@ -144,17 +145,17 @@ impl<T: Copy> PrefetchingTable<T> {
 
     /// The most bytes this table takes while it grows to hold `len` entries:
     /// its last two allocations, which it holds at once while growing.
-    fn size_to_hold(&self, len: usize) -> usize {
+    fn size_to_hold(&self, len: usize) -> GrowingSize {
         let mut capacity = self.capacity();
         if len <= capacity {
-            return self.allocated_size();
+            return self.allocated_size().into();
         }
         let mut previous = capacity;
         while capacity < len {
             previous = capacity;
             capacity = Self::grown(capacity);
         }
-        Self::size_for(capacity) + Self::size_for(previous)
+        GrowingSize::new(Self::size_for(capacity), Self::size_for(previous))
     }
 
     /// The capacity a table of `capacity` grows to.
@@ -358,14 +359,15 @@ impl<T: Copy> GroupHashTable<T> {
 
     /// The most bytes this table takes while it grows to hold `len` entries:
     /// its last two allocations, which it holds at once while growing.
-    pub fn size_to_hold(&self, len: usize) -> usize {
+    pub fn size_to_hold(&self, len: usize) -> GrowingSize {
         match &self.inner {
-            Inner::Cached(table) if len <= table.capacity() => table.allocation_size(),
-            Inner::Cached(table) => {
-                Self::size_for_capacity(len)
-                    + Self::size_for_capacity(len.div_ceil(2))
-                        .max(table.allocation_size())
+            Inner::Cached(table) if len <= table.capacity() => {
+                table.allocation_size().into()
             }
+            Inner::Cached(table) => GrowingSize::new(
+                Self::size_for_capacity(len),
+                Self::size_for_capacity(len.div_ceil(2)).max(table.allocation_size()),
+            ),
             Inner::Prefetching(table) => table.size_to_hold(len),
         }
     }
@@ -616,7 +618,7 @@ mod tests {
     fn test_size_to_hold_covers_the_growth() {
         let mut table = Table::with_capacity(0);
         for target in [1, 100, 1000, 10_000] {
-            let expected = table.size_to_hold(target);
+            let expected = table.size_to_hold(target).peak();
             let mut peak = table.allocated_size();
             while table.len() < target {
                 let before = table.allocated_size();
@@ -627,7 +629,10 @@ mod tests {
                 }
             }
             assert!(peak <= expected, "{peak} > {expected} for {target}");
-            assert_eq!(table.size_to_hold(table.len()), table.allocated_size());
+            assert_eq!(
+                table.size_to_hold(table.len()),
+                table.allocated_size().into()
+            );
         }
     }
 
@@ -654,7 +659,7 @@ mod tests {
         let mut table = Group::with_capacity(0);
         assert_eq!(table.allocated_size(), 0);
         let mut peak = 0;
-        let expected = table.size_to_hold(hashes.len());
+        let expected = table.size_to_hold(hashes.len()).peak();
         for (index, &hash) in hashes.iter().enumerate() {
             table.prefetch_ahead(&hashes, index);
             let before = table.allocated_size();
@@ -697,7 +702,7 @@ mod tests {
                 114_688, 114_689, 229_376, 229_377, 400_000,
             ] {
                 let mut table = Group::with_capacity(capacity);
-                let expected = table.size_to_hold(target);
+                let expected = table.size_to_hold(target).peak();
                 let mut peak = table.allocated_size();
                 while table.len() < target {
                     let before = table.allocated_size();
@@ -716,7 +721,10 @@ mod tests {
                     peak <= expected,
                     "{peak} > {expected} for target {target}, initial capacity {capacity}"
                 );
-                assert_eq!(table.size_to_hold(table.len()), table.allocated_size());
+                assert_eq!(
+                    table.size_to_hold(table.len()),
+                    table.allocated_size().into()
+                );
             }
         }
         assert!(cached_growth);

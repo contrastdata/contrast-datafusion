@@ -61,9 +61,7 @@ use datafusion_physical_expr_common::sort_expr::LexOrdering;
 use datafusion_physical_expr_common::utils::evaluate_expressions_to_arrays;
 
 use crate::sorts::IncrementalSortIterator;
-use datafusion_common::utils::memory::{
-    estimate_peak_capacity, get_record_batch_memory_size,
-};
+use datafusion_common::utils::memory::{GrowingSize, get_record_batch_memory_size};
 use futures::ready;
 use futures::stream::{Stream, StreamExt};
 use log::debug;
@@ -1035,15 +1033,18 @@ impl GroupedHashAggregateStream {
         // Each grouping set interns every row.
         let num_rows = self.batch_size.saturating_mul(self.group_by.groups().len());
         let groups = self.group_values.len().saturating_add(num_rows);
-        self.accumulators
+        let size = self
+            .accumulators
             .iter()
             .map(|acc| acc.size_for_groups(groups))
-            .sum::<usize>()
+            .sum::<GrowingSize>()
             + self.group_values.size_to_intern(num_rows)
-            + estimate_peak_capacity(
+            + GrowingSize::of_buffer(
                 self.current_group_indices.capacity(),
                 self.batch_size,
-            ) * size_of::<usize>()
+                size_of::<usize>(),
+            );
+        size.peak()
     }
 
     fn update_memory_reservation(&mut self) -> Result<()> {

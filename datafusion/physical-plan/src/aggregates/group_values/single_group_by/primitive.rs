@@ -12,7 +12,7 @@ use arrow::datatypes::{DataType, i256};
 use datafusion_common::Result;
 use datafusion_common::float_semantics::canonical_float;
 use datafusion_common::hash_utils::RandomState;
-use datafusion_common::utils::memory::{estimate_memory_size, estimate_peak_capacity};
+use datafusion_common::utils::memory::{GrowingSize, estimate_memory_size};
 use datafusion_common::utils::split_vec_min_alloc;
 use datafusion_execution::memory_pool::proxy::VecAllocExt;
 use datafusion_expr::{EmitTo, GroupSelection};
@@ -168,15 +168,15 @@ where
         size_of::<Self>() + self.map.allocation_size() + self.values.allocated_size()
     }
 
-    fn size_to_intern(&self, num_rows: usize) -> usize {
+    fn size_to_intern(&self, num_rows: usize) -> GrowingSize {
         let groups = self.values.len().saturating_add(num_rows);
-        // A slot of the map takes an entry and a control byte.
-        let map = estimate_peak_capacity(self.map.capacity(), groups)
-            * (size_of::<(usize, u64)>() + 1);
-        size_of::<Self>()
-            + map.max(self.map.allocation_size())
-            + estimate_peak_capacity(self.values.capacity(), groups)
-                * size_of::<T::Native>()
+        GrowingSize::of_hash_table(
+            self.map.allocation_size(),
+            self.map.capacity(),
+            groups,
+            size_of::<(usize, u64)>(),
+        ) + GrowingSize::of_buffer(self.values.capacity(), groups, size_of::<T::Native>())
+            + size_of::<Self>()
     }
 
     fn size_to_reserve(&self, groups: usize) -> usize {

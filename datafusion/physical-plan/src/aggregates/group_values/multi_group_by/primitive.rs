@@ -17,7 +17,7 @@ use arrow::buffer::ScalarBuffer;
 use arrow::datatypes::DataType;
 use arrow::util::bit_util::apply_bitwise_binary_op;
 use datafusion_common::Result;
-use datafusion_common::utils::memory::estimate_peak_capacity;
+use datafusion_common::utils::memory::GrowingSize;
 use datafusion_common::utils::split_vec_min_alloc;
 use datafusion_execution::memory_pool::proxy::VecAllocExt;
 use datafusion_expr::GroupSelection;
@@ -281,12 +281,11 @@ where
             + self.nulls.allocated_size()
     }
 
-    fn size_to_append(&self, num_rows: usize) -> usize {
+    fn size_to_append(&self, num_rows: usize) -> GrowingSize {
         let len = self.group_values.len().saturating_add(num_rows);
-        size_of::<Self>()
-            + estimate_peak_capacity(self.group_values.capacity(), len)
-                * size_of::<T::Native>()
+        GrowingSize::of_buffer(self.group_values.capacity(), len, size_of::<T::Native>())
             + self.nulls.allocated_size_to_hold(len)
+            + size_of::<Self>()
     }
 
     fn build(self: Box<Self>) -> ArrayRef {

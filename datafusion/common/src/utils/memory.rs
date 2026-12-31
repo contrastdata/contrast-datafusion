@@ -19,8 +19,10 @@ use arrow::buffer::Buffer;
 use arrow::datatypes::DataType;
 use arrow::downcast_primitive_array;
 use arrow::record_batch::RecordBatch;
+use std::iter::Sum;
 use std::mem::size_of;
 use std::num::NonZero;
+use std::ops::Add;
 use std::sync::Arc;
 
 /// Maximum number of distinct buffer IDs retained inline before promotion to
@@ -107,14 +109,105 @@ pub fn estimate_memory_size<T>(num_elements: usize, fixed_size: usize) -> Result
         })
 }
 
-/// Estimates the most elements a growable buffer, such as a [`Vec`] or a hash
-/// table, of `capacity` elements holds at once while it grows to hold `len`: its
-/// old allocation and a new one of less than twice `len`.
-pub fn estimate_peak_capacity(capacity: usize, len: usize) -> usize {
-    if len <= capacity {
-        capacity
-    } else {
-        len.saturating_mul(3)
+/// The most memory that buffers which grow one after another hold while they do.
+///
+/// A buffer that grows holds its old allocation beside the new one until it moved. Buffers that
+/// grow in turn, such as the key columns and the accumulators of an aggregation over a batch,
+/// each free the old one before the next grows: together they hold at most every new allocation
+/// and the largest old one, not every old one. Adding two sizes says so.
+///
+/// ```rust
+/// # use datafusion_common::utils::memory::GrowingSize;
+/// // Two vectors of 1000 values of 8 bytes, both full.
+/// let vector = GrowingSize::of_buffer(1000, 1001, 8);
+/// let both = vector + vector;
+/// assert_eq!(vector.peak(), 3 * 8 * 1001);
+/// assert_eq!(both.peak(), 5 * 8 * 1001);
+/// ```
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GrowingSize {
+    /// The bytes the buffers hold once they grew.
+    grown: usize,
+    /// The largest old allocation that one of them holds beside its new one.
+    replaced: usize,
+}
+
+impl GrowingSize {
+    /// Buffers that hold `grown` bytes once they grew, one of which holds an old allocation of
+    /// `replaced` bytes meanwhile.
+    pub const fn new(grown: usize, replaced: usize) -> Self {
+        Self { grown, replaced }
+    }
+
+    /// A growable buffer, such as a [`Vec`], of `capacity` elements of `element_size` bytes that
+    /// grows to hold `len`: its new allocation holds less than twice `len`, and the one it
+    /// replaces less than `len`.
+    pub const fn of_buffer(capacity: usize, len: usize, element_size: usize) -> Self {
+        if len <= capacity {
+            return Self::new(capacity.saturating_mul(element_size), 0);
+        }
+        let held = len.saturating_mul(element_size);
+        Self::new(held.saturating_mul(2), held)
+    }
+
+    /// A hash table that takes `allocated` bytes for up to `capacity` entries of `entry_size`
+    /// bytes and grows to hold `len`: it fills seven in eight of its slots, a power of two of
+    /// them with a control byte each.
+    pub fn of_hash_table(
+        allocated: usize,
+        capacity: usize,
+        len: usize,
+        entry_size: usize,
+    ) -> Self {
+        /// The control bytes a table repeats at its end.
+        const CONTROL_GROUP: usize = 16;
+        if len <= capacity {
+            return Self::new(allocated, 0);
+        }
+        let slots = (len.saturating_mul(8) / 7 + 1)
+            .checked_next_power_of_two()
+            .unwrap_or(usize::MAX);
+        let grown = slots
+            .saturating_mul(entry_size + 1)
+            .saturating_add(CONTROL_GROUP);
+        Self::new(grown, (grown / 2 + CONTROL_GROUP).max(allocated))
+    }
+
+    /// The most bytes the buffers hold at once.
+    pub const fn peak(self) -> usize {
+        self.grown.saturating_add(self.replaced)
+    }
+}
+
+/// Buffers that do not grow.
+impl From<usize> for GrowingSize {
+    fn from(bytes: usize) -> Self {
+        Self::new(bytes, 0)
+    }
+}
+
+impl Add for GrowingSize {
+    type Output = Self;
+
+    fn add(self, other: Self) -> Self {
+        Self::new(
+            self.grown.saturating_add(other.grown),
+            self.replaced.max(other.replaced),
+        )
+    }
+}
+
+impl Add<usize> for GrowingSize {
+    type Output = Self;
+
+    fn add(self, bytes: usize) -> Self {
+        self + Self::from(bytes)
+    }
+}
+
+impl Sum for GrowingSize {
+    fn sum<I: Iterator<Item = Self>>(sizes: I) -> Self {
+        sizes.fold(Self::default(), Add::add)
     }
 }
 
@@ -796,7 +889,7 @@ impl BufferIdMap {
 mod tests {
     use std::{collections::HashSet, mem::size_of};
 
-    use super::{estimate_memory_size, estimate_peak_capacity};
+    use super::{GrowingSize, estimate_memory_size};
 
     #[test]
     fn test_estimate_memory() {
@@ -817,14 +910,15 @@ mod tests {
     }
 
     #[test]
-    fn test_estimate_peak_capacity() {
+    fn test_growing_buffer_covers_the_growth() {
         // A vector that fits stays as it is.
-        assert_eq!(estimate_peak_capacity(16, 16), 16);
+        assert_eq!(GrowingSize::of_buffer(16, 16, 8), GrowingSize::from(128));
         // One that grows holds its old and new allocations at once.
         let mut values = vec![0_u64; 16];
         let old = values.capacity();
         values.push(0);
-        assert!(old + values.capacity() <= estimate_peak_capacity(old, 17));
+        let peak = (old + values.capacity()) * 8;
+        assert!(peak <= GrowingSize::of_buffer(old, 17, 8).peak());
         // Pushed one at a time far past its capacity, the last two allocations.
         let mut values = Vec::<u64>::with_capacity(1);
         let mut peak = 0;
@@ -832,10 +926,54 @@ mod tests {
             let old = values.capacity();
             values.push(i);
             if values.capacity() > old {
-                peak = peak.max(old + values.capacity());
+                peak = peak.max((old + values.capacity()) * 8);
             }
         }
-        assert!(peak <= estimate_peak_capacity(1, 1000));
+        assert!(peak <= GrowingSize::of_buffer(1, 1000, 8).peak());
+    }
+
+    #[test]
+    fn test_buffers_that_grow_in_turn_hold_one_old_allocation() {
+        let mut vectors = [vec![0_u64; 16], vec![0; 1000], vec![0; 1000]];
+        let bytes = |vector: &Vec<u64>| vector.capacity() * 8;
+        let sizes = vectors
+            .each_ref()
+            .map(|v| GrowingSize::of_buffer(v.capacity(), v.len() + 1, 8));
+        let estimate = sizes.into_iter().sum::<GrowingSize>();
+        let apart = sizes.map(GrowingSize::peak).iter().sum::<usize>();
+        let mut held = vectors.iter().map(bytes).sum::<usize>();
+        let mut peak = held;
+        for vector in &mut vectors {
+            let old = bytes(vector);
+            vector.push(0);
+            peak = peak.max(held + bytes(vector));
+            held = held - old + bytes(vector);
+        }
+        assert!(peak <= estimate.peak(), "{peak} > {}", estimate.peak());
+        assert!(estimate.peak() < apart, "{} >= {apart}", estimate.peak());
+    }
+
+    #[test]
+    fn test_growing_hash_table_covers_the_growth() {
+        let mut table = hashbrown::HashTable::<(u64, u64)>::new();
+        for target in [1, 4, 100, 1000, 7169, 60_000] {
+            let estimate = GrowingSize::of_hash_table(
+                table.allocation_size(),
+                table.capacity(),
+                target,
+                size_of::<(u64, u64)>(),
+            );
+            let mut peak = table.allocation_size();
+            while table.len() < target {
+                let old = table.allocation_size();
+                let hash = (table.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                table.insert_unique(hash, (hash, 0), |entry| entry.0);
+                if table.allocation_size() != old {
+                    peak = peak.max(old + table.allocation_size());
+                }
+            }
+            assert!(peak <= estimate.peak(), "{peak} > {estimate:?} at {target}");
+        }
     }
 
     #[test]

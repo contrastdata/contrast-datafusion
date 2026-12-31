@@ -35,7 +35,7 @@ use arrow::datatypes::{
 use datafusion_common::float_semantics::{has_float_leaf, normalize_floats_for_equality};
 use datafusion_common::hash_utils::RandomState;
 use datafusion_common::hash_utils::create_hashes;
-use datafusion_common::utils::memory::estimate_peak_capacity;
+use datafusion_common::utils::memory::GrowingSize;
 use datafusion_common::{Result, not_impl_err};
 use datafusion_execution::memory_pool::proxy::VecAllocExt;
 use datafusion_expr::{EmitTo, GroupSelection};
@@ -96,8 +96,8 @@ pub trait GroupColumn: Send + Sync {
 
     /// Returns the most bytes this [`GroupColumn`] holds while it appends
     /// `num_rows` more rows. Defaults to [`Self::size`].
-    fn size_to_append(&self, _num_rows: usize) -> usize {
-        self.size()
+    fn size_to_append(&self, _num_rows: usize) -> GrowingSize {
+        self.size().into()
     }
 
     /// Builds a new array from all of the stored rows
@@ -1176,19 +1176,25 @@ impl<const STREAMING: bool> GroupValues for GroupValuesColumn<STREAMING> {
             + self.hashes_buffer.allocated_size()
     }
 
-    fn size_to_intern(&self, num_rows: usize) -> usize {
+    fn size_to_intern(&self, num_rows: usize) -> GrowingSize {
         let groups = self.len().saturating_add(num_rows);
-        let (held, appended) = self.group_values.iter().fold((0, 0), |(held, to), v| {
-            (held + v.size(), to + v.size_to_append(num_rows))
-        });
-        self.size()
-            - held
+        let columns = self.group_values.iter().map(|v| v.size()).sum::<usize>();
+        let rest = self.size()
+            - columns
             - self.map.allocated_size()
-            - self.hashes_buffer.allocated_size()
-            + appended
+            - self.hashes_buffer.allocated_size();
+        // The map grows as it takes the new groups, then each column as it appends them.
+        self.group_values
+            .iter()
+            .map(|v| v.size_to_append(num_rows))
+            .sum::<GrowingSize>()
             + self.map.size_to_hold(groups)
-            + estimate_peak_capacity(self.hashes_buffer.capacity(), num_rows)
-                * size_of::<u64>()
+            + GrowingSize::of_buffer(
+                self.hashes_buffer.capacity(),
+                num_rows,
+                size_of::<u64>(),
+            )
+            + rest
     }
 
     fn size_to_reserve(&self, groups: usize) -> usize {
@@ -1433,6 +1439,61 @@ mod tests {
     use super::{
         GroupIndexView, group_column_supported_type, make_group_column, supported_schema,
     };
+
+    /// Columns that append in turn hold one old allocation at a time: the estimate covers the
+    /// most they hold, and asks for little more just before every one of them doubles.
+    #[test]
+    fn size_to_intern_is_the_peak_of_columns_that_grow_in_turn() -> Result<()> {
+        const BATCH: usize = 1024;
+        let fields = ["a", "b", "c", "d", "e", "f"]
+            .into_iter()
+            .map(|name| Field::new(name, DataType::Int64, true))
+            .collect::<Vec<_>>();
+        let schema: SchemaRef = Arc::new(Schema::new(fields));
+        let mut values = GroupValuesColumn::<false>::try_new(Arc::clone(&schema))?;
+        let mut groups = vec![];
+        let mut doubled = 0;
+        for batch in 0..200 {
+            let rows = (batch * BATCH) as i64..((batch + 1) * BATCH) as i64;
+            let cols = (0..schema.fields().len() as i64)
+                .map(|c| {
+                    let keys = Int64Array::from_iter_values(rows.clone().map(|r| r + c));
+                    Arc::new(keys) as ArrayRef
+                })
+                .collect::<Vec<_>>();
+            let columns = |values: &GroupValuesColumn<false>| {
+                values
+                    .group_values
+                    .iter()
+                    .map(|c| c.size())
+                    .collect::<Vec<_>>()
+            };
+            let (before, map) = (columns(&values), values.map.allocated_size());
+            let (held, estimate) = (values.size(), values.size_to_intern(BATCH).peak());
+            values.intern(&cols, &mut groups)?;
+            let after = columns(&values);
+
+            // The map grows first, then each column while the ones after it did not yet.
+            let grown_map = values.map.allocated_size();
+            let mut held = held + grown_map;
+            let mut peak = if grown_map > map { held } else { held - map };
+            held -= map;
+            for (before, after) in before.iter().zip(&after) {
+                if after > before {
+                    peak = peak.max(held + after);
+                    held += after - before;
+                }
+            }
+            assert!(peak <= estimate, "{peak} > {estimate} at batch {batch}");
+            let all_doubled = before.iter().zip(&after).all(|(b, a)| *a > b + b / 2);
+            if batch > 20 && all_doubled {
+                doubled += 1;
+                assert!(estimate <= peak + peak / 5, "{estimate} for {peak}");
+            }
+        }
+        assert!(doubled > 1);
+        Ok(())
+    }
 
     #[test]
     fn append_distinct_numbers_rows_in_order_though_they_share_hashes() -> Result<()> {

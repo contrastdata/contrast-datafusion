@@ -10,7 +10,7 @@ use arrow::buffer::NullBuffer;
 use arrow::compute;
 use arrow::datatypes::ArrowPrimitiveType;
 use arrow::datatypes::DataType;
-use datafusion_common::utils::memory::estimate_peak_capacity;
+use datafusion_common::utils::memory::GrowingSize;
 use datafusion_common::{DataFusionError, Result, internal_datafusion_err};
 use datafusion_expr_common::groups_accumulator::{
     EmitTo, GroupSelection, GroupsAccumulator,
@@ -288,11 +288,14 @@ where
             + self.null_state.size()
     }
 
-    fn size_for_groups(&self, total_num_groups: usize) -> usize {
-        let values = estimate_peak_capacity(self.values.capacity(), total_num_groups);
-        let lanes =
-            estimate_peak_capacity(self.lanes.capacity(), lanes_for(total_num_groups));
-        (values + lanes) * size_of::<T::Native>()
+    fn size_for_groups(&self, total_num_groups: usize) -> GrowingSize {
+        let size = size_of::<T::Native>();
+        GrowingSize::of_buffer(self.values.capacity(), total_num_groups, size)
+            + GrowingSize::of_buffer(
+                self.lanes.capacity(),
+                lanes_for(total_num_groups),
+                size,
+            )
             + self.null_state.size_for_groups(total_num_groups)
     }
 }
@@ -423,8 +426,10 @@ mod tests {
             let indices: Vec<usize> = (groups..groups + 1000).collect();
             let values: ArrayRef = Arc::new(Int64Array::from_iter_values(0..1000));
             groups += 1000;
-            let (before, estimate) =
-                (accumulator.size(), accumulator.size_for_groups(groups));
+            let (before, estimate) = (
+                accumulator.size(),
+                accumulator.size_for_groups(groups).peak(),
+            );
             accumulator
                 .update_batch(&[values], &indices, None, groups)
                 .unwrap();
@@ -439,7 +444,7 @@ mod tests {
         }
         // With room for the groups, only the buffer that a null would allocate.
         assert_eq!(
-            accumulator.size_for_groups(groups),
+            accumulator.size_for_groups(groups).peak(),
             accumulator.size() + groups.div_ceil(8)
         );
     }

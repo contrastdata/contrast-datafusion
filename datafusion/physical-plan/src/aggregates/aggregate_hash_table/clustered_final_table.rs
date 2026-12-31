@@ -11,7 +11,7 @@ use std::sync::Arc;
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use datafusion_common::Result;
-use datafusion_common::utils::memory::estimate_peak_capacity;
+use datafusion_common::utils::memory::GrowingSize;
 
 use crate::aggregates::aggregate_hash_table::FinalMarker;
 use crate::aggregates::order::GroupClusteringMode;
@@ -38,15 +38,19 @@ impl ClusteredAggregateTable<FinalMarker> {
     ) -> usize {
         let buffer = &self.buffer;
         let groups = buffer.group_values.len().saturating_add(num_rows);
-        buffer
+        let size = buffer
             .accumulators
             .iter()
             .map(|acc| acc.size_for_merge(groups))
-            .sum::<usize>()
+            .sum::<GrowingSize>()
             + buffer.group_values.size_to_intern(num_rows)
             + buffer.group_clustering.size()
-            + estimate_peak_capacity(buffer.group_indices.capacity(), num_rows)
-                * size_of::<usize>()
+            + GrowingSize::of_buffer(
+                buffer.group_indices.capacity(),
+                num_rows,
+                size_of::<usize>(),
+            );
+        size.peak()
     }
 
     pub(in crate::aggregates) fn new_with_group_clustering(
