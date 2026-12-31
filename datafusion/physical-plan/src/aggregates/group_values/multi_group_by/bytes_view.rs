@@ -922,26 +922,25 @@ impl<B: ByteViewType> GroupColumn for ByteViewGroupValueBuilder<B> {
             .div_ceil(self.max_block_size)
             .saturating_mul(self.max_block_size);
         // The table of shared values, which every new value may be added to.
-        let (shared, shared_size) =
-            self.shared
-                .as_ref()
-                .map_or((GrowingSize::default(), 0), |shared| {
-                    let held = shared.groups.allocation_size();
-                    let grows = GrowingSize::of_hash_table(
-                        held,
-                        shared.groups.capacity(),
-                        shared.groups.len().saturating_add(num_rows),
-                        size_of::<(u32, u32)>(),
-                    );
-                    (grows, held)
-                });
+        let shared_size = self
+            .shared
+            .as_ref()
+            .map_or(0, |shared| shared.groups.allocation_size());
+        let shared = self.shared.as_ref().map(|shared| {
+            GrowingSize::of_hash_table(
+                shared_size,
+                shared.groups.capacity(),
+                shared.groups.len().saturating_add(num_rows),
+                size_of::<(u32, u32)>(),
+            )
+        });
         let rest = self.size()
             - self.views.capacity() * size_of::<u128>()
             - self.nulls.allocated_size()
             - shared_size;
         GrowingSize::of_buffer(self.views.capacity(), len, size_of::<u128>())
             + self.nulls.allocated_size_to_hold(len)
-            + shared
+            + shared.unwrap_or_default()
             + blocks
             + rest
     }
