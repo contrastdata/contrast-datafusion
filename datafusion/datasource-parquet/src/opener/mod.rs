@@ -3443,7 +3443,7 @@ mod test {
         let options = ArrowReaderOptions::new();
         let reader_metadata =
             ArrowReaderMetadata::try_new(Arc::new(metadata), options.clone()).unwrap();
-        let mut open = RowGroupsPrunedParquetOpen {
+        let open = RowGroupsPrunedParquetOpen {
             prepared: FiltersPreparedParquetOpen {
                 loaded: MetadataLoadedParquetOpen {
                     prepared,
@@ -7489,6 +7489,8 @@ mod test {
                 .unwrap()
                 .load()
                 .await
+                .unwrap()
+                .prepare_filters()
                 .is_err()
         );
         opener.schema_provider = Some(Arc::new(EnumSchemaProvider::default()));
@@ -7500,9 +7502,9 @@ mod test {
                 .load()
                 .await
                 .unwrap();
-            assert!(Arc::ptr_eq(&original, loaded.reader_metadata.metadata()));
-            assert_eq!(loaded.reader_metadata.schema(), &schema);
+            assert!(Arc::ptr_eq(&original, &loaded.metadata));
             let prepared = loaded.prepare_filters().unwrap();
+            assert_eq!(prepared.loaded.reader_metadata.schema(), &schema);
             assert!(Arc::ptr_eq(
                 &original,
                 prepared.loaded.reader_metadata.metadata()
@@ -7541,7 +7543,8 @@ mod test {
             .load()
             .await
             .unwrap();
-        assert_eq!(loaded.reader_metadata.schema(), &schema);
+        let prepared = loaded.prepare_filters().unwrap();
+        assert_eq!(prepared.loaded.reader_metadata.schema(), &schema);
         let incompatible = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Float64, false),
             schema.field(1).clone(),
@@ -7552,6 +7555,8 @@ mod test {
             .unwrap()
             .load()
             .await
+            .unwrap()
+            .prepare_filters()
             .err()
             .unwrap();
         assert_contains!(err.to_string(), "Incompatible supplied Arrow schema");
@@ -7570,6 +7575,8 @@ mod test {
             .unwrap()
             .load()
             .await
+            .unwrap()
+            .prepare_filters()
             .err()
             .unwrap();
         assert_contains!(err.to_string(), "Incompatible supplied Arrow schema");
@@ -8368,7 +8375,7 @@ mod test {
             .with_column_index_policy(PageIndexPolicy::Skip)
             .with_offset_index_policy(PageIndexPolicy::Optional);
         let metadata = load_page_index(
-            loaded.reader_metadata,
+            ArrowReaderMetadata::try_new(loaded.metadata, loaded.options).unwrap(),
             &mut loaded.prepared.async_file_reader,
             options.clone(),
             all_page_index_masks(),
