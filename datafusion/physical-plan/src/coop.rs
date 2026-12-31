@@ -589,7 +589,7 @@ mod tests {
         }
         assert!(yields < 1000);
 
-        slice.began = Instant::now() - TIME_SLICE;
+        slice.began = Instant::now().checked_sub(TIME_SLICE).unwrap();
         {
             let mut give_way = std::pin::pin!(slice.give_way());
             assert!(futures::poll!(give_way.as_mut()).is_pending());
