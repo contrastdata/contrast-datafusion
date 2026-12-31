@@ -81,12 +81,14 @@ use parking_lot::Mutex;
 use tokio::sync::oneshot;
 
 pub(crate) mod distributor_channels;
+mod gather;
 mod range;
 
 use range::RangeRouter;
 use std::hash::{Hash, Hasher};
 
 use crate::repartition::distributor_channels::SendError;
+use crate::repartition::gather::InputGatherer;
 use distributor_channels::{
     DistributionReceiver, DistributionSender, partition_aware_channels,
 };
@@ -195,6 +197,13 @@ impl OutputChannels {
             pushing: AtomicUsize::new(num_inputs),
             running: AtomicUsize::new(num_inputs),
         })
+    }
+
+    /// Whether the inputs collect the rows of each output together.
+    fn coalesce(&self) -> bool {
+        self.channels
+            .iter()
+            .any(|channel| channel.shared_coalescer.is_some())
     }
 }
 
@@ -1515,6 +1524,10 @@ impl BatchPartitioner {
 ///                                                                   └──────────────────┘
 /// ```
 ///
+/// An input that splits its batches among many outputs has few rows of each for any one of them.
+/// It gathers some batches first (see [`InputGatherer`]), so that the inputs seldom wait for each
+/// other at the coalescers.
+///
 /// # Spilling Architecture
 ///
 /// RepartitionExec uses [`SpillPool`](crate::spill::spill_pool) channels to handle
@@ -2367,35 +2380,63 @@ impl RepartitionExec {
             )?,
         };
 
+        // Only the inputs that share the channels of the outputs wait for each other.
+        let mut gatherer = match partitioner.state {
+            BatchPartitionerState::Hash { .. } | BatchPartitionerState::Range { .. }
+                if outputs.coalesce() && num_input_partitions > 1 =>
+            {
+                InputGatherer::new(stream.schema(), partitioner.num_partitions())
+            }
+            _ => InputGatherer::disabled(stream.schema()),
+        };
+        let mut ready = Vec::new();
+        // Each input starts with an output of its own, so that they do not all queue for the
+        // first one and then follow each other through the rest.
+        let first_output =
+            input_partition * outputs.channels.len() / num_input_partitions.max(1);
+
         // While there are still outputs to send to, keep pulling inputs
         let mut batches_until_yield = partitioner.num_partitions();
         let mut coalesced = Vec::new();
         // The outputs whose receiver has hung up, and the number of the others.
         let mut gone = vec![false; outputs.channels.len()];
         let mut listening = outputs.channels.len();
-        while listening > 0 {
+        let mut ended = false;
+        while listening > 0 && !ended {
             // fetch the next batch
             let timer = metrics.fetch_time.timer();
             let result = stream.next().await;
             timer.done();
 
-            // Input is done
-            let batch = match result {
-                Some(result) => result?,
-                None => break,
-            };
-
-            // Handle empty batch
-            if batch.num_rows() == 0 {
-                continue;
+            let timer = metrics.repartition_time.timer();
+            match result {
+                Some(result) => {
+                    let batch = result?;
+                    if batch.num_rows() > 0 {
+                        gatherer.push(batch, &mut ready)?;
+                    }
+                }
+                // Input is done
+                None => {
+                    gatherer.finish(&mut ready)?;
+                    ended = true;
+                }
             }
+            timer.done();
 
-            for res in partitioner.partition_iter(batch)? {
-                let (partition, batch) = res?;
+            for batch in ready.drain(..) {
+                let mut parts = partitioner
+                    .partition_iter(batch)?
+                    .collect::<Result<Vec<_>>>()?;
+                let first = parts.partition_point(|(output, _)| *output < first_output);
+                parts.rotate_left(first);
 
                 let timer = metrics.send_time.timer();
-                // if there is still a receiver, send to it
-                if !gone[partition] {
+                for (partition, batch) in parts {
+                    // if there is still a receiver, send to it
+                    if gone[partition] {
+                        continue;
+                    }
                     let output_channel = &outputs.channels[partition];
                     output_channel.coalesce(batch, &mut coalesced)?;
                     for batch in coalesced.drain(..) {
@@ -4060,6 +4101,47 @@ mod tests {
                 assert_eq!(200, batch.num_rows());
             }
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn many_outputs_get_all_rows_of_many_small_batches() -> Result<()> {
+        const INPUTS: u32 = 7;
+        const BATCHES: u32 = 40;
+        const OUTPUTS: usize = 100;
+        let schema = test_schema(false);
+        let inputs: Vec<Vec<_>> = (0..INPUTS)
+            .map(|input| {
+                (0..BATCHES)
+                    .map(|batch| {
+                        let start = (input * BATCHES + batch) * 1000;
+                        let numbers = UInt32Array::from_iter_values(start..start + 1000);
+                        RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(numbers)])
+                    })
+                    .collect::<Result<_, _>>()
+            })
+            .collect::<Result<_, _>>()?;
+        let exec = TestMemoryExec::try_new_exec(&inputs, Arc::clone(&schema), None)?;
+        let partitioning = Partitioning::Hash(vec![col("c0", &schema)?], OUTPUTS);
+        let exec = Arc::new(RepartitionExec::try_new(exec, partitioning)?);
+
+        let task_ctx = Arc::new(TaskContext::default());
+        let mut tasks = Vec::new();
+        for output in 0..OUTPUTS {
+            let stream = exec.execute(output, Arc::clone(&task_ctx))?;
+            tasks.push(SpawnedTask::spawn(crate::common::collect(stream)));
+        }
+        let mut numbers = Vec::new();
+        for task in tasks {
+            let batches = task.join().await.expect("the task ended")?;
+            assert_eq!(batches.len(), 1);
+            for batch in batches {
+                let column = batch.column(0).as_primitive::<UInt32Type>();
+                numbers.extend_from_slice(column.values());
+            }
+        }
+        numbers.sort_unstable();
+        assert_eq!(numbers, (0..INPUTS * BATCHES * 1000).collect::<Vec<_>>());
         Ok(())
     }
 
