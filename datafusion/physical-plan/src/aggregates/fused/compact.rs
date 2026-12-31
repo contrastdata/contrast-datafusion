@@ -8,10 +8,11 @@
 //! The table of phase 1 finds only the groups that recur soon after they came. Those that
 //! recur later fill the partitions with a row each time, many times what the groups take. A
 //! partition holds the rows of all tasks, though, and few enough groups to aggregate them in
-//! the cache. So when the memory pool refuses a task, each task leaves its rows to the
-//! partitions and aggregates those that hold enough new rows, in a round that no task waits
-//! for. Rows go to disk only once a round frees little: when the groups themselves outgrow the
-//! memory.
+//! the cache. So when the memory pool refuses a task, a round begins. Each task leaves its
+//! rows to the partitions after its next batch. Once all did, the tasks aggregate the
+//! partitions, each partition once. No task waits for another: they read on until the last
+//! one left its rows, and take the partitions that are left when they come. Rows go to disk
+//! only once a round frees little: when the groups themselves outgrow the memory.
 //!
 //! Phase 2 merges what a round leaves like the states that the tasks flushed, so the work of a
 //! round is work that phase 2 is spared.
@@ -39,14 +40,19 @@ const MIN_FRESH_INVERSE: usize = MIN_FREED_INVERSE;
 
 /// The rounds of one fused aggregation.
 pub(super) struct Compaction {
+    /// The partitions, also those of the rows with a null key column.
+    partitions: usize,
     /// The rounds started.
     round: AtomicUsize,
     /// The bytes held when the last round started.
     held: Mutex<usize>,
+    /// The tasks that left their rows to the partitions in the last round.
+    handed: AtomicUsize,
+    /// The partitions that tasks took in the last round, and those they are done with.
+    taken: AtomicUsize,
+    done: AtomicUsize,
     /// The bytes that the last round freed so far.
     freed: AtomicUsize,
-    /// The tasks that did their part of the last round.
-    did: AtomicUsize,
     /// The rows that rounds merged into others.
     merged: Count,
 }
@@ -67,13 +73,24 @@ impl Compaction {
         let supported = plan.string_offsets().next().is_none()
             && plan.tuning.fallback_after_rows == usize::MAX
             && plan.tuning.compact;
-        supported.then(|| Self {
+        supported.then(|| {
+            let nulls = plan.nulls.iter().map(|nulls| nulls.partitions());
+            Self::of(plan.partitions() + nulls.sum::<usize>(), merged)
+        })
+    }
+
+    fn of(partitions: usize, merged: Count) -> Self {
+        Self {
+            partitions,
             round: AtomicUsize::new(0),
             held: Mutex::new(0),
+            handed: AtomicUsize::new(0),
+            // No round has partitions left to take before the first one starts.
+            taken: AtomicUsize::new(partitions),
+            done: AtomicUsize::new(partitions),
             freed: AtomicUsize::new(0),
-            did: AtomicUsize::new(0),
             merged,
-        })
+        }
     }
 
     /// The rounds started so far.
@@ -81,36 +98,57 @@ impl Compaction {
         self.round.load(Ordering::Acquire)
     }
 
-    /// Whether another round is to free memory, which it starts, when the pool refused a task
-    /// that did its part of `done` rounds. The pool held `held` bytes for the aggregation, of
-    /// which `tasks` still read their input.
-    pub(super) fn refused(&self, done: usize, held: usize, tasks: usize) -> Shortage {
+    /// Whether a round is to free memory, after the pool refused some. The last round goes on
+    /// while it has partitions left, and otherwise a new one starts. The pool holds `held`
+    /// bytes for the aggregation.
+    pub(super) fn refused(&self, held: usize) -> Shortage {
         let mut before = self.held.lock();
-        let round = self.rounds();
-        if done < round {
-            // The task has yet to do its part of the last one.
-            return Shortage::Compact;
-        }
-        if round > 0 && self.freed.load(Ordering::Acquire) < *before / MIN_FREED_INVERSE {
-            // The others may still free more, unless too much came meanwhile.
-            let goes_on = self.did.load(Ordering::Acquire) < tasks;
-            return if goes_on && held <= *before + *before / 8 {
+        if self.done.load(Ordering::Acquire) < self.partitions {
+            // The tasks read on meanwhile, but not without bounds.
+            return if held <= *before + *before / 4 {
                 Shortage::Compact
             } else {
                 Shortage::Spill
             };
         }
+        if self.rounds() > 0
+            && self.freed.load(Ordering::Acquire) < *before / MIN_FREED_INVERSE
+        {
+            return Shortage::Spill;
+        }
         *before = held;
         self.freed.store(0, Ordering::Release);
-        self.did.store(0, Ordering::Release);
+        self.handed.store(0, Ordering::Release);
+        self.done.store(0, Ordering::Release);
+        self.taken.store(0, Ordering::Release);
         self.round.fetch_add(1, Ordering::AcqRel);
         Shortage::Compact
     }
+
+    /// Counts a task that left its rows to the partitions for the last round.
+    pub(super) fn handed_over(&self) {
+        self.handed.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Whether partitions wait to be aggregated: once the `reading` tasks that still read their
+    /// input left their rows. A task whose input makes it wait is left out when the bytes
+    /// `held` grow meanwhile.
+    pub(super) fn has_work(&self, reading: usize, held: usize) -> bool {
+        self.taken.load(Ordering::Acquire) < self.partitions
+            && (self.handed.load(Ordering::Acquire) >= reading || {
+                let before = *self.held.lock();
+                held > before + before / 8
+            })
+    }
+
+    /// The next partition of the round, which only the caller aggregates.
+    fn take(&self) -> Option<usize> {
+        let next = self.taken.fetch_add(1, Ordering::AcqRel);
+        (next < self.partitions).then_some(next)
+    }
 }
 
-/// Does a task's part of a round, after it left its rows to the partitions: aggregates each
-/// partition that has enough new rows and that no other task took. Tasks begin with different
-/// ones.
+/// Aggregates partitions of the round until none is left to take.
 pub(super) async fn compact(
     shared: &Shared,
     plan: &Arc<FusedPlan>,
@@ -119,22 +157,26 @@ pub(super) async fn compact(
     let Some(compaction) = &shared.compaction else {
         return Ok(());
     };
-    let first = shared.handed.load(Ordering::Acquire);
     let mut slice = TimeSlice::begin();
-    for plan in std::iter::once(plan).chain(&plan.nulls) {
-        let count = plan.partitions();
-        for index in 0..count {
-            let part = plan.first_partition() + (first * 37 + index) % count;
-            let timer = time.timer();
-            let compacted = compact_partition(shared, compaction, plan, part)?;
-            timer.done();
-            if compacted {
-                // The readers of other queries share the threads.
-                slice.give_way().await;
+    let round = compaction.rounds();
+    // Partitions of the next round wait for the rows of all tasks again.
+    while compaction.rounds() == round
+        && let Some(mut index) = compaction.take()
+    {
+        let timer = time.timer();
+        for plan in std::iter::once(plan).chain(&plan.nulls) {
+            if index < plan.partitions() {
+                let part = plan.first_partition() + index;
+                compact_partition(shared, compaction, plan, part)?;
+                break;
             }
+            index -= plan.partitions();
         }
+        compaction.done.fetch_add(1, Ordering::AcqRel);
+        timer.done();
+        // The readers of other queries share the threads.
+        slice.give_way().await;
     }
-    compaction.did.fetch_add(1, Ordering::AcqRel);
     Ok(())
 }
 
@@ -145,7 +187,7 @@ fn compact_partition(
     compaction: &Compaction,
     plan: &Arc<FusedPlan>,
     part: usize,
-) -> Result<bool> {
+) -> Result<()> {
     let (states, raws) = {
         let mut states = shared.parts[part].lock();
         let mut raws = shared.raw_parts[part].lock();
@@ -154,7 +196,7 @@ fn compact_partition(
             *(if buf.compacted { &mut kept } else { &mut fresh }) += buf.rows;
         }
         if fresh == 0 || fresh < kept / MIN_FRESH_INVERSE {
-            return Ok(false);
+            return Ok(());
         }
         (std::mem::take(&mut *states), std::mem::take(&mut *raws))
     };
@@ -199,52 +241,62 @@ fn compact_partition(
         // States can be larger than the raw rows they came from.
         shared.reservation.grow(after - before);
     }
-    Ok(true)
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn compaction() -> Compaction {
-        Compaction {
-            round: AtomicUsize::new(0),
-            held: Mutex::new(0),
-            freed: AtomicUsize::new(0),
-            did: AtomicUsize::new(0),
-            merged: Count::new(),
+    fn finish(compaction: &Compaction, freed: usize) {
+        while compaction.take().is_some() {
+            compaction.done.fetch_add(1, Ordering::AcqRel);
         }
+        compaction.freed.store(freed, Ordering::Release);
+    }
+
+    #[test]
+    fn partitions_are_aggregated_once_all_tasks_left_their_rows() {
+        let compaction = Compaction::of(3, Count::new());
+        assert!(!compaction.has_work(2, 0));
+        assert_eq!(compaction.refused(1000), Shortage::Compact);
+        assert!(!compaction.has_work(2, 1000));
+        compaction.handed_over();
+        assert!(!compaction.has_work(2, 1000));
+        // A task that waits for its input holds nobody up for long.
+        assert!(compaction.has_work(2, 1200));
+        compaction.handed_over();
+        assert!(compaction.has_work(2, 1000));
+        assert_eq!(compaction.take(), Some(0));
+        assert_eq!(compaction.take(), Some(1));
+        assert!(compaction.has_work(2, 1000));
+        assert_eq!(compaction.take(), Some(2));
+        assert!(!compaction.has_work(2, 1000));
+        assert_eq!(compaction.take(), None);
     }
 
     #[test]
     fn another_round_starts_while_the_last_freed_enough() {
-        let compaction = compaction();
-        assert_eq!(compaction.refused(0, 1000, 2), Shortage::Compact);
+        let compaction = Compaction::of(3, Count::new());
+        assert_eq!(compaction.refused(1000), Shortage::Compact);
+        // The round goes on.
+        assert_eq!(compaction.refused(1100), Shortage::Compact);
         assert_eq!(compaction.rounds(), 1);
-        // The other task joins the round rather than start one.
-        assert_eq!(compaction.refused(0, 1100, 2), Shortage::Compact);
-        assert_eq!(compaction.rounds(), 1);
-        compaction.freed.store(600, Ordering::Release);
-        compaction.did.store(2, Ordering::Release);
-        assert_eq!(compaction.refused(1, 1000, 2), Shortage::Compact);
+        finish(&compaction, 600);
+        assert_eq!(compaction.refused(1000), Shortage::Compact);
         assert_eq!(compaction.rounds(), 2);
-        assert_eq!(compaction.freed.load(Ordering::Acquire), 0);
+        assert!(!compaction.has_work(1, 1000));
     }
 
     #[test]
     fn rows_spill_once_a_round_freed_little() {
-        let compaction = compaction();
-        assert_eq!(compaction.refused(0, 1000, 2), Shortage::Compact);
-        compaction.freed.store(100, Ordering::Release);
-        compaction.did.store(1, Ordering::Release);
-        // The other task may free more, while the memory grows little.
-        assert_eq!(compaction.refused(1, 1100, 2), Shortage::Compact);
-        assert_eq!(compaction.refused(1, 1200, 2), Shortage::Spill);
-        compaction.did.store(2, Ordering::Release);
-        assert_eq!(compaction.refused(1, 1000, 2), Shortage::Spill);
-        // Tasks that ended do no part of a round.
-        compaction.did.store(1, Ordering::Release);
-        assert_eq!(compaction.refused(1, 1000, 1), Shortage::Spill);
+        let compaction = Compaction::of(3, Count::new());
+        assert_eq!(compaction.refused(1000), Shortage::Compact);
+        // The round may free more, while the memory grows little.
+        assert_eq!(compaction.refused(1200), Shortage::Compact);
+        assert_eq!(compaction.refused(1300), Shortage::Spill);
+        finish(&compaction, 100);
+        assert_eq!(compaction.refused(1000), Shortage::Spill);
         assert_eq!(compaction.rounds(), 1);
     }
 }

@@ -1964,18 +1964,15 @@ impl Shared {
         }
     }
 
-    /// Has the tasks free memory, when the pool refused one that did its part of `rounds` rounds
-    /// of compaction. Returns whether that will free some.
-    fn free_memory(&self, rounds: usize) -> bool {
+    /// Has the tasks free memory, after the pool refused some. Returns whether that will free
+    /// some.
+    fn free_memory(&self) -> bool {
         if let Some(compaction) = &self.compaction
             && !self.spilling.load(Ordering::Acquire)
             && !self.fallback.load(Ordering::Acquire)
+            && compaction.refused(self.reservation.size()) == compact::Shortage::Compact
         {
-            let tasks = self.reading.load(Ordering::Acquire);
-            let held = self.reservation.size();
-            if compaction.refused(rounds, held, tasks) == compact::Shortage::Compact {
-                return true;
-            }
+            return true;
         }
         self.request_spill()
     }
@@ -2033,8 +2030,7 @@ impl MemoryReclaimer for Reclaimer {
             return 0;
         };
         // Only while phase 1 runs: once it is done, phase 2 holds a partition at a time.
-        let rounds = shared.compaction.as_ref().map_or(0, |c| c.rounds());
-        if *shared.stage.borrow() != Stage::Running || !shared.free_memory(rounds) {
+        if *shared.stage.borrow() != Stage::Running || !shared.free_memory() {
             return 0;
         }
         shared.reservation.size()
@@ -3456,7 +3452,7 @@ struct Phase1<const K: usize> {
     /// Whether this task sends its rows on as states rather than keeping them for phase 2.
     fallback: bool,
     spilling: bool,
-    /// The rounds of compaction that the task did its part of.
+    /// The rounds of compaction that the task left its rows to the partitions for.
     rounds: usize,
     block_credit: BlockCredit,
     /// The bytes of the blocks of the partitions.
@@ -4698,7 +4694,7 @@ impl<const K: usize> Phase1<K> {
             self.over = true;
         }
         if self.over {
-            self.shared.free_memory(self.rounds);
+            self.shared.free_memory();
         }
         self.spilling |= self.shared.spilling.load(Ordering::Acquire);
         self.fallback = was || self.shared.fallback.load(Ordering::Acquire);
@@ -4766,8 +4762,9 @@ impl<const K: usize> Phase1<K> {
         Ok(batches)
     }
 
-    /// Whether, after a batch, the task is to do its part of a round of compaction.
-    fn compacts(&self) -> bool {
+    /// Whether, after a batch, the task is to leave its rows to the partitions for a round of
+    /// compaction.
+    fn joins_round(&self) -> bool {
         !self.spilling
             && !self.fallback
             && self
@@ -4775,6 +4772,17 @@ impl<const K: usize> Phase1<K> {
                 .compaction
                 .as_ref()
                 .is_some_and(|compaction| compaction.rounds() > self.rounds)
+    }
+
+    /// Whether, after a batch, the task is to aggregate partitions of a round of compaction.
+    fn compacts(&self) -> bool {
+        let shared = &self.shared;
+        !self.spilling
+            && !self.fallback
+            && shared.compaction.as_ref().is_some_and(|compaction| {
+                let reading = shared.reading.load(Ordering::Acquire);
+                compaction.has_work(reading, shared.reservation.size())
+            })
     }
 
     /// Leaves the rows of the partitions to phase 2, or after the fallback to the final
@@ -5105,13 +5113,20 @@ async fn phase1<const K: usize>(
             spill::drain(&shared, &plan).await?;
         } else if sends {
             send_states(&mut phase, senders, batch_size, &time).await?;
-        } else if phase.compacts() {
-            // The groups of its table stay: they are few, and recur.
-            phase.hand_over();
-            if let Some(nulls) = &mut phase.nulls {
-                nulls.hand_over();
+        } else {
+            if phase.joins_round() {
+                // The groups of its table stay: they are few, and recur.
+                phase.hand_over();
+                if let Some(nulls) = &mut phase.nulls {
+                    nulls.hand_over();
+                }
+                if let Some(compaction) = &shared.compaction {
+                    compaction.handed_over();
+                }
             }
-            compact::compact(&shared, &plan, &time).await?;
+            if phase.compacts() {
+                compact::compact(&shared, &plan, &time).await?;
+            }
         }
     }
     shared.reading.fetch_sub(1, Ordering::AcqRel);
