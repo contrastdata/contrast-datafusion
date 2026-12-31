@@ -260,8 +260,8 @@ impl<'a> DFParquetMetadata<'a> {
     /// The page index of a wide file is many times larger than its footer, and
     /// a scan uses that of the columns it reads. The metadata, also as the
     /// cache keeps it, then has the page index of these columns and of those
-    /// asked for earlier: [`ParquetMetaData::offset_index`] and
-    /// [`ParquetMetaData::column_index`] are `None` for the others.
+    /// asked for earlier: [`PageIndexProvider::offset_index`] and
+    /// [`PageIndexProvider::column_index`] are `None` for the others.
     pub fn with_page_index_columns(mut self, columns: Option<&'a [FieldRef]>) -> Self {
         self.page_index_columns = columns;
         self
