@@ -3019,6 +3019,11 @@ async fn fused_aggregates_partitions_before_spilling() -> Result<()> {
     for null_every in [u32::MAX, 5] {
         for (groups, spills) in [(4_000, false), (1 << 50, true)] {
             let mut case = null_keys(&[DataType::Int64], 160_000, groups, null_every)?;
+            // While one reader lags, others can fill the headroom of a compaction
+            // round and legitimately spill. Use one reader for the no-spill assertion.
+            if !spills {
+                case.partitions = vec![case.partitions.concat()];
+            }
             case.tuning.own = false;
             case.tuning.preagg = Preagg::Never;
             let expected = run(&case.plan()?, &context(session(8192, None))).await?;
