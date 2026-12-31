@@ -7,13 +7,13 @@
 use crate::optimizer::ApplyOrder;
 use crate::{OptimizerConfig, OptimizerRule};
 use datafusion_common::tree_node::Transformed;
-use datafusion_common::{Result, get_required_sort_exprs_indices, internal_err};
+use datafusion_common::{
+    IndexSet, Result, get_required_sort_exprs_indices, internal_err,
+};
 use datafusion_expr::logical_plan::LogicalPlan;
 use datafusion_expr::utils::passthrough_field_index;
 use datafusion_expr::{Aggregate, Expr, Sort, SortExpr};
 use std::hash::{Hash, Hasher};
-
-use indexmap::IndexSet;
 
 /// Optimization rule that eliminate duplicated expr.
 #[derive(Default, Debug)]

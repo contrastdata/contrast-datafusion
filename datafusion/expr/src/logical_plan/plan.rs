@@ -3073,7 +3073,7 @@ impl Filter {
         });
 
         let exprs = split_conjunction(&self.predicate);
-        let eq_pred_cols: HashSet<_> = exprs
+        let eq_pred_cols: datafusion_common::HashSet<_> = exprs
             .iter()
             .filter_map(|expr| {
                 let Expr::BinaryExpr(BinaryExpr {
@@ -3728,8 +3728,8 @@ impl Union {
             }
         }
 
-        let mut name_counts: HashMap<String, usize> =
-            HashMap::with_capacity(fields_count);
+        let mut name_counts: datafusion_common::HashMap<String, usize> =
+            datafusion_common::HashMap::with_capacity(fields_count);
         let mut fields: Vec<&FieldRef> = Vec::with_capacity(inputs.len());
         let union_fields = (0..fields_count)
             .map(|i| {

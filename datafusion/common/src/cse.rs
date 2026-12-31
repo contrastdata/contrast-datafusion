@@ -6,15 +6,14 @@
 //! a [`CSEController`], that defines how to eliminate common subtrees from a particular
 //! [`TreeNode`] tree.
 
-use crate::Result;
 use crate::hash_utils::combine_hashes;
 use crate::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion, TreeNodeRewriter,
     TreeNodeVisitor,
 };
-use indexmap::IndexMap;
-use std::collections::{HashMap, HashSet};
-use std::hash::{BuildHasher, Hash, Hasher, RandomState};
+use crate::{HashMap, HashSet, IndexMap, Result};
+use hashbrown::DefaultHashBuilder;
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::marker::PhantomData;
 use std::sync::Arc;
 
@@ -94,7 +93,7 @@ impl<'n, N> Identifier<'n, N>
 where
     N: HashNode + NormalizeEq,
 {
-    fn new(node: &'n N, random_state: &RandomState) -> Self {
+    fn new(node: &'n N, random_state: &DefaultHashBuilder) -> Self {
         let mut hasher = random_state.build_hasher();
         node.hash_node(&mut hasher);
         let hash = hasher.finish();
@@ -256,8 +255,8 @@ where
     /// postorder index, start from 0.
     up_index: usize,
 
-    /// a [`RandomState`] to generate hashes during the first traversal
-    random_state: &'a RandomState,
+    /// a [`BuildHasher`] to generate hashes during the first traversal
+    random_state: &'a DefaultHashBuilder,
 
     /// a flag to indicate that common [`TreeNode`]s found
     found_common: bool,
@@ -512,7 +511,7 @@ where
 /// [`TreeNode`] tree can be eliminated. The elimination process can be started with the
 /// [`CSE::extract_common_nodes()`] method.
 pub struct CSE<N, C: CSEController<Node = N>> {
-    random_state: RandomState,
+    random_state: DefaultHashBuilder,
     phantom_data: PhantomData<N>,
     controller: C,
 }
@@ -524,7 +523,7 @@ where
 {
     pub fn new(controller: C) -> Self {
         Self {
-            random_state: RandomState::new(),
+            random_state: DefaultHashBuilder::default(),
             phantom_data: PhantomData,
             controller,
         }
@@ -651,7 +650,7 @@ where
             })
             .collect::<Result<Vec<_>>>()?;
         if found_common {
-            let mut common_nodes = CommonNodes::new();
+            let mut common_nodes = CommonNodes::default();
             let new_nodes_list = self.rewrite_nodes_list(
                 // Must clone the list of nodes as Identifiers use references to original
                 // nodes so we have to keep them intact.
@@ -662,12 +661,15 @@ where
             )?;
             assert!(!common_nodes.is_empty());
 
+            // The identifiers in the statistics refer to the nodes returned here
+            drop(node_stats);
             Ok(FoundCommonNodes::Yes {
                 common_nodes: common_nodes.into_values().collect(),
                 new_nodes_list,
                 original_nodes_list: nodes_list,
             })
         } else {
+            drop(node_stats);
             Ok(FoundCommonNodes::No {
                 original_nodes_list: nodes_list,
             })

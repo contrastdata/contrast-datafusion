@@ -4,8 +4,9 @@
 
 //! [JoinKeySet] for tracking the set of join keys in a plan.
 
+use datafusion_common::IndexSet;
 use datafusion_expr::Expr;
-use indexmap::{Equivalent, IndexSet};
+use indexmap::Equivalent;
 
 /// Tracks a set of equality Join keys
 ///
@@ -29,7 +30,7 @@ impl JoinKeySet {
     /// Create a new empty set
     pub fn new() -> Self {
         Self {
-            inner: IndexSet::new(),
+            inner: IndexSet::default(),
         }
     }
 

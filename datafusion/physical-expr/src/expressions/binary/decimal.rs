@@ -175,30 +175,40 @@ fn narrow_values(
     };
     match (l, r) {
         (Operand::Array(l), Operand::Array(r)) => {
-            narrow_binary(l.values(), r.values(), |l, r| {
-                array_term(l, l_mul) + array_term(r, r_mul)
-            })
+            let (l, r) = (l.values(), r.values());
+            // One operand is already at the result scale. Choose the signed
+            // factors once so the inner loop has no scale tests.
+            match (l_mul, r_mul) {
+                (1, 1) => narrow_binary(l, r, |x, y| i128::from(x) + i128::from(y)),
+                (1, -1) => narrow_binary(l, r, |x, y| i128::from(x) - i128::from(y)),
+                (1, k) => narrow_binary(l, r, |x, y| {
+                    i128::from(x) + i128::from(y) * i128::from(k)
+                }),
+                (k, 1) => narrow_binary(l, r, |x, y| {
+                    i128::from(x) * i128::from(k) + i128::from(y)
+                }),
+                (k, -1) => narrow_binary(l, r, |x, y| {
+                    i128::from(x) * i128::from(k) - i128::from(y)
+                }),
+                _ => None,
+            }
         }
         (Operand::Array(l), Operand::Scalar(r)) => {
-            let r = scalar_term(*r, r_mul)?;
-            narrow_unary(l.values(), |l| array_term(l, l_mul) + r)
+            add_scalar(l.values(), l_mul, scalar_term(*r, r_mul)?)
         }
         (Operand::Scalar(l), Operand::Array(r)) => {
-            let l = scalar_term(*l, l_mul)?;
-            narrow_unary(r.values(), |r| l + array_term(r, r_mul))
+            add_scalar(r.values(), r_mul, scalar_term(*l, l_mul)?)
         }
         (Operand::Scalar(_), Operand::Scalar(_)) => None,
     }
 }
 
-/// `value` times `factor`, without a multiplication for an operand at the
-/// result's scale.
-#[inline]
-fn array_term(value: i64, factor: i64) -> i128 {
+/// Add the already scaled scalar to each signed array term.
+fn add_scalar(values: &[i128], factor: i64, scalar: i128) -> Option<Vec<i128>> {
     match factor {
-        1 => value.into(),
-        -1 => -i128::from(value),
-        _ => i128::from(value) * i128::from(factor),
+        1 => narrow_unary(values, |x| scalar + i128::from(x)),
+        -1 => narrow_unary(values, |x| scalar - i128::from(x)),
+        _ => narrow_unary(values, |x| scalar + i128::from(x) * i128::from(factor)),
     }
 }
 
@@ -223,28 +233,32 @@ fn narrow_binary(
         return None;
     }
     let mut values = Vec::with_capacity(l.len());
-    let mut wide = 0;
     for (l, r) in l.chunks(NARROW_CHUNK).zip(r.chunks(NARROW_CHUNK)) {
-        wide |= l
+        let wide = l
             .iter()
             .zip(r)
             .fold(0, |wide, (&l, &r)| wide | high_bits(l) | high_bits(r));
+        if wide != 0 {
+            return None;
+        }
         values.extend(l.iter().zip(r).map(|(&l, &r)| op(l as i64, r as i64)));
     }
-    (wide == 0).then_some(values)
+    Some(values)
 }
 
 /// `op` of the low half of each of `values`, if every value fits in 64 bits.
 fn narrow_unary(values: &[i128], op: impl Fn(i64) -> i128) -> Option<Vec<i128>> {
     let mut results = Vec::with_capacity(values.len());
-    let mut wide = 0;
     for values in values.chunks(NARROW_CHUNK) {
-        wide |= values
+        let wide = values
             .iter()
             .fold(0, |wide, &value| wide | high_bits(value));
+        if wide != 0 {
+            return None;
+        }
         results.extend(values.iter().map(|&value| op(value as i64)));
     }
-    (wide == 0).then_some(results)
+    Some(results)
 }
 
 /// The precision and scale of the result of `op` by the rules of Arrow's kernels,
@@ -477,6 +491,28 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn decimal_width_change_after_first_chunk() {
+        let mut inputs = vec![Some(-7); NARROW_CHUNK + 2];
+        inputs[NARROW_CHUNK] = None;
+        inputs[NARROW_CHUNK + 1] = Some(i128::from(i64::MIN) - 1);
+        let wide = decimals(&inputs, 26, 2);
+        let narrow = decimals(&vec![Some(13); inputs.len()], 10, 4);
+        let literal = scalar(5, 1, 0);
+        for other in [&narrow, &literal] {
+            for (lhs, rhs) in [(&wide, other), (other, &wide)] {
+                for op in [Operator::Plus, Operator::Minus, Operator::Multiply] {
+                    let ours = try_evaluate(op, lhs, rhs)
+                        .unwrap()
+                        .unwrap()
+                        .into_array(1)
+                        .unwrap();
+                    assert_eq!(ours.as_ref(), arrow_result(op, lhs, rhs).as_ref());
+                }
+            }
+        }
     }
 
     #[test]

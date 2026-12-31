@@ -44,16 +44,14 @@ use datafusion_common::display::ToStringifiedPlan;
 use datafusion_common::file_options::file_type::FileType;
 use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::{
-    Column, Constraints, DFSchema, DFSchemaRef, FunctionalDependencies, NullEquality,
-    Result, ScalarValue, TableReference, ToDFSchema, UnnestOptions, exec_err,
-    get_target_functional_dependencies, internal_datafusion_err, plan_datafusion_err,
-    plan_err,
+    Column, Constraints, DFSchema, DFSchemaRef, FunctionalDependencies, IndexSet,
+    NullEquality, Result, ScalarValue, TableReference, ToDFSchema, UnnestOptions,
+    exec_err, get_target_functional_dependencies, internal_datafusion_err,
+    plan_datafusion_err, plan_err,
 };
 use datafusion_expr_common::type_coercion::binary::{
     type_union_coercion, type_union_resolution,
 };
-
-use indexmap::IndexSet;
 
 /// Default table name for unnamed table
 pub const UNNAMED_TABLE: &str = "?table?";
@@ -987,7 +985,7 @@ impl LogicalPlanBuilder {
         let schema = self.plan.schema();
 
         // Collect sort columns that are missing in the input plan's schema
-        let mut missing_cols: IndexSet<Column> = IndexSet::new();
+        let mut missing_cols: IndexSet<Column> = IndexSet::default();
         sorts.iter().try_for_each::<_, Result<()>>(|sort| {
             let columns = sort.expr.column_refs();
 
@@ -1880,9 +1878,10 @@ pub fn unique_field_aliases(fields: &Fields) -> Vec<Option<String>> {
     // That's why we need the `seen` set, so the fields are always unique.
 
     // Tracks a mapping between a field name and the number of appearances of that field.
-    let mut name_map = HashMap::<&str, usize>::with_capacity(fields.len());
+    let mut name_map =
+        datafusion_common::HashMap::<&str, usize>::with_capacity(fields.len());
     // Tracks all the fields and aliases that were previously seen.
-    let mut seen = HashSet::<Cow<String>>::with_capacity(fields.len());
+    let mut seen = datafusion_common::HashSet::<Cow<String>>::with_capacity(fields.len());
 
     fields
         .iter()
@@ -2168,7 +2167,8 @@ pub fn validate_unique_names<'a>(
     expressions: impl IntoIterator<Item = &'a Expr>,
 ) -> Result<()> {
     let expressions = expressions.into_iter();
-    let mut unique_names = HashMap::with_capacity(expressions.size_hint().0);
+    let mut unique_names =
+        datafusion_common::HashMap::with_capacity(expressions.size_hint().0);
 
     expressions.enumerate().try_for_each(|(position, expr)| {
         let name = expr.schema_name().to_string();

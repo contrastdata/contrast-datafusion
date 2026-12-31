@@ -108,6 +108,12 @@ pub use error::{
 // The HashMap and HashSet implementations that should be used as the uniform defaults
 pub type HashMap<K, V, S = DefaultHashBuilder> = hashbrown::HashMap<K, V, S>;
 pub type HashSet<T, S = DefaultHashBuilder> = hashbrown::HashSet<T, S>;
+// Maps and sets that keep the order of insertion, with the same hasher: that of `indexmap`'s own
+// defaults withstands keys chosen to collide, at several times the cost, and the planner looks
+// expressions and columns up for every node of a plan. `new` and `with_capacity` exist only for
+// `indexmap`'s default hasher: use `default` and `with_capacity_and_hasher`.
+pub type IndexMap<K, V, S = DefaultHashBuilder> = indexmap::IndexMap<K, V, S>;
+pub type IndexSet<T, S = DefaultHashBuilder> = indexmap::IndexSet<T, S>;
 pub mod hash_map {
     pub use hashbrown::hash_map::Entry;
     pub use hashbrown::hash_map::EntryRef;
