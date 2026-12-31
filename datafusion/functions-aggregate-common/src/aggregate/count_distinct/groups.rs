@@ -1081,7 +1081,9 @@ where
         self.counts.resize(groups, 0);
     }
 
-    #[inline]
+    // Inlined into the loops of `accumulate`, which exist for each kind of nulls and filters,
+    // it leaves them too few registers: a grouped count over 10 million rows took 8% longer.
+    #[inline(never)]
     fn insert(&mut self, group: usize, key: T::Native) {
         let added = match self.group_sets.get_mut(group) {
             Some(set) if set.len() < set.capacity() => set.insert(key),
