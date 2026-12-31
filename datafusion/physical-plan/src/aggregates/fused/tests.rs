@@ -358,6 +358,8 @@ fn tuning(rng: &mut StdRng, rows: usize) -> Tuning {
             1 => rng.random_range(0..=rows),
             _ => usize::MAX,
         },
+        go_on_groups: [0, 16, 256][rows % 3],
+        recur_bytes: Tuning::default().recur_bytes,
     }
 }
 
@@ -526,6 +528,54 @@ impl Case {
             self.outputs,
         )
     }
+}
+
+/// The final aggregation of `plan` over what its exchange gives, as where the partial
+/// aggregations ran in other processes.
+async fn elsewhere(
+    plan: &AggregateExec,
+    batch_size: usize,
+) -> Result<Arc<AggregateExec>> {
+    let exchange = plan.input();
+    let context = context(session(batch_size, None));
+    let streams = (0..exchange
+        .properties()
+        .output_partitioning()
+        .partition_count())
+        .map(|partition| exchange.execute(partition, Arc::clone(&context)))
+        .collect::<Result<Vec<_>>>()?;
+    let states = try_join_all(streams.into_iter().map(collect)).await?;
+    final_over(plan, &states)
+}
+
+/// `plan`, a final aggregation, over the partitions `states`.
+fn final_over(
+    plan: &AggregateExec,
+    states: &[Vec<RecordBatch>],
+) -> Result<Arc<AggregateExec>> {
+    let input = TestMemoryExec::try_new_exec(states, plan.input().schema(), None)?;
+    Ok(Arc::new(AggregateExec::try_new(
+        AggregateMode::FinalPartitioned,
+        Arc::clone(plan.group_by()),
+        plan.aggr_expr().to_vec(),
+        plan.filter_expr().to_vec(),
+        input,
+        plan.input_schema(),
+    )?))
+}
+
+/// `plan` as if it had not run.
+fn again(plan: &Arc<AggregateExec>) -> Result<Arc<AggregateExec>> {
+    let plan = (Arc::clone(plan) as Arc<dyn ExecutionPlan>).reset_state()?;
+    plan.downcast_ref::<AggregateExec>()
+        .map(|plan| Arc::new(plan.clone()))
+        .ok_or_else(|| internal_datafusion_err!("not an aggregation"))
+}
+
+/// Whether a partition of `plan`, a final aggregation, went on as a fused one.
+fn went_on(plan: &AggregateExec) -> bool {
+    plan.metrics()
+        .is_some_and(|metrics| metrics.sum_by_name("fused_fallbacks").is_some())
 }
 
 /// A session that runs fused aggregations tuned by `tuning`, or with none the plan's own
@@ -734,6 +784,142 @@ async fn fuzz_seeds() -> Result<()> {
         compared.began_own,
         compared.left_own
     );
+    Ok(())
+}
+
+/// Final aggregations whose partial ones ran elsewhere, against those that never go on fused.
+async fn compare_final(seeds: std::ops::Range<u64>) -> Result<(usize, usize, usize)> {
+    let (mut fused, mut fallbacks, mut out_of_memory) = (0, 0, 0);
+    for seed in seeds {
+        let mut case = case(seed)?;
+        // Without a map of the groups with null keys, none goes on fused.
+        case.tuning.null_keys = true;
+        let plan = elsewhere(case.plan()?.as_ref(), case.batch_size).await?;
+        let expected = run(&plan, &context(session(case.batch_size, None))).await?;
+        assert!(!went_on(&plan), "seed {seed}: {case:?}");
+        let plan = again(&plan)?;
+        let config = session(case.batch_size, Some(&case.tuning));
+        let fused_context = match case.memory {
+            Some(memory) => limited(config, memory)?,
+            None => context(config),
+        };
+        let ran = match run(&plan, &fused_context).await {
+            Ok(ran) => ran,
+            Err(error) => {
+                let own = match case.memory {
+                    Some(memory) => {
+                        let context = limited(session(case.batch_size, None), memory)?;
+                        run(&again(&plan)?, &context).await.err()
+                    }
+                    None => None,
+                };
+                assert!(
+                    !went_on(&plan) || own.is_some(),
+                    "seed {seed}, only the fused run failed: {error}: {case:?}"
+                );
+                out_of_memory += 1;
+                continue;
+            }
+        };
+        assert_eq!(
+            fused_context.memory_pool().reserved(),
+            0,
+            "seed {seed}: {case:?}"
+        );
+        for (partition, (ran, expected)) in
+            ran.partitions.iter().zip(&expected.partitions).enumerate()
+        {
+            assert!(
+                ran == expected,
+                "seed {seed}, output partition {partition}: {case:?}\n\
+                 fused:\n{ran}\nnot fused:\n{expected}"
+            );
+        }
+        fused += usize::from(ran.fused);
+        fallbacks += usize::from(ran.fallbacks > 0);
+    }
+    Ok((fused, fallbacks, out_of_memory))
+}
+
+macro_rules! fuzz_final {
+    ($($name:ident: $seeds:expr,)*) => {$(
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn $name() -> Result<()> {
+            let seeds: std::ops::Range<u64> = $seeds;
+            let cases = seeds.clone().count();
+            let (fused, fallbacks, out_of_memory) = compare_final(seeds).await?;
+            let went = format!(
+                "{fused} of {cases} cases went on fused, {fallbacks} fell back, \
+                 {out_of_memory} ran out of memory"
+            );
+            assert!(fused * 6 > cases && fallbacks > 0, "{went}");
+            Ok(())
+        }
+    )*};
+}
+
+fuzz_final! {
+    fuzz_final_0: 0..150,
+    fuzz_final_1: 150..300,
+}
+
+/// `groups` groups of a key, counted by each of `producers` partial aggregations, each in its
+/// own order, as one partition of a final aggregation.
+fn counted_by(producers: u64, groups: u64) -> Result<Arc<AggregateExec>> {
+    let plan = simple(1, 1)?.plan()?;
+    let schema = plan.input().schema();
+    let batches = (0..producers)
+        .flat_map(|producer| {
+            let order =
+                (0..groups).map(move |i| (i * 7919 + producer * 104_729) % groups);
+            order.collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>()
+        .chunks(8192)
+        .map(|keys| {
+            let columns = schema
+                .fields()
+                .iter()
+                .enumerate()
+                .map(|(i, field)| {
+                    let bits = match i {
+                        0 => keys.to_vec(),
+                        _ => vec![1; keys.len()],
+                    };
+                    column(field.data_type(), &bits, &vec![false; keys.len()])
+                })
+                .collect();
+            Ok(RecordBatch::try_new(Arc::clone(&schema), columns)?)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    final_over(&plan, &[batches])
+}
+
+/// A final aggregation goes on fused where its groups are many, and only there. Where the
+/// states of a group turn out to be many too, it returns to a table of the groups.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn final_aggregations_go_on_fused_where_groups_are_many() -> Result<()> {
+    let tuning = Tuning {
+        recur_bytes: 1 << 20,
+        ..Default::default()
+    };
+    for (producers, groups, fused, falls_back) in [
+        (8, 20_000, false, false),
+        (2, 500_009, true, false),
+        (16, 200_003, true, true),
+    ] {
+        let plan = counted_by(producers, groups)?;
+        let expected = run(&plan, &context(session(8192, None))).await?;
+        let plan = again(&plan)?;
+        let ran = run(&plan, &context(session(8192, Some(&tuning)))).await?;
+        let what = format!("{producers} producers of {groups} groups");
+        assert_eq!(
+            (ran.fused, ran.fallbacks > 0),
+            (fused, falls_back),
+            "{what}"
+        );
+        assert!(ran.partitions == expected.partitions, "{what}");
+    }
     Ok(())
 }
 
@@ -3502,6 +3688,61 @@ async fn fused_topk_prunes_only_completed_groups() -> Result<()> {
         }
         assert!(pruned > 0);
     }
+    Ok(())
+}
+
+/// Where the partial aggregations ran elsewhere, a final one that goes on fused still leaves
+/// out the groups that can't be of the first few.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn final_aggregations_that_go_on_fused_prune_for_topk() -> Result<()> {
+    use arrow::array::AsArray;
+    use arrow::compute::SortOptions;
+    use arrow::datatypes::Int64Type;
+    use datafusion_physical_expr::{LexOrdering, PhysicalSortExpr};
+
+    const FETCH: usize = 9;
+    let mut case = simple(32_000, 1 << 13)?;
+    case.tuning.go_on_groups = 0;
+    let plan = elsewhere(case.plan()?.as_ref(), 1024).await?;
+    let schema = plan.schema();
+    let firsts = |ran: &Ran| -> Vec<i64> {
+        let index = schema.index_of("rows").unwrap();
+        let mut counts = (ran.batches.iter().flatten())
+            .flat_map(|batch| batch.column(index).as_primitive::<Int64Type>().values())
+            .copied()
+            .collect::<Vec<_>>();
+        counts.sort_unstable_by(|a, b| b.cmp(a));
+        counts.truncate(FETCH);
+        counts
+    };
+    let expected = run(&plan, &context(session(1024, None))).await?;
+    let order = LexOrdering::from([PhysicalSortExpr::new(
+        col("rows", &schema)?,
+        SortOptions::new(true, false),
+    )]);
+    let pruning = again(&plan)?
+        .as_ref()
+        .clone()
+        .try_optimize_fused_topk(FETCH, &order)
+        .map(Arc::new)
+        .unwrap();
+    // The ordinary operator ignores the hint.
+    let ordinary = run(&pruning, &context(session(1024, None))).await?;
+    assert_eq!(ordinary.partitions, expected.partitions);
+    let pruning = again(&pruning)?;
+    let ran = run(&pruning, &context(session(1024, Some(&case.tuning)))).await?;
+    assert!(went_on(&pruning));
+    let rows = |ran: &Ran| {
+        ran.batches
+            .iter()
+            .flatten()
+            .map(|b| b.num_rows())
+            .sum::<usize>()
+    };
+    let pruned = rows_of(&pruning, "fused_topk_pruned");
+    assert!(pruned > 0);
+    assert_eq!(rows(&ran) + pruned, rows(&expected));
+    assert_eq!(firsts(&ran), firsts(&expected));
     Ok(())
 }
 

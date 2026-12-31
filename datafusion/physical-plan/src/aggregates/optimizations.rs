@@ -56,7 +56,6 @@ impl AggregateExec {
         self.fused_topk = Some(hint).filter(|hint| {
             (1..=1024).contains(&hint.fetch)
                 && self.mode == AggregateMode::FinalPartitioned
-                && self.input.is::<RepartitionExec>()
                 && self.limit_options().is_none()
                 && !self.group_by().has_grouping_set()
                 && self.group_clustering_mode == GroupClusteringMode::None
