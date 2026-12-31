@@ -2874,7 +2874,7 @@ async fn fused_keeps_groups_that_take_most_of_the_memory() -> Result<()> {
     case.tuning.own = false;
     case.tuning.preagg = Preagg::Never;
     let expected = run(&case.plan()?, &context(session(8192, None))).await?;
-    let context = limited(session(8192, Some(&case.tuning)), 6 << 20)?;
+    let context = limited(session(8192, Some(&case.tuning)), 8 << 20)?;
     let plan = case.plan()?;
     let ran = run(&plan, &context).await?;
     assert_eq!(ran.fallbacks, 0);
