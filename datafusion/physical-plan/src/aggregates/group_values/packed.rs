@@ -414,6 +414,41 @@ impl<K: TableKey> GroupValuesPacked<K> {
         }
     }
 
+    /// With few groups, a single byte of the hash often distinguishes every
+    /// key. Use it to look up the group directly until a new key appears.
+    /// Rebuild for each batch so emitting groups or widening keys needs no
+    /// extra state.
+    #[inline(never)]
+    fn known_groups(&mut self, groups: &mut Vec<usize>) -> bool {
+        let mut slots = [u8::MAX; 256];
+        for (group, key) in self.keys.iter().enumerate() {
+            let slot = &mut slots[key.hash() as u8 as usize];
+            if *slot != u8::MAX {
+                return false;
+            }
+            *slot = group as u8;
+        }
+
+        for &key in &self.batch {
+            let group = slots[key.hash() as u8 as usize] as usize;
+            // A new key can also hash to an occupied slot.
+            if self.keys.get(group) != Some(&key) {
+                // An early miss may signal a batch with many new groups.
+                // Keep the usual prefetched lookups for those batches.
+                if groups.is_empty() {
+                    return false;
+                }
+                for row in groups.len()..self.batch.len() {
+                    let key = self.batch[row];
+                    groups.push(self.group(key, key.hash()));
+                }
+                return true;
+            }
+            groups.push(group);
+        }
+        true
+    }
+
     #[inline]
     fn group(&mut self, key: K, hash: u64) -> usize {
         let word = key.word(hash);
@@ -470,6 +505,14 @@ impl<K: TableKey> GroupValues for GroupValuesPacked<K> {
                 row = end;
             }
         } else {
+            // As the table grows, collisions in a single hash byte become
+            // likely. Only try a direct lookup on batches that amortize it.
+            if self.batch.len() >= 64
+                && (2..=32).contains(&self.len)
+                && self.known_groups(groups)
+            {
+                return Ok(());
+            }
             self.hashes.clear();
             self.hashes.extend(self.batch.iter().map(|key| key.hash()));
             for row in 0..self.batch.len() {
@@ -757,6 +800,33 @@ mod tests {
         {
             assert_eq!(packed.to_data(), columns.to_data());
         }
+    }
+
+    #[test]
+    fn repeated_keys_and_late_groups_keep_their_indices() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("x", DataType::Int32, false),
+            Field::new("y", DataType::Int32, true),
+        ]));
+        let batch = |last: i32, nullable: bool| {
+            let x = Int32Array::from_iter_values(
+                (0..257).map(|i| if i == 256 { last } else { i % 3 }),
+            );
+            let y = Int32Array::from_iter(
+                (0..257).map(|i| (!nullable || i % 5 != 0).then_some(i % 2)),
+            );
+            RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(x), Arc::new(y)])
+                .unwrap()
+        };
+        let batches = [
+            batch(1, false),
+            batch(2, false),
+            batch(3, false),
+            batch(3, true),
+            batch(1, true),
+            batch(i32::MAX, true),
+        ];
+        assert_groups_as_columns(schema, &batches, 3);
     }
 
     #[test]
