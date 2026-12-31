@@ -272,15 +272,27 @@ where
 /// Recursively extract referenced [`Column`]s within a [`PhysicalExpr`].
 pub fn collect_columns(expr: &Arc<dyn PhysicalExpr>) -> HashSet<Column> {
     let mut columns = HashSet::<Column>::new();
+    visit_columns(expr, |column| {
+        columns.get_or_insert_with(column, |c| c.clone());
+    });
+    columns
+}
+
+/// Calls `visit` with each [`Column`] reference within a [`PhysicalExpr`], in
+/// order and as often as it occurs: unlike [`collect_columns`], this allocates
+/// nothing, which counts for the projections of wide tables.
+pub fn visit_columns(expr: &Arc<dyn PhysicalExpr>, mut visit: impl FnMut(&Column)) {
+    if let Some(column) = expr.downcast_ref::<Column>() {
+        return visit(column);
+    }
     expr.apply(|expr| {
         if let Some(column) = expr.downcast_ref::<Column>() {
-            columns.get_or_insert_with(column, |c| c.clone());
+            visit(column);
         }
         Ok(TreeNodeRecursion::Continue)
     })
-    // pre_visit always returns OK, so this will always too
+    // The visitor always returns OK, so this will always too
     .expect("no way to return error during recursion");
-    columns
 }
 
 /// Re-assign indices of [`Column`]s within the given [`PhysicalExpr`] according to

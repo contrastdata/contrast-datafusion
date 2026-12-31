@@ -30,14 +30,17 @@ use arrow::array::{
     Array, AsArray, BooleanArray, BooleanBufferBuilder, RecordBatch, RecordBatchOptions,
 };
 use arrow::compute::{and, filter_record_batch};
-use arrow::datatypes::SchemaRef;
+use arrow::datatypes::{Schema, SchemaRef};
 
 use datafusion_common::cast::as_boolean_array;
-use datafusion_common::{DataFusionError, Result, ScalarValue};
+use datafusion_common::{DataFusionError, HashMap, Result, ScalarValue};
 use datafusion_expr::ColumnarValue;
 use datafusion_physical_expr::PhysicalExpr;
+use datafusion_physical_expr::expressions::Column;
 use datafusion_physical_expr::projection::{ProjectionExprs, Projector};
-use datafusion_physical_expr::utils::{collect_columns, reassign_expr_columns};
+use datafusion_physical_expr::utils::{
+    collect_columns, reassign_expr_columns, visit_columns,
+};
 use datafusion_physical_expr_adapter::replace_columns_with_literals;
 
 use parquet::arrow::ProjectionMask;
@@ -64,6 +67,17 @@ pub(crate) struct BatchFilters<'a> {
     /// Evaluated for the recorder alone: the operators after the scan apply
     /// it to the rows it does not drop.
     pub observed: Option<&'a Arc<dyn PhysicalExpr>>,
+}
+
+/// The position of the first field of `schema` with each name: what
+/// [`Schema::index_of`] finds, without a scan of the fields for each column of
+/// a wide table.
+fn positions_by_name(schema: &Schema) -> HashMap<&str, usize> {
+    let mut positions = HashMap::with_capacity(schema.fields().len());
+    for (position, field) in schema.fields().iter().enumerate() {
+        positions.entry(field.name().as_str()).or_insert(position);
+    }
+    positions
 }
 
 /// Per-file decoder projection: the [`ProjectionMask`] installed on the
@@ -185,13 +199,23 @@ impl DecoderProjection {
         // stream schema (column indices change because the decoder yields only
         // the masked columns, and the filter's rows are dropped from these
         // columns before the projection evaluates its expressions).
-        let projection_inputs = projection
-            .expr_iter()
-            .flat_map(|expr| collect_columns(&expr))
-            .map(|column| stream_schema.index_of(column.name()))
-            .collect::<Result<BTreeSet<_>, _>>()?
-            .into_iter()
-            .collect::<Vec<_>>();
+        let positions = positions_by_name(&stream_schema);
+        let mut projection_inputs = Vec::with_capacity(projection.as_ref().len());
+        let mut missing = None;
+        for projected in projection.iter() {
+            visit_columns(&projected.expr, |column| {
+                match positions.get(column.name()) {
+                    Some(&position) => projection_inputs.push(position),
+                    None => missing = Some(column.name().to_string()),
+                }
+            });
+        }
+        if let Some(name) = missing {
+            // The error of a lookup by name, with the names there are.
+            stream_schema.index_of(&name)?;
+        }
+        projection_inputs.sort_unstable();
+        projection_inputs.dedup();
         let input_schema = Arc::new(stream_schema.project(&projection_inputs)?);
         let byte_strings = input_schema
             .fields()
@@ -202,9 +226,21 @@ impl DecoderProjection {
             })
             .map(|(position, _)| position)
             .collect();
-        let rebased_projection = projection
-            .clone()
-            .try_map_exprs(|expr| reassign_expr_columns(expr, &input_schema))?;
+        let positions = positions_by_name(&input_schema);
+        let rebased_projection = projection.clone().try_map_exprs(|expr| {
+            match expr
+                .downcast_ref::<Column>()
+                .and_then(|column| Some((column, *positions.get(column.name())?)))
+            {
+                Some((column, position)) if column.index() == position => {
+                    Ok(Arc::clone(&expr))
+                }
+                Some((column, position)) => {
+                    Ok(Arc::new(Column::new(column.name(), position)) as _)
+                }
+                None => reassign_expr_columns(expr, &input_schema),
+            }
+        })?;
         let projector = rebased_projection.make_projector(&input_schema)?;
         let filter = filter
             .map(|filter| BatchFilter::try_new(filter, &stream_schema))

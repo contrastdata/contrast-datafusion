@@ -186,7 +186,7 @@ impl ScanFileSchemaPlans {
         let mut plans = self.plans.write();
         if let Some(existing) = plans.iter().find(|p| {
             p.is_for(
-                &plan.metadata,
+                plan.reader_metadata.metadata(),
                 &plan.literals,
                 plan.provided_schema.as_ref(),
             )
@@ -207,8 +207,11 @@ impl ScanFileSchemaPlans {
 /// prunes them.
 #[derive(Debug)]
 pub(super) struct FileSchemaPlan {
-    /// The metadata of the first file with the schema.
-    metadata: Arc<ParquetMetaData>,
+    /// The metadata of the first file with the schema, and how its columns,
+    /// and those of the others, decode to Arrow.
+    pub(super) reader_metadata: ArrowReaderMetadata,
+    /// The same with the row numbers that the files recording a filter decode.
+    numbered: OnceLock<ArrowReaderMetadata>,
     /// The partition values and constant columns of the files.
     literals: HashMap<String, ScalarValue>,
     /// The Arrow schema that the scan's schema provider gave the files.
@@ -246,7 +249,8 @@ impl FileSchemaPlan {
         pruning_options: PruningOptions,
     ) -> Self {
         Self {
-            metadata: Arc::clone(reader_metadata.metadata()),
+            reader_metadata: reader_metadata.clone(),
+            numbered: OnceLock::new(),
             literals,
             provided_schema,
             options,
@@ -272,13 +276,31 @@ impl FileSchemaPlan {
         literals: &HashMap<String, ScalarValue>,
         provided_schema: Option<&SchemaRef>,
     ) -> bool {
+        let own = self.reader_metadata.metadata();
         self.literals == *literals
             && self.provided_schema.as_ref() == provided_schema
-            && (std::ptr::eq(self.metadata.as_ref(), metadata)
-                || (self.metadata.file_metadata().schema_descr().root_schema()
+            && (std::ptr::eq(own.as_ref(), metadata)
+                || (own.file_metadata().schema_descr().root_schema()
                     == metadata.file_metadata().schema_descr().root_schema()
-                    && embedded_arrow_schema(&self.metadata)
-                        == embedded_arrow_schema(metadata)))
+                    && embedded_arrow_schema(own) == embedded_arrow_schema(metadata)))
+    }
+
+    /// The reader metadata that decodes the file with `metadata` with the row
+    /// numbers its scan records by, as `derive` makes it for the first file.
+    pub(super) fn numbered(
+        &self,
+        metadata: &Arc<ParquetMetaData>,
+        derive: impl FnOnce(&ArrowReaderOptions) -> Result<ArrowReaderMetadata, ParquetError>,
+    ) -> Result<ArrowReaderMetadata, ParquetError> {
+        let numbered = match self.numbered.get() {
+            Some(numbered) => numbered,
+            None => {
+                // Another file that derives it meanwhile makes the same.
+                let numbered = derive(&self.options)?;
+                self.numbered.get_or_init(|| numbered)
+            }
+        };
+        numbered.with_metadata(Arc::clone(metadata))
     }
 
     /// What the parts share of the file `object`, which opens in parts:
@@ -286,9 +308,7 @@ impl FileSchemaPlan {
     pub(super) fn file_in_parts(
         &self,
         object: &ObjectMeta,
-        reader_metadata: impl FnOnce(
-            &ArrowReaderOptions,
-        ) -> Result<ArrowReaderMetadata, ParquetError>,
+        reader_metadata: impl FnOnce() -> Result<ArrowReaderMetadata, ParquetError>,
     ) -> Result<Arc<FileInParts>, ParquetError> {
         let open = |files: &HashMap<Path, Weak<FileInParts>>| {
             files
@@ -301,7 +321,7 @@ impl FileSchemaPlan {
         }
         // Built without the lock, which the partitions opening the other files
         // of the schema take.
-        let mut file = FileInParts::new(object.clone(), reader_metadata(&self.options)?);
+        let mut file = FileInParts::new(object.clone(), reader_metadata()?);
         file.dropped = Some(Arc::clone(&self.dropped));
         let file = Arc::new(file);
         let mut files = self.in_parts.lock();
@@ -753,7 +773,7 @@ mod tests {
     fn the_parts_of_a_file_share_its_reader_metadata_and_pruning() {
         let plan = plan(None);
         let derived = std::cell::Cell::new(0);
-        let derive = |_: &ArrowReaderOptions| {
+        let derive = || {
             derived.set(derived.get() + 1);
             Ok(reader_metadata())
         };
@@ -850,7 +870,7 @@ mod tests {
         ));
         let plan = plan(Some(Arc::clone(&dynamic) as _));
         let file = plan
-            .file_in_parts(&object("a"), |_| Ok(reader_metadata()))
+            .file_in_parts(&object("a"), || Ok(reader_metadata()))
             .unwrap();
         let errors = Count::new();
         let before = plan.pruning(&errors);
