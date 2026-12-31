@@ -11,7 +11,7 @@ use arrow::datatypes::TimeUnit::Microsecond;
 use arrow::datatypes::{DataType, Field, FieldRef, Float64Type, Int32Type};
 use datafusion_common::types::{NativeType, logical_float64, logical_int32};
 use datafusion_common::{
-    DataFusionError, Result, ScalarValue, internal_err, plan_datafusion_err,
+    DataFusionError, Result, ScalarValue, exec_err, internal_err, plan_datafusion_err,
 };
 use datafusion_expr::{
     Coercion, ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl,
@@ -176,49 +176,29 @@ fn make_dt_interval_kernel(args: &[ArrayRef]) -> Result<ArrayRef, DataFusionErro
 
         match make_interval_dt_nano(d, h, mi, s) {
             Some(v) => builder.append_value(v),
-            None => builder.append_null(),
+            None => {
+                return exec_err!(
+                    "[INTERVAL_ARITHMETIC_OVERFLOW.WITHOUT_SUGGESTION] Integer overflow while operating with intervals. Try devising appropriate values for the interval parameters."
+                );
+            }
         }
     }
 
     Ok(Arc::new(builder.finish()))
 }
 fn make_interval_dt_nano(day: i32, hour: i32, min: i32, sec: f64) -> Option<i64> {
-    const HOURS_PER_DAY: i32 = 24;
-    const MINS_PER_HOUR: i32 = 60;
-    const SECS_PER_MINUTE: i64 = 60;
     const MICROS_PER_SEC: i64 = 1_000_000;
 
-    let total_hours: i32 = day
-        .checked_mul(HOURS_PER_DAY)
-        .and_then(|v| v.checked_add(hour))?;
+    // At most 2^31 days, which fit as seconds.
+    let whole_secs = ((i64::from(day) * 24 + i64::from(hour)) * 60 + i64::from(min)) * 60;
+    // The fraction is rounded on its own, as the seconds may leave it few bits.
+    let sec_whole = sec.trunc();
+    let frac_us = ((sec - sec_whole) * MICROS_PER_SEC as f64).round() as i64;
 
-    let total_mins: i32 = total_hours
-        .checked_mul(MINS_PER_HOUR)
-        .and_then(|v| v.checked_add(min))?;
-
-    let mut sec_whole: i64 = sec.trunc() as i64;
-    let sec_frac: f64 = sec - (sec_whole as f64);
-    let mut frac_us: i64 = (sec_frac * (MICROS_PER_SEC as f64)).round() as i64;
-
-    if frac_us.abs() >= MICROS_PER_SEC {
-        if frac_us > 0 {
-            frac_us -= MICROS_PER_SEC;
-            sec_whole = sec_whole.checked_add(1)?;
-        } else {
-            frac_us += MICROS_PER_SEC;
-            sec_whole = sec_whole.checked_sub(1)?;
-        }
-    }
-
-    let total_secs: i64 = (total_mins as i64)
-        .checked_mul(SECS_PER_MINUTE)
-        .and_then(|v| v.checked_add(sec_whole))?;
-
-    let total_us = total_secs
-        .checked_mul(MICROS_PER_SEC)
-        .and_then(|v| v.checked_add(frac_us))?;
-
-    Some(total_us)
+    whole_secs
+        .checked_add(sec_whole as i64)?
+        .checked_mul(MICROS_PER_SEC)?
+        .checked_add(frac_us)
 }
 
 #[cfg(test)]
@@ -345,29 +325,21 @@ mod tests {
     }
 
     #[test]
-    fn error_months_overflow_should_be_null() -> Result<()> {
-        // months = year*12 + month → NULL
-
-        let days = Arc::new(Int32Array::from(vec![Some(i32::MAX)])) as ArrayRef;
-
-        let hours = Arc::new(Int32Array::from(vec![Some(1)])) as ArrayRef;
-
-        let mins = Arc::new(Int32Array::from(vec![Some(1)])) as ArrayRef;
-
-        let secs = Arc::new(Float64Array::from(vec![Some(1.0)])) as ArrayRef;
-
-        let out = run_make_dt_interval(vec![days, hours, mins, secs])?;
-        let out = out
-            .as_any()
-            .downcast_ref::<DurationMicrosecondArray>()
-            .ok_or_else(|| {
-                internal_datafusion_err!("expected DurationMicrosecondArray")
-            })?;
-
-        for i in 0..out.len() {
-            assert!(out.is_null(i), "row {i} should be NULL");
+    fn days_fill_the_range_of_microseconds() -> Result<()> {
+        let days =
+            |days: i32| vec![Arc::new(Int32Array::from(vec![Some(days)])) as ArrayRef];
+        for (count, micros) in [
+            (106_751_991, 9_223_372_022_400_000_000),
+            (-106_751_991, -9_223_372_022_400_000_000),
+        ] {
+            let out = run_make_dt_interval(days(count))?;
+            let expected = DurationMicrosecondArray::from(vec![Some(micros)]);
+            assert_eq!(out.as_ref(), &expected as &dyn Array);
         }
-
+        for count in [106_751_992, i32::MIN, i32::MAX] {
+            let error = run_make_dt_interval(days(count)).unwrap_err();
+            assert!(error.to_string().contains("INTERVAL_ARITHMETIC_OVERFLOW"));
+        }
         Ok(())
     }
 
