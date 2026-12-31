@@ -3301,6 +3301,8 @@ async fn fused_repartitions_large_spills() -> Result<()> {
         case.tuning.partition_bits = 0;
         case.tuning.own = false;
         case.tuning.preagg = Preagg::Never;
+        // Compaction could keep the groups in memory.
+        case.tuning.compact = false;
         let expected = one_row_at_a_time(&case)?;
         let plan = case.plan()?;
         let context = limited(session(257, Some(&case.tuning)), 1 << 20)?;
