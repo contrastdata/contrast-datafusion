@@ -5,6 +5,7 @@
 //! [`ParquetMorselizer`] state machines for opening Parquet files
 
 pub(crate) mod condition;
+mod distinct;
 mod early_stop;
 #[cfg(feature = "parquet_encryption")]
 mod encryption;
@@ -60,6 +61,7 @@ use std::mem;
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
+use self::distinct::Dictionaries;
 use arrow::datatypes::{FieldRef, Schema, SchemaRef, TimeUnit};
 use condition::{ConditionRecorder, ConditionRows, RecordingPredicate};
 #[cfg(feature = "parquet_encryption")]
@@ -338,6 +340,9 @@ pub(super) struct ParquetMorselizer {
     /// Whether the files' inexact column minimums and maximums bound every
     /// value of the files: see `ParquetSource::with_statistics_bounds`.
     pub statistics_bounds: bool,
+    /// Whether the scan's reader ignores how often a row repeats: see
+    /// `ParquetSource::with_distinct_values`.
+    pub distinct_values: bool,
     /// Whether to read row groups in reverse order
     pub reverse_row_groups: bool,
     /// Optional sort order used to reorder row groups by their min/max statistics.
@@ -518,6 +523,9 @@ struct PreparedParquetOpen {
     parquet_file_reader_factory: Arc<dyn ParquetFileReaderFactory>,
     schema_provider: Option<Arc<dyn crate::ParquetFileSchemaProvider>>,
     async_file_reader: Box<dyn AsyncFileReader>,
+    /// Whether row groups may be read as the values of their dictionaries: the
+    /// scan ignores how often a row repeats and reads all rows of the file.
+    distinct_values: bool,
     batch_size: usize,
     logical_file_schema: SchemaRef,
     physical_file_schema: SchemaRef,
@@ -646,7 +654,7 @@ struct ConditionState {
 
 /// The projection and filter plans that decode a file.
 struct DecoderReadPlans {
-    projection: DecoderProjection,
+    projection: Arc<DecoderProjection>,
     row_filter_context: Option<RowFilterContext>,
     /// With adaptive row filters, the static filters evaluated on the decoded
     /// batches rather than while decoding.
@@ -844,7 +852,7 @@ impl DecoderReadPlans {
         // opener's orchestration body focused on filter / decoder / stream
         // wiring. The file-column projection excludes virtual columns and
         // respects nested field projections.
-        let projection = DecoderProjection::try_new(
+        let projection = Arc::new(DecoderProjection::try_new(
             &prepared.projection,
             &prepared.physical_file_schema,
             metadata.parquet_schema(),
@@ -862,7 +870,7 @@ impl DecoderReadPlans {
                 observed: observed.as_ref(),
             },
             byte_strings.as_ref(),
-        )?;
+        )?);
         let row_filter_context = row_filter_context.map(|context| RowFilterContext {
             stop: prepared.parquet_file_reader_factory.scan_stop(),
             ..context
@@ -1336,6 +1344,18 @@ impl ParquetMorselizer {
             ),
         );
 
+        // Rows that a filter, a limit or the file's selection may leave out can
+        // hold the only copies of a value. An access plan is that of a part of
+        // the file, whose other rows the scan reads too.
+        let distinct_values = self.distinct_values
+            && predicate.is_none()
+            && self.limit.is_none()
+            && !self.preserve_order
+            && !self.reverse_row_groups
+            && self.sort_order_for_reorder.is_none()
+            && self.virtual_state.is_none()
+            && extensions.get::<ParquetRowSelection>().is_none();
+
         Ok(Some(PreparedParquetOpen {
             partition_index: self.partition_index,
             byte_progress,
@@ -1351,6 +1371,7 @@ impl ParquetMorselizer {
             parquet_file_reader_factory: Arc::clone(&self.parquet_file_reader_factory),
             schema_provider: self.schema_provider.clone(),
             async_file_reader,
+            distinct_values,
             batch_size: self.batch_size,
             logical_file_schema: Arc::clone(&logical_file_schema),
             physical_file_schema: logical_file_schema,
@@ -1768,6 +1789,9 @@ impl FiltersPreparedParquetOpen {
     /// Prune row groups using file ranges and parquet metadata.
     fn prune_row_groups(mut self) -> Result<RowGroupsPrunedParquetOpen> {
         let deferred_row_selection = self.loaded.deferred_row_selection.take();
+        if deferred_row_selection.is_some() {
+            self.loaded.prepared.distinct_values = false;
+        }
         let loaded = &self.loaded;
         let prepared = &loaded.prepared;
         let file_metadata = Arc::clone(loaded.reader_metadata.metadata());
@@ -2466,6 +2490,37 @@ impl RowGroupsPrunedParquetOpen {
             recorder.as_ref().zip(prepared.condition_rows.as_ref()),
         )?;
 
+        // The values of the row groups whose dictionaries have them all come
+        // before the rows of the others.
+        let dictionaries = match prepared.distinct_values && recorder.is_none() {
+            true => {
+                Dictionaries::take(&reader_metadata, &plans.projection, &mut access_plan)?
+            }
+            false => None,
+        };
+        let mut byte_progress = prepared.byte_progress;
+        let elapsed_compute = prepared.baseline_metrics.elapsed_compute().clone();
+        let dictionaries = match dictionaries {
+            None => None,
+            Some(dictionaries) => {
+                let read = dictionaries.len();
+                (prepared.file_metrics.row_groups_read_by_dictionary).add(read);
+                if access_plan.row_group_index_iter().next().is_none() {
+                    return Ok(ParquetStreamMorsel {
+                        stream: dictionaries.into_stream(
+                            prepared.async_file_reader,
+                            plans.projection,
+                            prepared.batch_size,
+                            elapsed_compute,
+                            Some(byte_progress),
+                        ),
+                        rows_before_lookahead: 0,
+                    });
+                }
+                (read > 0).then_some(dictionaries)
+            }
+        };
+
         // A normal output batch may take the whole file to fill. While
         // recording a TopK, give it enough rows to tighten its bound first.
         let coalesce =
@@ -2636,13 +2691,13 @@ impl RowGroupsPrunedParquetOpen {
             }
         };
 
+        let dictionary_projection = Arc::clone(&decoder_projection);
         // Track how much of this file range the scan has finished with. Credit
         // up front every row group it will not read: those pruning removed, and
         // — for a file split into ranges for parallelism — those belonging to
         // another range. Without this the metric would sit at zero until the
         // first row group finishes decoding, reporting no progress for a scan
         // that may have just proved most of its work unnecessary.
-        let mut byte_progress = prepared.byte_progress;
         // Every row group still in `rg_plan` is one this range owns, since the
         // plan it was built from was pruned by range with the same assignment.
         // The planned row groups are therefore a subset of the in-range ones,
@@ -2769,6 +2824,22 @@ impl RowGroupsPrunedParquetOpen {
         };
         stream.start_first_fetch()?;
         let mut stream = stream.into_stream();
+        if let Some(dictionaries) = dictionaries {
+            let reader = prepared.parquet_file_reader_factory.create_reader(
+                prepared.partition_index,
+                prepared.partitioned_file.clone(),
+                prepared.metadata_size_hint,
+                &prepared.metrics,
+            )?;
+            let values = dictionaries.into_stream(
+                reader,
+                dictionary_projection,
+                prepared.batch_size,
+                elapsed_compute,
+                None,
+            );
+            stream = values.chain(stream).boxed();
+        }
         if coalesce {
             stream = coalesce_batches(stream, batch_size, prepared.limit);
         }
@@ -3263,6 +3334,7 @@ mod test {
         enable_rle_to_dictionary: bool,
         row_group_range_assignment: RowGroupRangeAssignment,
         statistics_bounds: bool,
+        distinct_values: bool,
         reverse_row_groups: bool,
         preserve_order: bool,
         condition_cache: Option<Arc<ConditionCache>>,
@@ -3497,6 +3569,7 @@ mod test {
                 enable_rle_to_dictionary: false,
                 row_group_range_assignment: RowGroupRangeAssignment::default(),
                 statistics_bounds: false,
+                distinct_values: false,
                 reverse_row_groups: false,
                 preserve_order: false,
                 condition_cache: None,
@@ -3628,6 +3701,12 @@ mod test {
             self
         }
 
+        /// Set whether the scan's reader ignores how often a row repeats.
+        fn with_distinct_values(mut self, enable: bool) -> Self {
+            self.distinct_values = enable;
+            self
+        }
+
         /// Set reverse row groups flag.
         fn with_reverse_row_groups(mut self, enable: bool) -> Self {
             self.reverse_row_groups = enable;
@@ -3751,6 +3830,7 @@ mod test {
                 enable_rle_to_dictionary: self.enable_rle_to_dictionary,
                 row_group_range_assignment: self.row_group_range_assignment,
                 statistics_bounds: self.statistics_bounds,
+                distinct_values: self.distinct_values,
                 reverse_row_groups: self.reverse_row_groups,
                 sort_order_for_reorder: None,
                 virtual_state,
@@ -3926,6 +4006,323 @@ mod test {
             num_batches += 1;
         }
         (num_batches, num_rows)
+    }
+
+    /// A file of `rows` rows in row groups of 1000, of columns of the types
+    /// whose values repeat, and one whose values hardly do.
+    fn repeating_rows(rows: i32) -> RecordBatch {
+        use arrow::array::{
+            Decimal128Array, FixedSizeBinaryArray, Float64Array, Int8Array, Int32Array,
+            Int64Array, LargeStringArray, StringArray, StringViewArray,
+            TimestampMicrosecondArray, UInt64Array,
+        };
+        let of = |values: i32| (0..rows).map(move |row| row * 7 % values);
+        // The values of a row group are not those of the next.
+        let near = move |row: i32| row / 1000 * 10 + row % 13;
+        let some = |value: i32| (value % 5 != 0).then_some(value);
+        let text = |value: i32| format!("{value} is a value longer than a view holds");
+        let columns: Vec<(&str, ArrayRef, bool)> = vec![
+            (
+                "int",
+                Arc::new(Int32Array::from_iter_values((0..rows).map(near))),
+                false,
+            ),
+            (
+                "nullable",
+                Arc::new(Int64Array::from_iter(
+                    of(50).map(|value| some(value).map(i64::from)),
+                )),
+                true,
+            ),
+            (
+                "tiny",
+                Arc::new(Int8Array::from_iter_values(
+                    of(100).map(|value| value as i8 - 50),
+                )),
+                false,
+            ),
+            (
+                "unsigned",
+                Arc::new(UInt64Array::from_iter_values(
+                    of(20).map(|value| u64::MAX - value as u64),
+                )),
+                false,
+            ),
+            (
+                "float",
+                Arc::new(Float64Array::from_iter_values(of(9).map(
+                    |value| match value {
+                        0 => f64::NAN,
+                        1 => -0.0,
+                        2 => 0.0,
+                        value => f64::from(value),
+                    },
+                ))),
+                false,
+            ),
+            (
+                "text",
+                Arc::new(StringArray::from_iter(
+                    of(30).map(|value| some(value).map(text)),
+                )),
+                true,
+            ),
+            (
+                "view",
+                Arc::new(StringViewArray::from_iter(of(30).map(|value| {
+                    some(value).map(|value| match value % 2 {
+                        0 => value.to_string(),
+                        _ => text(value),
+                    })
+                }))),
+                true,
+            ),
+            (
+                "large",
+                Arc::new(LargeStringArray::from_iter_values(
+                    of(3).map(|value| value.to_string()),
+                )),
+                false,
+            ),
+            (
+                "decimal",
+                Arc::new(
+                    Decimal128Array::from_iter_values(of(40).map(i128::from))
+                        .with_precision_and_scale(38, 4)
+                        .unwrap(),
+                ),
+                false,
+            ),
+            (
+                "time",
+                Arc::new(TimestampMicrosecondArray::from_iter(
+                    of(60).map(|value| some(value).map(i64::from)),
+                )),
+                true,
+            ),
+            (
+                "fixed",
+                Arc::new(
+                    FixedSizeBinaryArray::try_from_iter(of(25).map(i32::to_le_bytes))
+                        .unwrap(),
+                ),
+                false,
+            ),
+            (
+                "nulls",
+                Arc::new(Int32Array::from_iter((0..rows).map(|_| None::<i32>))),
+                true,
+            ),
+        ];
+        RecordBatch::try_from_iter_with_nullable(columns).unwrap()
+    }
+
+    /// The rows of `stream`, printed and sorted, and how many there are.
+    async fn printed_values(
+        stream: BoxStream<'static, Result<RecordBatch>>,
+    ) -> (Vec<String>, usize) {
+        let batches: Vec<_> = stream.try_collect().await.unwrap();
+        let mut values = vec![];
+        for batch in &batches {
+            let options = Default::default();
+            let column =
+                arrow::util::display::ArrayFormatter::try_new(batch.column(0), &options)
+                    .unwrap();
+            values.extend((0..batch.num_rows()).map(|row| {
+                match batch.column(0).is_null(row) {
+                    true => "null".to_string(),
+                    false => column.value(row).to_string(),
+                }
+            }));
+        }
+        let rows = values.len();
+        values.sort_unstable();
+        values.dedup();
+        (values, rows)
+    }
+
+    /// The row groups that the scans with `metrics` read by dictionaries.
+    fn read_by_dictionary(metrics: &ExecutionPlanMetricsSet) -> usize {
+        metrics
+            .clone_inner()
+            .sum_by_name("row_groups_read_by_dictionary")
+            .map_or(0, |read| read.as_usize())
+    }
+
+    /// A file in `store` of `batch` in row groups of 1000 rows.
+    async fn repeating_file(
+        store: &Arc<dyn ObjectStore>,
+        batch: &RecordBatch,
+        properties: impl FnOnce(
+            parquet::file::properties::WriterPropertiesBuilder,
+        ) -> parquet::file::properties::WriterPropertiesBuilder,
+    ) -> PartitionedFile {
+        let builder = WriterProperties::builder().set_max_row_group_row_count(Some(1000));
+        let size = write_parquet_batches(
+            Arc::clone(store),
+            "f.parquet",
+            vec![batch.clone()],
+            Some(properties(builder).build()),
+        )
+        .await;
+        PartitionedFile::new("f.parquet", u64::try_from(size).unwrap())
+    }
+
+    #[tokio::test]
+    async fn test_distinct_values_are_those_of_the_dictionaries() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let batch = repeating_rows(3500);
+        let file = repeating_file(&store, &batch, |properties| properties).await;
+        for (index, field) in batch.schema().fields().iter().enumerate() {
+            let scan = |distinct| {
+                ParquetMorselizerBuilder::new()
+                    .with_store(Arc::clone(&store))
+                    .with_schema(batch.schema())
+                    .with_projection_indices(&[index])
+                    .with_distinct_values(distinct)
+                    .build()
+            };
+            let every = open_file(&scan(false), file.clone()).await.unwrap();
+            let (expected, rows) = printed_values(every).await;
+            assert_eq!(rows, 3500);
+            let morselizer = scan(true);
+            let distinct = open_file(&morselizer, file.clone()).await.unwrap();
+            let (values, rows) = printed_values(distinct).await;
+            assert_eq!(values, expected, "{field}");
+            assert!(rows <= 4 * 101, "{field}: {rows} rows");
+            assert_eq!(read_by_dictionary(&morselizer.metrics), 4, "{field}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_distinct_values_of_row_groups_without_all_in_their_dictionary() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        // The first two row groups repeat a few values, and the dictionaries of
+        // the others outgrow their limit.
+        let column = arrow::array::Int32Array::from_iter_values(
+            (0..4000).map(|row| if row < 2000 { row % 10 } else { row }),
+        );
+        let batch = RecordBatch::try_from_iter([("a", Arc::new(column) as _)]).unwrap();
+        let limited = |properties: parquet::file::properties::WriterPropertiesBuilder| {
+            properties
+                .set_dictionary_page_size_limit(400)
+                .set_data_page_row_count_limit(100)
+                .set_write_batch_size(50)
+        };
+        let file = repeating_file(&store, &batch, limited).await;
+        let scan = || {
+            ParquetMorselizerBuilder::new()
+                .with_store(Arc::clone(&store))
+                .with_schema(batch.schema())
+                .with_distinct_values(true)
+        };
+        let expected: Vec<_> = {
+            let mut values: Vec<_> = (0..10)
+                .chain(2000..4000)
+                .map(|value| value.to_string())
+                .collect();
+            values.sort_unstable();
+            values
+        };
+        let morselizer = scan().build();
+        let stream = open_file(&morselizer, file.clone()).await.unwrap();
+        let (values, rows) = printed_values(stream).await;
+        assert_eq!(values, expected);
+        assert_eq!(rows, 2020);
+        assert_eq!(read_by_dictionary(&morselizer.metrics), 2);
+
+        // Parts of the file, which cut the first and the third row group. The
+        // values of a dictionary come once.
+        let selection =
+            |selectors| RowGroupAccess::Selection(RowSelection::from(selectors));
+        let head = |rows| {
+            selection(vec![
+                RowSelector::select(rows),
+                RowSelector::skip(1000 - rows),
+            ])
+        };
+        let tail = |rows| {
+            selection(vec![
+                RowSelector::skip(rows),
+                RowSelector::select(1000 - rows),
+            ])
+        };
+        use RowGroupAccess::{Scan, Skip};
+        let parts = [
+            vec![head(300), Skip, Skip, Skip],
+            vec![tail(300), Skip, Skip, Skip],
+            vec![Skip, Scan, head(500), Skip],
+            vec![Skip, Skip, tail(500), Scan],
+        ];
+        let mut values = vec![];
+        let mut rows = vec![];
+        let morselizer = scan().build();
+        for part in parts {
+            let part = file.clone().with_extension(ParquetAccessPlan::new(part));
+            let stream = open_file(&morselizer, part).await.unwrap();
+            let (of_part, read) = printed_values(stream).await;
+            values.extend(of_part);
+            rows.push(read);
+        }
+        values.sort_unstable();
+        values.dedup();
+        assert_eq!(values, expected);
+        assert_eq!(rows, [10, 0, 510, 1500]);
+        assert_eq!(read_by_dictionary(&morselizer.metrics), 2);
+    }
+
+    #[tokio::test]
+    async fn test_scans_that_need_every_row_read_no_dictionary() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let batch = repeating_rows(2000);
+        let scan = || {
+            ParquetMorselizerBuilder::new()
+                .with_store(Arc::clone(&store))
+                .with_schema(batch.schema())
+                .with_projection_indices(&[0])
+                .with_distinct_values(true)
+        };
+        let rows = async |morselizer: ParquetMorselizer, file: PartitionedFile| {
+            let stream = open_file(&morselizer, file).await.unwrap();
+            let (_, rows) = printed_values(stream).await;
+            assert_eq!(read_by_dictionary(&morselizer.metrics), 0);
+            rows
+        };
+        let file = repeating_file(&store, &batch, |properties| properties).await;
+        let above = logical2physical(&col("int").gt_eq(lit(10i32)), &batch.schema());
+        let filtered = scan().with_predicate(above).with_pushdown_filters(true);
+        assert!(rows(filtered.build(), file.clone()).await > 1000);
+        assert_eq!(
+            rows(scan().with_limit(1500).build(), file.clone()).await,
+            1500
+        );
+        let ordered = scan().with_preserve_order(true);
+        assert_eq!(rows(ordered.build(), file.clone()).await, 2000);
+        let two = scan().with_projection_indices(&[0, 2]);
+        assert_eq!(rows(two.build(), file.clone()).await, 2000);
+        assert_eq!(
+            rows(scan().with_distinct_values(false).build(), file.clone()).await,
+            2000
+        );
+        // Rows that the file's selection leaves out may hold the only copies of
+        // a value.
+        let selection =
+            RowSelection::from(vec![RowSelector::skip(5), RowSelector::select(1995)]);
+        let selected = file.with_extension(ParquetRowSelection::new(selection));
+        assert_eq!(rows(scan().build(), selected).await, 1995);
+        // Another writer may keep values in a dictionary that no row has.
+        let file = repeating_file(&store, &batch, |properties| {
+            properties.set_created_by("parquet-cpp-arrow version 24.0.0".to_string())
+        })
+        .await;
+        assert_eq!(rows(scan().build(), file).await, 2000);
+        // Nor does a file without statistics tell whether it has nulls.
+        let file = repeating_file(&store, &batch, |properties| {
+            properties.set_statistics_enabled(EnabledStatistics::None)
+        })
+        .await;
+        let nullable = scan().with_projection_indices(&[1]);
+        assert_eq!(rows(nullable.build(), file).await, 2000);
     }
 
     /// Helper to collect all int32 values from the first column of batches

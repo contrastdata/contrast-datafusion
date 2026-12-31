@@ -300,7 +300,7 @@ pub(crate) struct PushDecoderStreamState {
     pub(crate) first_fetch: Option<SpawnedTask<FirstFetch>>,
     /// Per-file projection: the mask installed on every decoder and the
     /// per-batch transform applied by [`Self::project_batch`].
-    pub(crate) decoder_projection: DecoderProjection,
+    pub(crate) decoder_projection: Arc<DecoderProjection>,
     /// Whether the decoded columns may hold NaNs, see
     /// [`may_hold_nans`](crate::metadata::may_hold_nans).
     pub(crate) nans: bool,

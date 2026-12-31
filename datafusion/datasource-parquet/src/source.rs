@@ -339,6 +339,9 @@ pub struct ParquetSource {
     /// value of the files, so that a file is skipped by them before it is
     /// opened. See [`Self::with_statistics_bounds`].
     statistics_bounds: bool,
+    /// Whether the scan's reader ignores how often a row repeats. See
+    /// [`Self::with_distinct_values`].
+    distinct_values: bool,
 }
 
 impl ParquetSource {
@@ -376,6 +379,7 @@ impl ParquetSource {
             adaptive_filter_counts: Arc::default(),
             file_plans: Arc::default(),
             statistics_bounds: false,
+            distinct_values: false,
         }
     }
 
@@ -392,6 +396,30 @@ impl ParquetSource {
     /// See [`Self::with_statistics_bounds`].
     pub fn statistics_bounds(&self) -> bool {
         self.statistics_bounds
+    }
+
+    /// Declares that what reads the scan ignores how often a row repeats, as an
+    /// aggregation without aggregate functions does, so that the scan may return
+    /// any number of copies of each row, but at least one.
+    ///
+    /// A scan of one column then reads a row group whose data pages all refer to
+    /// the column's dictionary as the values of that dictionary, and returns each
+    /// of them once. A scan with a filter, a limit or an order reads every row.
+    ///
+    /// The row counts of the scan's statistics stay those of the files, which
+    /// bound the rows the scan returns. The projection must not have an
+    /// expression that returns another value on each call. Where a file comes
+    /// with a [`ParquetAccessPlan`](crate::ParquetAccessPlan), the scan must
+    /// read the rest of each row group it reads in part with other access plans.
+    pub fn with_distinct_values(mut self, distinct_values: bool) -> Self {
+        self.distinct_values = distinct_values;
+        self
+    }
+
+    /// Whether what reads the scan ignores how often a row repeats. See
+    /// [`Self::with_distinct_values`].
+    pub fn distinct_values(&self) -> bool {
+        self.distinct_values
     }
 
     /// Set the `TableParquetOptions` for this ParquetSource.
@@ -666,6 +694,7 @@ impl FileSource for ParquetSource {
             sort_order_for_reorder,
             prefer_extremum,
             statistics_bounds,
+            distinct_values,
             // What the scan learns as it runs.
             adaptive_filter_counts: _,
             file_plans: _,
@@ -685,6 +714,7 @@ impl FileSource for ParquetSource {
             state.write_str("preferred_extremum");
         }
         state.write_bool(*statistics_bounds);
+        state.write_bool(*distinct_values);
         state.write_bool(*reverse_row_groups);
         state.write_bool(sort_order_for_reorder.is_some());
         if let Some(ordering) = sort_order_for_reorder {
@@ -910,6 +940,9 @@ impl FileSource for ParquetSource {
                 }
                 if self.reverse_row_groups {
                     write!(f, ", reverse_row_groups=true")?;
+                }
+                if self.distinct_values {
+                    write!(f, ", distinct_values=true")?;
                 }
 
                 // Plan-time marker for dynamic RG-level pruning: if the
@@ -1307,6 +1340,8 @@ impl FileSource for ParquetSource {
             file_plans: _,
             // Declared by the table format that builds the scan; not serialized.
             statistics_bounds: _,
+            // A hint that a decoded scan does without.
+            distinct_values: _,
         } = self;
 
         if schema_provider.is_some() {
@@ -1586,6 +1621,8 @@ impl ParquetSource {
                 .global
                 .row_group_range_assignment,
             statistics_bounds: self.statistics_bounds,
+            distinct_values: self.distinct_values
+                && base_config.output_ordering.is_empty(),
             reverse_row_groups: self.reverse_row_groups,
             sort_order_for_reorder: self.sort_order_for_reorder.clone(),
             virtual_state: derived.virtual_state.clone(),
@@ -1967,6 +2004,7 @@ mod tests {
             by(source().with_pushdown_filters(false)),
             by(source().with_reorder_filters(true)),
             by(source().with_statistics_bounds(true)),
+            by(source().with_distinct_values(true)),
             by(source().with_reverse_row_groups(true)),
             by(source().with_enable_page_index(false)),
             by(source().with_bloom_filter_on_read(false)),

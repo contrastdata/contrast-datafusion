@@ -73,6 +73,9 @@ pub struct ParquetFileMetrics {
     /// the initial pruning but were proved unreachable mid-scan after the
     /// dynamic filter tightened.
     pub row_groups_pruned_dynamic_filter: Count,
+    /// Number of row groups read as the values of their dictionaries, for a
+    /// scan that ignores how often a row repeats.
+    pub row_groups_read_by_dictionary: Count,
     /// Total number of bytes scanned
     pub bytes_scanned: Count,
     /// Total rows filtered out by predicates pushed into parquet scan
@@ -332,6 +335,11 @@ impl ParquetFileMetrics {
             .with_new_label("filename", filename.to_string())
             .with_type(MetricType::Summary)
             .counter("row_groups_pruned_dynamic_filter", partition);
+
+        let row_groups_read_by_dictionary = MetricBuilder::new(file_metrics)
+            .with_new_label("filename", filename.to_string())
+            .with_type(MetricType::Summary)
+            .counter("row_groups_read_by_dictionary", partition);
         metrics.extend(file_metrics);
 
         Self {
@@ -341,6 +349,7 @@ impl ParquetFileMetrics {
             limit_pruned_row_groups,
             row_groups_pruned_statistics,
             row_groups_pruned_dynamic_filter,
+            row_groups_read_by_dictionary,
             bytes_scanned,
             pushdown_rows_pruned,
             condition_cache_rows_skipped,
