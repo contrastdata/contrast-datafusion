@@ -121,7 +121,9 @@ impl<T: Copy> PrefetchingTable<T> {
             mask: slots.saturating_sub(1),
             len: 0,
             growth_left: slots / 8 * 7,
-            prefetches: slots * size_of::<T>() > PREFETCH_ABOVE_BYTES,
+            // Include the tags, just as GroupHashTable does when it selects
+            // this table. The slots alone can fill the entire cache budget.
+            prefetches: Self::size_for(capacity) > PREFETCH_ABOVE_BYTES,
         }
     }
 
@@ -610,6 +612,19 @@ mod tests {
             assert!(table.capacity() >= capacity);
         }
         assert_eq!(Table::with_capacity(0).allocated_size(), GROUP_WIDTH);
+    }
+
+    #[test]
+    fn prefetch_when_tags_push_the_table_past_the_cache_budget() {
+        type Entry = (u32, u32);
+        let slots = PREFETCH_ABOVE_BYTES / size_of::<Entry>();
+        let capacity = slots / 8 * 7;
+        let table = PrefetchingTable::<Entry>::with_capacity(capacity);
+        assert_eq!(table.slots.len() * size_of::<Entry>(), PREFETCH_ABOVE_BYTES);
+        assert!(table.allocated_size() > PREFETCH_ABOVE_BYTES);
+        assert!(table.prefetches);
+        let smaller = PrefetchingTable::<Entry>::with_capacity(capacity / 2);
+        assert!(!smaller.prefetches);
     }
 
     #[test]

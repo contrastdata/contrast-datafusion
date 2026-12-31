@@ -15,7 +15,9 @@ use datafusion_common::utils::split_vec_min_alloc;
 use datafusion_common::{Result, exec_datafusion_err, internal_err};
 use datafusion_execution::memory_pool::proxy::VecAllocExt;
 use datafusion_expr::EmitTo;
-use datafusion_physical_expr_common::group_hash_table::GroupHashTable;
+use datafusion_physical_expr_common::group_hash_table::{
+    GroupHashTable, PREFETCH_ABOVE_BYTES,
+};
 use datafusion_physical_expr_common::packed_keys::{
     Frame, Key128, KeyPacking, PackedKey, frame_ranges, frameable, is_short_string,
 };
@@ -23,33 +25,73 @@ use datafusion_physical_expr_common::packed_keys::{
 use crate::aggregates::group_values::GroupValues;
 use crate::aggregates::group_values::multi_group_by::GroupValuesColumn;
 
-/// How the table holds a key: a word for the key and its group fit 16 bytes, so
-/// that a table too large for the cache takes as little memory as can be.
+/// The lookup table holds small keys inline beside a four-byte group ID.
+/// For 128-bit keys it holds the hash and checks the key in group order.
 pub(crate) trait TableKey: PackedKey {
-    /// Whether the table holds the hash of the key, with the key itself apart
-    /// in the order of the groups, rather than the key.
+    /// Stored alongside the group ID in a map slot.
+    type Word: Copy + Eq + Send;
+    /// Whether matching words also require a full key comparison.
     const APART: bool;
-    /// The word the table holds for this key, of `hash`.
-    fn word(self, hash: u64) -> u64;
-    /// The key a table word holds, if the table holds keys.
-    fn from_word(word: u64) -> Self;
+    fn word(self, hash: u64) -> Self::Word;
+    /// Recover the lookup hash when the map grows or drops a prefix.
+    fn word_hash(word: Self::Word) -> u64;
 }
 
-impl TableKey for u64 {
+/// A complete packed key, including any null bits, that fits in four bytes.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Key32(u32);
+
+impl PackedKey for Key32 {
+    const BITS: u32 = u32::BITS;
+
+    #[inline]
+    fn hash(self) -> u64 {
+        u64::from(self.0).hash()
+    }
+
+    #[inline]
+    fn with(self, value: u64, shift: u32) -> Self {
+        Self(self.0 | (value as u32).checked_shl(shift).unwrap_or(0))
+    }
+
+    #[inline]
+    fn at(self, shift: u32) -> u64 {
+        u64::from(self.0.checked_shr(shift).unwrap_or(0))
+    }
+}
+
+impl TableKey for Key32 {
+    type Word = Self;
     const APART: bool = false;
 
     #[inline]
-    fn word(self, _hash: u64) -> u64 {
+    fn word(self, _hash: u64) -> Self {
         self
     }
 
     #[inline]
-    fn from_word(word: u64) -> Self {
-        word
+    fn word_hash(word: Self) -> u64 {
+        word.hash()
+    }
+}
+
+impl TableKey for u64 {
+    type Word = Self;
+    const APART: bool = false;
+
+    #[inline]
+    fn word(self, _hash: u64) -> Self {
+        self
+    }
+
+    #[inline]
+    fn word_hash(word: Self) -> u64 {
+        word.hash()
     }
 }
 
 impl TableKey for Key128 {
+    type Word = u64;
     const APART: bool = true;
 
     #[inline]
@@ -57,29 +99,18 @@ impl TableKey for Key128 {
         hash
     }
 
-    fn from_word(_word: u64) -> Self {
-        unreachable!("the table holds the hashes of 128-bit keys")
-    }
-}
-
-/// The hash of the key whose table word is `word`.
-#[inline]
-fn word_hash<K: TableKey>(word: u64) -> u64 {
-    if K::APART {
+    #[inline]
+    fn word_hash(word: u64) -> u64 {
         word
-    } else {
-        K::from_word(word).hash()
     }
 }
 
-/// The groups of rows of several integer, date, time or decimal columns, by
-/// their keys packed into a `u64` or, past 64 bits, a [`Key128`]: a table of
-/// 16-byte entries finds the group of a key, holding the key itself or, for a
-/// [`Key128`], its hash, with the keys apart in the order of the groups.
+/// Fixed-width group keys packed into the smallest supported word.
+/// The table maps each key to its index in the order of first occurrence.
 pub(crate) struct GroupValuesPacked<K: TableKey> {
     packing: KeyPacking,
     /// The group of each key, by its word.
-    map: GroupHashTable<(u64, u32)>,
+    map: GroupHashTable<(K::Word, u32)>,
     /// The number of groups.
     len: usize,
     /// The key of each group, in the order of the groups, which emitting takes as it is.
@@ -148,7 +179,7 @@ fn packed_values(
     with_nulls: &[bool],
     string_widths: &[usize],
     frames: &[Option<Frame>],
-) -> Option<(Box<dyn GroupValues>, bool)> {
+) -> Option<(Box<dyn PackedTable>, bool)> {
     let fields: Vec<Field> = schema
         .fields()
         .iter()
@@ -156,11 +187,16 @@ fn packed_values(
         .map(|(field, &nulls)| field.as_ref().clone().with_nullable(nulls))
         .collect();
     let packing = KeyPacking::try_new_with_frames(&fields, string_widths, frames)?;
-    Some(if packing.bits() <= u64::BITS {
-        (Box::new(GroupValuesPacked::<u64>::new(packing)), false)
-    } else {
-        (Box::new(GroupValuesPacked::<Key128>::new(packing)), true)
-    })
+    // Use the existing 64-bit map estimate until we have seen the ranges.
+    Some(
+        if packing.bits() <= u32::BITS && !frames.contains(&Some(Frame::EMPTY)) {
+            (Box::new(GroupValuesPacked::<Key32>::new(packing)), false)
+        } else if packing.bits() <= u64::BITS {
+            (Box::new(GroupValuesPacked::<u64>::new(packing)), false)
+        } else {
+            (Box::new(GroupValuesPacked::<Key128>::new(packing)), true)
+        },
+    )
 }
 
 /// Groups of packed keys whose columns take a null bit only once they hold a
@@ -184,45 +220,25 @@ struct PackedGroupValues {
     /// are packed and some column does: a batch of values outside a frame
     /// widens it, up to the column's whole width.
     frames: Option<Vec<Option<Frame>>>,
-    /// The groups that were reserved ahead, which the groups' next home reserves too.
+    /// Group estimate to carry over when the first batch sets the actual widths.
     reserved: usize,
     values: Box<dyn GroupValues>,
 }
 
 impl PackedGroupValues {
-    /// Moves the groups to the packed keys of `values`, each keeping its
-    /// index: keys that differ are groups that differ there, so the groups'
-    /// values interned in the order of their groups take the same groups.
+    /// Move the keys in group order. The accumulators keep their group indices.
     #[cold]
-    fn move_to(&mut self, mut values: Box<dyn GroupValues>) -> Result<()> {
-        if self.reserved > 0 {
-            values.reserve_groups(self.reserved.max(self.values.len()));
-        }
-        if !self.values.is_empty() {
-            let groups = self.values.emit(EmitTo::All)?;
-            let mut moved = vec![];
-            values.intern(&groups, &mut moved)?;
-            // The aggregates' states stay where they are, by group index.
-            if moved.iter().enumerate().any(|(group, &to)| group != to) {
-                return internal_err!("packed groups changed index as they moved");
+    fn move_to(&mut self, mut values: Box<dyn PackedTable>, rows: usize) -> Result<()> {
+        if self.values.is_empty() {
+            // Release any preallocated map before allocating its replacement.
+            self.values = values;
+            if self.reserved > 0 {
+                self.values.reserve_groups(self.reserved);
             }
-        }
-        self.values = values;
-        Ok(())
-    }
-
-    /// Moves the groups to keys with null bits for the columns of `with_nulls`,
-    /// or by columns if those do not pack.
-    fn take_nulls(&mut self, with_nulls: Vec<bool>) -> Result<()> {
-        let widths = self.widths();
-        let frames = self.frames();
-        match packed_values(&self.schema, &with_nulls, &widths, &frames) {
-            Some((values, wide)) => {
-                self.move_to(values)?;
-                self.with_nulls = Some(with_nulls);
-                self.wide = wide;
-            }
-            None => self.group_by_columns()?,
+        } else {
+            let columns = self.values.emit(EmitTo::All)?;
+            values.rebuild(columns, rows)?;
+            self.values = values;
         }
         Ok(())
     }
@@ -241,9 +257,12 @@ impl PackedGroupValues {
             .unwrap_or_else(|| vec![None; self.schema.fields().len()])
     }
 
-    /// Widens the strings and frames of the keys to hold the values of
+    /// Widens frames, strings and null bits together to hold the values of
     /// `cols`, or moves the groups by columns if they do not pack.
     fn fit(&mut self, cols: &[ArrayRef]) -> Result<()> {
+        let Some(with_nulls) = &mut self.with_nulls else {
+            return Ok(());
+        };
         let mut wider_strings = None;
         if let Some(widths) = &self.string_widths {
             let Some(needed) = KeyPacking::string_widths(cols) else {
@@ -280,15 +299,23 @@ impl PackedGroupValues {
                 }
             }
         }
-        if wider_strings.is_none() && wider_frames.is_none() {
+        // A first null and a larger range in the same batch need one move.
+        let mut new_null = false;
+        for (col, nulls) in cols.iter().zip(with_nulls.iter_mut()) {
+            if !*nulls && col.null_count() > 0 {
+                *nulls = true;
+                new_null = true;
+            }
+        }
+        if !new_null && wider_strings.is_none() && wider_frames.is_none() {
             return Ok(());
         }
+        let with_nulls = with_nulls.clone();
         let widths = wider_strings.unwrap_or_else(|| self.widths());
         let frames = wider_frames.unwrap_or_else(|| self.frames());
-        let with_nulls = self.with_nulls.clone().unwrap_or_default();
         match packed_values(&self.schema, &with_nulls, &widths, &frames) {
             Some((values, wide)) => {
-                self.move_to(values)?;
+                self.move_to(values, cols[0].len())?;
                 self.wide = wide;
                 if self.string_widths.is_some() {
                     self.string_widths = Some(widths);
@@ -315,12 +342,15 @@ impl PackedGroupValues {
     #[cold]
     fn group_by_columns(&mut self) -> Result<()> {
         let mut values = GroupValuesColumn::<false>::try_new(Arc::clone(&self.schema))?;
-        if self.reserved > 0 {
-            values.reserve_groups(self.reserved.max(self.values.len()));
-        }
-        if !self.values.is_empty() {
+        if self.values.is_empty() {
+            self.values.clear_shrink(0);
+            if self.reserved > 0 {
+                values.reserve_groups(self.reserved);
+            }
+        } else {
             // Interning them would not keep their indices: see `append_distinct`.
             let groups = self.values.emit(EmitTo::All)?;
+            values.reserve_groups(groups[0].len());
             values.append_distinct(&groups)?;
         }
         self.values = Box::new(values);
@@ -333,22 +363,9 @@ impl PackedGroupValues {
 
 impl GroupValues for PackedGroupValues {
     fn intern(&mut self, cols: &[ArrayRef], groups: &mut Vec<usize>) -> Result<()> {
-        if let Some(with_nulls) = &self.with_nulls {
-            let new_nulls =
-                |(col, &nulls): (&ArrayRef, &bool)| !nulls && col.null_count() > 0;
-            if cols.iter().zip(with_nulls).any(new_nulls) {
-                let with_nulls = cols
-                    .iter()
-                    .zip(with_nulls)
-                    .map(|(col, &nulls)| nulls || col.null_count() > 0)
-                    .collect();
-                self.take_nulls(with_nulls)?;
-            }
-        }
-        if self.with_nulls.is_some() {
-            self.fit(cols)?;
-        }
+        self.fit(cols)?;
         self.values.intern(cols, groups)?;
+        self.reserved = 0;
         if self.with_nulls.is_some() && self.wide && self.values.len() > MAX_WIDE_GROUPS {
             self.group_by_columns()?;
         }
@@ -367,10 +384,12 @@ impl GroupValues for PackedGroupValues {
 
     fn reserve_groups(&mut self, groups: usize) {
         self.reserved = self.reserved.max(groups);
-        if self.groups_by_columns_ahead(groups) && self.group_by_columns().is_err() {
-            return;
+        if self.groups_by_columns_ahead(groups) {
+            // group_by_columns carries over the reservation.
+            let _ = self.group_by_columns();
+        } else {
+            self.values.reserve_groups(groups);
         }
-        self.values.reserve_groups(groups);
     }
 
     fn size(&self) -> usize {
@@ -451,6 +470,12 @@ impl<K: TableKey> GroupValuesPacked<K> {
 
     #[inline]
     fn group(&mut self, key: K, hash: u64) -> usize {
+        self.find_or_insert::<false>(key, hash)
+    }
+
+    /// During a rebuild the keys are already in group order.
+    #[inline]
+    fn find_or_insert<const REBUILD: bool>(&mut self, key: K, hash: u64) -> usize {
         let word = key.word(hash);
         let keys = &self.keys;
         let found = self.map.find(hash, |&(found, group)| {
@@ -461,13 +486,42 @@ impl<K: TableKey> GroupValuesPacked<K> {
             None => {
                 let group = self.len;
                 self.len += 1;
-                self.keys.push(key);
-                self.map.insert(hash, (word, group as u32), |&(word, _)| {
-                    word_hash::<K>(word)
-                });
+                if !REBUILD {
+                    self.keys.push(key);
+                }
+                self.map
+                    .insert(hash, (word, group as u32), |&(word, _)| K::word_hash(word));
                 group
             }
         }
+    }
+}
+
+/// A new packed table, before it accepts the batch that widened the keys.
+trait PackedTable: GroupValues {
+    fn rebuild(&mut self, columns: Vec<ArrayRef>, rows: usize) -> Result<()>;
+}
+
+impl<K: TableKey> PackedTable for GroupValuesPacked<K> {
+    #[cold]
+    fn rebuild(&mut self, columns: Vec<ArrayRef>, rows: usize) -> Result<()> {
+        // Each old group occurs once, in group order. Pack directly into
+        // the output keys and free the temporary columns before allocating
+        // the map. Leave space for the batch that required wider keys.
+        let capacity = columns[0].len().saturating_add(rows);
+        self.keys.try_reserve_exact(capacity).map_err(|e| {
+            exec_datafusion_err!("failed to reserve {capacity} packed keys: {e}")
+        })?;
+        self.packing.pack(&columns, &mut self.keys)?;
+        drop(columns);
+        self.map = GroupHashTable::with_capacity(capacity);
+        for group in 0..self.keys.len() {
+            let key = self.keys[group];
+            if self.find_or_insert::<true>(key, key.hash()) != group {
+                return internal_err!("packed groups changed index as they moved");
+            }
+        }
+        Ok(())
     }
 }
 
@@ -513,6 +567,14 @@ impl<K: TableKey> GroupValues for GroupValuesPacked<K> {
             {
                 return Ok(());
             }
+            if K::BITS == u32::BITS && self.map.allocated_size() <= PREFETCH_ABOVE_BYTES {
+                // Only the large table uses hashes ahead of its current lookup.
+                for row in 0..self.batch.len() {
+                    let key = self.batch[row];
+                    groups.push(self.group(key, key.hash()));
+                }
+                return Ok(());
+            }
             self.hashes.clear();
             self.hashes.extend(self.batch.iter().map(|key| key.hash()));
             for row in 0..self.batch.len() {
@@ -527,6 +589,7 @@ impl<K: TableKey> GroupValues for GroupValuesPacked<K> {
         if self.len != 0 {
             return 0;
         }
+        // The first batch may widen the map even before the first insert.
         GroupHashTable::<(u64, u32)>::size_for_capacity(groups)
     }
 
@@ -548,11 +611,26 @@ impl<K: TableKey> GroupValues for GroupValuesPacked<K> {
         let groups = self.len.saturating_add(num_rows);
         // The keys apart, or those emitting places in the order of the groups.
         let keys = estimate_peak_capacity(self.keys.capacity(), groups);
+        // A batch outside the current frames can replace a four-byte key
+        // with an eight-byte one. The old map is released before the new
+        // map is allocated at its final capacity, without intermediate growth.
+        let mut map = self.map.size_to_hold(groups);
+        if K::BITS == u32::BITS {
+            map = map.max(GroupHashTable::<(u64, u32)>::size_for_capacity(groups));
+        }
+        let width = size_of::<K>().max(size_of::<u64>());
+        // A compact table with inline hashing has no hash buffer to
+        // reallocate. A replacement can still need one batch of hashes.
+        let hashes = if K::BITS == u32::BITS && self.hashes.capacity() == 0 {
+            num_rows.max(4)
+        } else {
+            estimate_peak_capacity(self.hashes.capacity(), num_rows)
+        };
         size_of::<Self>()
-            + self.map.size_to_hold(groups)
-            + keys * size_of::<K>()
-            + estimate_peak_capacity(self.batch.capacity(), num_rows) * size_of::<K>()
-            + estimate_peak_capacity(self.hashes.capacity(), num_rows) * size_of::<u64>()
+            + map
+            + keys * width
+            + estimate_peak_capacity(self.batch.capacity(), num_rows) * width
+            + hashes * size_of::<u64>()
     }
 
     fn is_empty(&self) -> bool {
@@ -575,7 +653,7 @@ impl<K: TableKey> GroupValues for GroupValuesPacked<K> {
             let keys = split_vec_min_alloc(&mut self.keys, n);
             let n = n as u32;
             self.map.retain(
-                |&(word, _)| word_hash::<K>(word),
+                |&(word, _)| K::word_hash(word),
                 |(_, group)| match group.checked_sub(n) {
                     Some(remaining) => {
                         *group = remaining;
@@ -607,6 +685,98 @@ mod tests {
     use super::*;
     use arrow::array::{Array, Int16Array, Int32Array, Int64Array, RecordBatch};
     use arrow::datatypes::DataType;
+
+    // Two unframed i16s fill a u32. Exercise both hash tables, their growth
+    // and the group renumbering on partial output before adding a 33rd bit.
+    #[test]
+    fn compact_keys_widen_after_partial_output() -> Result<()> {
+        let schema = Schema::new(vec![
+            Field::new("a", DataType::Int16, true),
+            Field::new("b", DataType::Int16, true),
+        ]);
+        let mut values = PackedGroupValues::try_new(&schema).unwrap();
+        let mut ids = vec![];
+        let count = 1 << 17;
+        let initial: Vec<ArrayRef> = vec![
+            Arc::new(Int16Array::from_iter_values((0..count).map(|i| i as i16))),
+            Arc::new(Int16Array::from_iter_values(
+                (0..count).map(|i| if i < count / 2 { i16::MIN } else { i16::MAX }),
+            )),
+        ];
+        values.intern(&initial, &mut ids)?;
+        assert!(ids.into_iter().eq(0..count));
+        let wide_map = GroupHashTable::<(u64, u32)>::size_for_capacity(count);
+        assert!(values.size() < wide_map);
+        let first = values.emit(EmitTo::First(1))?;
+        for (column, expected) in first.iter().zip(&initial) {
+            assert_eq!(column, &expected.slice(0, 1));
+        }
+
+        let mut ids = vec![];
+        let keys = |a: Vec<Option<i16>>, b: Vec<i16>| -> Vec<ArrayRef> {
+            vec![Arc::new(Int16Array::from(a)), Arc::new(Int16Array::from(b))]
+        };
+        // The retained map must find prior groups and reuse the emitted key as new.
+        let next = keys(
+            vec![Some(1), Some(-1), Some(0)],
+            vec![i16::MIN, i16::MAX, i16::MIN],
+        );
+        values.intern(&next, &mut ids)?;
+        assert_eq!(ids, [0, count - 2, count - 1]);
+        let wider = keys(vec![None, Some(0), None], vec![i16::MIN; 3]);
+        let forecast = values.size_to_intern(3);
+        values.intern(&wider, &mut ids)?;
+        assert_eq!(ids, [count, count - 1, count]);
+        assert!(values.size() <= forecast);
+        values.intern(&next, &mut ids)?;
+        assert_eq!(ids, [0, count - 2, count - 1]);
+        let rest = values.emit(EmitTo::All)?;
+        for (column, expected) in rest.iter().zip(&initial) {
+            assert_eq!(
+                column.slice(0, count - 1).to_data(),
+                expected.slice(1, count - 1).to_data()
+            );
+            assert_eq!(
+                column.slice(count - 1, 1).to_data(),
+                expected.slice(0, 1).to_data()
+            );
+        }
+        assert!(rest[0].is_null(count));
+        Ok(())
+    }
+
+    #[test]
+    fn top_bit_distinguishes_null_from_zero_after_reservation() -> Result<()> {
+        let schema = Schema::new(vec![
+            Field::new("a", DataType::Int16, false),
+            Field::new("b", DataType::Int32, true),
+        ]);
+        let mut values = PackedGroupValues::try_new(&schema).unwrap();
+        let mut ids = vec![];
+        let groups = 1 << 16;
+        let reserved = values.size_to_reserve(groups);
+        let before = values.size();
+        values.reserve_groups(groups);
+        assert!(values.size() <= before + reserved);
+        // 16 bits for a, 11 bits plus four spare for b and its null bit.
+        let cols: Vec<ArrayRef> = vec![
+            Arc::new(Int16Array::from(vec![
+                i16::MIN,
+                i16::MIN,
+                i16::MAX,
+                i16::MIN,
+            ])),
+            Arc::new(Int32Array::from(vec![None, Some(0), Some(1024), None])),
+        ];
+        values.intern(&cols, &mut ids)?;
+        assert_eq!(ids, [0, 1, 2, 0]);
+        assert!(values.size() < reserved);
+        let out = values.emit(EmitTo::All)?;
+        for (column, expected) in out.iter().zip(&cols) {
+            assert_eq!(column, &expected.slice(0, 3));
+        }
+        Ok(())
+    }
 
     /// The groups of each batch, and the values emitted first and then.
     type Grouped = (Vec<Vec<usize>>, Vec<ArrayRef>, Vec<ArrayRef>);
