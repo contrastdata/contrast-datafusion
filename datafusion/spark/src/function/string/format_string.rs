@@ -650,10 +650,10 @@ impl ConversionType {
     }
 }
 
-fn take_conversion_specifier<'a>(
-    mut s: &'a str,
+fn take_conversion_specifier(
+    mut s: &str,
     argument_index: usize,
-) -> Result<(ConversionSpecifier, &'a str)> {
+) -> Result<(ConversionSpecifier, &str)> {
     let mut spec = ConversionSpecifier {
         argument_index,
         alt_form: false,
@@ -828,8 +828,6 @@ trait IntegerFormatValue {
         spec: &ConversionSpecifier,
         writer: &mut String,
     ) -> Result<()>;
-
-    fn decimal_string(self) -> String;
 }
 
 macro_rules! signed_integer_value {
@@ -849,10 +847,6 @@ macro_rules! signed_integer_value {
                 writer: &mut String,
             ) -> Result<()> {
                 spec.format_signed(writer, self as i64)
-            }
-
-            fn decimal_string(self) -> String {
-                self.to_string()
             }
         }
     };
@@ -880,10 +874,6 @@ macro_rules! unsigned_integer_value {
                 writer: &mut String,
             ) -> Result<()> {
                 spec.format_unsigned(writer, self as u64)
-            }
-
-            fn decimal_string(self) -> String {
-                self.to_string()
             }
         }
     };
