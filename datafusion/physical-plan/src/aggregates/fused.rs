@@ -2810,7 +2810,7 @@ struct TaskInput {
     input: SendableRecordBatchStream,
 }
 
-/// What an ordinary aggregation hands over: see [`Handover`].
+/// What an ordinary aggregation hands over: see `Handover` in `hash_stream`.
 pub(super) struct Handed {
     /// The states of the groups its table held.
     pub(super) states: Option<RecordBatch>,
