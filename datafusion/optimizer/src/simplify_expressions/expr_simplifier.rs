@@ -2317,6 +2317,8 @@ fn inlist_union(mut l1: InList, l2: InList, negated: bool) -> Result<Expr> {
         .into_iter()
         .filter_map(|e| if l1_items.contains(&e) { None } else { Some(e) })
         .collect();
+    // The set borrows from the list, which is extended below
+    drop(l1_items);
 
     l1.list.extend(keep_l2);
     l1.negated = negated;

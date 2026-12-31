@@ -523,7 +523,7 @@ impl DefaultPhysicalPlanner {
     /// at its level and then recurses in order to handle nested subqueries.
     #[allow(clippy::allow_attributes, clippy::mutable_key_type)] // Subquery contains Arc with interior mutability but is intentionally used as hash key
     fn collect_scalar_subqueries(plan: &LogicalPlan) -> Vec<Subquery> {
-        let mut subqueries = IndexSet::default();
+        let mut subqueries: IndexSet<Subquery> = IndexSet::default();
         Self::visit_planning_level(plan, &mut |node| {
             for expr in node.expressions() {
                 expr.apply(|e| {

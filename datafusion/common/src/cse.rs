@@ -650,7 +650,7 @@ where
             })
             .collect::<Result<Vec<_>>>()?;
         if found_common {
-            let mut common_nodes = CommonNodes::new();
+            let mut common_nodes = CommonNodes::default();
             let new_nodes_list = self.rewrite_nodes_list(
                 // Must clone the list of nodes as Identifiers use references to original
                 // nodes so we have to keep them intact.
@@ -661,12 +661,15 @@ where
             )?;
             assert!(!common_nodes.is_empty());
 
+            // The identifiers in the statistics refer to the nodes returned here
+            drop(node_stats);
             Ok(FoundCommonNodes::Yes {
                 common_nodes: common_nodes.into_values().collect(),
                 new_nodes_list,
                 original_nodes_list: nodes_list,
             })
         } else {
+            drop(node_stats);
             Ok(FoundCommonNodes::No {
                 original_nodes_list: nodes_list,
             })

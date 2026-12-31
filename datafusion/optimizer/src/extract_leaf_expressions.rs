@@ -2527,7 +2527,7 @@ mod tests {
             .build()?;
         let target_schema = Arc::clone(projection.schema());
         let columns_needed: IndexSet<Column> =
-            IndexSet::from([Column::new_unqualified("b")]);
+            IndexSet::from_iter([Column::new_unqualified("b")]);
 
         let merged = build_extraction_projection_impl(
             &[],
@@ -2892,8 +2892,6 @@ mod tests {
     /// `None` rather than always returning 0 (the left side).
     #[test]
     fn test_find_owning_input_ambiguous_unqualified_column() {
-        use std::collections::HashSet;
-
         // Simulate schema_columns output for two sides of a join where both
         // have a "user" column — each set contains the qualified and
         // unqualified form.

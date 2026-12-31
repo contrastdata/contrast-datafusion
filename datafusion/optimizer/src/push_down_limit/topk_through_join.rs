@@ -169,10 +169,12 @@ pub(super) fn push_topk_through_join(sort: SortPlan) -> Result<Transformed<Logic
         Side::Right => join.right.schema(),
     };
     let cols = schema_columns(schema);
-    if !resolved_sort_exprs
+    let has_sort_cols = resolved_sort_exprs
         .iter()
-        .all(|se| has_all_column_refs(&se.expr, &cols))
-    {
+        .all(|se| has_all_column_refs(&se.expr, &cols));
+    // The set borrows from the sort, which is moved below
+    drop(cols);
+    if !has_sort_cols {
         return Ok(Transformed::no(LogicalPlan::Sort(sort)));
     }
 
