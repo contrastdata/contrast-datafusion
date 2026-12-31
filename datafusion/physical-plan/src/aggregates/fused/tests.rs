@@ -2840,13 +2840,13 @@ async fn fused_aggregates_partitions_before_spilling() -> Result<()> {
     // One key column, without and with nulls.
     for null_every in [u32::MAX, 5] {
         for (groups, spills) in [(4_000, false), (1 << 50, true)] {
-            let mut case = null_keys(&[DataType::Int64], 80_000, groups, null_every)?;
+            let mut case = null_keys(&[DataType::Int64], 160_000, groups, null_every)?;
             case.tuning.own = false;
             case.tuning.preagg = Preagg::Never;
             let expected = run(&case.plan()?, &context(session(8192, None))).await?;
             for compact in [true, false] {
                 case.tuning.compact = compact;
-                let context = limited(session(8192, Some(&case.tuning)), 3 << 19)?;
+                let context = limited(session(8192, Some(&case.tuning)), 3 << 20)?;
                 let plan = case.plan()?;
                 let ran = run(&plan, &context).await?;
                 assert!(ran.fused);
@@ -2855,7 +2855,7 @@ async fn fused_aggregates_partitions_before_spilling() -> Result<()> {
                 let spilled = plan.metrics().unwrap().spilled_bytes().unwrap_or(0);
                 assert_eq!(spilled > 0, spills || !compact, "{groups} groups");
                 if compact && !spills {
-                    assert!(rows_of(&plan, "fused_compacted_rows") > 40_000);
+                    assert!(rows_of(&plan, "fused_compacted_rows") > 80_000);
                 }
                 assert_eq!(context.memory_pool().reserved(), 0);
                 assert_eq!(context.runtime_env().disk_manager.used_disk_space(), 0);
