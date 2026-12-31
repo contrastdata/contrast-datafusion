@@ -351,6 +351,7 @@ fn tuning(rng: &mut StdRng, rows: usize) -> Tuning {
         null_keys: true,
         raw: rng.random_range(0..4) != 0,
         split_rows: of(rng, &[0, 1, 50, 1000, 16 << 10]),
+        replay_bytes: of(rng, &[128 << 10, 1 << 20, 64 << 20]),
         compact: rng.random_range(0..4) != 0,
         fallback_after_rows: match rng.random_range(0..5) {
             0 => 0,
@@ -3315,6 +3316,36 @@ async fn fused_repartitions_large_spills() -> Result<()> {
             assert_eq!(context.runtime_env().disk_manager.used_disk_space(), 0);
             assert_eq!(context.memory_pool().reserved(), 0);
         }
+    }
+    Ok(())
+}
+
+/// Partitions larger than a window are read whole where the pool has room, not split into
+/// files that hold their rows again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fused_reads_large_spills_whole_where_they_fit() -> Result<()> {
+    const ROWS: usize = 200_000;
+    for types in [
+        vec![DataType::Int64, DataType::Int64],
+        vec![DataType::Utf8View, DataType::Int64],
+    ] {
+        let mut case = null_keys(&types, ROWS, 1 << 50, 5)?;
+        case.tuning.partition_bits = 5;
+        case.tuning.own = false;
+        case.tuning.preagg = Preagg::Never;
+        case.tuning.replay_bytes = 128 << 10;
+        let expected = one_row_at_a_time(&case)?;
+        let plan = case.plan()?;
+        let context = limited(session(257, Some(&case.tuning)), 10 << 20)?;
+        let ran = run(&plan, &context).await?;
+        assert!(ran.fused);
+        assert_eq!(ran.fallbacks, 0);
+        assert_eq!(batches_to_sort_string(&ran.batches.concat()), expected);
+        let metrics = plan.metrics().unwrap();
+        let rows = metrics.spilled_rows().unwrap_or(0);
+        // The pool may be short of room for a few of them.
+        assert!(rows > ROWS / 2 && rows < ROWS + ROWS / 4, "{rows}");
+        assert_eq!(context.memory_pool().reserved(), 0);
     }
     Ok(())
 }

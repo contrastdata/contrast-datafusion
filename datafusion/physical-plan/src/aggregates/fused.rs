@@ -155,6 +155,8 @@ pub(crate) struct Tuning {
     /// Target rows per split in phase 2. A small projected working set can
     /// avoid splitting a larger partition. Zero disables splitting.
     pub(crate) split_rows: usize,
+    /// The most bytes of a spilled partition that are read at once if it does not fit whole.
+    pub(crate) replay_bytes: usize,
     /// Whether partitions are aggregated in memory before any of them spills.
     pub(crate) compact: bool,
     /// For tests: the rows of input after which a task of phase 1 acts as if the memory pool
@@ -178,6 +180,7 @@ impl Default for Tuning {
             null_keys: true,
             raw: true,
             split_rows: 16 << 10,
+            replay_bytes: 64 << 20,
             compact: true,
             fallback_after_rows: usize::MAX,
         }
@@ -871,7 +874,7 @@ pub(super) fn try_plan(agg: &AggregateExec, context: &TaskContext) -> Option<Fus
     if let Some(estimate) = estimate {
         let row_bytes = plan.stride() * 8;
         let bytes = estimate.rows.saturating_mul(row_bytes);
-        let (limit, window) = spill::limits(context, outputs);
+        let (limit, window) = spill::limits(context, outputs, plan.tuning.replay_bytes);
         let tasks = plan.input.output_partitioning().partition_count().max(1);
         plan.probe = estimate.probe_budget(
             tasks,
@@ -1962,6 +1965,16 @@ impl Shared {
         {
             agg.group_counts.record_fused_tries(agg, sent);
         }
+    }
+
+    /// Whether the pool, which refused memory during a batch, still would. A round may have
+    /// freed much since, or another query may have ended.
+    fn is_short(&self) -> bool {
+        let short = self.reservation.try_grow_optional(BLOCK_BYTES).is_err();
+        if !short {
+            self.reservation.shrink(BLOCK_BYTES);
+        }
+        short
     }
 
     /// Has the tasks free memory, after the pool refused some. Returns whether that will free
@@ -4690,10 +4703,8 @@ impl<const K: usize> Phase1<K> {
     /// then on has its rows sent on.
     fn turn(&mut self) {
         let was = self.fallback;
-        if !was && self.seen >= self.plan.tuning.fallback_after_rows {
-            self.over = true;
-        }
-        if self.over {
+        let forced = !was && self.seen >= self.plan.tuning.fallback_after_rows;
+        if forced || (self.over && self.shared.is_short()) {
             self.shared.free_memory();
         }
         self.spilling |= self.shared.spilling.load(Ordering::Acquire);
@@ -6640,19 +6651,30 @@ mod spill {
     use parking_lot::Mutex;
 
     use super::{
-        FusedPlan, INLINE_BYTES, PartBuf, Phase2, RecordBatch, Shared, string_bytes,
-        string_len,
+        FusedPlan, INLINE_BYTES, PartBuf, Partition, Phase2, RecordBatch, Shared,
+        string_bytes, string_len,
     };
+    use crate::coop::TimeSlice;
     use crate::metrics::{ExecutionPlanMetricsSet, SpillMetrics, Time};
     use crate::statistics::{StatisticsArgs, StatisticsContext};
 
     /// The pool limit and target size of one output's replay window, in bytes.
-    pub(super) fn limits(context: &TaskContext, outputs: usize) -> (usize, usize) {
+    pub(super) fn limits(
+        context: &TaskContext,
+        outputs: usize,
+        most: usize,
+    ) -> (usize, usize) {
         let limit = match context.memory_pool().memory_limit() {
             MemoryLimit::Finite(bytes) => bytes,
             _ => usize::MAX,
         };
-        (limit, (limit / 3 / outputs).clamp(128 << 10, 64 << 20))
+        (limit, share(limit, outputs).clamp(128 << 10, most))
+    }
+
+    /// The most that one of `outputs` holds of a file, with as much again for the tables and
+    /// batches of all of them, and for other operators.
+    fn share(limit: usize, outputs: usize) -> usize {
+        limit / 3 / outputs
     }
 
     pub(super) struct Spill {
@@ -6696,6 +6718,9 @@ mod spill {
         disk: Arc<DiskManager>,
         metrics: SpillMetrics,
         target: usize,
+        /// The largest file that is read whole if the pool has room for it: the rows of one that
+        /// is split are written again.
+        whole: usize,
         capacity: usize,
     }
 
@@ -6712,7 +6737,7 @@ mod spill {
             {
                 return None;
             }
-            let (limit, target) = limits(context, plan.outputs);
+            let (limit, target) = limits(context, plan.outputs, plan.tuning.replay_bytes);
             Some(Self {
                 layout: OnceLock::new(),
                 limit,
@@ -6722,6 +6747,7 @@ mod spill {
                     disk,
                     metrics: SpillMetrics::new(metrics, 0),
                     target,
+                    whole: share(limit, plan.outputs),
                     capacity: (limit / 8 / (2 * plan.partitions())).clamp(512, 64 << 10),
                 }),
             })
@@ -6797,6 +6823,7 @@ mod spill {
             let storage = Arc::clone(&self.storage);
             async_try_stream(move |mut emitter| async move {
                 let mut pending = vec![bucket];
+                let mut slice = TimeSlice::begin();
                 while let Some(mut bucket) = pending.pop() {
                     if bucket.writer.is_some() {
                         bucket = blocking(move || {
@@ -6811,10 +6838,23 @@ mod spill {
                         .map_err(std::io::Error::other)
                         .into_async_read();
                     let mut children = Children::default();
+                    let mut target = storage.target;
+                    // A frame is held twice while it is read.
+                    let room = bucket.bytes.saturating_add(bucket.max_frame);
+                    let mut reserved = 0;
+                    if room > target
+                        && room <= storage.whole
+                        && held.try_grow_optional(room).is_ok()
+                    {
+                        (target, reserved) = (room, room);
+                    }
                     while bucket.bytes != 0 {
-                        let mut window = Window::default();
+                        let mut window = Window {
+                            reserved,
+                            ..Default::default()
+                        };
                         while bucket.bytes != 0
-                            && (window.bytes < storage.target || window.rows < 2)
+                            && (window.bytes < target || window.rows < 2)
                         {
                             window.read(&plan, &mut bucket, &mut reader, &held).await?;
                         }
@@ -6838,6 +6878,8 @@ mod spill {
                             let timer = elapsed.timer();
                             let mut reducer =
                                 Phase2::for_output(Arc::clone(&plan), &held);
+                            let strings: usize =
+                                window.strings.iter().map(Vec::capacity).sum();
                             reducer.buffers = window
                                 .strings
                                 .into_iter()
@@ -6846,23 +6888,30 @@ mod spill {
                             reducer
                                 .buffers
                                 .sort_unstable_by_key(arrow::buffer::Buffer::as_ptr);
+                            let parts = reducer.partition(
+                                Partition::new(window.states, window.raw),
+                                None,
+                            );
+                            let mut left = strings
+                                + parts.iter().map(Partition::bytes).sum::<usize>();
+                            held.resize(left + reducer.bytes());
+                            timer.done();
                             let mut batches = vec![];
-                            reducer.reduce_window(
-                                window.states,
-                                window.raw,
-                                batch_size,
-                                &mut batches,
-                            )?;
-                            held.resize(window.bytes + reducer.bytes());
+                            for part in parts {
+                                let timer = elapsed.timer();
+                                left -= part.bytes();
+                                reducer.reduce(part, batch_size, &mut batches)?;
+                                held.resize(left + reducer.bytes());
+                                timer.done();
+                                for batch in batches.drain(..) {
+                                    emitter.emit(batch).await;
+                                }
+                                slice.give_way().await;
+                            }
+                            let timer = elapsed.timer();
                             reducer.flush(batch_size, &mut batches)?;
                             drop(reducer);
                             timer.done();
-                            held.resize(
-                                batches
-                                    .iter()
-                                    .map(RecordBatch::get_array_memory_size)
-                                    .sum(),
-                            );
                             for batch in batches {
                                 emitter.emit(batch).await;
                             }
@@ -7086,6 +7135,8 @@ mod spill {
         strings: Vec<Vec<u8>>,
         bytes: usize,
         rows: usize,
+        /// The bytes that stay reserved until it is read.
+        reserved: usize,
     }
 
     impl Window {
@@ -7120,7 +7171,7 @@ mod spill {
             }
             self.bytes += bytes;
             self.rows += rows;
-            held.resize(self.bytes + size);
+            held.resize(self.reserved.max(self.bytes + size));
             let mut data = vec![0; size];
             let mut strings = vec![0; length];
             reader.read_exact(&mut data).await?;
@@ -7166,6 +7217,7 @@ mod spill {
             }
             let buffers = if raw { &mut self.raw } else { &mut self.states };
             buffers.push(PartBuf {
+                bytes: words.capacity() * 8,
                 cur: words,
                 rows,
                 ..Default::default()
