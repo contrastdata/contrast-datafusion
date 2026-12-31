@@ -110,6 +110,17 @@ pub trait GroupColumn: Send + Sync {
     /// Builds a new array from the first `n` stored rows, shifting the
     /// remaining rows to the start of the builder
     fn take_n(&mut self, n: usize) -> ArrayRef;
+
+    /// Has equal values share their bytes if enough repeat, to hold the same rows in less
+    /// memory once it runs out; see [`GroupValues::share_repeated`]. Returns whether it did.
+    /// Does nothing by default.
+    fn share_repeated(&mut self, _room: &mut dyn FnMut(usize) -> bool) -> bool {
+        false
+    }
+
+    /// Has the values appended to this empty column share their bytes if equal, as those of the
+    /// column it follows did. Does nothing by default.
+    fn share_from_start(&mut self) {}
 }
 
 /// Determines if the nullability of the existing and new input array can be used
@@ -217,6 +228,9 @@ pub struct GroupValuesColumn<const STREAMING: bool> {
     /// [`GroupValuesRows`]: crate::aggregates::group_values::GroupValuesRows
     group_values: Vec<Box<dyn GroupColumn>>,
 
+    /// The columns whose equal values share their bytes since memory ran out
+    sharing_columns: Vec<usize>,
+
     /// reused buffer to store hashes
     hashes_buffer: Vec<u64>,
 
@@ -304,9 +318,20 @@ impl<const STREAMING: bool> GroupValuesColumn<STREAMING> {
             emit_group_index_list_buffer: Vec::new(),
             vectorized_operation_buffers: VectorizedOperationBuffers::default(),
             group_values,
+            sharing_columns: Vec::new(),
             hashes_buffer: Default::default(),
             random_state: crate::aggregates::AGGREGATION_HASH_SEED,
         })
+    }
+
+    /// Fresh columns to follow the current ones: those whose equal values shared their bytes
+    /// when memory ran out share them from the start.
+    fn next_group_columns(&self) -> Result<Vec<Box<dyn GroupColumn>>> {
+        let mut columns = Self::build_group_columns(&self.schema)?;
+        for &column in &self.sharing_columns {
+            columns[column].share_from_start();
+        }
+        Ok(columns)
     }
 
     /// Build one fresh [`GroupColumn`] per field in the schema.
@@ -1200,7 +1225,7 @@ impl<const STREAMING: bool> GroupValues for GroupValuesColumn<STREAMING> {
                 // so `build_group_columns` would only error here if some
                 // out-of-band schema mutation occurred — propagate it as
                 // a real Result rather than panicking.
-                let fresh = Self::build_group_columns(&self.schema)?;
+                let fresh = self.next_group_columns()?;
                 let group_values = mem::replace(&mut self.group_values, fresh);
 
                 group_values
@@ -1315,6 +1340,19 @@ impl<const STREAMING: bool> GroupValues for GroupValuesColumn<STREAMING> {
         true
     }
 
+    fn share_repeated(&mut self, room: &mut dyn FnMut(usize) -> bool) -> bool {
+        let mut any = false;
+        for (index, column) in self.group_values.iter_mut().enumerate() {
+            if column.share_repeated(room) {
+                any = true;
+                if !self.sharing_columns.contains(&index) {
+                    self.sharing_columns.push(index);
+                }
+            }
+        }
+        any
+    }
+
     fn shrink_to_fit(&mut self) {
         self.map.shrink_to_fit(|(hash, _)| *hash);
         // Scratch for one `intern` call.
@@ -1332,7 +1370,8 @@ impl<const STREAMING: bool> GroupValues for GroupValuesColumn<STREAMING> {
         // in `try_new`, so rebuilding cannot fail unless something else
         // mutated the schema out-of-band — surface that as a panic since
         // `clear_shrink` is infallible by trait signature.
-        self.group_values = Self::build_group_columns(&self.schema)
+        self.group_values = self
+            .next_group_columns()
             .expect("schema previously validated in try_new");
         self.map.clear_shrink(num_rows);
         self.hashes_buffer.clear();

@@ -18,7 +18,7 @@
 use arrow::array::{
     ArrayRef, Decimal32Array, Decimal64Array, Decimal256Array, DurationMicrosecondArray,
     Float16Array, Int32Array, IntervalMonthDayNanoArray, ListArray, StringArray,
-    UInt32Array,
+    StringViewArray, UInt32Array,
 };
 use arrow::buffer::OffsetBuffer;
 use arrow::compute::take;
@@ -1105,6 +1105,74 @@ fn bench_narrow_decimals(c: &mut Criterion) {
     }
 }
 
+/// Distinct `(name, id)` keys whose names of about 30 bytes come from `names` distinct ones: a
+/// report by product and customer. Prints the size of the groups.
+fn bench_repeated_strings(c: &mut Criterion) {
+    let mut group = c.benchmark_group("repeated_strings");
+    group.sample_size(10);
+    let schema: SchemaRef = Arc::new(Schema::new(vec![
+        Field::new("name", DataType::Utf8View, true),
+        Field::new("id", DataType::Int32, false),
+    ]));
+    for (groups, names) in [
+        (10_000, 10_000),
+        (100_000, 1_000),
+        (100_000, 100_000),
+        (1_000_000, 10_000),
+        (1_000_000, 100_000),
+        (1_000_000, 300_000),
+        (1_000_000, 1_000_000),
+    ] {
+        let batches: Vec<Vec<ArrayRef>> = (0..groups)
+            .step_by(DEFAULT_BATCH_SIZE)
+            .map(|start| {
+                let rows = start..(start + DEFAULT_BATCH_SIZE).min(groups);
+                // Visits the names in no order.
+                let name = |row: usize| (row * 7_919 + row / names) % names;
+                vec![
+                    Arc::new(StringViewArray::from_iter_values(
+                        rows.clone()
+                            .map(|row| format!("the name of product {:09}", name(row))),
+                    )) as ArrayRef,
+                    Arc::new(Int32Array::from_iter_values(rows.map(|row| row as i32))),
+                ]
+            })
+            .collect();
+        let intern = || {
+            let mut values =
+                GroupValuesColumn::<false>::try_new(Arc::clone(&schema)).unwrap();
+            let mut indices = vec![];
+            for batch in &batches {
+                values.intern(batch, &mut indices).unwrap();
+            }
+            values
+        };
+        println!(
+            "{groups} groups, {names} names: {} KiB",
+            intern().size() >> 10
+        );
+        group.bench_function(
+            BenchmarkId::new("intern", format!("{groups}/{names}")),
+            |b| b.iter(|| black_box(intern()).len()),
+        );
+        // What it costs, once memory runs out, to have equal names share their bytes.
+        let mut shared = intern();
+        shared.share_repeated(&mut |_| true);
+        println!("shared: {} KiB", shared.size() >> 10);
+        group.bench_function(
+            BenchmarkId::new("share", format!("{groups}/{names}")),
+            |b| {
+                b.iter_batched_ref(
+                    intern,
+                    |values| values.share_repeated(&mut |_| true),
+                    criterion::BatchSize::PerIteration,
+                )
+            },
+        );
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_issue_17850_regression,
@@ -1121,5 +1189,6 @@ criterion_group!(
     bench_list_int,
     bench_list_utf8,
     bench_narrow_decimals,
+    bench_repeated_strings
 );
 criterion_main!(benches);
