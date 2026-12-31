@@ -941,7 +941,8 @@ impl FileSource for ParquetSource {
                 if self.reverse_row_groups {
                     write!(f, ", reverse_row_groups=true")?;
                 }
-                if self.distinct_values {
+                // A scan with a filter reads every row.
+                if self.distinct_values && self.predicate.is_none() {
                     write!(f, ", distinct_values=true")?;
                 }
 
