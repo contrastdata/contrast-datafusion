@@ -1284,6 +1284,15 @@ impl ExternalSorter {
         if self.reservation.try_grow(size).is_ok() {
             return Ok(());
         }
+        // What a reclaim took comes back once it is written. Spilling meanwhile would write the
+        // little that fits beside it, over and over: hundreds of small files, all of which the
+        // final merge then reads at once.
+        if !self.reclaimed.is_empty() {
+            self.collect_reclaimed().await?;
+            if self.reservation.try_grow(size).is_ok() {
+                return Ok(());
+            }
+        }
         // Spill and try again. Nothing is buffered after the spill, so `input`
         // shares no buffers with a buffered batch.
         if !self.in_mem_batches.is_empty() {
@@ -3686,6 +3695,56 @@ mod tests {
                 assert_eq!(stopping.evaluations.load(Ordering::Relaxed), stop_at);
             }
         }
+        Ok(())
+    }
+
+    /// A sorter that is refused memory while a run that a reclaim took is written waits for
+    /// that memory, rather than spill what little fits beside it.
+    #[tokio::test]
+    async fn test_sorter_waits_for_its_reclaimed_run_before_it_spills() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+        let batch = |first: i32| {
+            let values = Int32Array::from_iter_values((first..first + 1024).rev());
+            RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(values)])
+        };
+        // Room for eight batches with their sorted copies.
+        let batches = 8;
+        let size = get_reserved_bytes_for_record_batch(&batch(0)?)?;
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_limit(batches * size, 1.0)
+            .build_arc()?;
+        let sorter = ExternalSorter::new(
+            0,
+            Arc::clone(&schema),
+            [PhysicalSortExpr::new_default(Arc::new(Column::new("a", 0)))].into(),
+            1024,
+            0,
+            0,
+            SpillCompression::Uncompressed,
+            &ExecutionPlanMetricsSet::new(),
+            Arc::clone(&runtime),
+        )?
+        .into_shared();
+        let reclaimer = Arc::clone(&sorter.lock().await.reclaimer);
+        for first in 0..batches as i32 {
+            sorter.lock().await.insert_batch(batch(first)?).await?;
+        }
+        assert_eq!(sorter.lock().await.spill_count(), 0);
+        assert!(reclaimer.reclaim(1) > 0);
+
+        // The run is not written yet and holds all memory.
+        for first in 0..batches as i32 {
+            sorter.lock().await.insert_batch(batch(first)?).await?;
+        }
+        let mut sorter = sorter.lock().await;
+        assert_eq!(sorter.spill_count(), 1);
+        assert_eq!(sorter.in_mem_batches.len(), batches);
+        let sorted = sorter.sort(1).await?;
+        drop(sorter);
+        let sorted = concat_batches(&schema, &crate::common::collect(sorted).await?)?;
+        assert_eq!(sorted.num_rows(), 2 * batches * 1024);
+        let sorted = as_primitive_array::<Int32Type>(sorted.column(0))?;
+        assert!(sorted.values().is_sorted());
         Ok(())
     }
 
