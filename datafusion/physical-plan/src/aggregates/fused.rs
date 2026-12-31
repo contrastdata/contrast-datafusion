@@ -3407,6 +3407,9 @@ struct Phase1<const K: usize> {
     /// task began in it.
     own: Option<Own>,
     began_own: bool,
+    /// How many rows sent straight to the partitions would outweigh
+    /// this task's sample of the partial aggregation.
+    recheck_after: Option<usize>,
     side: SideMap,
     /// Phase 1 of the rows with a null key column, from the first of them.
     nulls: Option<Box<dyn NullRows>>,
@@ -3481,6 +3484,7 @@ impl<const K: usize> Phase1<K> {
             judged: None,
             own: None,
             began_own: false,
+            recheck_after: None,
             side: HashMap::new(),
             nulls: None,
             metrics,
@@ -3834,8 +3838,13 @@ impl<const K: usize> Phase1<K> {
             return Ok(());
         };
         let bytes = states.get_array_memory_size();
-        if let Some(spill) = &self.shared.spill {
-            spill.observe_partial(own.rows, states.num_rows(), bytes);
+        if let Some(spill) = &self.shared.spill
+            && spill.observe_partial(own.rows, states.num_rows(), bytes)
+            && self.plan.string_offsets().next().is_none()
+        {
+            // Only fixed-width rows have comparable costs. For strings,
+            // keep using the byte budget in prefers_streaming().
+            self.recheck_after = Some(own.rows.max(OWN_FIRST_ROWS));
         }
         own.reservation.resize(bytes);
         let plan = Arc::clone(&self.plan);
@@ -4615,6 +4624,20 @@ impl<const K: usize> Phase1<K> {
     /// Whether, after a batch, the task is to send its rows on. It is from when the memory
     /// pool refuses it or another task, whenever it holds enough of them.
     fn sends(&mut self) -> bool {
+        // A reducing prefix can be followed by mostly unique keys.
+        // Once at least a sample's worth of rows have bypassed the
+        // table and make up most of the input, streaming would build
+        // new tables on little evidence that the groups fit. Evictions
+        // alone don't tell us this: hot keys may still be combining.
+        if let Some(rows) = self.recheck_after {
+            let passed = self.metrics.passed.value();
+            if passed >= rows && passed > self.seen / OWN_HIT_INVERSE {
+                self.recheck_after = None;
+                if let Some(spill) = &self.shared.spill {
+                    spill.invalidate_partial();
+                }
+            }
+        }
         if let Some(nulls) = &mut self.nulls {
             nulls.turn();
         }
@@ -6633,7 +6656,13 @@ mod spill {
         /// Estimate the final states from a reducing partial, allowing for unseen
         /// groups in inverse proportion to the observed duplicate rate. A small
         /// sample from another task must not override a larger estimate.
-        pub(super) fn observe_partial(&self, rows: usize, groups: usize, bytes: usize) {
+        /// Returns whether this task supplied a reducing sample.
+        pub(super) fn observe_partial(
+            &self,
+            rows: usize,
+            groups: usize,
+            bytes: usize,
+        ) -> bool {
             let duplicates = rows.saturating_sub(groups);
             if rows > 0 && duplicates >= rows.div_ceil(4) {
                 let bytes = (bytes as u128 * rows as u128).div_ceil(duplicates as u128);
@@ -6641,7 +6670,15 @@ mod spill {
                     usize::try_from(bytes).unwrap_or(usize::MAX),
                     Ordering::Relaxed,
                 );
+                return true;
             }
+            false
+        }
+
+        /// The early duplicate rate no longer bounds the size of the
+        /// final tables. A later sample must not restore the estimate.
+        pub(super) fn invalidate_partial(&self) {
+            self.partial_bytes.store(usize::MAX, Ordering::Relaxed);
         }
 
         pub(super) fn hand_over_strings(&self, bytes: usize) {
