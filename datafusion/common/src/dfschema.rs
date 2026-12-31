@@ -7,7 +7,7 @@
 
 use std::collections::HashSet;
 use std::fmt::Write as _;
-use std::fmt::{self, Display, Formatter};
+use std::fmt::{Display, Formatter};
 use std::hash::Hash;
 use std::sync::{Arc, LazyLock};
 
@@ -110,8 +110,8 @@ pub struct DFSchema {
     field_index: FieldIndex,
 }
 
-impl fmt::Debug for DFSchema {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+impl std::fmt::Debug for DFSchema {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         let Self {
             inner,
             field_qualifiers,
