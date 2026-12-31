@@ -11,6 +11,7 @@ use std::fmt;
 use std::fmt::{Debug, Formatter};
 use std::future::Future;
 use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use parking_lot::RwLock;
@@ -60,7 +61,7 @@ use datafusion_common::utils::{
     get_available_parallelism, memory::RecordBatchMemoryCounter,
 };
 use datafusion_common::{
-    DataFusionError, Result, assert_eq_or_internal_err, assert_or_internal_err,
+    DataFusionError, Result, assert_eq_or_internal_err, assert_or_internal_err, exec_err,
     internal_datafusion_err, unwrap_or_internal_err,
 };
 use datafusion_common_runtime::SpawnedTask;
@@ -349,9 +350,21 @@ type RunJob = (
 /// A reclaim runs on whichever thread asks for memory, which may work for another query or for
 /// none; what sorting and writing the run allocates and frees counts toward the sorter's query
 /// this way, as the task inherits what spawned it.
+///
+/// Writing a run waits for nothing, so aborting the task would let it finish the run after the
+/// sorter is gone, holding memory that a query run again needs; `stopped` ends it between two
+/// batches. It does not yield instead: a reclaim answers a shortage, and each yield lets other
+/// work, which may be asking for that memory, go before what frees it.
 struct RunWriter {
     jobs: tokio::sync::mpsc::UnboundedSender<RunJob>,
+    stopped: Arc<AtomicBool>,
     _task: SpawnedTask<()>,
+}
+
+impl Drop for RunWriter {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::Relaxed);
+    }
 }
 
 impl RunWriter {
@@ -359,12 +372,18 @@ impl RunWriter {
     fn start() -> Option<Self> {
         Handle::try_current().ok()?;
         let (jobs, mut queue) = tokio::sync::mpsc::unbounded_channel::<RunJob>();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&stopped);
         let task = SpawnedTask::spawn(async move {
             while let Some((run, batches, reservation, done)) = queue.recv().await {
-                let _ = done.send(run.write(batches, reservation).await);
+                let _ = done.send(run.write(batches, reservation, &stop).await);
             }
         });
-        Some(Self { jobs, _task: task })
+        Some(Self {
+            jobs,
+            stopped,
+            _task: task,
+        })
     }
 }
 
@@ -1265,6 +1284,15 @@ impl ExternalSorter {
         if self.reservation.try_grow(size).is_ok() {
             return Ok(());
         }
+        // What a reclaim took comes back once it is written. Spilling meanwhile would write the
+        // little that fits beside it, over and over: hundreds of small files, all of which the
+        // final merge then reads at once.
+        if !self.reclaimed.is_empty() {
+            self.collect_reclaimed().await?;
+            if self.reservation.try_grow(size).is_ok() {
+                return Ok(());
+            }
+        }
         // Spill and try again. Nothing is buffered after the spill, so `input`
         // shares no buffers with a buffered batch.
         if !self.in_mem_batches.is_empty() {
@@ -1409,28 +1437,60 @@ struct SortedRun {
 
 impl SortedRun {
     /// Sorts `batches` and writes them as one run, holding `reservation`, which is what they
-    /// held in the sorter, until written.
+    /// held in the sorter, until written; fails once `stopped` is set.
     async fn write(
         self,
         batches: Vec<RecordBatch>,
         reservation: MemoryReservation,
+        stopped: &Arc<AtomicBool>,
     ) -> Result<Option<SortedSpillFile>> {
-        // Each batch is sorted and its unsorted copy dropped in turn, so that sorting holds at
-        // most one batch more than the sorter did.
-        let mut sorted = Vec::with_capacity(batches.len());
-        for batch in batches {
+        let check = |stopped: &AtomicBool| {
+            if stopped.load(Ordering::Relaxed) {
+                return exec_err!("the sort that a run was written for has ended");
+            }
+            Ok(())
+        };
+        // As in `ExternalSorter::in_mem_sort_stream`, keys that only the lexicographic
+        // comparator can sort stay one run per batch.
+        let batches_per_run =
+            if self.expr.len() == 1 || sorts_by_rows(&self.expr, &self.schema)? {
+                batches.len().div_ceil(MAX_COALESCED_RUNS).max(1)
+            } else {
+                1
+            };
+        // The batches of each run are sorted and their unsorted copies dropped in turn, so
+        // that sorting holds little more than the sorter did: one batch, or with more than
+        // `MAX_COALESCED_RUNS` of them, about two in `MAX_COALESCED_RUNS`.
+        let mut sorted = Vec::with_capacity(batches.len().div_ceil(batches_per_run));
+        let mut batches = batches.into_iter();
+        while let Some(first) = batches.next() {
+            check(stopped)?;
+            let batch = if batches_per_run == 1 {
+                first
+            } else {
+                let run = std::iter::once(first)
+                    .chain(batches.by_ref().take(batches_per_run - 1))
+                    .collect::<Vec<_>>();
+                concat_batches(&self.schema, &run)?
+            };
             sorted.push(sort_batch(&batch, &self.expr, None)?);
         }
         let streams = sorted
             .into_iter()
-            .map(|batch| {
+            .map(|run| {
+                // The merge encodes the keys of a whole batch at once, so it gets a part
+                // of each run at a time.
+                let batch_size = self.batch_size;
+                let batches = (0..run.num_rows()).step_by(batch_size).map(move |start| {
+                    Ok(run.slice(start, batch_size.min(run.num_rows() - start)))
+                });
                 Box::pin(RecordBatchStreamAdapter::new(
                     Arc::clone(&self.schema),
-                    futures::stream::iter([Ok(batch)]),
+                    futures::stream::iter(batches),
                 )) as SendableRecordBatchStream
             })
             .collect();
-        let mut merged = StreamingMergeBuilder::new()
+        let merged = StreamingMergeBuilder::new()
             .with_streams(streams)
             .with_schema(Arc::clone(&self.schema))
             .with_expressions(&self.expr)
@@ -1439,6 +1499,11 @@ impl SortedRun {
             // The batches it merges are what `reservation` holds until the run is written.
             .with_bypass_mempool()
             .build()?;
+        let stop = Arc::clone(stopped);
+        let merged = merged.map(move |batch| check(&stop).and(batch));
+        let mut merged: SendableRecordBatchStream = Box::pin(
+            RecordBatchStreamAdapter::new(Arc::clone(&self.schema), merged),
+        );
         let run = self
             .spill_manager
             .spill_record_batch_stream_and_return_max_batch_stats(&mut merged, "Sorting")
@@ -2857,7 +2922,7 @@ mod tests {
     use crate::test::{assert_is_pending, make_partition};
     use crate::union::UnionExec;
     use crate::{collect, collect_partitioned};
-    use datafusion_expr::Operator;
+    use datafusion_expr::{ColumnarValue, Operator};
     use datafusion_physical_expr::expressions::BinaryExpr;
 
     use arrow::array::*;
@@ -3520,6 +3585,233 @@ mod tests {
         // Every byte the sorter and its runs held went back to the pool.
         drop(sorter);
         assert_eq!(runtime.memory_pool.reserved(), 0);
+        Ok(())
+    }
+
+    /// The column `a`, which sets `stopped` as it is evaluated for the `stop_at`th time.
+    #[derive(Debug)]
+    struct StoppingExpr {
+        evaluations: AtomicUsize,
+        stop_at: usize,
+        stopped: Arc<AtomicBool>,
+    }
+
+    impl PartialEq for StoppingExpr {
+        fn eq(&self, other: &Self) -> bool {
+            Arc::ptr_eq(&self.stopped, &other.stopped)
+        }
+    }
+
+    impl Eq for StoppingExpr {}
+
+    impl Hash for StoppingExpr {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            self.stop_at.hash(state);
+        }
+    }
+
+    impl fmt::Display for StoppingExpr {
+        fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+            write!(f, "StoppingExpr")
+        }
+    }
+
+    impl PhysicalExpr for StoppingExpr {
+        fn data_type(&self, _input_schema: &Schema) -> Result<DataType> {
+            Ok(DataType::Int32)
+        }
+
+        fn nullable(&self, _input_schema: &Schema) -> Result<bool> {
+            Ok(false)
+        }
+
+        fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
+            if self.evaluations.fetch_add(1, Ordering::Relaxed) + 1 == self.stop_at {
+                self.stopped.store(true, Ordering::Relaxed);
+            }
+            Ok(ColumnarValue::Array(Arc::clone(batch.column(0))))
+        }
+
+        fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> {
+            vec![]
+        }
+
+        fn with_new_children(
+            self: Arc<Self>,
+            _children: Vec<Arc<dyn PhysicalExpr>>,
+        ) -> Result<Arc<dyn PhysicalExpr>> {
+            Ok(self)
+        }
+
+        fn fmt_sql(&self, f: &mut Formatter<'_>) -> fmt::Result {
+            write!(f, "StoppingExpr")
+        }
+    }
+
+    /// The task that writes a sorter's reclaimed batches stops once the sorter is gone, while
+    /// it sorts them and while it merges them, and frees their memory.
+    #[tokio::test]
+    async fn test_dropped_sorter_stops_writing_reclaimed_batches() -> Result<()> {
+        let writer = RunWriter::start().unwrap();
+        let stopped = Arc::clone(&writer.stopped);
+        drop(writer);
+        assert!(stopped.load(Ordering::Relaxed));
+
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_limit(64 << 20, 1.0)
+            .build_arc()?;
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+        let runs = 4;
+        // Each of the runs is evaluated once to sort it, then in parts to merge it.
+        for stop_at in [2, runs + 1] {
+            let stopped = Arc::new(AtomicBool::new(false));
+            let stopping = Arc::new(StoppingExpr {
+                evaluations: AtomicUsize::new(0),
+                stop_at,
+                stopped: Arc::clone(&stopped),
+            });
+            let key = PhysicalSortExpr::new_default(Arc::clone(&stopping) as _);
+            let metrics = ExecutionPlanMetricsSet::new();
+            let run = SortedRun {
+                schema: Arc::clone(&schema),
+                expr: [key].into(),
+                batch_size: 64,
+                spill_manager: SpillManager::new(
+                    Arc::clone(&runtime),
+                    SpillMetrics::new(&metrics, 0),
+                    Arc::clone(&schema),
+                ),
+                metrics: BaselineMetrics::new(&metrics, 0),
+            };
+            let values = Arc::new(Int32Array::from_iter_values(0..256));
+            let batch = RecordBatch::try_new(Arc::clone(&schema), vec![values])?;
+            let reservation = MemoryConsumer::new("run").register(&runtime.memory_pool);
+            reservation.try_grow(1024)?;
+
+            let written = run.write(vec![batch; runs], reservation, &stopped).await;
+            assert!(written.is_err(), "stopped at {stop_at}");
+            assert_eq!(runtime.memory_pool.reserved(), 0);
+            if stop_at < runs {
+                assert_eq!(stopping.evaluations.load(Ordering::Relaxed), stop_at);
+            }
+        }
+        Ok(())
+    }
+
+    /// A sorter that is refused memory while a run that a reclaim took is written waits for
+    /// that memory, rather than spill what little fits beside it.
+    #[tokio::test]
+    async fn test_sorter_waits_for_its_reclaimed_run_before_it_spills() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+        let batch = |first: i32| {
+            let values = Int32Array::from_iter_values((first..first + 1024).rev());
+            RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(values)])
+        };
+        // Room for eight batches with their sorted copies.
+        let batches = 8;
+        let size = get_reserved_bytes_for_record_batch(&batch(0)?)?;
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_limit(batches * size, 1.0)
+            .build_arc()?;
+        let sorter = ExternalSorter::new(
+            0,
+            Arc::clone(&schema),
+            [PhysicalSortExpr::new_default(Arc::new(Column::new("a", 0)))].into(),
+            1024,
+            0,
+            0,
+            SpillCompression::Uncompressed,
+            &ExecutionPlanMetricsSet::new(),
+            Arc::clone(&runtime),
+        )?
+        .into_shared();
+        let reclaimer = Arc::clone(&sorter.lock().await.reclaimer);
+        for first in 0..batches as i32 {
+            sorter.lock().await.insert_batch(batch(first)?).await?;
+        }
+        assert_eq!(sorter.lock().await.spill_count(), 0);
+        assert!(reclaimer.reclaim(1) > 0);
+
+        // The run is not written yet and holds all memory.
+        for first in 0..batches as i32 {
+            sorter.lock().await.insert_batch(batch(first)?).await?;
+        }
+        let mut sorter = sorter.lock().await;
+        assert_eq!(sorter.spill_count(), 1);
+        assert_eq!(sorter.in_mem_batches.len(), batches);
+        let sorted = sorter.sort(1).await?;
+        drop(sorter);
+        let sorted = concat_batches(&schema, &crate::common::collect(sorted).await?)?;
+        assert_eq!(sorted.num_rows(), 2 * batches * 1024);
+        let sorted = as_primitive_array::<Int32Type>(sorted.column(0))?;
+        assert!(sorted.values().is_sorted());
+        Ok(())
+    }
+
+    /// A reclaimed run is written in order from few and from many batches, by keys that can
+    /// be compared as rows and by ones that cannot.
+    #[tokio::test]
+    async fn test_reclaimed_batches_are_written_in_order() -> Result<()> {
+        let runtime = Arc::new(RuntimeEnv::default());
+        let list = DataType::new_list(DataType::Int32, true);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("b", DataType::Int32, false),
+            Field::new("c", list, true),
+        ]));
+        let key = |name: &str| {
+            Ok::<_, DataFusionError>(PhysicalSortExpr::new_default(col(name, &schema)?))
+        };
+        let rows = 50;
+        for keys in [vec!["b"], vec!["a", "b"], vec!["a", "c", "b"]] {
+            for num_batches in [1, 3, 256, 257, 3 * MAX_COALESCED_RUNS as i32 + 5] {
+                let batches = (0..num_batches)
+                    .map(|batch| {
+                        let number = |row: i32| ((batch * rows + row) * 7919) % 100_003;
+                        let b = Int32Array::from_iter_values((0..rows).map(number));
+                        let a = Int32Array::from_iter_values(
+                            b.values().iter().map(|b| b % 7),
+                        );
+                        let c = ListArray::from_iter_primitive::<Int32Type, _, _>(
+                            b.values().iter().map(|b| Some(vec![Some(b % 3)])),
+                        );
+                        let columns: Vec<ArrayRef> =
+                            vec![Arc::new(a), Arc::new(b), Arc::new(c)];
+                        Ok(RecordBatch::try_new(Arc::clone(&schema), columns)?)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let expr = LexOrdering::new(
+                    keys.iter()
+                        .map(|name| key(name))
+                        .collect::<Result<Vec<_>>>()?,
+                )
+                .unwrap();
+                let mut expected = concat_batches(&schema, &batches)?;
+                expected = sort_batch(&expected, &expr, None)?;
+
+                let metrics = ExecutionPlanMetricsSet::new();
+                let spill_manager = SpillManager::new(
+                    Arc::clone(&runtime),
+                    SpillMetrics::new(&metrics, 0),
+                    Arc::clone(&schema),
+                );
+                let run = SortedRun {
+                    schema: Arc::clone(&schema),
+                    expr,
+                    batch_size: 64,
+                    spill_manager: spill_manager.clone(),
+                    metrics: BaselineMetrics::new(&metrics, 0),
+                };
+                let reservation =
+                    MemoryConsumer::new("run").register(&runtime.memory_pool);
+                let going = Arc::new(AtomicBool::new(false));
+                let file = run.write(batches, reservation, &going).await?.unwrap();
+                let written = spill_manager.read_spill_as_stream(file.file, None)?;
+                let written = crate::common::collect(written).await?;
+                assert!(written.iter().all(|batch| batch.num_rows() <= 64));
+                assert_eq!(concat_batches(&schema, &written)?, expected);
+            }
+        }
         Ok(())
     }
 
