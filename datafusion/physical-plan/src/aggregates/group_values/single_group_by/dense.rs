@@ -28,8 +28,28 @@ use half::f16;
 use std::mem::size_of;
 use std::sync::Arc;
 
-/// The most values a dense index spans, so that its 16 KiB of slots stay in the L1 cache.
-const MAX_DENSE_SPAN: u64 = 1 << 12;
+/// Up to 16 KiB of slots, use direct addressing even for a short batch.
+const L1_SPAN: u64 = 1 << 12;
+/// Before we know the number of distinct keys, allow four slots per
+/// possible group, up to one quarter of the small hash table's budget.
+const MAX_INITIAL_SPAN: u64 = (SMALL_TABLE_BYTES / 4 / size_of::<u32>()) as u64;
+
+fn span_limit(groups: usize) -> u64 {
+    (groups.saturating_mul(4) as u64).clamp(L1_SPAN, MAX_INITIAL_SPAN)
+}
+
+/// Vec can allocate at least four elements on its first push (eight for
+/// bytes), including after emission or shrink. Include both allocations.
+fn peak_elements<T>(capacity: usize, len: usize) -> usize {
+    let estimate = estimate_peak_capacity(capacity, len);
+    if capacity < len && len < 8 {
+        let minimum = if size_of::<T>() == 1 { 8 } else { 4 };
+        estimate.max(capacity + minimum)
+    } else {
+        estimate
+    }
+}
+
 /// The group of an empty slot in a dense index.
 const DENSE_EMPTY: u32 = u32::MAX;
 /// The most bytes of the linear-probing table, which stays in a core's cache:
@@ -41,14 +61,23 @@ const SMALL_TABLE_BYTES: usize = 1 << 20;
 const TABLE_EMPTY: usize = usize::MAX;
 
 /// An integer a dense index addresses by its distance above a base.
-pub(crate) trait DenseValue: HashValue + ArrowNativeTypeOp {
+pub(crate) trait DenseValue: HashValue + ArrowNativeTypeOp + Ord {
     /// The distance of this value above `base`, or `None` if it is below.
     fn offset_from(self, base: Self) -> Option<u64>;
+
+    /// Leave some room for keys below the smallest one seen so far.
+    fn below(self, distance: usize) -> Self;
 }
 
 macro_rules! dense_value {
     ($($t:ty),+) => {
         $(impl DenseValue for $t {
+            #[inline]
+            fn below(self, distance: usize) -> Self {
+                Self::try_from((self as i128).saturating_sub(distance as i128))
+                    .unwrap_or(Self::MIN)
+            }
+
             #[inline]
             fn offset_from(self, base: Self) -> Option<u64> {
                 (self as i128)
@@ -88,9 +117,9 @@ group_key!(
 
 /// A [`GroupValues`] storing a single column of integers.
 ///
-/// While the values span a small range, it finds the group of each by its
-/// distance above the smallest; once they span more, by hashing, which a
-/// value equal to the one before it skips.
+/// Indexes compact ranges by distance from a base key. For wider ranges,
+/// hashes keys and skips lookups for consecutive duplicates. Both indexes
+/// point into the same `values` vector, in order of first occurrence.
 pub(crate) struct GroupValuesDense<T: ArrowPrimitiveType> {
     /// The data type of the output array
     data_type: DataType,
@@ -102,11 +131,10 @@ pub(crate) struct GroupValuesDense<T: ArrowPrimitiveType> {
     values: Vec<T::Native>,
     /// The random state used to generate hashes
     random_state: RandomState,
-    /// The hashes of the values being interned
+    /// Per-row hashes or, for clustered input, exclusive run ends.
     hashes: Vec<u64>,
-    /// While the values span a small range, the group of each, found by its
-    /// distance above the smallest instead of by hashing. Once they span
-    /// more, `table` indexes them instead, for good.
+    /// A direct index for compact ranges. Otherwise `table` holds the
+    /// groups. We reconsider the range before growing the small table.
     dense: Option<DenseIndex<T::Native>>,
     /// The groups an earlier run reached, which the large table makes room for
     /// once the groups move to it.
@@ -132,29 +160,64 @@ where
     }
 
     /// Interns `array` by the dense index, widened to the batch's values if
-    /// need be. Returns false, leaving `groups` empty, once the values span
-    /// too much for it: the hash table indexes them from then on.
+    /// need be. On failure leaves `groups` empty for the hash path.
     fn intern_dense(
         &mut self,
         array: &PrimitiveArray<T>,
         groups: &mut Vec<usize>,
+        runs: bool,
     ) -> bool {
-        let Some(dense) = &mut self.dense else {
+        let dense = if let Some(dense) = &mut self.dense {
+            let bounds = if runs {
+                // A run has one key. Check its last row before writing any IDs,
+                // so an outlier can still send the whole batch to the hash path.
+                let mut lo = array.value(0);
+                let mut hi = lo;
+                for &end in &self.hashes {
+                    let key = array.value(end as usize - 1);
+                    lo = lo.min(key);
+                    hi = hi.max(key);
+                }
+                Some((lo, hi))
+            } else {
+                min(array).zip(max(array))
+            };
+            if let Some((lo, hi)) = bounds
+                && !dense.widen(
+                    lo,
+                    hi,
+                    self.values.len() + array.len() - array.null_count(),
+                    runs,
+                )
+            {
+                return false;
+            }
+            dense
+        } else if !runs
+            && let Table::Small(table) = &self.table
+            && table.len.saturating_add(array.len()) > table.slots.len() / 2
+            && let Some(index) = self.try_promote(array)
+        {
+            // The new index spans both the previous groups and this batch.
+            self.dense.insert(index)
+        } else {
             return false;
         };
-        if let (Some(lo), Some(hi)) = (min(array), max(array))
-            && !dense.widen(lo, hi)
-        {
-            self.dense = None;
-            self.rebuild_table();
-            return false;
-        }
         // Written in place rather than pushed: a push per row reads and
         // writes the vector's length through memory.
         let values = array.values();
         groups.resize(values.len(), 0);
         // The index's fields, in locals that the loop keeps in registers.
         let (base, slots) = (dense.base, dense.slots.as_mut_slice());
+        if runs {
+            let mut start = 0;
+            for &end in &self.hashes {
+                let group = dense_group(base, slots, values[start], &mut self.values);
+                groups[start..end as usize].fill(group);
+                start = end as usize;
+            }
+            return true;
+        }
         match array.nulls().filter(|nulls| nulls.null_count() > 0) {
             None => {
                 for (group, &value) in groups.iter_mut().zip(values.iter()) {
@@ -181,11 +244,11 @@ where
 
     /// Indexes the groups `values` holds, but the null group, afresh, in the
     /// small table while they fit it.
-    fn rebuild_table(&mut self) {
+    fn rebuild_table(&mut self, additional: usize) {
         let state = &self.random_state;
-        if GroupTable::<T::Native>::bytes_to_hold(self.values.len()) <= SMALL_TABLE_BYTES
-        {
-            let mut table = GroupTable::with_capacity(self.values.len());
+        let capacity = self.values.len() + additional;
+        if GroupTable::<T::Native>::bytes_to_hold(capacity) <= SMALL_TABLE_BYTES {
+            let mut table = GroupTable::with_capacity(capacity);
             for (group, &value) in self.values.iter().enumerate() {
                 if self.null_group != Some(group) {
                     table.find_or_insert(value, value.hash(state), group);
@@ -200,6 +263,59 @@ where
                 self.expected_groups,
             ));
         }
+    }
+
+    /// A short first batch can rule out direct addressing too early. When
+    /// the small hash table would be replaced anyway, reconsider using the
+    /// distinct groups already observed. Never poll a large table per batch.
+    #[inline(never)]
+    fn try_promote(
+        &mut self,
+        array: &PrimitiveArray<T>,
+    ) -> Option<DenseIndex<T::Native>> {
+        let seen = self.values.len() - usize::from(self.null_group.is_some());
+        // At a resize, the replacement small table would have at least
+        // four slots per existing key (at most half full before doubling).
+        // Spend at most 32 bytes per key, including on 32-bit targets, and
+        // stay under the small table limit even with the idle table.
+        let room = SMALL_TABLE_BYTES - GroupTable::<T::Native>::bytes_to_hold(0);
+        let budget = seen.saturating_mul(8).min(room / size_of::<u32>());
+        if seen < L1_SPAN as usize || array.null_count() == array.len() {
+            return None;
+        }
+        let (mut lo, mut hi) = (min(array)?, max(array)?);
+        // Reject a wide batch before walking the existing groups.
+        if hi.offset_from(lo)? >= budget as u64 {
+            return None;
+        }
+        let (batch_lo, batch_hi) = (lo, hi);
+        let mut overlaps = false;
+        for (group, &key) in self.values.iter().enumerate() {
+            if self.null_group == Some(group) {
+                continue;
+            }
+            // Disjoint runs, such as a monotonically growing key, will
+            // immediately outgrow a new index.
+            overlaps |= (batch_lo..=batch_hi).contains(&key);
+            lo = lo.min(key);
+            hi = hi.max(key);
+        }
+        let width = hi.offset_from(lo)?;
+        if !overlaps || width >= budget as u64 {
+            return None;
+        }
+        // Leave up to 1/16 of the span for new extrema. A promoted index
+        // can exceed MAX_INITIAL_SPAN and cannot grow further in that case.
+        let needed = width as usize + 1;
+        let slack = (budget - needed).min(needed / 16);
+        let base = lo.below(slack / 2);
+        self.table = Table::Small(GroupTable::with_capacity(0));
+        let mut dense = DenseIndex {
+            base,
+            slots: vec![DENSE_EMPTY; needed + slack],
+        };
+        dense.renumber(&self.values, self.null_group);
+        Some(dense)
     }
 
     /// Interns a batch without nulls whose values come in `runs` runs of equal
@@ -228,13 +344,8 @@ where
         }
         groups.resize(values.len(), 0);
         let mut start = 0;
-        while start < values.len() {
+        for end in self.hashes.iter().map(|&n| n as usize) {
             let value = values[start];
-            let end = start
-                + values[start..]
-                    .iter()
-                    .position(|other| !other.is_eq(value))
-                    .unwrap_or(values.len() - start);
             let hash = value.hash(state);
             let next_group = self.values.len();
             let group = match &mut self.table {
@@ -270,66 +381,83 @@ where
         assert_eq!(cols.len(), 1);
         groups.clear();
         let array = cols[0].as_primitive::<T>();
-        if self.intern_dense(array, groups) {
+
+        let runs = if array.null_count() == 0 {
+            record_runs(array.values(), &mut self.hashes)
+        } else {
+            None
+        };
+        if self.intern_dense(array, groups, runs.is_some()) {
             return Ok(());
         }
-
         let groups_after = self.values.len().saturating_add(array.len());
         if groups_after > u32::MAX as usize {
             return internal_err!("more than {} groups of one integer column", u32::MAX);
         }
-        if array.null_count() == 0
-            && let Some(runs) = long_runs(array.values())
-        {
+        if self.dense.take().is_some() {
+            // Include this batch when picking the replacement. Otherwise
+            // we may allocate two small tables in the same call.
+            self.rebuild_table(runs.unwrap_or(array.len()));
+        }
+        if let Some(runs) = runs {
             self.intern_runs(array.values(), runs, groups);
             return Ok(());
         }
 
-        let state = &self.random_state;
-        self.hashes.clear();
-        self.hashes
-            .extend(array.values().iter().map(|value| value.hash(state)));
-        groups.resize(array.len(), 0);
         if matches!(self.table, Table::Small(_))
             && GroupTable::<T::Native>::bytes_to_hold(groups_after) > SMALL_TABLE_BYTES
         {
-            // The groups outgrow the cache: they move to the large table.
             self.table = Table::Large(large_table(
                 &self.values,
                 self.null_group,
-                state,
+                &self.random_state,
                 self.expected_groups,
             ));
         }
-        let (values, null, hashes) =
-            (&mut self.values, &mut self.null_group, &self.hashes);
+        let state = &self.random_state;
+        groups.resize(array.len(), 0);
+        let (values, null) = (&mut self.values, &mut self.null_group);
         match &mut self.table {
             Table::Small(table) => {
                 // Room for every row to start a group.
                 table.reserve(array.len(), state);
+                // The small table stays in cache. Hash at lookup to skip
+                // repeated values and avoid a buffer of hashes per batch.
                 let mut last: Option<(T::Native, usize)> = None;
-                for (row, value) in array.iter().enumerate() {
-                    groups[row] = match (value, last) {
-                        (None, _) => null_group(null, values),
-                        (Some(value), Some((previous, group)))
-                            if previous.is_eq(value) =>
-                        {
-                            group
-                        }
-                        (Some(value), _) => {
-                            let next_group = values.len();
-                            let group =
-                                table.find_or_insert(value, hashes[row], next_group);
-                            if group == next_group {
-                                values.push(value);
-                            }
-                            last = Some((value, group));
-                            group
-                        }
-                    };
+                let mut lookup = |value, values: &mut Vec<T::Native>| {
+                    if let Some((previous, group)) = last
+                        && previous.is_eq(value)
+                    {
+                        return group;
+                    }
+                    let next = values.len();
+                    let group = table.find_or_insert(value, value.hash(state), next);
+                    if group == next {
+                        values.push(value);
+                    }
+                    last = Some((value, group));
+                    group
+                };
+                if array.null_count() == 0 {
+                    for (output, &value) in groups.iter_mut().zip(array.values().iter()) {
+                        *output = lookup(value, values);
+                    }
+                } else {
+                    for (output, value) in groups.iter_mut().zip(array.iter()) {
+                        *output = match value {
+                            None => null_group(null, values),
+                            Some(value) => lookup(value, values),
+                        };
+                    }
                 }
             }
             Table::Large(table) => {
+                // Only the large table needs future hashes for prefetching.
+                self.hashes.clear();
+                self.hashes
+                    .extend(array.values().iter().map(|value| value.hash(state)));
+                let hashes = &self.hashes;
+
                 let mut last: Option<(T::Native, usize)> = None;
                 for (row, value) in array.iter().enumerate() {
                     table.prefetch_ahead(hashes, row);
@@ -378,12 +506,35 @@ where
         // The table may index every value: it rebuilds from them once the dense
         // index gives up.
         let groups = self.values.len().saturating_add(num_rows);
+        // Only a large table stores a hash per row. Otherwise the same
+        // buffer holds at most one end per MIN_MEAN_RUN rows.
+        let scratch =
+            |len| peak_elements::<u64>(self.hashes.capacity(), len) * size_of::<u64>();
+        let ends = scratch(num_rows / MIN_MEAN_RUN);
+        let hashes = if matches!(self.table, Table::Large(_))
+            || GroupTable::<T::Native>::bytes_to_hold(groups) > SMALL_TABLE_BYTES
+        {
+            scratch(num_rows)
+        } else {
+            ends
+        };
+        let index_peak = match &self.dense {
+            None => self.table.size_to_hold(groups, self.expected_groups) + hashes,
+            Some(dense) => {
+                // Either widen alongside the old slots, or drop them and
+                // replace the idle table. Runs may need fewer slots, so
+                // budget for either table near the small/large crossover.
+                let widen =
+                    dense.size() + span_limit(groups) as usize * size_of::<u32>() + ends;
+                let rebuild =
+                    Table::<T::Native>::replacement_size(groups, self.expected_groups);
+                self.table.size() + widen.max(rebuild + hashes)
+            }
+        };
         size_of::<Self>()
-            + self.table.size_to_hold(groups)
-            + estimate_peak_capacity(self.values.capacity(), groups)
+            + index_peak
+            + peak_elements::<T::Native>(self.values.capacity(), groups)
                 * size_of::<T::Native>()
-            + estimate_peak_capacity(self.hashes.capacity(), num_rows) * size_of::<u64>()
-            + self.dense.as_ref().map_or(0, DenseIndex::size_to_widen)
     }
 
     fn size_to_reserve(&self, groups: usize) -> usize {
@@ -443,7 +594,7 @@ where
                 // The groups left are numbered from zero again.
                 match &mut self.dense {
                     Some(dense) => dense.renumber(&self.values, self.null_group),
-                    None => self.rebuild_table(),
+                    None => self.rebuild_table(0),
                 }
                 build_primitive(emitted, null_group)
             }
@@ -487,7 +638,7 @@ where
         // The groups left are indexed afresh in a table sized for them,
         // unless the dense index holds them.
         if self.dense.is_none() {
-            self.rebuild_table();
+            self.rebuild_table(0);
         }
     }
 
@@ -528,9 +679,9 @@ impl<N: Default> Default for DenseIndex<N> {
 }
 
 impl<N: DenseValue> DenseIndex<N> {
-    /// Widens the index to span `lo..=hi` too, at least doubling it; returns false
-    /// if that exceeds [`MAX_DENSE_SPAN`].
-    fn widen(&mut self, lo: N, hi: N) -> bool {
+    /// Grow geometrically within the budget for this batch. Keep the old
+    /// small-range budget until a value actually needs the larger index.
+    fn widen(&mut self, lo: N, hi: N, groups: usize, runs: bool) -> bool {
         let span = self.slots.len() as u64;
         // The new base, and how far the old one is above it.
         let (base, shift) = if span == 0 {
@@ -550,10 +701,17 @@ impl<N: DenseValue> DenseIndex<N> {
             return true;
         }
         let needed = top.saturating_add(1).max(shift.saturating_add(span));
-        if needed > MAX_DENSE_SPAN {
+        let limit = span_limit(groups);
+        if needed > limit {
             return false;
         }
-        let len = needed.max((span * 2).clamp(64, MAX_DENSE_SPAN)) as usize;
+        // Clustered batches have a cheaper hash lookup per run. Don't
+        // replace that path with a large direct index and a lookup per row.
+        if needed > L1_SPAN && runs {
+            return false;
+        }
+        let ceiling = if needed <= L1_SPAN { L1_SPAN } else { limit };
+        let len = needed.max((span * 2).clamp(64, ceiling)) as usize;
         let mut slots = vec![DENSE_EMPTY; len];
         let shift = shift as usize;
         slots[shift..shift + self.slots.len()].copy_from_slice(&self.slots);
@@ -587,11 +745,6 @@ impl<N: DenseValue> DenseIndex<N> {
     fn size(&self) -> usize {
         self.slots.capacity() * size_of::<u32>()
     }
-
-    /// The most bytes the index holds while it widens: its slots and the new ones.
-    fn size_to_widen(&self) -> usize {
-        self.size() + MAX_DENSE_SPAN as usize * size_of::<u32>()
-    }
 }
 
 /// The group of `value`, which is within the span of the dense index with
@@ -604,7 +757,11 @@ fn dense_group<N: DenseValue>(
     value: N,
     values: &mut Vec<N>,
 ) -> usize {
-    let index = value.offset_from(base).unwrap_or(u64::MAX) as usize;
+    // widen checked the extrema at full precision. Each distance fits in
+    // usize, so subtracting the low words modulo 2^usize::BITS gives the
+    // exact index, even across zero. Keep the slice bounds check below.
+    let index = value.as_usize().wrapping_sub(base.as_usize());
+    debug_assert_eq!(value.offset_from(base), Some(index as u64));
     let slot = &mut slots[index];
     if *slot == DENSE_EMPTY {
         *slot = values.len() as u32;
@@ -617,10 +774,10 @@ fn dense_group<N: DenseValue>(
 /// by run.
 const MIN_MEAN_RUN: usize = 8;
 
-/// The number of runs of equal values in `values`, if they are long enough on
-/// average to intern run by run. Eight rows spread over the batch are probed
-/// first, as the packed keys do, so that a batch without runs is not scanned.
-fn long_runs<N: ArrowNativeTypeOp>(values: &[N]) -> Option<usize> {
+/// Store the end of each run instead of a hash per row if runs average
+/// at least `MIN_MEAN_RUN` rows. Probe eight pairs first so random keys
+/// do not need another pass. Stop as soon as there are too many runs.
+fn record_runs<N: ArrowNativeTypeOp>(values: &[N], ends: &mut Vec<u64>) -> Option<usize> {
     let stride = values.len() / 8;
     if stride < 8
         || (0..8)
@@ -630,13 +787,33 @@ fn long_runs<N: ArrowNativeTypeOp>(values: &[N]) -> Option<usize> {
     {
         return None;
     }
-    let changes = values
-        .iter()
-        .zip(&values[1..])
-        .filter(|(previous, value)| !previous.is_eq(**value))
-        .count();
-    let runs = changes + 1;
-    (runs * MIN_MEAN_RUN <= values.len()).then_some(runs)
+    // A regular stride can hit the same position in every short run.
+    // Check a contiguous sample too before recording the whole batch.
+    if values.len() >= 128
+        && values[..128]
+            .windows(2)
+            .filter(|pair| !pair[0].is_eq(pair[1]))
+            .count()
+            > 128 / MIN_MEAN_RUN
+    {
+        return None;
+    }
+    ends.clear();
+    let mut offset = 0;
+    let cap = values.len() / MIN_MEAN_RUN;
+    while offset < values.len() {
+        if ends.len() == cap {
+            return None;
+        }
+        let key = values[offset];
+        let rest = &values[offset + 1..];
+        offset += 1 + rest
+            .iter()
+            .position(|x| !x.is_eq(key))
+            .unwrap_or(rest.len());
+        ends.push(offset as u64);
+    }
+    Some(ends.len())
 }
 
 /// The group of the null value, which becomes the next group if there is none.
@@ -681,9 +858,22 @@ impl<N: ArrowNativeTypeOp + HashValue> Table<N> {
         }
     }
 
+    /// Space for a replacement table. Even if one key per row would
+    /// need the large table, one per run may still fit the small one.
+    /// The large table also honors the previous run's group estimate.
+    fn replacement_size(groups: usize, expected: usize) -> usize {
+        let small = GroupTable::<N>::bytes_to_hold(groups);
+        if small <= SMALL_TABLE_BYTES {
+            return small;
+        }
+        let large = GroupHashTable::<(N, u32)>::default().size_to_hold(groups);
+        let prior = GroupHashTable::<(N, u32)>::size_for_capacity(expected);
+        large.max(prior).max(SMALL_TABLE_BYTES)
+    }
+
     /// The most bytes the table holds while it grows to hold `groups` values,
     /// moving to the large table if they do not fit the small one.
-    fn size_to_hold(&self, groups: usize) -> usize {
+    fn size_to_hold(&self, groups: usize, expected: usize) -> usize {
         match self {
             Table::Small(table)
                 if GroupTable::<N>::bytes_to_hold(groups) <= SMALL_TABLE_BYTES =>
@@ -691,7 +881,7 @@ impl<N: ArrowNativeTypeOp + HashValue> Table<N> {
                 table.size_to_hold(groups)
             }
             Table::Small(table) => {
-                table.size() + GroupHashTable::<(N, u32)>::default().size_to_hold(groups)
+                table.size() + Self::replacement_size(groups, expected)
             }
             Table::Large(table) => table.size_to_hold(groups),
         }
@@ -808,32 +998,12 @@ mod tests {
     use arrow::array::{ArrayRef, Int32Array, Int64Array};
     use arrow::datatypes::DataType;
     use datafusion_expr::EmitTo;
+    use indexmap::IndexSet;
     use std::sync::Arc;
-
-    #[derive(Default)]
-    struct Reference {
-        values: Vec<Option<i128>>,
-    }
-
-    impl Reference {
-        fn intern(&mut self, value: Option<i128>) -> usize {
-            match self.values.iter().position(|v| *v == value) {
-                Some(group) => group,
-                None => {
-                    self.values.push(value);
-                    self.values.len() - 1
-                }
-            }
-        }
-
-        fn emit(&mut self, n: usize) -> Vec<Option<i128>> {
-            self.values.drain(..n).collect()
-        }
-    }
 
     /// Interns `batches` (each sliced at an offset), emitting the first
     /// groups after every `emit_every` batches, and checks each step against
-    /// the [`Reference`]. Returns the group values.
+    /// an ordered set. Returns the group values.
     fn check<T: ArrowPrimitiveType>(
         data_type: DataType,
         batches: &[Vec<Option<T::Native>>],
@@ -844,27 +1014,33 @@ mod tests {
         T::Native: DenseValue,
     {
         let mut gv = GroupValuesDense::<T>::new(data_type);
-        let mut reference = Reference::default();
+        let mut reference = IndexSet::new();
         let mut groups = vec![];
         for (index, batch) in batches.iter().enumerate() {
             let mut padded = vec![None];
             padded.extend(batch.iter().copied());
             let array: ArrayRef =
                 Arc::new(PrimitiveArray::<T>::from_iter(padded).slice(1, batch.len()));
+            let limit = gv.size_to_intern(batch.len());
             gv.intern(&[array], &mut groups).unwrap();
+            assert!(gv.size() <= limit, "batch {index}");
             let expected: Vec<usize> = batch
                 .iter()
-                .map(|value| reference.intern(value.map(&widen)))
+                .map(|value| reference.insert_full(value.map(&widen)).0)
                 .collect();
             assert_eq!(groups, expected, "batch {index}");
-            assert_eq!(gv.len(), reference.values.len());
+            assert_eq!(gv.len(), reference.len());
             if emit_every > 0 && index % emit_every == emit_every - 1 {
                 let n = gv.len() / 3;
                 let emitted = gv.emit(EmitTo::First(n)).unwrap();
                 let emitted = emitted[0].as_primitive::<T>();
                 let emitted: Vec<Option<i128>> =
                     emitted.iter().map(|v| v.map(&widen)).collect();
-                assert_eq!(emitted, reference.emit(n), "emitted after batch {index}");
+                assert_eq!(
+                    emitted,
+                    reference.drain(..n).collect::<Vec<_>>(),
+                    "emitted after batch {index}"
+                );
             }
         }
         gv
@@ -886,6 +1062,237 @@ mod tests {
                     .collect()
             })
             .collect()
+    }
+
+    #[test]
+    fn reconsiders_before_resizing_a_small_hash_table() {
+        for batch in [256, 2048] {
+            let mut all = batches(65536 / batch, batch, -5000, 10000);
+            all[0][0] = None;
+            all[0][1] = Some(4999);
+            all[0][2] = Some(-5000);
+            let gv = check::<Int64Type>(DataType::Int64, &all, 0, i128::from);
+            assert!(gv.dense.is_some());
+            all.push(vec![None, Some(i64::MIN), Some(i64::MAX)]);
+            let gv = check::<Int64Type>(DataType::Int64, &all, 0, i128::from);
+            assert!(gv.dense.is_none());
+        }
+    }
+
+    #[test]
+    fn reconsiders_after_hashing_then_falls_back_on_an_outlier() {
+        for lo in [-50000, i64::MIN, i64::MAX - 100000] {
+            let mut all = batches(10, 8192, lo, 100000);
+            all[0][0] = None;
+            all[0][1] = Some(lo);
+            all[0][2] = Some(lo + 99999);
+            let gv = check::<Int64Type>(DataType::Int64, &all, 0, i128::from);
+            let index = gv.dense.expect("expected a second chance");
+            assert!(index.size() <= SMALL_TABLE_BYTES);
+            all.push(vec![Some(i64::MIN), Some(i64::MAX), None]);
+            let gv = check::<Int64Type>(DataType::Int64, &all, 0, i128::from);
+            assert!(gv.dense.is_none());
+        }
+    }
+
+    #[test]
+    fn promoted_index_renumbers_after_partial_emission() {
+        let mut data = batches(9, 8192, -50000, 100000);
+        data[0][..4].copy_from_slice(&[None, Some(0), Some(-50000), Some(49999)]);
+        // Drop the null group and a real zero, then re-intern both.
+        data.push(vec![
+            Some(0),
+            None,
+            Some(1),
+            Some(-50000),
+            None,
+            Some(49999),
+        ]);
+        let gv = check::<Int64Type>(DataType::Int64, &data, 9, i128::from);
+        assert!(gv.dense.is_some());
+        data.push(vec![Some(i64::MAX), Some(0), None]);
+        let gv = check::<Int64Type>(DataType::Int64, &data, 9, i128::from);
+        assert!(gv.dense.is_none());
+    }
+
+    #[test]
+    fn only_large_tables_materialize_hashes_for_unclustered_keys() -> Result<()> {
+        let mut gv = GroupValuesDense::<Int64Type>::new(DataType::Int64);
+        let mut ids = vec![];
+        for batch in 0..5 {
+            let rows = (batch * 8192..(batch + 1) * 8192).map(|k| k * 1_000_003);
+            let input: ArrayRef = Arc::new(Int64Array::from_iter_values(rows));
+            let limit = gv.size_to_intern(input.len());
+            gv.intern(&[input], &mut ids)?;
+            assert!(gv.size() <= limit);
+            assert_eq!(gv.hashes.len(), if batch < 4 { 0 } else { 8192 });
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn short_runs_after_long_runs_reuse_the_hash_buffer() {
+        let mut data = Vec::new();
+        for width in [8, 4, 2, 9, 1, 64] {
+            data.push((0..8192).map(|i| Some((i / width) * 1_000_000)).collect());
+        }
+        let gv = check::<Int64Type>(DataType::Int64, &data, 3, i128::from);
+        assert!(gv.dense.is_none());
+    }
+
+    #[test]
+    fn long_runs_after_mixed_batches_preserve_first_seen_ids() {
+        for span in [16000, 100000] {
+            let mut data = batches(9, 8192, 0, span);
+            data[0][0] = Some(0);
+            data[0][1] = Some(span - 1);
+            let mut runs = vec![Some(0); 257];
+            runs.extend(vec![Some(span - 1); 5000]);
+            runs.extend(vec![Some(1); 511]);
+            runs.push(Some(2));
+            data.push(runs);
+            let gv = check::<Int64Type>(DataType::Int64, &data, 0, i128::from);
+            assert!(gv.dense.is_some());
+        }
+    }
+
+    #[test]
+    fn late_run_outlier_preserves_ids_for_the_whole_batch() {
+        let mut first: Vec<_> = (0..8192).map(|i| Some(i % 2 * 15000)).collect();
+        first[0] = None;
+        for outlier in [i64::MIN, i64::MAX] {
+            let mut runs = vec![Some(2); 511];
+            runs.extend(vec![Some(0); 5000]);
+            runs.extend(vec![Some(3); 513]);
+            runs.push(Some(outlier));
+            let data = [
+                first.clone(),
+                runs,
+                vec![Some(2), None, Some(outlier), Some(3)],
+            ];
+            let gv = check::<Int64Type>(DataType::Int64, &data, 0, i128::from);
+            assert!(gv.dense.is_none());
+        }
+    }
+
+    #[test]
+    fn sparse_and_sequential_keys_stay_hashed() {
+        for span in [1000000, 10000000] {
+            let data = batches(8, 8192, 0, span);
+            let gv = check::<Int64Type>(DataType::Int64, &data, 0, i128::from);
+            assert!(gv.dense.is_none());
+        }
+        let data = (0..10)
+            .map(|i| (0..8192).map(|k| Some(i * 8192 + k)).collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        let gv = check::<Int64Type>(DataType::Int64, &data, 0, i128::from);
+        assert!(gv.dense.is_none());
+    }
+
+    #[test]
+    fn dense_offsets_across_word_boundaries_and_extremes() {
+        use arrow::array::types::Decimal128Type;
+
+        let data_type = DataType::Decimal128(38, 0);
+        for lo in [-(1_i128 << 90), -3000, (1_i128 << 90) - 3000] {
+            let mut all = vec![(0..2048).map(|i| Some(lo + i * 3)).collect::<Vec<_>>()];
+            all[0][13] = None;
+            all.push(vec![Some(lo), None, Some(lo + 6141)]);
+            let gv = check::<Decimal128Type>(data_type.clone(), &all, 0, |v| v);
+            assert!(gv.dense.is_some());
+            all.push(vec![Some(i128::MIN), None, Some(i128::MAX)]);
+            let gv = check::<Decimal128Type>(data_type.clone(), &all, 2, |v| v);
+            assert!(gv.dense.is_none());
+        }
+    }
+
+    #[test]
+    fn one_row_after_shrink_and_prior_group_estimate_are_reserved() -> Result<()> {
+        use arrow::array::types::Decimal128Type;
+        let mut gv = GroupValuesDense::<Decimal128Type>::new(DataType::Decimal128(38, 0));
+        let mut groups = vec![];
+        for rows in [vec![0, 1_000_000], vec![1], (0..16384).collect()] {
+            let input: ArrayRef =
+                Arc::new(PrimitiveArray::<Decimal128Type>::from_iter_values(rows));
+            let limit = gv.size_to_intern(input.len());
+            gv.intern(&[input], &mut groups)?;
+            assert!(gv.size() <= limit);
+            if gv.len() == 2 {
+                gv.emit(EmitTo::All)?;
+                gv.shrink_to_fit();
+                gv.reserve_groups(70000);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn medium_span_preserves_group_order_across_nulls_emission_and_fallback() {
+        let mut all = batches(3, 2048, -3400, 7000);
+        // Hit both boundaries, including the null group's placeholder value.
+        all[0][0..4].copy_from_slice(&[None, Some(0), Some(-3400), Some(3599)]);
+        let gv = check::<Int64Type>(DataType::Int64, &all, 2, i128::from);
+        assert!(gv.dense.is_some());
+        all.push(vec![None, Some(i64::MAX), Some(i64::MIN), Some(0)]);
+        all.push(all[1].clone());
+        let gv = check::<Int64Type>(DataType::Int64, &all, 2, i128::from);
+        assert!(gv.dense.is_none());
+    }
+
+    #[test]
+    fn larger_index_is_bounded_by_rows_cache_and_run_length() -> Result<()> {
+        for (rows, span, expected) in [
+            (8, L1_SPAN, true),
+            (8, L1_SPAN + 1, false),
+            (2048, 8192, true),
+            (2048, 8193, false),
+            (16384, MAX_INITIAL_SPAN, true),
+            (16384, MAX_INITIAL_SPAN + 1, false),
+        ] {
+            let mut gv = GroupValuesDense::<UInt64Type>::new(DataType::UInt64);
+            let input: ArrayRef =
+                Arc::new(PrimitiveArray::<UInt64Type>::from_iter_values(
+                    (0..rows).map(|i| u64::MAX - (i % 2) * (span - 1)),
+                ));
+            let before = gv.size_to_intern(input.len());
+            let mut groups = vec![];
+            gv.intern(&[input], &mut groups)?;
+            assert_eq!(gv.dense.is_some(), expected);
+            assert!(gv.size() <= before);
+            assert!(groups.iter().enumerate().all(|(i, &g)| g == i % 2));
+        }
+        for nulls in [false, true] {
+            let input: ArrayRef = Arc::new(Int64Array::from_iter((0..8192).map(|i| {
+                if nulls && i > 1 {
+                    None
+                } else if i == 0 {
+                    Some(-5000)
+                } else {
+                    Some(5000)
+                }
+            })));
+            let mut gv = GroupValuesDense::<Int64Type>::new(DataType::Int64);
+            gv.intern(&[input], &mut vec![])?;
+            assert!(gv.dense.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn medium_index_growth_is_reserved_before_interning() -> Result<()> {
+        let mut gv = GroupValuesDense::<Int64Type>::new(DataType::Int64);
+        for start in [0, -100, 12000, 0, 1000000] {
+            let input: ArrayRef =
+                Arc::new(Int64Array::from_iter_values(start..start + 8192));
+            let estimate = gv.size_to_intern(input.len());
+            let old_slots = gv.dense.as_ref().map_or(0, DenseIndex::size);
+            gv.intern(&[input], &mut vec![])?;
+            assert!(
+                gv.size() + if gv.dense.is_some() { old_slots } else { 0 } <= estimate
+            );
+            assert_eq!(gv.dense.is_some(), start != 1000000);
+        }
+        Ok(())
     }
 
     #[test]
