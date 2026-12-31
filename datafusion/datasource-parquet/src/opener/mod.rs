@@ -784,6 +784,9 @@ impl DecoderReadPlans {
                     filter_schema,
                     file_metadata,
                     &prepared.projection.column_indices(),
+                    prepared
+                        .limit
+                        .is_some_and(|limit| limit <= prepared.batch_size),
                     recording_predicate,
                     |predicate, around| match around {
                         None => row_filter_context(predicate, false),
@@ -4345,6 +4348,78 @@ mod test {
         }
         let stream = open_file(&builder.build(), file).await.unwrap();
         count_batches_and_rows(stream).await.1
+    }
+
+    /// A filter that keeps many rows does not pay while decoding a whole file,
+    /// but there it lets the decoder count a small limit and read only the
+    /// pages with the rows it needs.
+    #[tokio::test]
+    async fn test_adaptive_row_filters_read_no_pages_beyond_a_small_limit() {
+        const ROWS: i32 = 20_000;
+        let tags = arrow::array::Int32Array::from_iter_values((0..ROWS).map(|i| i % 3));
+        let bodies = arrow::array::StringArray::from_iter_values(
+            (0..ROWS).map(|i| format!("{:032x}", i as u128 * 0x9e37_79b9_7f4a_7c15)),
+        );
+        let batch = RecordBatch::try_from_iter([
+            ("tag", Arc::new(tags) as ArrayRef),
+            ("body", Arc::new(bodies) as ArrayRef),
+        ])
+        .unwrap();
+        let schema = batch.schema();
+        let props = WriterProperties::builder()
+            .set_dictionary_enabled(false)
+            .set_data_page_row_count_limit(1000)
+            .set_write_batch_size(1000)
+            .set_statistics_enabled(EnabledStatistics::Page)
+            .build();
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let data_len = write_parquet_batches(
+            Arc::clone(&store),
+            "test.parquet",
+            vec![batch],
+            Some(props),
+        )
+        .await;
+        let scan = |filter: Expr, limit: Option<usize>| {
+            let (store, schema) = (Arc::clone(&store), Arc::clone(&schema));
+            async move {
+                let metrics = ExecutionPlanMetricsSet::new();
+                let mut builder = ParquetMorselizerBuilder::new()
+                    .with_store(store)
+                    .with_schema(Arc::clone(&schema))
+                    .with_projection_indices(&[0, 1])
+                    .with_predicate(logical2physical(&filter, &schema))
+                    .with_enable_page_index(true)
+                    .with_adaptive_row_filters(true)
+                    .with_metrics(metrics.clone());
+                if let Some(limit) = limit {
+                    builder = builder.with_limit(limit);
+                }
+                let file = PartitionedFile::new(
+                    "test.parquet".to_string(),
+                    u64::try_from(data_len).unwrap(),
+                );
+                let stream = open_file(&builder.build(), file).await.unwrap();
+                let (_, rows) = count_batches_and_rows(stream).await;
+                (rows, counter_metric_value(&metrics, "bytes_scanned"))
+            }
+        };
+
+        let common = || col("tag").not_eq(lit(1));
+        let (rows, all) = scan(common(), None).await;
+        assert_eq!(rows, 13_333);
+        let (rows, read) = scan(common(), Some(10)).await;
+        assert_eq!(rows, 10);
+        // The tags, and one of the twenty pages of the eight times wider bodies.
+        assert!(read * 4 < all, "read {read} of {all} bytes");
+        let both = common().and(col("body").like(lit("%a%")));
+        assert_eq!(scan(both, Some(10)).await.0, 10);
+        // Fewer rows pass than the limit allows.
+        let few = col("tag").eq(lit(0)).and(col("body").lt(lit("00000000")));
+        assert_eq!(
+            scan(few.clone(), Some(100)).await.0,
+            scan(few, None).await.0
+        );
     }
 
     #[tokio::test]
