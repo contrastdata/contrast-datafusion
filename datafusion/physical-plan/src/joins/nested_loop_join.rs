@@ -56,7 +56,6 @@ use arrow::compute::{
 use arrow::datatypes::{Schema, SchemaRef};
 use arrow::error::ArrowError;
 use arrow::record_batch::RecordBatch;
-use arrow::util::bit_iterator::BitIndexIterator;
 use arrow_schema::DataType;
 use datafusion_common::cast::as_boolean_array;
 use datafusion_common::config::ConfigOptions;
@@ -1675,10 +1674,9 @@ impl LeftSpillData {
 
     /// Record the matches of a finished chunk, whose first row is the
     /// `row_offset`-th row of the spill file.
-    fn merge_visited(&self, row_offset: usize, chunk_visited: &BooleanBufferBuilder) {
+    fn merge_visited(&self, row_offset: usize, chunk_visited: &BooleanBuffer) {
         let mut visited = self.visited.lock();
-        for idx in BitIndexIterator::new(chunk_visited.as_slice(), 0, chunk_visited.len())
-        {
+        for idx in chunk_visited.set_indices() {
             visited.set_bit(row_offset + idx, true);
         }
     }
@@ -2983,11 +2981,10 @@ impl NestedLoopJoinStream {
         };
 
         if need_produce_result_in_final(self.join_type) {
-            left_data.visited.with_bitmap(|bitmap| {
-                active
-                    .left_spill
-                    .merge_visited(active.chunk_row_offset, bitmap)
-            });
+            let chunk = left_data.visited.slice(0..left_data.batch().num_rows());
+            active
+                .left_spill
+                .merge_visited(active.chunk_row_offset, &chunk);
         }
         active.chunk_row_offset += left_data.batch().num_rows();
         // Let go of the chunk before reporting, so that its memory is free by
@@ -3987,12 +3984,8 @@ impl NestedLoopJoinStream {
         let left_batch_sliced =
             left_data.batch().slice(start_idx, end_idx - start_idx)?;
 
-        let bitmap_sliced = left_data.visited.with_bitmap(|bitmap| {
-            BooleanBuffer::collect_bool(end_idx - start_idx, |i| {
-                bitmap.get_bit(start_idx + i)
-            })
-        });
-        let bitmap_sliced = BooleanArray::new(bitmap_sliced, None);
+        let bitmap_sliced =
+            BooleanArray::new(left_data.visited.slice(start_idx..end_idx), None);
 
         let right_schema = self
             .right_data
