@@ -900,6 +900,16 @@ pub(super) fn try_plan(agg: &AggregateExec, context: &TaskContext) -> Option<Fus
         if has_decimal && !estimate.fuse_decimal(outputs, row_bytes, window) {
             return None;
         }
+        // When the key is estimated to be unique, aggregating the partitions
+        // again cannot save space and can expand raw rows into wider states.
+        // A product of distinct counts can easily overestimate the number of
+        // groups for correlated columns. Only use a single column's estimate.
+        if plan.group_exprs.len() == 1
+            && estimate.rows > 0
+            && estimate.groups == Some(estimate.rows)
+        {
+            plan.tuning.compact = false;
+        }
         plan.sub_bits = sub_partition_bits(outputs, sub_bits, bytes, window);
     }
     plan.local_slots = plan.table_slots();

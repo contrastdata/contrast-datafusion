@@ -888,6 +888,7 @@ fn fused_filters_require_evidence_of_many_groups() -> Result<()> {
         (None, false),
         (Some(10), false),
         (Some(150_000), false),
+        (Some(3_000_000), true),
         (Some(6_000_000), true),
     ] {
         let statistics = Statistics {
@@ -909,11 +910,11 @@ fn fused_filters_require_evidence_of_many_groups() -> Result<()> {
                 2,
                 vec![filter],
             )?;
-            assert_eq!(
-                super::try_plan(&plan, &task).is_some(),
-                expected,
-                "{groups:?}"
-            );
+            let fused = super::try_plan(&plan, &task);
+            assert_eq!(fused.is_some(), expected, "{groups:?}");
+            if let Some(plan) = fused {
+                assert_eq!(plan.tuning.compact, groups != Some(6_000_000), "{groups:?}");
+            }
         }
     }
     Ok(())
