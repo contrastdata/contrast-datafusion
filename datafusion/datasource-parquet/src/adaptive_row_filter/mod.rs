@@ -177,6 +177,11 @@ impl AdaptiveRowFilters {
     /// decoding, in the order to evaluate them, with a predicate and the
     /// conjunction after it if it goes in between.
     ///
+    /// A scan that `ends_early`, after a few rows, evaluates its static
+    /// conjuncts while decoding whether or not they would pay over a whole
+    /// file, if they are all it evaluates: the decoder then counts the rows
+    /// they keep toward the limit, and reads no pages beyond it.
+    ///
     /// With a `recording` predicate, the file notes the rows its static
     /// conjuncts keep where its order of evaluation lets it: see
     /// [`FileFilters::records`].
@@ -186,6 +191,7 @@ impl AdaptiveRowFilters {
         file_schema: &SchemaRef,
         metadata: &ParquetMetaData,
         projected: &[usize],
+        ends_early: bool,
         recording: Option<P>,
         mut row_filter: impl FnMut(
             &Arc<dyn PhysicalExpr>,
@@ -206,6 +212,7 @@ impl AdaptiveRowFilters {
             &conjunction(conjuncts.to_vec()),
             file_schema,
             projected,
+            ends_early,
             |roots| {
                 root_column_bytes(roots, metadata) as f64
                     / metadata.file_metadata().num_rows().max(1) as f64
@@ -307,12 +314,13 @@ impl AdaptiveRowFilters {
 
     /// Where the next file evaluates the conjuncts of `predicate`, of which the scan
     /// outputs the `projected` file columns; `column_bytes` gives the compressed
-    /// bytes a row of file columns takes.
+    /// bytes a row of file columns takes. See [`Self::file_filters`] for `ends_early`.
     fn place_in_file(
         &self,
         predicate: &Arc<dyn PhysicalExpr>,
         file_schema: &Schema,
         projected: &[usize],
+        ends_early: bool,
         column_bytes: impl Fn(&[usize]) -> f64,
     ) -> PlacedConjuncts {
         let files = self.files.fetch_add(1, Ordering::Relaxed);
@@ -326,6 +334,10 @@ impl AdaptiveRowFilters {
             }
         }
         let mut placed = PlacedConjuncts::default();
+        if ends_early && dynamic.is_empty() && !fixed.iter().any(|c| is_volatile(c)) {
+            placed.place_all_while_decoding(fixed, &self.counts, files, &column_bytes);
+            return placed;
+        }
         placed.place_static(
             fixed,
             file_schema,
@@ -349,6 +361,35 @@ impl AdaptiveRowFilters {
 }
 
 impl PlacedConjuncts {
+    /// Places the static conjuncts `fixed` while decoding, to the end of the
+    /// file, for a scan that ends after a few rows. What they keep is still
+    /// counted, as it orders them.
+    fn place_all_while_decoding(
+        &mut self,
+        fixed: Vec<&Arc<dyn PhysicalExpr>>,
+        counts: &Mutex<HashMap<Key, Arc<Counts>>>,
+        files: u64,
+        column_bytes: &impl Fn(&[usize]) -> f64,
+    ) {
+        let mut all_counts = counts.lock();
+        for conjunct in fixed {
+            let key = Key::Static(hash(conjunct));
+            let counts = sampled(&mut all_counts, key, false, 0, files)
+                .unwrap_or_else(|| Arc::clone(&all_counts[&key]));
+            let cost = counts.nanos_per_rejected_row(column_bytes(&columns(conjunct)));
+            self.static_row_filters.push(StaticRowFilter {
+                while_decoding: Arc::new(CountedExpr::new(
+                    Arc::clone(conjunct),
+                    counts,
+                    None,
+                )),
+                after_decoding: None,
+                conjunct: Arc::clone(conjunct),
+                cost,
+            });
+        }
+    }
+
     /// Places the static conjuncts `fixed`. One is evaluated while
     /// decoding if the rows it rejects spare decoding output columns that no static
     /// conjunct reads, or the other conjuncts' columns where those outweigh its
@@ -1054,7 +1095,7 @@ mod tests {
             projected: &[usize],
             column_bytes: impl Fn(&[usize]) -> f64,
         ) -> PlacedConjuncts {
-            self.place_in_file(predicate, &schema(), projected, column_bytes)
+            self.place_in_file(predicate, &schema(), projected, false, column_bytes)
         }
     }
 
@@ -1485,6 +1526,7 @@ mod tests {
                     &schema,
                     builder.metadata(),
                     &[0, 1],
+                    false,
                     Some(Box::new(recording) as Box<dyn ArrowPredicate>),
                     |predicate, around| {
                         let predicates = |expr: &Arc<dyn PhysicalExpr>| {
@@ -1933,7 +1975,7 @@ mod tests {
         };
         let filters = AdaptiveRowFilters::default();
         let place = |payload| {
-            filters.place_in_file(&predicate, &schema, &[0, 1], |columns| {
+            filters.place_in_file(&predicate, &schema, &[0, 1], false, |columns| {
                 columns
                     .iter()
                     .map(|&i| if i == 0 { 0.125 } else { payload })
@@ -1983,7 +2025,7 @@ mod tests {
         ));
         let early = |expr: &Arc<dyn PhysicalExpr>, projected: &[usize]| {
             filters
-                .place_in_file(expr, &schema, projected, |cols| {
+                .place_in_file(expr, &schema, projected, false, |cols| {
                     cols.iter().map(|&i| if i == 0 { 0.1 } else { 1.0 }).sum()
                 })
                 .static_row_filters
@@ -2032,7 +2074,7 @@ mod tests {
         let filters = AdaptiveRowFilters::default();
         let sizes =
             |cols: &[usize]| cols.iter().map(|&col| [0.125, 0.25, 4.0][col]).sum();
-        let file = filters.place_in_file(&predicate, &schema, &[0, 1, 2], sizes);
+        let file = filters.place_in_file(&predicate, &schema, &[0, 1, 2], false, sizes);
         assert_eq!(file.static_row_filters.len(), 1);
         assert_eq!(file.after_decoding.len(), 1);
         assert!(Arc::ptr_eq(&file.static_row_filters[0].conjunct, &id));
@@ -2047,7 +2089,7 @@ mod tests {
             .counts
             .lock()
             .insert(Key::Static(hash(&tag)), counts);
-        let file = filters.place_in_file(&tag, &schema, &[2], sizes);
+        let file = filters.place_in_file(&tag, &schema, &[2], false, sizes);
         assert_eq!(file.static_row_filters.len(), 1);
     }
 
