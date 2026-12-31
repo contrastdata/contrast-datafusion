@@ -11,14 +11,15 @@
 //! view of its dictionary entry, so the distinct views of such a batch are its
 //! dictionary.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::hint::select_unpredictable;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use arrow::array::{Array, ArrayRef, AsArray, UInt32Array};
+use arrow::array::{Array, ArrayRef, AsArray, UInt32Array, downcast_primitive_array};
 use arrow::buffer::NullBuffer;
 use arrow::compute::take;
-use arrow::datatypes::DataType;
+use arrow::datatypes::{DataType, ToByteSlice};
 use datafusion_common::Result;
 
 /// The rows after which an array is given up if fewer than one in
@@ -108,6 +109,105 @@ pub fn distinct_view_counts(
     };
     counts.truncate(rows.len());
     Ok(Some(take(array, &UInt32Array::from(rows), None)?))
+}
+
+/// The most columns [`distinct_rows`] tells the rows of apart by.
+const MAX_COLUMNS: usize = 4;
+
+/// The word of a null row in [`row_words`]: no view, as no value is that long, and no value of
+/// at most 8 bytes.
+const NULL_WORD: u128 = u128::MAX;
+
+/// Whether [`distinct_rows`] can tell apart the rows of columns of these types, and that is worth
+/// it: looking up a row then reads and hashes at least one string.
+pub fn tells_rows_apart<'a>(types: impl IntoIterator<Item = &'a DataType>) -> bool {
+    let (mut columns, mut strings) = (0, false);
+    for data_type in types {
+        columns += 1;
+        match data_type {
+            DataType::Utf8View | DataType::BinaryView => strings = true,
+            DataType::Boolean => {}
+            other if other.primitive_width().is_some_and(|width| width <= 16) => {}
+            _ => return false,
+        }
+    }
+    strings && (2..=MAX_COLUMNS).contains(&columns)
+}
+
+/// Tells the rows of several columns of equal length apart, if at most half of them differ: calls
+/// `each` with every row and the key of its values, and returns the first row of each key. Keys
+/// are numbered as they first occur. Rows of one key hold equal values; rows of two keys may too,
+/// such as those that hold one long string twice in the buffers of its column.
+///
+/// `None` if more of the rows differ, or [`tells_rows_apart`] is false of their types; `each` may
+/// then have been called for some of them.
+pub fn distinct_rows(
+    columns: &[ArrayRef],
+    each: impl FnMut(usize, usize),
+) -> Option<UInt32Array> {
+    if !tells_rows_apart(columns.iter().map(|column| column.data_type()))
+        || columns[0].len() < 2
+    {
+        return None;
+    }
+    let words = columns
+        .iter()
+        .map(|column| row_words(column.as_ref()))
+        .collect::<Option<Vec<_>>>()?;
+    fn of<const N: usize>(
+        words: &[Cow<'_, [u128]>],
+        each: impl FnMut(usize, usize),
+    ) -> Option<Vec<u32>> {
+        thread_local! {
+            /// Kept, so that a batch of the usual size asks for no memory.
+            static TABLE: RefCell<ViewTable<u16>> = RefCell::default();
+        }
+        let words: [&[u128]; N] = std::array::from_fn(|column| words[column].as_ref());
+        if u16::try_from(words[0].len()).is_ok() {
+            TABLE.with_borrow_mut(|table| table.tell_rows_apart(words, each))
+        } else {
+            ViewTable::<u32>::default().tell_rows_apart(words, each)
+        }
+    }
+    let rows = match words.len() {
+        2 => of::<2>(&words, each),
+        3 => of::<3>(&words, each),
+        _ => of::<MAX_COLUMNS>(&words, each),
+    };
+    rows.map(UInt32Array::from)
+}
+
+/// A word for each row of `array` that only equal values share: the views of a byte view array,
+/// and the bits of the values of others. `None` if nulls have no word of their own.
+fn row_words(array: &dyn Array) -> Option<Cow<'_, [u128]>> {
+    /// The bits of a value of `N` bytes, from its lowest.
+    fn bits(value: &[u8]) -> u128 {
+        let mut bytes = [0; 16];
+        bytes[..value.len()].copy_from_slice(value);
+        u128::from_le_bytes(bytes)
+    }
+    let views = match array.data_type() {
+        DataType::Utf8View => Cow::Borrowed(array.as_string_view().views().as_ref()),
+        DataType::BinaryView => Cow::Borrowed(array.as_binary_view().views().as_ref()),
+        DataType::Boolean => {
+            Cow::Owned(array.as_boolean().values().iter().map(u128::from).collect())
+        }
+        _ => downcast_primitive_array!(
+            array => {
+                let values = array.values();
+                if array.null_count() > 0 && size_of_val(&values[0]) > 8 {
+                    return None;
+                }
+                Cow::Owned(values.iter().map(|value| bits(value.to_byte_slice())).collect())
+            }
+            _ => return None,
+        ),
+    };
+    let Some(nulls) = array.nulls().filter(|nulls| nulls.null_count() > 0) else {
+        return Some(views);
+    };
+    let word = |(&view, valid)| if valid { view } else { NULL_WORD };
+    Some(Cow::Owned(views.iter().zip(nulls).map(word).collect()))
 }
 
 /// What is known of the first rows of an array.
@@ -266,6 +366,23 @@ fn slot_of(view: u128, shift: u32) -> usize {
     (mixed >> shift) as usize
 }
 
+/// The slot where the search for a row of these words starts.
+#[inline(always)]
+fn slot_of_words<const N: usize>(words: [u128; N], shift: u32) -> usize {
+    // Odd factors, one for each column, so that the order of the words matters.
+    const FACTORS: [u64; MAX_COLUMNS] = [
+        0x9e37_79b9_7f4a_7c15,
+        0xc2b2_ae3d_27d4_eb4f,
+        0x1656_67b1_9e37_79f9,
+        0xd6e8_feb8_6659_fd93,
+    ];
+    let mixed = std::iter::zip(words, FACTORS).fold(0u64, |mixed, (word, factor)| {
+        let folded = (word as u64) ^ ((word >> 64) as u64).rotate_left(23);
+        mixed.wrapping_add((folded ^ (folded >> 32)).wrapping_mul(factor))
+    });
+    (mixed >> shift) as usize
+}
+
 impl<K: Key> ViewTable<K> {
     fn tell_apart(
         &mut self,
@@ -330,6 +447,60 @@ impl<K: Key> ViewTable<K> {
             }
             let sampled = start == 0 && len > SAMPLE_ROWS;
             if distinct > most
+                || (sampled && (SAMPLE_ROWS - distinct) * SAMPLE_REPEATS < SAMPLE_ROWS)
+            {
+                return None;
+            }
+        }
+        Some(first[..distinct].to_vec())
+    }
+
+    /// Calls `each` with every row and the key of its words, one of each of the `columns`, and
+    /// returns the first row of each key, if at most half of the rows have a key of their own.
+    fn tell_rows_apart<const N: usize>(
+        &mut self,
+        columns: [&[u128]; N],
+        mut each: impl FnMut(usize, usize),
+    ) -> Option<Vec<u32>> {
+        let len = columns[0].len();
+        let columns = columns.map(|words| &words[..len]);
+        let slots = slots_for(len);
+        let shift = u64::BITS - slots.trailing_zeros();
+        self.slots.clear();
+        self.slots.resize(slots, K::FREE);
+        if self.rows.len() < len {
+            self.rows.resize(len, 0);
+        }
+        let table = &mut self.slots[..slots];
+        let first = &mut self.rows[..len];
+        let mut distinct = 0;
+        for start in (0..len).step_by(SAMPLE_ROWS) {
+            for row in start..len.min(start + SAMPLE_ROWS) {
+                let words = columns.map(|words| words[row]);
+                let mut slot = slot_of_words(words, shift);
+                // Most rows repeat one, so unlike in `tell_apart` a new one is worth a branch:
+                // the next row then waits for no write to the table.
+                loop {
+                    let found = table[slot];
+                    if found == K::FREE {
+                        table[slot] = K::new(distinct);
+                        first[distinct] = row as u32;
+                        each(row, distinct);
+                        distinct += 1;
+                        break;
+                    }
+                    let held = first[found.index()] as usize;
+                    let differ = std::iter::zip(columns, words)
+                        .fold(0, |differ, (column, word)| differ | (column[held] ^ word));
+                    if differ == 0 {
+                        each(row, found.index());
+                        break;
+                    }
+                    slot = (slot + 1) & (slots - 1);
+                }
+            }
+            let sampled = start == 0 && len > SAMPLE_ROWS;
+            if distinct > len / 2
                 || (sampled && (SAMPLE_ROWS - distinct) * SAMPLE_REPEATS < SAMPLE_ROWS)
             {
                 return None;
@@ -681,5 +852,78 @@ mod tests {
         assert!(gate.look());
         gate.record(true);
         assert!(gate.look());
+    }
+
+    /// Rows get one key exactly if their strings are one view and their other values equal bits.
+    #[test]
+    fn rows_of_several_columns_are_told_apart() {
+        use arrow::array::{BooleanArray, Decimal128Array, Int32Array, StringArray};
+
+        let rows = 5000;
+        let names = StringViewArray::from_iter(
+            (0..40)
+                .map(|i| (i % 8 > 0).then(|| format!("a name longer than a view {i}"))),
+        );
+        let picked = UInt32Array::from_iter_values((0..rows).map(|row| row * 7 % 40));
+        let names = take(&names, &picked, None).unwrap();
+        let numbers: ArrayRef = Arc::new(Int32Array::from_iter(
+            (0..rows as i32).map(|row| (row % 5 > 0).then_some(-(row % 3))),
+        ));
+        let flags: ArrayRef = Arc::new(BooleanArray::from_iter(
+            (0..rows).map(|row| (row % 11 > 0).then_some(row % 2 == 0)),
+        ));
+        let decimals: ArrayRef = Arc::new(Decimal128Array::from_iter_values(
+            (0..rows).map(|row| -i128::from(row % 2)),
+        ));
+        for columns in [
+            vec![Arc::clone(&names), Arc::clone(&numbers)],
+            vec![Arc::clone(&flags), Arc::clone(&names), Arc::clone(&numbers)],
+            vec![names.slice(3, 4000), numbers.slice(3, 4000)],
+            vec![
+                Arc::clone(&numbers),
+                Arc::clone(&names),
+                Arc::clone(&decimals),
+                Arc::clone(&flags),
+            ],
+        ] {
+            let mut keys = vec![usize::MAX; columns[0].len()];
+            let first = distinct_rows(&columns, |row, key| keys[row] = key).unwrap();
+            assert!(first.values().is_sorted());
+            for column in &columns {
+                let by_key = take(column, &first, None).unwrap();
+                let keys = UInt32Array::from_iter_values(keys.iter().map(|&k| k as u32));
+                assert_eq!(&take(&by_key, &keys, None).unwrap(), column);
+            }
+            let rendered = |key: usize| {
+                columns
+                    .iter()
+                    .map(|column| {
+                        let row = first.value(key) as usize;
+                        let valid = column.is_valid(row);
+                        let value =
+                            arrow::util::display::array_value_to_string(column, row);
+                        (valid, value.unwrap())
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let apart = (0..first.len())
+                .map(rendered)
+                .collect::<std::collections::HashSet<_>>();
+            assert_eq!(apart.len(), first.len());
+        }
+
+        let declined = |columns: &[ArrayRef]| distinct_rows(columns, |_, _| {}).is_none();
+        // No strings, one column, a type without words, and nulls among 16-byte values.
+        assert!(declined(&[Arc::clone(&numbers), Arc::clone(&flags)]));
+        assert!(declined(std::slice::from_ref(&names)));
+        let strings: ArrayRef = Arc::new(StringArray::from(vec!["a"; rows as usize]));
+        assert!(declined(&[Arc::clone(&names), strings]));
+        let nulls: ArrayRef = Arc::new(Decimal128Array::from_iter(
+            (0..rows).map(|row| (row % 2 > 0).then_some(-1)),
+        ));
+        assert!(declined(&[Arc::clone(&names), nulls]));
+        // Rows that mostly differ, though each column repeats its values.
+        let counter: ArrayRef = Arc::new(Int32Array::from_iter_values(0..rows as i32));
+        assert!(declined(&[names, counter]));
     }
 }

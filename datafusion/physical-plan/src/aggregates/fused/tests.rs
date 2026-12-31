@@ -2836,7 +2836,7 @@ async fn fused_spills_scrambled_sum_in_small_batches() -> Result<()> {
 
 /// Rows that take many times the memory and groups that fit it stay in memory; groups that do not
 /// go to disk.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn fused_aggregates_partitions_before_spilling() -> Result<()> {
     // One key column, without and with nulls.
     for null_every in [u32::MAX, 5] {
@@ -2868,7 +2868,7 @@ async fn fused_aggregates_partitions_before_spilling() -> Result<()> {
 
 /// Groups that take most of the memory leave little room for new rows. A round frees less then,
 /// and still less work than writing the rows that follow to disk and reading them again.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn fused_keeps_groups_that_take_most_of_the_memory() -> Result<()> {
     let mut case = null_keys(&[DataType::Int64], 400_000, 55_000, u32::MAX)?;
     case.tuning.own = false;
@@ -2880,6 +2880,36 @@ async fn fused_keeps_groups_that_take_most_of_the_memory() -> Result<()> {
     assert_eq!(ran.fallbacks, 0);
     assert_eq!(ran.partitions, expected.partitions);
     assert_eq!(plan.metrics().unwrap().spilled_bytes().unwrap_or(0), 0);
+    assert_eq!(context.memory_pool().reserved(), 0);
+    Ok(())
+}
+
+/// Rounds keep the groups in memory without a disk too, where the final aggregation would fail.
+#[tokio::test]
+async fn fused_aggregates_partitions_without_a_disk() -> Result<()> {
+    use datafusion_execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
+
+    let mut case = null_keys(&[DataType::Int64], 160_000, 4_000, u32::MAX)?;
+    case.tuning.own = false;
+    case.tuning.preagg = Preagg::Never;
+    let expected = run(&case.plan()?, &context(session(8192, None))).await?;
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::new(FairSpillPool::new(3 << 20)))
+        .with_disk_manager_builder(
+            DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled),
+        )
+        .build_arc()?;
+    let context = Arc::new(
+        TaskContext::default()
+            .with_session_config(session(8192, Some(&case.tuning)))
+            .with_runtime(runtime),
+    );
+    let plan = case.plan()?;
+    let ran = run(&plan, &context).await?;
+    assert!(ran.fused);
+    assert_eq!(ran.fallbacks, 0);
+    assert_eq!(ran.partitions, expected.partitions);
+    assert!(rows_of(&plan, "fused_compacted_rows") > 80_000);
     assert_eq!(context.memory_pool().reserved(), 0);
     Ok(())
 }

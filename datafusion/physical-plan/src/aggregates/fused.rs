@@ -1983,8 +1983,12 @@ impl Shared {
     }
 
     /// Whether the pool, which refused memory during a batch, still would. A round may have
-    /// freed much since, or another query may have ended.
+    /// freed much since, or another query may have ended. Without a disk the first refusal
+    /// counts: the final aggregation cannot spill either, and needs the memory soon.
     fn is_short(&self) -> bool {
+        if self.spill.is_none() {
+            return true;
+        }
         let short = self.reservation.try_grow_optional(BLOCK_BYTES).is_err();
         if !short {
             self.reservation.shrink(BLOCK_BYTES);

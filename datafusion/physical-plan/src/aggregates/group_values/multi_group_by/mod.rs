@@ -28,6 +28,7 @@ use crate::aggregates::group_values::multi_group_by::{
 use arrow::array::{
     Array, ArrayRef, BooleanBufferBuilder, downcast_primitive, new_empty_array,
 };
+use arrow::compute::take;
 use arrow::datatypes::{
     BinaryViewType, DataType, Field, Int8Type, Int16Type, Int32Type, Int64Type, Schema,
     SchemaRef, StringViewType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
@@ -41,6 +42,9 @@ use datafusion_execution::memory_pool::proxy::VecAllocExt;
 use datafusion_expr::{EmitTo, GroupSelection};
 use datafusion_physical_expr::binary_map::OutputType;
 
+use datafusion_physical_expr_common::distinct_views::{
+    DistinctViewsGate, distinct_rows, tells_rows_apart,
+};
 use datafusion_physical_expr_common::group_hash_table::GroupHashTable;
 
 const NON_INLINED_FLAG: u64 = 0x8000000000000000;
@@ -231,6 +235,10 @@ pub struct GroupValuesColumn<const STREAMING: bool> {
     /// The columns whose equal values share their bytes since memory ran out
     sharing_columns: Vec<usize>,
 
+    /// Whether to look up the distinct rows of the next batch rather than all its rows, if the
+    /// columns can tell them apart.
+    distinct: Option<DistinctViewsGate>,
+
     /// reused buffer to store hashes
     hashes_buffer: Vec<u64>,
 
@@ -311,7 +319,11 @@ impl<const STREAMING: bool> GroupValuesColumn<STREAMING> {
     pub fn try_new(schema: SchemaRef) -> Result<Self> {
         let map = GroupHashTable::with_capacity(0);
         let group_values = Self::build_group_columns(&schema)?;
+        // Groups in order are looked up by comparing each row with the one before.
+        let apart = !STREAMING
+            && tells_rows_apart(schema.fields().iter().map(|field| field.data_type()));
         Ok(Self {
+            distinct: apart.then(DistinctViewsGate::default),
             schema,
             map,
             group_index_lists: Vec::new(),
@@ -485,6 +497,36 @@ impl<const STREAMING: bool> GroupValuesColumn<STREAMING> {
     // ========================================================================
     // Vectorized intern
     // ========================================================================
+
+    /// Whether to look for the distinct rows of this batch.
+    fn looks_for_distinct(&self) -> bool {
+        self.distinct.as_ref().is_some_and(DistinctViewsGate::look)
+    }
+
+    /// Looks up the distinct rows of `cols`, if few differ, as in a batch decoded from
+    /// dictionary pages: returns their groups, having called `each` with every row and the
+    /// index there of its group. `None` if each row is to be looked up; `each` may then have
+    /// been called for some.
+    fn intern_distinct(
+        &mut self,
+        cols: &[ArrayRef],
+        each: impl FnMut(usize, usize),
+    ) -> Result<Option<Vec<usize>>> {
+        let rows = distinct_rows(cols, each);
+        if let Some(gate) = &self.distinct {
+            gate.record(rows.is_some());
+        }
+        let Some(rows) = rows else {
+            return Ok(None);
+        };
+        let distinct = cols
+            .iter()
+            .map(|col| Ok(take(col, &rows, None)?))
+            .collect::<Result<Vec<_>>>()?;
+        let mut groups = Vec::with_capacity(rows.len());
+        self.vectorized_intern(&distinct, &mut groups)?;
+        Ok(Some(groups))
+    }
 
     /// Vectorized intern
     ///
@@ -1148,10 +1190,45 @@ impl<const STREAMING: bool> GroupValues for GroupValuesColumn<STREAMING> {
         // `self.group_values` populated with one builder per schema field,
         // so no lazy initialization is needed here.
         if !STREAMING {
+            if self.looks_for_distinct() {
+                groups.clear();
+                groups.resize(cols[0].len(), 0);
+                let distinct =
+                    self.intern_distinct(cols, |row, key| groups[row] = key)?;
+                if let Some(distinct) = distinct {
+                    for group in groups {
+                        *group = distinct[*group];
+                    }
+                    return Ok(());
+                }
+            }
             self.vectorized_intern(cols, groups)
         } else {
             self.scalarized_intern(cols, groups)
         }
+    }
+
+    fn intern_counted(
+        &mut self,
+        cols: &[ArrayRef],
+        groups: &mut Vec<usize>,
+        counts: &mut Vec<i64>,
+    ) -> Result<bool> {
+        counts.clear();
+        if !self.looks_for_distinct() {
+            self.intern(cols, groups)?;
+            return Ok(false);
+        }
+        counts.resize(cols[0].len(), 0);
+        let distinct = self.intern_distinct(cols, |_, key| counts[key] += 1)?;
+        if let Some(distinct) = distinct {
+            counts.truncate(distinct.len());
+            *groups = distinct;
+            return Ok(true);
+        }
+        counts.clear();
+        self.vectorized_intern(cols, groups)?;
+        Ok(false)
     }
 
     fn size(&self) -> usize {
@@ -1412,9 +1489,9 @@ mod tests {
     use std::{collections::HashMap, sync::Arc};
 
     use arrow::array::{
-        Array, ArrayRef, DurationMicrosecondArray, FixedSizeBinaryArray, Float16Array,
-        Int32Array, Int64Array, PrimitiveArray, RecordBatch, StringArray,
-        StringViewArray, UInt32Array,
+        Array, ArrayRef, BinaryViewArray, DurationMicrosecondArray, FixedSizeBinaryArray,
+        Float16Array, Float64Array, Int32Array, Int64Array, PrimitiveArray, RecordBatch,
+        StringArray, StringViewArray, UInt32Array,
     };
     use arrow::datatypes::{
         DataType, Decimal32Type, Decimal64Type, Field, Schema, SchemaRef,
@@ -1427,7 +1504,7 @@ mod tests {
     use datafusion_expr::{EmitTo, GroupSelection};
 
     use crate::aggregates::group_values::{
-        GroupValues, multi_group_by::GroupValuesColumn,
+        GroupValues, GroupValuesRows, multi_group_by::GroupValuesColumn,
     };
 
     use super::{
@@ -3077,5 +3154,84 @@ mod tests {
         group_values
             .map
             .insert(hash_key, (hash_key, group_index_view), |(hash, _)| *hash);
+    }
+
+    /// Batches that repeat few rows, many or none, in turn, against the row format: the same
+    /// groups, counts and keys, across an emission of the first groups.
+    #[test]
+    fn rows_of_repeated_strings_group_as_each_row_does() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("name", DataType::Utf8View, true),
+            Field::new("kind", DataType::BinaryView, true),
+            Field::new("size", DataType::Float64, true),
+        ]));
+        // Equal long strings lie in the buffers twice, zeros have two signs and nulls hide values.
+        let batch = |rows: usize, values: usize, seed: usize| -> Vec<ArrayRef> {
+            let names = (0..2 * values)
+                .map(|i| match (i % values) % 5 {
+                    0 => None,
+                    1 => Some(format!("{i}", i = i % values)),
+                    _ => Some(format!("a name longer than a view {i}", i = i % values)),
+                })
+                .collect::<StringViewArray>();
+            let pick = |step: usize| {
+                UInt32Array::from_iter_values(
+                    (0..rows).map(|row| ((row * step + seed) % (2 * values)) as u32),
+                )
+            };
+            let names = take(&names, &pick(7), None).unwrap();
+            let kinds = (0..rows)
+                .map(|row| (row % 3 > 0).then_some(if row % 2 == 0 { "a" } else { "b" }))
+                .map(|kind| kind.map(str::as_bytes))
+                .collect::<BinaryViewArray>();
+            let sizes = (0..rows)
+                .map(|row| (row % 7 > 0).then_some(if row % 2 == 0 { 0.0 } else { -0.0 }))
+                .collect::<Float64Array>();
+            vec![names, Arc::new(kinds), Arc::new(sizes)]
+        };
+        let sizes = [
+            (8192, 5),
+            (8192, 9000),
+            (100, 3),
+            (1, 1),
+            (0, 1),
+            (3000, 700),
+        ];
+        for counted in [false, true] {
+            let mut column = GroupValuesColumn::<false>::try_new(Arc::clone(&schema))?;
+            let mut rows = GroupValuesRows::try_new(Arc::clone(&schema))?;
+            let mut compact = 0;
+            for round in 0..12 {
+                let (len, values) = sizes[round % sizes.len()];
+                let cols = batch(len, values, round);
+                let (mut groups, mut counts, mut expected) = (vec![], vec![], vec![]);
+                rows.intern(&cols, &mut expected)?;
+                if counted && column.intern_counted(&cols, &mut groups, &mut counts)? {
+                    compact += 1;
+                    assert_eq!(groups.len(), counts.len());
+                    let mut held = vec![0; rows.len()];
+                    for (&group, count) in std::iter::zip(&groups, &counts) {
+                        held[group] += count;
+                    }
+                    for &group in &expected {
+                        held[group] -= 1;
+                    }
+                    assert!(held.iter().all(|&n| n == 0), "round {round}");
+                } else {
+                    if !counted {
+                        column.intern(&cols, &mut groups)?;
+                    }
+                    assert_eq!(groups, expected, "round {round}");
+                }
+                assert_eq!(column.len(), rows.len());
+                if round == 6 {
+                    let first = EmitTo::First(3);
+                    assert_eq!(column.emit(first)?, rows.emit(first)?);
+                }
+            }
+            assert_eq!(compact > 0, counted);
+            assert_eq!(column.emit(EmitTo::All)?, rows.emit(EmitTo::All)?);
+        }
+        Ok(())
     }
 }
