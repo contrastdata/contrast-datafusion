@@ -1438,6 +1438,9 @@ impl SortedRun {
                 concat_batches(&self.schema, &run)?
             };
             sorted.push(sort_batch(&batch, &self.expr, None)?);
+            // Nothing here waits, so the task would run on after the sorter that aborts it is
+            // gone, holding memory that a query run again needs.
+            tokio::task::yield_now().await;
         }
         let streams = sorted
             .into_iter()
@@ -1454,7 +1457,7 @@ impl SortedRun {
                 )) as SendableRecordBatchStream
             })
             .collect();
-        let mut merged = StreamingMergeBuilder::new()
+        let merged = StreamingMergeBuilder::new()
             .with_streams(streams)
             .with_schema(Arc::clone(&self.schema))
             .with_expressions(&self.expr)
@@ -1463,6 +1466,13 @@ impl SortedRun {
             // The batches it merges are what `reservation` holds until the run is written.
             .with_bypass_mempool()
             .build()?;
+        let merged = merged.then(|batch| async move {
+            tokio::task::yield_now().await;
+            batch
+        });
+        let mut merged: SendableRecordBatchStream = Box::pin(
+            RecordBatchStreamAdapter::new(Arc::clone(&self.schema), merged),
+        );
         let run = self
             .spill_manager
             .spill_record_batch_stream_and_return_max_batch_stats(&mut merged, "Sorting")
@@ -3543,6 +3553,46 @@ mod tests {
         assert!(metrics_set.clone_inner().spill_count().unwrap_or(0) >= 2);
         // Every byte the sorter and its runs held went back to the pool.
         drop(sorter);
+        assert_eq!(runtime.memory_pool.reserved(), 0);
+        Ok(())
+    }
+
+    /// Dropping a sorter stops the task that writes its reclaimed batches, which frees them.
+    #[tokio::test]
+    async fn test_dropped_sorter_stops_writing_reclaimed_batches() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_limit(64 << 20, 1.0)
+            .build_arc()?;
+        let sorter = ExternalSorter::new(
+            0,
+            Arc::clone(&schema),
+            [PhysicalSortExpr::new_default(Arc::new(Column::new("a", 0)))].into(),
+            64,
+            0,
+            1,
+            SpillCompression::Uncompressed,
+            &ExecutionPlanMetricsSet::new(),
+            Arc::clone(&runtime),
+        )?
+        .into_shared();
+        for batch in 0..20 {
+            let values =
+                Int32Array::from_iter_values((0..64).map(|row| row * 31 % 64 + batch));
+            let batch =
+                RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(values)])?;
+            sorter.lock().await.insert_batch(batch).await?;
+        }
+        let reclaimer = Arc::clone(&sorter.lock().await.reclaimer);
+        assert!(reclaimer.reclaim(1) > 0);
+
+        // The writer starts, and lets other tasks run before it is done.
+        tokio::task::yield_now().await;
+        assert!(runtime.memory_pool.reserved() > 0);
+        drop(sorter);
+        for _ in 0..3 {
+            tokio::task::yield_now().await;
+        }
         assert_eq!(runtime.memory_pool.reserved(), 0);
         Ok(())
     }
