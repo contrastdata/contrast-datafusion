@@ -1325,23 +1325,38 @@ struct Arena {
 }
 
 impl Arena {
-    #[inline]
-    unsafe fn own_string(&mut self, pair: *mut u64) {
-        unsafe {
-            let len = string_len(*pair);
-            if len > INLINE_BYTES {
-                *pair.add(1) = self.put(*pair.add(1) as *const u8, len) as u64;
-            }
+    /// The string words `pair` with the string itself copied here, if it is a long one.
+    ///
+    /// The words have to come from memory that is in the cache, and not from where they are
+    /// written to: where the copy of the next string goes depends on the length of this one, so
+    /// that each row would wait for the memory of the row before it.
+    ///
+    /// # Safety
+    /// The string of `pair` is readable.
+    #[inline(always)]
+    unsafe fn own_string(&mut self, pair: [u64; 2]) -> [u64; 2] {
+        let [first, second] = pair;
+        let len = string_len(first);
+        if len > INLINE_BYTES {
+            // SAFETY: by the contract of this function, `second` is the address of `len` bytes.
+            [first, unsafe { self.put(second as *const u8, len) } as u64]
+        } else {
+            pair
         }
     }
 
-    #[inline]
+    /// Copies `count` pairs of string words, and the strings of the long ones here.
+    ///
+    /// # Safety
+    /// `from` is readable and `to` writable for `count` pairs, and the strings are readable.
+    #[inline(always)]
     unsafe fn copy_keys(&mut self, from: *const u64, to: *mut u64, count: usize) {
-        unsafe {
-            for index in 0..count {
-                let pair = to.add(2 * index);
-                *pair.cast::<[u64; 2]>() = *from.add(2 * index).cast::<[u64; 2]>();
-                self.own_string(pair);
+        for index in 0..count {
+            // SAFETY: by the contract of this function.
+            unsafe {
+                let pair = from.add(2 * index).cast::<[u64; 2]>().read();
+                let pair = self.own_string(pair);
+                to.add(2 * index).cast::<[u64; 2]>().write(pair);
             }
         }
     }
@@ -3607,7 +3622,11 @@ impl<const K: usize> Phase1<K> {
             let output = self.next_row(part, stride);
             copy_row(row, output, stride);
             for off in &self.plan.extrema {
-                self.arena.own_string(output.add(self.plan.kw() + off));
+                let word = self.plan.kw() + off;
+                let pair = self
+                    .arena
+                    .own_string(row.add(word).cast::<[u64; 2]>().read());
+                output.add(word).cast::<[u64; 2]>().write(pair);
             }
         }
     }
