@@ -975,7 +975,7 @@ impl ParquetOpenState {
                 Ok(ParquetOpenState::LoadBloomFilters(future))
             }
             ParquetOpenState::PruneWithBloomFilters(loaded) => {
-                let mut prepared_row_groups = loaded.prune_bloom_filters();
+                let prepared_row_groups = loaded.prune_bloom_filters();
                 if prepared_row_groups.row_groups.is_fully_pruned() {
                     return Ok(ParquetOpenState::Done);
                 }
