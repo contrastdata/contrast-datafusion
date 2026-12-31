@@ -27,7 +27,7 @@ use crate::adaptive_row_filter::{
 use crate::bloom_filter_probe::{bloom_columns, load_probed, load_whole};
 use crate::byte_strings::ByteStrings;
 use crate::decoder_projection::{BatchFilters, DecoderProjection};
-use crate::metadata::may_hold_nans;
+use crate::metadata::{lacks_page_index, may_hold_nans};
 use crate::metrics::{ByteProgress, RowFilterSkippedFullyMatchedMetric};
 use crate::page_filter::PagePruningAccessPlanFilter;
 use crate::prefetch_plan::{LateReads, PrefetchPlan};
@@ -3194,20 +3194,18 @@ async fn load_page_index<T: AsyncFileReader>(
     file_size: u64,
 ) -> Result<ArrowReaderMetadata> {
     let parquet_metadata = reader_metadata.metadata();
-    let missing_column_index = options.column_index_policy() != PageIndexPolicy::Skip
-        && !parquet_metadata
-            .page_index()
-            .is_some_and(|page_index| page_index.has_column_indexes());
-    let missing_offset_index = options.offset_index_policy() != PageIndexPolicy::Skip
-        && !parquet_metadata
-            .page_index()
-            .is_some_and(|page_index| page_index.has_offset_indexes());
+    // The metadata may have the page index of other columns: of those that earlier scans read,
+    // if it comes from a cache.
+    let column_index = (options.column_index_policy() != PageIndexPolicy::Skip)
+        .then_some(&masks.column_index);
+    let offset_index = (options.offset_index_policy() != PageIndexPolicy::Skip)
+        .then_some(&masks.offset_index);
     // You may ask yourself: why are we even checking if the page index is already loaded here?
     // Didn't we explicitly *not* load it above?
     // Well it's possible that a custom implementation of `AsyncFileReader` gives you
     // the page index even if you didn't ask for it (e.g. because it's cached)
     // so it's important to check that here to avoid extra work.
-    if missing_column_index || missing_offset_index {
+    if lacks_page_index(parquet_metadata, column_index, offset_index) {
         // Copies of the metadata share its column chunks.
         let m = Arc::unwrap_or_clone(Arc::clone(parquet_metadata));
         let mut decoder =

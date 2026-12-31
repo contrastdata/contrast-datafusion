@@ -5,18 +5,18 @@
 //! [`DFParquetMetadata`] for fetching Parquet file metadata, statistics
 //! and schema information.
 
-use crate::file_format::ObjectStoreFetch;
 use crate::leaf_resolver::LeafResolver;
 use crate::{Int96Coercer, apply_file_schema_type_coercions};
 use arrow::array::{Array, ArrayRef, BooleanArray};
 use arrow::compute::kernels::cmp::eq;
 use arrow::compute::{and, sum};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
+use bytes::Bytes;
 use datafusion_common::encryption::FileDecryptionProperties;
 use datafusion_common::stats::Precision;
 use datafusion_common::{
     ColumnStatistics, DataFusionError, HashMap, HashSet, Result, ScalarValue, Statistics,
-    internal_datafusion_err,
+    internal_datafusion_err, internal_err,
 };
 use datafusion_execution::cache::cache_manager::{
     CachedFileMetadataEntry, FileMetadata, FileMetadataCache,
@@ -32,13 +32,17 @@ use parquet::DecodeResult;
 use parquet::arrow::arrow_reader::statistics::StatisticsConverter;
 use parquet::arrow::{ProjectionMask, parquet_to_arrow_schema};
 use parquet::basic::{ColumnOrder, LogicalType, SortOrder, Type as PhysicalType};
+#[cfg(doc)]
+use parquet::file::metadata::ParquetMetaDataReader;
+use parquet::file::metadata::page_index::{PageIndex, PageIndexProvider};
 use parquet::file::metadata::{
-    PageIndexPolicy, ParquetMetaData, ParquetMetaDataPushDecoder, ParquetMetaDataReader,
+    ColumnChunkMask, PageIndexPolicy, ParquetMetaData, ParquetMetaDataPushDecoder,
     RowGroupMetaData, SortingColumn,
 };
 use parquet::file::statistics::Statistics as ParquetStatistics;
 use parquet::schema::types::{ColumnDescriptor, SchemaDescriptor};
 use std::any::Any;
+use std::ops::Range;
 use std::sync::Arc;
 
 /// Minimum fraction of row groups that must report NDV statistics for the
@@ -160,6 +164,9 @@ pub struct DFParquetMetadata<'a> {
     /// `None` means the effective policy is chosen automatically, see
     /// [`DFParquetMetadata::effective_page_index_policy`].
     page_index_policy: Option<PageIndexPolicy>,
+    /// The root columns whose page index is loaded, by name, or `None` for all, see
+    /// [`DFParquetMetadata::with_page_index_columns`].
+    page_index_columns: Option<&'a [String]>,
     /// timeunit to coerce INT96 timestamps to
     pub coerce_int96: Option<TimeUnit>,
     /// Optional timezone applied to INT96-coerced timestamps.
@@ -181,6 +188,7 @@ impl<'a> DFParquetMetadata<'a> {
             decryption_properties: None,
             file_metadata_cache: None,
             page_index_policy: None,
+            page_index_columns: None,
             coerce_int96: None,
             coerce_int96_tz: None,
             enable_rle_to_dictionary: false,
@@ -242,6 +250,19 @@ impl<'a> DFParquetMetadata<'a> {
         self
     }
 
+    /// Load the page index of the root columns named `columns` only, or of all
+    /// columns if `None` or if the file lacks one of them.
+    ///
+    /// The page index of a wide file is many times larger than its footer, and
+    /// a scan uses that of the columns it reads. The metadata, also as the
+    /// cache keeps it, then has the page index of these columns and of those
+    /// asked for earlier: [`ParquetMetaData::offset_index`] and
+    /// [`ParquetMetaData::column_index`] are `None` for the others.
+    pub fn with_page_index_columns(mut self, columns: Option<&'a [String]>) -> Self {
+        self.page_index_columns = columns;
+        self
+    }
+
     /// Set the [`TimeUnit`] that INT96 timestamp columns should be coerced
     /// to when reading the schema.
     ///
@@ -275,10 +296,10 @@ impl<'a> DFParquetMetadata<'a> {
         // │
         // ├─ CACHE HIT?
         // │   │
-        // │   ├─ has index, none to load, OR policy=Skip?  → return cache
+        // │   ├─ policy=Skip, OR has the index of the columns?  → return cache
         // │   │
-        // │   └─ else (footer only, wants index)
-        // │         → load_page_index (index bytes only)
+        // │   └─ else (wants index of columns the cache has none of)
+        // │         → load_page_index (their index bytes only)
         // │         → cache_metadata() if allowed
         // │         → return
         // │
@@ -300,23 +321,20 @@ impl<'a> DFParquetMetadata<'a> {
                 .downcast_ref::<CachedParquetMetaData>()
         {
             let cached_metadata = Arc::clone(cached_parquet.parquet_metadata());
-            // Reuse the cache when it already has page index, when the file has
-            // none to load, or when the caller asked to skip page index I/O
-            // (footer-only metadata is sufficient).
-            // The policy first: whether the file has a page index takes a look at every
-            // column chunk.
+            // Reuse the cache when it already has the page index of the columns
+            // asked for, when the file has none to load, or when the caller
+            // asked to skip page index I/O (footer-only metadata is sufficient).
             if page_index_policy == PageIndexPolicy::Skip
-                || Self::metadata_has_page_index(cached_metadata.as_ref())
-                || !file_has_page_index(cached_metadata.as_ref())
+                || cached_parquet.has_whole_page_index
             {
                 return Ok(cached_metadata);
             }
-            let metadata =
-                Self::load_page_index(self.store, self.object_meta, cached_metadata)
-                    .await?;
-            if cache_metadata {
-                self.cache_metadata(Arc::clone(&metadata))?;
+            let columns = self.page_index_mask(&cached_metadata);
+            if !lacks_page_index(&cached_metadata, Some(&columns), Some(&columns)) {
+                return Ok(cached_metadata);
             }
+            let metadata = self.load_page_index(cached_metadata, columns, None).await?;
+            self.cache_metadata(Arc::clone(&metadata))?;
             return Ok(metadata);
         }
 
@@ -343,14 +361,31 @@ impl<'a> DFParquetMetadata<'a> {
         })
     }
 
-    /// Check whether `metadata` already has both the column index and the
-    /// offset index populated (see [`ParquetMetaData::page_index`]).
-    ///
-    /// Used to decide whether page index I/O can be skipped.
-    fn metadata_has_page_index(metadata: &ParquetMetaData) -> bool {
-        metadata
-            .page_index()
-            .is_some_and(|page_index| page_index.is_complete())
+    /// The column chunks whose page index is loaded of the file with `metadata`:
+    /// see [`Self::with_page_index_columns`].
+    fn page_index_mask(&self, metadata: &ParquetMetaData) -> ColumnChunkMask {
+        let Some(columns) = self.page_index_columns else {
+            return ColumnChunkMask::all();
+        };
+        let schema = metadata.file_metadata().schema_descr();
+        let roots = schema.root_schema().get_fields();
+        // A reader may find a column by other means than its name. Then every
+        // column's index is loaded, as the reader would not find it cached.
+        if !columns
+            .iter()
+            .all(|column| roots.iter().any(|root| root.name() == column))
+        {
+            return ColumnChunkMask::all();
+        }
+        let named = |leaf: &usize| {
+            let root = schema.get_column_root(*leaf);
+            columns.iter().any(|column| column == root.name())
+        };
+        let leaves = (0..schema.num_columns()).filter(named).collect::<Vec<_>>();
+        if leaves.len() == schema.num_columns() {
+            return ColumnChunkMask::all();
+        }
+        ColumnChunkMask::columns(leaves)
     }
 
     /// Store `metadata` in the configured [`FileMetadataCache`], keyed by
@@ -387,8 +422,16 @@ impl<'a> DFParquetMetadata<'a> {
                 .with_file_decryption_properties(Some(Arc::clone(decryption_properties)));
         }
 
-        decoder = decoder.with_page_index_policy(page_index_policy);
+        // Which column chunks have the columns asked for, the footer tells.
+        let by_columns = self.page_index_columns.is_some()
+            && page_index_policy == PageIndexPolicy::Optional
+            && self.decryption_properties.is_none();
+        decoder = decoder.with_page_index_policy(match by_columns {
+            true => PageIndexPolicy::Skip,
+            false => page_index_policy,
+        });
 
+        let mut prefetched = None;
         if let Some(hint) = self.metadata_size_hint {
             let prefetch_start = file_size.saturating_sub(hint as u64);
             let prefetch_range = prefetch_start..file_size;
@@ -400,6 +443,11 @@ impl<'a> DFParquetMetadata<'a> {
                 )
                 .await
                 .map_err(DataFusionError::from)?;
+            if by_columns {
+                prefetched = data
+                    .first()
+                    .map(|data| (prefetch_range.clone(), data.clone()));
+            }
             decoder
                 .push_ranges(vec![prefetch_range], data)
                 .map_err(DataFusionError::from)?;
@@ -427,32 +475,62 @@ impl<'a> DFParquetMetadata<'a> {
             }
         };
 
-        Ok(Arc::new(metadata))
+        let metadata = Arc::new(metadata);
+        if by_columns {
+            let columns = self.page_index_mask(&metadata);
+            if lacks_page_index(&metadata, Some(&columns), Some(&columns)) {
+                return self.load_page_index(metadata, columns, prefetched).await;
+            }
+        }
+        Ok(metadata)
     }
 
-    /// If `metadata` does not already have a page index, fetch and attach the
-    /// column and offset indexes.
+    /// `metadata` with the column and offset indexes of `columns`, next to those it
+    /// has, read from the store unless `prefetched`, a range of the file and its
+    /// bytes, has them.
     async fn load_page_index(
-        store: &dyn ObjectStore,
-        object_meta: &ObjectMeta,
+        &self,
         metadata: Arc<ParquetMetaData>,
+        columns: ColumnChunkMask,
+        prefetched: Option<(Range<u64>, Bytes)>,
     ) -> Result<Arc<ParquetMetaData>> {
-        if metadata
-            .page_index()
-            .is_some_and(|page_index| page_index.is_complete())
-        {
-            return Ok(metadata);
+        let known = metadata.page_index().cloned();
+        let metadata = Arc::unwrap_or_clone(metadata);
+        let mut decoder = ParquetMetaDataPushDecoder::try_new_with_metadata(
+            self.object_meta.size,
+            metadata,
+        )?
+        .with_page_index_policy(PageIndexPolicy::Optional)
+        .with_page_index_mask(columns);
+        if let Some((range, data)) = prefetched {
+            decoder.push_range(range, data)?;
         }
-        let metadata =
-            Arc::try_unwrap(metadata).unwrap_or_else(|shared| (*shared).clone());
-        let mut reader = ParquetMetaDataReader::new_with_metadata(metadata)
-            .with_page_index_policy(PageIndexPolicy::Optional);
-        let fetch = ObjectStoreFetch::new(store, object_meta);
-        reader
-            .load_page_index(fetch)
-            .await
-            .map_err(DataFusionError::from)?;
-        Ok(Arc::new(reader.finish().map_err(DataFusionError::from)?))
+        let (metadata, loaded) = loop {
+            match decoder.try_decode_page_index()? {
+                DecodeResult::Data(decoded) => break decoded,
+                DecodeResult::NeedsData(ranges) => {
+                    let data = self
+                        .store
+                        .get_ranges(&self.object_meta.location, &ranges)
+                        .await?;
+                    decoder.push_ranges(ranges, data)?;
+                }
+                DecodeResult::Finished => {
+                    return internal_err!(
+                        "the page index decoder finished without metadata"
+                    );
+                }
+            }
+        };
+        let page_index = match (known, loaded) {
+            (Some(known), Some(loaded)) => {
+                Some(Arc::new(with_known_indexes(&metadata, loaded, known.as_ref())) as _)
+            }
+            (None, Some(loaded)) => Some(Arc::new(loaded) as _),
+            (known, None) => known,
+        };
+        let metadata = metadata.into_builder().set_page_index(page_index).build();
+        Ok(Arc::new(metadata))
     }
 
     /// Fetch this file's [`ParquetMetaData`] and convert its embedded Thrift
@@ -1136,8 +1214,83 @@ fn file_has_page_index(metadata: &ParquetMetaData) -> bool {
     })
 }
 
+/// Whether the footer locates a column index in the chunks of `column_index`, or an
+/// offset index in those of `offset_index`, that `metadata` was not loaded with. `None`
+/// selects no chunks.
+pub(crate) fn lacks_page_index(
+    metadata: &ParquetMetaData,
+    column_index: Option<&ColumnChunkMask>,
+    offset_index: Option<&ColumnChunkMask>,
+) -> bool {
+    let page_index = metadata.page_index();
+    let lacks = |mask: Option<&ColumnChunkMask>,
+                 missing: &dyn Fn(usize, usize) -> bool| {
+        mask.is_some_and(|mask| {
+            mask.row_group_indices(metadata.num_row_groups())
+                .any(|group| {
+                    mask.column_indices(metadata.row_group(group).num_columns())
+                        .any(|column| missing(group, column))
+                })
+        })
+    };
+    lacks(offset_index, &|group, column| {
+        let chunk = metadata.row_group(group).column(column);
+        chunk.offset_index_range().is_some()
+            && page_index.is_none_or(|index| index.offset_index(group, column).is_none())
+    }) || lacks(column_index, &|group, column| {
+        let chunk = metadata.row_group(group).column(column);
+        chunk.column_index_range().is_some()
+            && page_index.is_none_or(|index| index.column_index(group, column).is_none())
+    })
+}
+
+/// `loaded` with the column and offset indexes of `known` that it lacks, both of the file
+/// with `metadata`.
+fn with_known_indexes(
+    metadata: &ParquetMetaData,
+    loaded: PageIndex,
+    known: &dyn PageIndexProvider,
+) -> PageIndex {
+    let groups = metadata.num_row_groups();
+    let columns = metadata.file_metadata().schema_descr().num_columns();
+    let (has_column_indexes, has_offset_indexes) =
+        (loaded.has_column_indexes(), loaded.has_offset_indexes());
+    let mut kept = vec![];
+    for (group, column) in
+        (0..groups).flat_map(|group| (0..columns).map(move |c| (group, c)))
+    {
+        let bounds = (loaded.column_index(group, column).is_none())
+            .then(|| known.column_index(group, column).cloned())
+            .flatten();
+        let pages = (loaded.offset_index(group, column).is_none())
+            .then(|| known.offset_index(group, column).cloned())
+            .flatten();
+        kept.push((group, column, bounds, pages));
+    }
+    let mut merged = loaded.into_builder();
+    if !has_column_indexes {
+        merged.allocate_column_indexes(groups, columns);
+    }
+    if !has_offset_indexes {
+        merged.allocate_offset_indexes(groups, columns);
+    }
+    for (group, column, bounds, pages) in kept {
+        if let Some(bounds) = bounds {
+            merged.put_column_index(bounds, group, column);
+        }
+        if let Some(pages) = pages {
+            merged.put_offset_index(pages, group, column);
+        }
+    }
+    merged.build()
+}
+
 /// Wrapper to implement [`FileMetadata`] for [`ParquetMetaData`].
-pub struct CachedParquetMetaData(Arc<ParquetMetaData>);
+pub struct CachedParquetMetaData {
+    metadata: Arc<ParquetMetaData>,
+    /// Whether the metadata has every column and offset index that the file has.
+    has_whole_page_index: bool,
+}
 
 impl CachedParquetMetaData {
     /// Reads of the file with metadata that is kept also keep where the pages
@@ -1147,11 +1300,15 @@ impl CachedParquetMetaData {
         if !file_has_page_index(&metadata) {
             metadata.learn_page_locations();
         }
-        Self(metadata)
+        let all = ColumnChunkMask::all();
+        Self {
+            has_whole_page_index: !lacks_page_index(&metadata, Some(&all), Some(&all)),
+            metadata,
+        }
     }
 
     pub fn parquet_metadata(&self) -> &Arc<ParquetMetaData> {
-        &self.0
+        &self.metadata
     }
 }
 
@@ -1161,12 +1318,12 @@ impl FileMetadata for CachedParquetMetaData {
     }
 
     fn memory_size(&self) -> usize {
-        self.0.memory_size()
+        self.metadata.memory_size()
     }
 
     fn extra_info(&self) -> HashMap<String, String> {
         let page_index = self
-            .0
+            .metadata
             .page_index()
             .is_some_and(|page_index| page_index.is_complete());
         HashMap::from([("page_index".to_owned(), page_index.to_string())])
@@ -1310,6 +1467,114 @@ mod tests {
     use arrow::array::Int32Array;
     use arrow::compute::SortOptions;
     use arrow::datatypes::Field;
+    use parquet::file::metadata::ParquetMetaDataReader;
+
+    /// The page index of the columns that a scan reads is loaded, and the cache
+    /// adds to it that of the columns that later ones read.
+    #[tokio::test]
+    async fn test_fetch_metadata_loads_the_page_index_of_columns() -> Result<()> {
+        use arrow::record_batch::RecordBatch;
+        use datafusion_execution::cache::default_cache::DefaultCache;
+        use object_store::memory::InMemory;
+        use object_store::{ObjectStoreExt, PutPayload};
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::properties::WriterProperties;
+
+        const COLUMNS: usize = 6;
+        let schema = Arc::new(Schema::new(
+            (0..COLUMNS)
+                .map(|i| Field::new(format!("c{i}"), DataType::Int32, false))
+                .collect::<Vec<_>>(),
+        ));
+        let columns = (0..COLUMNS as i32)
+            .map(|i| Arc::new(Int32Array::from_iter_values(i..i + 3000)) as ArrayRef)
+            .collect();
+        let batch = RecordBatch::try_new(Arc::clone(&schema), columns)?;
+        let properties = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(1000))
+            .set_data_page_row_count_limit(100)
+            .set_write_batch_size(100)
+            .build();
+        let mut bytes = vec![];
+        let mut writer = ArrowWriter::try_new(&mut bytes, schema, Some(properties))?;
+        writer.write(&batch)?;
+        writer.close()?;
+        let bytes = Bytes::from(bytes);
+        let whole = ParquetMetaDataReader::new()
+            .with_page_index_policy(PageIndexPolicy::Required)
+            .parse_and_finish(&bytes)?;
+        let store = InMemory::new();
+        let location = Path::from("wide.parquet");
+        let payload = PutPayload::from(bytes.clone());
+        store.put(&location, payload).await?;
+        let object = store.head(&location).await?;
+        // Which columns of `metadata` have the indexes that the file has, of every row group.
+        let indexed = |metadata: &ParquetMetaData| {
+            let index = |group, column| {
+                let of = |metadata: &ParquetMetaData| {
+                    (
+                        metadata.column_index(group, column).cloned(),
+                        metadata.offset_index(group, column).cloned(),
+                    )
+                };
+                match of(metadata) {
+                    (None, None) => false,
+                    index => {
+                        assert_eq!(index, of(&whole));
+                        true
+                    }
+                }
+            };
+            (0..COLUMNS)
+                .filter(|&column| {
+                    let groups = [0, 1, 2].map(|group| index(group, column));
+                    assert!(groups == [true; 3] || groups == [false; 3]);
+                    groups[0]
+                })
+                .collect::<Vec<_>>()
+        };
+        let named = |columns: &[usize]| {
+            columns.iter().map(|i| format!("c{i}")).collect::<Vec<_>>()
+        };
+
+        // With a hint that covers the footer, the page index too, or neither.
+        for hint in [Some(8), Some(2000), Some(bytes.len()), None] {
+            let cache: Arc<FileMetadataCache> =
+                Arc::new(DefaultCache::<Path, CachedFileMetadataEntry>::new(1 << 20));
+            let fetch = async |columns: Option<&[String]>, policy| {
+                DFParquetMetadata::new(&store, &object)
+                    .with_metadata_size_hint(hint)
+                    .with_file_metadata_cache(Some(Arc::clone(&cache)))
+                    .with_page_index_policy(Some(policy))
+                    .with_page_index_columns(columns)
+                    .fetch_metadata()
+                    .await
+            };
+            let optional = PageIndexPolicy::Optional;
+            let first = fetch(Some(&named(&[1, 3])), optional).await?;
+            assert_eq!(indexed(&first), [1, 3], "{hint:?}");
+            // What the cache has of them serves a scan of one, and one that needs none.
+            let again = fetch(Some(&named(&[3])), optional).await?;
+            assert!(Arc::ptr_eq(&first, &again));
+            let skipped = fetch(None, PageIndexPolicy::Skip).await?;
+            assert!(Arc::ptr_eq(&first, &skipped));
+            let more = fetch(Some(&named(&[3, 4])), optional).await?;
+            assert_eq!(indexed(&more), [1, 3, 4]);
+            // Every column's, for a scan that names none.
+            let all = fetch(None, optional).await?;
+            assert_eq!(indexed(&all), [0, 1, 2, 3, 4, 5]);
+            let last = fetch(Some(&named(&[0])), optional).await?;
+            assert!(Arc::ptr_eq(&all, &last));
+        }
+        // A column that the file has under another name, if at all.
+        let unknown = DFParquetMetadata::new(&store, &object)
+            .with_page_index_policy(Some(PageIndexPolicy::Optional))
+            .with_page_index_columns(Some(&["c1".to_string(), "d".to_string()]))
+            .fetch_metadata()
+            .await?;
+        assert_eq!(indexed(&unknown), [0, 1, 2, 3, 4, 5]);
+        Ok(())
+    }
 
     /// A file written without a page index is fetched from the cache as it
     /// was stored, not cloned to look for an index it does not have.
@@ -1360,7 +1625,7 @@ mod tests {
             let first = fetcher.fetch_metadata().await?;
             let second = fetcher.fetch_metadata().await?;
             assert_eq!(
-                DFParquetMetadata::metadata_has_page_index(&first),
+                first.page_index().is_some_and(|index| index.is_complete()),
                 indexed,
                 "{name}"
             );
