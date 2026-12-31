@@ -353,8 +353,8 @@ type RunJob = (
 ///
 /// Writing a run waits for nothing, so aborting the task would let it finish the run after the
 /// sorter is gone, holding memory that a query run again needs; `stopped` ends it between two
-/// batches. It does not yield instead, as the task would then move between threads: what it
-/// allocated on one and freed on another stays with the first until that has work again.
+/// batches. It does not yield instead: a reclaim answers a shortage, and each yield lets other
+/// work, which may be asking for that memory, go before what frees it.
 struct RunWriter {
     jobs: tokio::sync::mpsc::UnboundedSender<RunJob>,
     stopped: Arc<AtomicBool>,
