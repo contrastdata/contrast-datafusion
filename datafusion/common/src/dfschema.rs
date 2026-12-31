@@ -327,6 +327,13 @@ impl DFSchema {
             return;
         }
 
+        // The first of the schemas merged into an empty one has nothing to be compared with
+        if self.inner.fields.is_empty() && self.inner.metadata.is_empty() {
+            self.inner = Arc::clone(&other_schema.inner);
+            self.field_qualifiers = other_schema.field_qualifiers.clone();
+            return;
+        }
+
         let self_fields: crate::HashSet<(Option<&TableReference>, &FieldRef)> =
             self.iter().collect();
         let self_unqualified_names: crate::HashSet<&str> = self
