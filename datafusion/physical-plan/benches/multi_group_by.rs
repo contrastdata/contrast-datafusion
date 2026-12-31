@@ -1173,6 +1173,76 @@ fn bench_repeated_strings(c: &mut Criterion) {
     group.finish();
 }
 
+/// Keys of a long string and another string or an integer. The rows of a batch repeat the views
+/// of a dictionary, as in a batch decoded from dictionary pages; with as many values as rows,
+/// nearly all differ.
+fn bench_repeated_rows(c: &mut Criterion) {
+    let mut group = c.benchmark_group("repeated_rows");
+    group.sample_size(20);
+    let rows = 1 << 20;
+    for values in [7usize, 60, 1000, 3000, rows] {
+        let batches = |integer: bool| -> Vec<Vec<ArrayRef>> {
+            let dictionary = StringViewArray::from_iter_values(
+                (0..values).map(|i| format!("service.instrumentation.{i}")),
+            );
+            let kinds = StringViewArray::from_iter_values(["ERROR", "INFO", "WARN"]);
+            // Scatters the values over the rows.
+            let mut state = 1u64;
+            let mut next = |below: usize| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                ((state >> 33) as usize % below) as u32
+            };
+            (0..rows / DEFAULT_BATCH_SIZE)
+                .map(|_| {
+                    let mut pick = |below: usize| {
+                        UInt32Array::from_iter_values(
+                            (0..DEFAULT_BATCH_SIZE).map(|_| next(below)),
+                        )
+                    };
+                    let name = take(&dictionary, &pick(values), None).unwrap();
+                    let kind = pick(3);
+                    let kind = if integer {
+                        Arc::new(kind) as ArrayRef
+                    } else {
+                        take(&kinds, &kind, None).unwrap()
+                    };
+                    vec![name, kind]
+                })
+                .collect()
+        };
+        for (label, integer) in [("two_strings", false), ("string_and_integer", true)] {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("name", DataType::Utf8View, false),
+                Field::new(
+                    "kind",
+                    if integer {
+                        DataType::UInt32
+                    } else {
+                        DataType::Utf8View
+                    },
+                    false,
+                ),
+            ]));
+            let batches = batches(integer);
+            group.bench_function(BenchmarkId::new(label, values), |b| {
+                b.iter_batched_ref(
+                    || {
+                        (
+                            create_group_values(&schema, true),
+                            Vec::<usize>::with_capacity(DEFAULT_BATCH_SIZE),
+                        )
+                    },
+                    |(gv, groups)| bench_intern(gv, &batches, groups),
+                    criterion::BatchSize::LargeInput,
+                );
+            });
+        }
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_issue_17850_regression,
@@ -1189,6 +1259,7 @@ criterion_group!(
     bench_list_int,
     bench_list_utf8,
     bench_narrow_decimals,
-    bench_repeated_strings
+    bench_repeated_strings,
+    bench_repeated_rows
 );
 criterion_main!(benches);
