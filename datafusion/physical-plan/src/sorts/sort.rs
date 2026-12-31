@@ -11,6 +11,7 @@ use std::fmt;
 use std::fmt::{Debug, Formatter};
 use std::future::Future;
 use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use parking_lot::RwLock;
@@ -60,7 +61,7 @@ use datafusion_common::utils::{
     get_available_parallelism, memory::RecordBatchMemoryCounter,
 };
 use datafusion_common::{
-    DataFusionError, Result, assert_eq_or_internal_err, assert_or_internal_err,
+    DataFusionError, Result, assert_eq_or_internal_err, assert_or_internal_err, exec_err,
     internal_datafusion_err, unwrap_or_internal_err,
 };
 use datafusion_common_runtime::SpawnedTask;
@@ -349,9 +350,21 @@ type RunJob = (
 /// A reclaim runs on whichever thread asks for memory, which may work for another query or for
 /// none; what sorting and writing the run allocates and frees counts toward the sorter's query
 /// this way, as the task inherits what spawned it.
+///
+/// Writing a run waits for nothing, so aborting the task would let it finish the run after the
+/// sorter is gone, holding memory that a query run again needs; `stopped` ends it between two
+/// batches. It does not yield instead, as the task would then move between threads: what it
+/// allocated on one and freed on another stays with the first until that has work again.
 struct RunWriter {
     jobs: tokio::sync::mpsc::UnboundedSender<RunJob>,
+    stopped: Arc<AtomicBool>,
     _task: SpawnedTask<()>,
+}
+
+impl Drop for RunWriter {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::Relaxed);
+    }
 }
 
 impl RunWriter {
@@ -359,12 +372,18 @@ impl RunWriter {
     fn start() -> Option<Self> {
         Handle::try_current().ok()?;
         let (jobs, mut queue) = tokio::sync::mpsc::unbounded_channel::<RunJob>();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&stopped);
         let task = SpawnedTask::spawn(async move {
             while let Some((run, batches, reservation, done)) = queue.recv().await {
-                let _ = done.send(run.write(batches, reservation).await);
+                let _ = done.send(run.write(batches, reservation, &stop).await);
             }
         });
-        Some(Self { jobs, _task: task })
+        Some(Self {
+            jobs,
+            stopped,
+            _task: task,
+        })
     }
 }
 
@@ -1409,12 +1428,19 @@ struct SortedRun {
 
 impl SortedRun {
     /// Sorts `batches` and writes them as one run, holding `reservation`, which is what they
-    /// held in the sorter, until written.
+    /// held in the sorter, until written; fails once `stopped` is set.
     async fn write(
         self,
         batches: Vec<RecordBatch>,
         reservation: MemoryReservation,
+        stopped: &Arc<AtomicBool>,
     ) -> Result<Option<SortedSpillFile>> {
+        let check = |stopped: &AtomicBool| {
+            if stopped.load(Ordering::Relaxed) {
+                return exec_err!("the sort that a run was written for has ended");
+            }
+            Ok(())
+        };
         // As in `ExternalSorter::in_mem_sort_stream`, keys that only the lexicographic
         // comparator can sort stay one run per batch.
         let batches_per_run =
@@ -1429,6 +1455,7 @@ impl SortedRun {
         let mut sorted = Vec::with_capacity(batches.len().div_ceil(batches_per_run));
         let mut batches = batches.into_iter();
         while let Some(first) = batches.next() {
+            check(stopped)?;
             let batch = if batches_per_run == 1 {
                 first
             } else {
@@ -1438,9 +1465,6 @@ impl SortedRun {
                 concat_batches(&self.schema, &run)?
             };
             sorted.push(sort_batch(&batch, &self.expr, None)?);
-            // Nothing here waits, so the task would run on after the sorter that aborts it is
-            // gone, holding memory that a query run again needs.
-            tokio::task::yield_now().await;
         }
         let streams = sorted
             .into_iter()
@@ -1466,10 +1490,8 @@ impl SortedRun {
             // The batches it merges are what `reservation` holds until the run is written.
             .with_bypass_mempool()
             .build()?;
-        let merged = merged.then(|batch| async move {
-            tokio::task::yield_now().await;
-            batch
-        });
+        let stop = Arc::clone(stopped);
+        let merged = merged.map(move |batch| check(&stop).and(batch));
         let mut merged: SendableRecordBatchStream = Box::pin(
             RecordBatchStreamAdapter::new(Arc::clone(&self.schema), merged),
         );
@@ -2891,7 +2913,7 @@ mod tests {
     use crate::test::{assert_is_pending, make_partition};
     use crate::union::UnionExec;
     use crate::{collect, collect_partitioned};
-    use datafusion_expr::Operator;
+    use datafusion_expr::{ColumnarValue, Operator};
     use datafusion_physical_expr::expressions::BinaryExpr;
 
     use arrow::array::*;
@@ -3557,43 +3579,113 @@ mod tests {
         Ok(())
     }
 
-    /// Dropping a sorter stops the task that writes its reclaimed batches, which frees them.
+    /// The column `a`, which sets `stopped` as it is evaluated for the `stop_at`th time.
+    #[derive(Debug)]
+    struct StoppingExpr {
+        evaluations: AtomicUsize,
+        stop_at: usize,
+        stopped: Arc<AtomicBool>,
+    }
+
+    impl PartialEq for StoppingExpr {
+        fn eq(&self, other: &Self) -> bool {
+            Arc::ptr_eq(&self.stopped, &other.stopped)
+        }
+    }
+
+    impl Eq for StoppingExpr {}
+
+    impl Hash for StoppingExpr {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            self.stop_at.hash(state);
+        }
+    }
+
+    impl std::fmt::Display for StoppingExpr {
+        fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+            write!(f, "StoppingExpr")
+        }
+    }
+
+    impl PhysicalExpr for StoppingExpr {
+        fn data_type(&self, _input_schema: &Schema) -> Result<DataType> {
+            Ok(DataType::Int32)
+        }
+
+        fn nullable(&self, _input_schema: &Schema) -> Result<bool> {
+            Ok(false)
+        }
+
+        fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
+            if self.evaluations.fetch_add(1, Ordering::Relaxed) + 1 == self.stop_at {
+                self.stopped.store(true, Ordering::Relaxed);
+            }
+            Ok(ColumnarValue::Array(Arc::clone(batch.column(0))))
+        }
+
+        fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> {
+            vec![]
+        }
+
+        fn with_new_children(
+            self: Arc<Self>,
+            _children: Vec<Arc<dyn PhysicalExpr>>,
+        ) -> Result<Arc<dyn PhysicalExpr>> {
+            Ok(self)
+        }
+
+        fn fmt_sql(&self, f: &mut Formatter<'_>) -> fmt::Result {
+            write!(f, "StoppingExpr")
+        }
+    }
+
+    /// The task that writes a sorter's reclaimed batches stops once the sorter is gone, while
+    /// it sorts them and while it merges them, and frees their memory.
     #[tokio::test]
     async fn test_dropped_sorter_stops_writing_reclaimed_batches() -> Result<()> {
-        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+        let writer = RunWriter::start().unwrap();
+        let stopped = Arc::clone(&writer.stopped);
+        drop(writer);
+        assert!(stopped.load(Ordering::Relaxed));
+
         let runtime = RuntimeEnvBuilder::new()
             .with_memory_limit(64 << 20, 1.0)
             .build_arc()?;
-        let sorter = ExternalSorter::new(
-            0,
-            Arc::clone(&schema),
-            [PhysicalSortExpr::new_default(Arc::new(Column::new("a", 0)))].into(),
-            64,
-            0,
-            1,
-            SpillCompression::Uncompressed,
-            &ExecutionPlanMetricsSet::new(),
-            Arc::clone(&runtime),
-        )?
-        .into_shared();
-        for batch in 0..20 {
-            let values =
-                Int32Array::from_iter_values((0..64).map(|row| row * 31 % 64 + batch));
-            let batch =
-                RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(values)])?;
-            sorter.lock().await.insert_batch(batch).await?;
-        }
-        let reclaimer = Arc::clone(&sorter.lock().await.reclaimer);
-        assert!(reclaimer.reclaim(1) > 0);
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
+        let runs = 4;
+        // Each of the runs is evaluated once to sort it, then in parts to merge it.
+        for stop_at in [2, runs + 1] {
+            let stopped = Arc::new(AtomicBool::new(false));
+            let stopping = Arc::new(StoppingExpr {
+                evaluations: AtomicUsize::new(0),
+                stop_at,
+                stopped: Arc::clone(&stopped),
+            });
+            let key = PhysicalSortExpr::new_default(Arc::clone(&stopping) as _);
+            let metrics = ExecutionPlanMetricsSet::new();
+            let run = SortedRun {
+                schema: Arc::clone(&schema),
+                expr: [key].into(),
+                batch_size: 64,
+                spill_manager: SpillManager::new(
+                    Arc::clone(&runtime),
+                    SpillMetrics::new(&metrics, 0),
+                    Arc::clone(&schema),
+                ),
+                metrics: BaselineMetrics::new(&metrics, 0),
+            };
+            let values = Arc::new(Int32Array::from_iter_values(0..256));
+            let batch = RecordBatch::try_new(Arc::clone(&schema), vec![values])?;
+            let reservation = MemoryConsumer::new("run").register(&runtime.memory_pool);
+            reservation.try_grow(1024)?;
 
-        // The writer starts, and lets other tasks run before it is done.
-        tokio::task::yield_now().await;
-        assert!(runtime.memory_pool.reserved() > 0);
-        drop(sorter);
-        for _ in 0..3 {
-            tokio::task::yield_now().await;
+            let written = run.write(vec![batch; runs], reservation, &stopped).await;
+            assert!(written.is_err(), "stopped at {stop_at}");
+            assert_eq!(runtime.memory_pool.reserved(), 0);
+            if stop_at < runs {
+                assert_eq!(stopping.evaluations.load(Ordering::Relaxed), stop_at);
+            }
         }
-        assert_eq!(runtime.memory_pool.reserved(), 0);
         Ok(())
     }
 
@@ -3653,7 +3745,8 @@ mod tests {
                 };
                 let reservation =
                     MemoryConsumer::new("run").register(&runtime.memory_pool);
-                let file = run.write(batches, reservation).await?.unwrap();
+                let going = Arc::new(AtomicBool::new(false));
+                let file = run.write(batches, reservation, &going).await?.unwrap();
                 let written = spill_manager.read_spill_as_stream(file.file, None)?;
                 let written = crate::common::collect(written).await?;
                 assert!(written.iter().all(|batch| batch.num_rows() <= 64));
