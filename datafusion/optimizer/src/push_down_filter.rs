@@ -27,11 +27,9 @@
 //! [`PushDownLeafProjections`]: crate::extract_leaf_expressions::PushDownLeafProjections
 
 use datafusion_expr::logical_plan::MaterializedCtePlan;
-use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use arrow::datatypes::DataType;
-use indexmap::IndexSet;
 use itertools::Itertools;
 use log::{Level, debug, log_enabled};
 
@@ -40,8 +38,8 @@ use datafusion_common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
 };
 use datafusion_common::{
-    Column, DFSchema, Result, ScalarValue, assert_eq_or_internal_err, internal_err,
-    plan_err, qualified_name,
+    Column, DFSchema, HashMap, HashSet, IndexSet, Result, ScalarValue,
+    assert_eq_or_internal_err, internal_err, plan_err, qualified_name,
 };
 use datafusion_expr::expr::WindowFunction;
 use datafusion_expr::expr_rewriter::replace_col;
@@ -523,6 +521,9 @@ fn push_down_all_join(
         ));
     }
 
+    // The sets borrow from the join, which is changed and moved below
+    drop((left_schema_columns, right_schema_columns, checker));
+
     // Add any new join conditions as the non join predicates
     let join_conditions_empty = join_conditions.is_empty();
     join_conditions.extend(on_filter_join_conditions);
@@ -805,7 +806,7 @@ fn infer_join_predicates_impl<
 /// predicate, and `Expr`'s own traversal does not descend into that field, so
 /// looking only at `column_refs` would report such a predicate as depending on
 /// nothing and let it be pushed past a node that asked to keep those columns.
-fn references_any_column(expr: &Expr, names: &HashSet<String>) -> bool {
+fn references_any_column(expr: &Expr, names: &std::collections::HashSet<String>) -> bool {
     let mut found = false;
     expr.apply(|e| {
         let outer_refs = match e {
@@ -1024,7 +1025,7 @@ impl OptimizerRule for PushDownFilter {
                     }
                 }
 
-                let mut accum: HashSet<Column> = HashSet::new();
+                let mut accum = std::collections::HashSet::<Column>::new();
                 for predicate in predicates {
                     // collect all the Expr::Column in predicate recursively
                     accum.clear();
@@ -1132,12 +1133,15 @@ impl OptimizerRule for PushDownFilter {
                 let mut push_predicates = vec![];
                 for expr in predicates {
                     let cols = expr.column_refs();
-                    if cols.iter().all(|c| group_expr_columns.contains(c)) {
+                    if cols.iter().all(|c| group_expr_columns.contains(*c)) {
                         push_predicates.push(replace_cols_by_column(expr, &replace_map)?);
                     } else {
                         keep_predicates.push(expr);
                     }
                 }
+
+                // The map borrows from the aggregate, which is moved below
+                drop(replace_map);
 
                 // If we have a filter to push, we push it down to the input of the aggregate
                 let result = if let Some(predicate) = conjunction(push_predicates) {
@@ -1227,6 +1231,9 @@ impl OptimizerRule for PushDownFilter {
                 // That is why the predicate is matched against the key expressions themselves and
                 // can be pushed unchanged.
 
+                // The set borrows from the window, which is moved below
+                drop(potential_partition_keys);
+
                 // If we have a filter to push, we push it down to the input of the aggregate
                 let result = if let Some(predicate) = conjunction(push_predicates) {
                     filter.predicate = predicate;
@@ -1294,6 +1301,8 @@ impl OptimizerRule for PushDownFilter {
                             .push(replace_col(predicate.clone(), &key_replacements)?);
                     }
                 }
+                // The map borrows from the join, which is moved below
+                drop(key_replacements);
                 if let Some(predicate) = conjunction(right_predicates) {
                     join.right =
                         Arc::new(LogicalPlan::Filter(Filter::new(predicate, join.right)));
@@ -1577,13 +1586,17 @@ fn rewrite_projection(
         }
     }
 
-    let projection = if let Some(expr) = conjunction(push_predicates) {
-        // re-write all filters based on this projection
-        // E.g. in `Filter: b\n  Projection: a > 1 as b`, we can swap them, but the filter must be "a > 1"
-        projection.input = Arc::new(LogicalPlan::Filter(Filter::new(
-            replace_cols_by_column(expr, &pushable_map)?,
-            projection.input,
-        )));
+    // re-write all filters based on this projection
+    // E.g. in `Filter: b\n  Projection: a > 1 as b`, we can swap them, but the filter must be "a > 1"
+    let push_predicate = conjunction(push_predicates)
+        .map(|expr| replace_cols_by_column(expr, &pushable_map))
+        .transpose()?;
+    // The maps borrow from the projection, which is moved below
+    drop((non_pushable_map, pushable_map));
+
+    let projection = if let Some(expr) = push_predicate {
+        projection.input =
+            Arc::new(LogicalPlan::Filter(Filter::new(expr, projection.input)));
 
         Transformed::yes(LogicalPlan::Projection(projection))
     } else {
@@ -2358,8 +2371,10 @@ mod tests {
                 .collect()
         }
 
-        fn prevent_predicate_push_down_columns(&self) -> HashSet<String> {
-            HashSet::from_iter(vec!["c".to_string()])
+        fn prevent_predicate_push_down_columns(
+            &self,
+        ) -> std::collections::HashSet<String> {
+            std::collections::HashSet::from_iter(vec!["c".to_string()])
         }
 
         fn fmt_for_explain(&self, f: &mut Formatter) -> std::fmt::Result {

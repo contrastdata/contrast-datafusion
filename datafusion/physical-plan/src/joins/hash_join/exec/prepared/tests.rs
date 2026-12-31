@@ -1256,6 +1256,75 @@ async fn prepared_spilled_build_requires_joins_that_may_spill() -> Result<()> {
     Ok(())
 }
 
+/// A join made to spill, or not to, from another has the properties it would compute, whether
+/// it shares those of the other or not.
+#[test]
+fn a_join_made_to_spill_has_the_properties_of_one_built_to_spill() -> Result<()> {
+    let batches = keyed_batches(0..8, 8);
+    let schema = batches[0].schema();
+    let key = || Arc::new(Column::new("key", 0)) as Arc<dyn PhysicalExpr>;
+    let unordered = TestMemoryExec::try_new_exec(
+        &[batches.clone(), batches.clone()],
+        Arc::clone(&schema),
+        None,
+    )?;
+    let ordering = LexOrdering::new([PhysicalSortExpr::new_default(key())]).unwrap();
+    let ordered =
+        TestMemoryExec::try_new(&[batches.clone(), batches], Arc::clone(&schema), None)?
+            .try_with_sort_information(vec![ordering])?;
+    let ordered: Arc<dyn ExecutionPlan> =
+        Arc::new(TestMemoryExec::update_cache(&Arc::new(ordered)));
+    let mut orders = 0;
+    for (probe, mode, join_type, projection) in itertools::iproduct!(
+        [unordered as Arc<dyn ExecutionPlan>, ordered],
+        [PartitionMode::CollectLeft, PartitionMode::Partitioned],
+        [JoinType::Inner, JoinType::Left, JoinType::RightSemi],
+        [None, Some(vec![0])]
+    ) {
+        let join = |level| {
+            HashJoinExecBuilder::new(
+                Arc::new(EmptyExec::new(Arc::clone(&schema))),
+                Arc::clone(&probe),
+                vec![(key(), key())],
+                join_type,
+            )
+            .with_partition_mode(mode)
+            .with_projection(projection.clone())
+            .with_spill_level(level)
+            .build()
+        };
+        let (plain, spilling) = (join(None)?, join(Some(0))?);
+        orders += usize::from(plain.properties().output_ordering().is_some());
+        assert!(spilling.properties().output_ordering().is_none());
+        for (from, level, expected) in [
+            (&plain, Some(0), &spilling),
+            (&spilling, None, &plain),
+            (&plain, None, &plain),
+            (&spilling, Some(1), &spilling),
+        ] {
+            let made = from.builder().with_spill_level(level).build()?;
+            assert!(
+                made.properties().is_identical(expected.properties()),
+                "{mode:?} {join_type:?}: {:?}, not {:?}",
+                made.properties(),
+                expected.properties()
+            );
+        }
+        // Children replaced in the same step are the ones the properties are of.
+        let empty: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(Arc::clone(&schema)));
+        let children = vec![Arc::clone(&empty), empty];
+        let made = plain
+            .builder()
+            .with_new_children(children.clone())?
+            .with_spill_level(Some(0))
+            .build()?;
+        let expected = spilling.builder().with_new_children(children)?.build()?;
+        assert!(made.properties().is_identical(expected.properties()));
+    }
+    assert!(orders > 0, "no join kept its probe side's order");
+    Ok(())
+}
+
 #[test]
 fn prepared_concat_rejects_under_admission_without_shrinking() -> Result<()> {
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024));

@@ -1773,9 +1773,44 @@ impl HashJoinExecBuilder {
     /// Has the join spill what does not fit, at `level` of splitting, or not at all: a join that
     /// may spill does not keep its probe side's order, nor, joining broadcast, its partitioning.
     pub fn with_spill_level(mut self, level: Option<usize>) -> Self {
+        match (self.exec.spill_level.is_some(), level.is_some()) {
+            (false, true) => self.forget_order(),
+            (true, false) => self.preserve_properties = false,
+            _ => {}
+        }
         self.exec.spill_level = level;
-        self.preserve_properties = false;
         self
+    }
+
+    /// Takes from the join's properties, unless they are computed as it is built, what a join
+    /// that may spill does not keep (see [`HashJoinExec::compute_properties`]): most have
+    /// nothing of it, and share the properties of the join that they are made from.
+    fn forget_order(&mut self) {
+        if !self.preserve_properties {
+            return;
+        }
+        let broadcast = self.exec.mode == PartitionMode::CollectLeft;
+        let ordered = !self
+            .exec
+            .cache
+            .equivalence_properties()
+            .oeq_class()
+            .is_empty();
+        if !broadcast && !ordered {
+            return;
+        }
+        let mut properties = self.exec.cache.as_ref().clone();
+        if ordered {
+            let mut equivalences = properties.equivalence_properties().clone();
+            equivalences.clear_orderings();
+            properties.set_eq_properties(equivalences);
+        }
+        if broadcast {
+            let partitions = self.exec.right.output_partitioning().partition_count();
+            properties = properties
+                .with_partitioning(Partitioning::UnknownPartitioning(partitions));
+        }
+        self.exec.cache = Arc::new(properties);
     }
 
     /// Has the join take its build side's bytes from `room` before asking the pool: the room a

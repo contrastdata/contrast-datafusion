@@ -22,12 +22,12 @@ use datafusion_common::{
     plan_err,
 };
 
+use datafusion_common::IndexMap;
 use datafusion_physical_expr_common::metrics::ExecutionPlanMetricsSet;
 use datafusion_physical_expr_common::metrics::ExpressionEvaluatorMetrics;
 use datafusion_physical_expr_common::physical_expr::fmt_sql;
 use datafusion_physical_expr_common::sort_expr::{LexOrdering, PhysicalSortExpr};
 use datafusion_physical_expr_common::utils::evaluate_expressions_to_arrays_with_metrics;
-use indexmap::IndexMap;
 use itertools::Itertools;
 
 /// An expression used by projection operations.
@@ -1316,8 +1316,10 @@ impl ProjectionMapping {
     ) -> Result<Self> {
         // Construct a map from the input expressions to the output expression of the projection:
         let exprs = expr.into_iter();
-        let mut map =
-            IndexMap::<_, ProjectionTargets>::with_capacity(exprs.size_hint().0);
+        let mut map = IndexMap::<_, ProjectionTargets>::with_capacity_and_hasher(
+            exprs.size_hint().0,
+            Default::default(),
+        );
         for (expr_idx, (expr, name)) in exprs.enumerate() {
             let target_expr = Arc::new(Column::new(&name, expr_idx)) as _;
             let source_expr = expr.transform_down(|e| match e.downcast_ref::<Column>() {

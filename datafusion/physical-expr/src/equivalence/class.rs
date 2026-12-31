@@ -22,7 +22,7 @@ use datafusion_physical_expr_common::physical_expr::{
     format_physical_expr_list, is_volatile,
 };
 
-use indexmap::{IndexMap, IndexSet};
+use datafusion_common::{IndexMap, IndexSet};
 
 /// Represents whether a constant expression's value is uniform or varies across
 /// partitions. Has two variants:
@@ -766,8 +766,10 @@ impl EquivalenceGroup {
         // The key is the source expression, and the value is the equivalence
         // class that contains the corresponding target expression.
         let mut new_constants = vec![];
-        let mut new_classes =
-            IndexMap::<_, EquivalenceClass>::with_capacity(mapping.len());
+        let mut new_classes = IndexMap::<_, EquivalenceClass>::with_capacity_and_hasher(
+            mapping.len(),
+            Default::default(),
+        );
         let mut augmented = None;
         for (source, targets) in mapping.iter() {
             // We need to find equivalent projected expressions. For example,

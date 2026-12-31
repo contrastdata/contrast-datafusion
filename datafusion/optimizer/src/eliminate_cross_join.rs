@@ -239,14 +239,19 @@ fn rewrite_children(
     config: &dyn OptimizerConfig,
 ) -> Result<Transformed<LogicalPlan>> {
     // Process uncorrelated subqueries in expressions, then direct children.
+    let mut schemas_changed = false;
+    let mut rewrite = |input: LogicalPlan| {
+        let schema = Arc::clone(input.schema());
+        let rewritten = optimizer.rewrite(input, config)?;
+        schemas_changed |= rewritten.transformed && &schema != rewritten.data.schema();
+        Ok(rewritten)
+    };
     let transformed_plan = plan
-        .map_uncorrelated_subqueries(|input| optimizer.rewrite(input, config))?
-        .transform_sibling(|plan| {
-            plan.map_children(|input| optimizer.rewrite(input, config))
-        })?;
+        .map_uncorrelated_subqueries(&mut rewrite)?
+        .transform_sibling(|plan| plan.map_children(&mut rewrite))?;
 
-    // recompute schema if the plan was transformed
-    if transformed_plan.transformed {
+    // The plan's own schema follows from those of its inputs
+    if schemas_changed {
         transformed_plan.map_data(|plan| plan.recompute_schema())
     } else {
         Ok(transformed_plan)
