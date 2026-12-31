@@ -2867,7 +2867,9 @@ async fn fused_aggregates_partitions_before_spilling() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fused_streams_reducing_partials_before_spilling() -> Result<()> {
-    let case = null_keys(&[DataType::Int64], 400_000, 10_000, u32::MAX)?;
+    let mut case = null_keys(&[DataType::Int64], 400_000, 10_000, u32::MAX)?;
+    // Compaction could keep the groups in memory.
+    case.tuning.compact = false;
     let expected = run(&case.plan()?, &context(session(8192, None))).await?;
     let context = limited(session(8192, Some(&case.tuning)), 4 << 20)?;
     let plan = case.plan()?;
@@ -2889,7 +2891,7 @@ async fn fused_spills_after_a_reducing_prefix_stops_reducing() -> Result<()> {
         case.tuning.probe_rows = 1000;
         case.tuning.min_hit_inverse = if hot_key { 8 } else { 2 };
         case.tuning.remembers = false;
-        // Compaction would keep the hot key's rows in memory.
+        // Compaction could keep the hot key's rows in memory.
         case.tuning.compact = false;
         case.rows = 320_000;
         let mut next_key = 1000_i64;
