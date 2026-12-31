@@ -93,6 +93,7 @@ use super::pool_share::PoolShare;
 use super::skip_partial::SkipAggregationProbe;
 use super::{AggregateExec, AggregateMode};
 use crate::aggregates::order::GroupClusteringMode;
+use crate::coop::TimeSlice;
 use crate::metrics::{
     BaselineMetrics, Count, ExecutionPlanMetricsSet, MetricBuilder, Time,
 };
@@ -2443,6 +2444,7 @@ impl Fused {
             let held = run.shared.reservation.new_empty();
             let subs = plan.subs();
             let mut batches = vec![];
+            let mut slice = TimeSlice::begin();
             // The rows without a null key column, then those with.
             for plan in std::iter::once(&plan).chain(&plan.nulls) {
                 let mut phase2 = Phase2::for_output(Arc::clone(plan), &held);
@@ -2509,14 +2511,12 @@ impl Fused {
                         pending.shrink(bytes);
                         held.resize(phase2.bytes());
                         timer.done();
-                        let any = !batches.is_empty();
                         for batch in batches.drain(..) {
                             baseline.record_output(batch.num_rows());
                             emitter.emit(batch).await;
                         }
-                        if any {
-                            tokio::task::yield_now().await;
-                        }
+                        // Nothing here waits, and a part takes well under a millisecond.
+                        slice.give_way().await;
                     }
                 }
                 phase2.flush(batch_size, &mut batches)?;

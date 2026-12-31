@@ -47,6 +47,14 @@
 //! [`make_cooperative`] is a non-generic function that wraps a [`SendableRecordBatchStream`]. This
 //! can be used to wrap dynamically typed, heap allocated [`RecordBatchStream`]s.
 //!
+//! ## How often to yield
+//!
+//! The runtime gives each task that is ready a turn, however long the last one took. A task that
+//! yields after every small piece of work gets a small part of the threads beside tasks that
+//! scan and filter for milliseconds at a time, on a server that runs several queries at once.
+//! A loop that computes for long between batches yields once its turn is as long as those of
+//! others, which `TimeSlice` measures.
+//!
 //! ## Automatic cooperation
 //!
 //! The `EnsureCooperative` physical optimizer rule, which is included in the default set of
@@ -67,6 +75,7 @@ use futures::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use crate::execution_plan::CardinalityEffect::{self, Equal};
 use crate::execution_plan::LimitBehavior;
@@ -83,6 +92,7 @@ use crate::{
 };
 use arrow::record_batch::RecordBatch;
 use arrow_schema::Schema;
+use datafusion_common::instant::Instant;
 use datafusion_common::{Result, Statistics};
 use datafusion_execution::TaskContext;
 
@@ -487,13 +497,44 @@ pub fn make_cooperative(stream: SendableRecordBatchStream) -> SendableRecordBatc
     )))
 }
 
+/// How long a task may keep its thread before a [`TimeSlice`] has it yield: about as long as a scan
+/// does, which yields when its [`CooperativeStream`] spent the budget of 128 batches.
+const TIME_SLICE: Duration = Duration::from_millis(5);
+
+/// The turn of a task that computes without waiting for anything, between the points where it
+/// could yield.
+///
+/// The turn is measured from when the last one ended. Time that the task waited elsewhere counts
+/// too, so that it may yield once more than it has to after such a wait.
+#[derive(Debug)]
+pub(crate) struct TimeSlice {
+    began: Instant,
+}
+
+impl TimeSlice {
+    /// A turn that begins now.
+    pub(crate) fn begin() -> Self {
+        Self {
+            began: Instant::now(),
+        }
+    }
+
+    /// Lets the other tasks have their turns, if this one was long enough.
+    pub(crate) async fn give_way(&mut self) {
+        if self.began.elapsed() >= TIME_SLICE {
+            tokio::task::yield_now().await;
+            *self = Self::begin();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     use arrow_schema::SchemaRef;
 
-    use futures::stream;
+    use futures::{FutureExt, stream};
 
     // This is the hardcoded value Tokio uses
     const TASK_BUDGET: usize = 128;
@@ -536,5 +577,25 @@ mod tests {
         let out = make_cooperative(inner).collect::<Vec<_>>().await;
         assert_eq!(out.len(), count);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_task_gives_way_once_its_time_slice_is_over() {
+        let mut slice = TimeSlice::begin();
+        // The turn of a slow machine could end here, but not a thousand times.
+        let mut yields = 0;
+        for _ in 0..1000 {
+            yields += usize::from(slice.give_way().now_or_never().is_none());
+        }
+        assert!(yields < 1000);
+
+        slice.began = Instant::now() - TIME_SLICE;
+        {
+            let mut give_way = std::pin::pin!(slice.give_way());
+            assert!(futures::poll!(give_way.as_mut()).is_pending());
+            give_way.await;
+        }
+        // A new turn began.
+        assert!(slice.began.elapsed() < TIME_SLICE * 1000);
     }
 }
