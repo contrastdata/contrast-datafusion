@@ -458,6 +458,24 @@ fn plan_over(
     hashed: &[usize],
     outputs: usize,
 ) -> Result<Arc<AggregateExec>> {
+    filtered_plan(
+        input,
+        keys,
+        aggregates,
+        hashed,
+        outputs,
+        vec![None; aggregates.len()],
+    )
+}
+
+fn filtered_plan(
+    input: Arc<dyn ExecutionPlan>,
+    keys: usize,
+    aggregates: &[Arc<AggregateFunctionExpr>],
+    hashed: &[usize],
+    outputs: usize,
+    filters: Vec<Option<Arc<dyn PhysicalExpr>>>,
+) -> Result<Arc<AggregateExec>> {
     let schema = input.schema();
     let group_by = PhysicalGroupBy::new_single(
         (0..keys)
@@ -467,7 +485,6 @@ fn plan_over(
             })
             .collect::<Result<_>>()?,
     );
-    let filters = vec![None; aggregates.len()];
     let partial = Arc::new(AggregateExec::try_new(
         AggregateMode::Partial,
         group_by.clone(),
@@ -741,6 +758,166 @@ fn one_of_each(schema: &SchemaRef) -> Result<Vec<Arc<AggregateFunctionExpr>>> {
         aggregate(min_udaf(), col("v_ts", schema)?, "min")?,
         aggregate(max_udaf(), col("v_u16", schema)?, "max")?,
     ])
+}
+
+/// Row-aligned filtered arguments must retain groups even if every filter
+/// is false or null. The original partial table already applies the filters
+/// to its states, so only the raw input may be masked.
+#[tokio::test]
+async fn fused_filtered_arguments() -> Result<()> {
+    use datafusion_expr::Operator;
+    use datafusion_physical_expr::expressions::binary;
+    let case = simple(32_000, 1 << 40)?;
+    let selected = binary(
+        col("v_i32", &case.schema)?,
+        Operator::Gt,
+        lit(0i32),
+        &case.schema,
+    )?;
+    let filters = vec![
+        Some(Arc::clone(&selected)),
+        Some(lit(false)),
+        Some(Arc::clone(&selected)),
+        Some(selected),
+        None,
+        Some(lit(false)),
+    ];
+    let make = || {
+        let input = TestMemoryExec::try_new_exec(
+            &case.partitions,
+            Arc::clone(&case.schema),
+            None,
+        )?;
+        filtered_plan(
+            input,
+            case.keys,
+            &case.aggregates,
+            &case.hashed,
+            case.outputs,
+            filters.clone(),
+        )
+    };
+    let expected = run(&make()?, &context(session(1024, None))).await?;
+    for (preagg, fallback_after_rows, memory) in [
+        (Preagg::Auto, usize::MAX, None),
+        (Preagg::Never, usize::MAX, None),
+        (Preagg::Always, usize::MAX, None),
+        (Preagg::Never, 2048, None),
+        (Preagg::Never, usize::MAX, Some(1 << 20)),
+    ] {
+        let tuning = Tuning {
+            preagg,
+            fallback_after_rows,
+            remembers: false,
+            priors: false,
+            ..Tuning::default()
+        };
+        let config = session(1024, Some(&tuning));
+        let task = match memory {
+            Some(bytes) => limited(config, bytes)?,
+            None => context(config),
+        };
+        let plan = make()?;
+        let ran = run(&plan, &task).await?;
+        assert!(ran.fused);
+        assert_eq!(ran.partitions, expected.partitions);
+        if fallback_after_rows != usize::MAX {
+            assert!(ran.fallbacks > 0);
+        }
+        if memory.is_some() {
+            assert!(plan.metrics().unwrap().spilled_bytes().unwrap_or(0) > 0);
+        }
+        assert_eq!(task.memory_pool().reserved(), 0);
+    }
+    Ok(())
+}
+
+/// The argument must never be evaluated on an excluded row. The
+/// predicate can be null, in which case the row also contributes nothing.
+#[tokio::test]
+async fn fused_filter_guards_argument() -> Result<()> {
+    use datafusion_expr::Operator;
+    use datafusion_physical_expr::expressions::binary;
+    let case = simple(8192, 64)?;
+    let schema = &case.schema;
+    let denominator = binary(col("v_i64", schema)?, Operator::Modulo, lit(2i64), schema)?;
+    let predicate = binary(Arc::clone(&denominator), Operator::NotEq, lit(0i64), schema)?;
+    let value = binary(lit(1i64), Operator::Divide, denominator, schema)?;
+    let sum = AggregateExprBuilder::new(sum_udaf(), vec![value])
+        .schema(Arc::clone(schema))
+        .alias("sum")
+        .build()?;
+    let make = || {
+        let input =
+            TestMemoryExec::try_new_exec(&case.partitions, Arc::clone(schema), None)?;
+        filtered_plan(
+            input,
+            case.keys,
+            &[Arc::new(sum.clone())],
+            &case.hashed,
+            case.outputs,
+            vec![Some(Arc::clone(&predicate))],
+        )
+    };
+    let expected = run(&make()?, &context(session(1024, None))).await?;
+    let tuning = Tuning {
+        preagg: Preagg::Never,
+        priors: false,
+        ..Tuning::default()
+    };
+    let ran = run(&make()?, &context(session(1024, Some(&tuning)))).await?;
+    assert!(ran.fused);
+    assert_eq!(ran.partitions, expected.partitions);
+    Ok(())
+}
+
+#[test]
+fn fused_filters_require_evidence_of_many_groups() -> Result<()> {
+    use crate::test::exec::StatisticsExec;
+    use datafusion_common::stats::Precision;
+    use datafusion_common::{ColumnStatistics, Statistics};
+    let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, true)]));
+    let count = Arc::new(
+        AggregateExprBuilder::new(count_udaf(), vec![lit(1i64)])
+            .schema(Arc::clone(&schema))
+            .alias("n")
+            .build()?,
+    );
+    let task = context(session(8192, Some(&Tuning::default())));
+    for (groups, filtered) in [
+        (None, false),
+        (Some(10), false),
+        (Some(150_000), false),
+        (Some(3_000_000), true),
+        (Some(6_000_000), true),
+    ] {
+        let statistics = Statistics {
+            num_rows: Precision::Inexact(6_000_000),
+            total_byte_size: Precision::Absent,
+            column_statistics: vec![ColumnStatistics {
+                distinct_count: groups.map_or(Precision::Absent, Precision::Inexact),
+                ..ColumnStatistics::new_unknown()
+            }],
+        };
+        let input = Arc::new(StatisticsExec::new(statistics, schema.as_ref().clone()));
+        for filter in [None, Some(lit(true))] {
+            let expected = filter.is_none() || filtered;
+            let plan = filtered_plan(
+                Arc::clone(&input) as _,
+                1,
+                std::slice::from_ref(&count),
+                &[0],
+                2,
+                vec![filter],
+            )?;
+            let fused = super::try_plan(&plan, &task);
+            assert_eq!(fused.is_some(), expected, "{groups:?}");
+            if let Some(plan) = fused {
+                assert_eq!(plan.tuning.compact, groups != Some(6_000_000), "{groups:?}");
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Two keys, one of them null at times, and one aggregate of each kind.
@@ -2842,6 +3019,11 @@ async fn fused_aggregates_partitions_before_spilling() -> Result<()> {
     for null_every in [u32::MAX, 5] {
         for (groups, spills) in [(4_000, false), (1 << 50, true)] {
             let mut case = null_keys(&[DataType::Int64], 160_000, groups, null_every)?;
+            // While one reader lags, others can fill the headroom of a compaction
+            // round and legitimately spill. Use one reader for the no-spill assertion.
+            if !spills {
+                case.partitions = vec![case.partitions.concat()];
+            }
             case.tuning.own = false;
             case.tuning.preagg = Preagg::Never;
             let expected = run(&case.plan()?, &context(session(8192, None))).await?;

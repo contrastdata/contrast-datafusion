@@ -77,7 +77,7 @@ use datafusion_execution::{TaskContext, async_try_stream};
 use datafusion_expr::EmitTo;
 use datafusion_functions_aggregate_common::accumulator::DecimalSumState;
 use datafusion_physical_expr::aggregate::AggregateFunctionExpr;
-use datafusion_physical_expr::expressions::{CastExpr, Column, Literal};
+use datafusion_physical_expr::expressions::{CastExpr, Column, Literal, case};
 use datafusion_physical_expr::{Partitioning, PhysicalExpr};
 use datafusion_physical_expr_common::distinct_views::distinct_view_counts;
 use futures::StreamExt;
@@ -559,7 +559,6 @@ pub(super) fn try_plan(agg: &AggregateExec, context: &TaskContext) -> Option<Fus
         || partial.group_clustering_mode != GroupClusteringMode::None
         || partial.group_by().has_grouping_set()
         || partial.limit_options().is_some()
-        || partial.filter_expr().iter().any(Option::is_some)
         || partial.aggr_expr().len() != agg.aggr_expr().len()
     {
         return None;
@@ -623,11 +622,16 @@ pub(super) fn try_plan(agg: &AggregateExec, context: &TaskContext) -> Option<Fus
         if aggr.is_distinct() || !aggr.order_bys().is_empty() {
             return None;
         }
-        let args = aggr.expressions();
-        if args.len() != 1 {
-            return None;
-        }
-        let arg = &args[0];
+        let [arg]: [_; 1] = aggr.expressions().try_into().ok()?;
+        // All supported aggregates ignore null arguments. Keep every group,
+        // but let CASE evaluate the argument only for selected rows. This
+        // also turns a filtered count(*) into a count of non-null values.
+        // The original partial table already filters the states it hands over.
+        let arg = if let Some(filter) = &partial.filter_expr()[i] {
+            case(None, vec![(Arc::clone(filter), arg)], None).ok()?
+        } else {
+            arg
+        };
         let arg_type = arg.data_type(&input_schema).ok()?;
         let out = schema.field(group_exprs.len() + i).data_type().clone();
         let mut cast_to = None;
@@ -769,7 +773,7 @@ pub(super) fn try_plan(agg: &AggregateExec, context: &TaskContext) -> Option<Fus
         };
         aggs.push(Agg {
             kind,
-            expr: (kind != Kind::CountStar).then(|| Arc::clone(arg)),
+            expr: (kind != Kind::CountStar).then_some(arg),
             cast_to,
             off: w,
             flag,
@@ -840,6 +844,17 @@ pub(super) fn try_plan(agg: &AggregateExec, context: &TaskContext) -> Option<Fus
     } else {
         None
     };
+    // If each task can combine most of its input, the ordinary partial
+    // table already evaluates just the selected rows. Avoid repacking its
+    // states unless statistics put the groups past the cache and suggest
+    // at least as many distinct keys as one task reads rows.
+    if cfg.priors && partial.filter_expr().iter().any(Option::is_some) {
+        let estimate = estimate.as_ref()?;
+        let tasks = input.output_partitioning().partition_count().max(1);
+        if !estimate.many_groups || estimate.groups? < estimate.rows.div_ceil(tasks) {
+            return None;
+        }
+    }
     let sub_bits = cfg
         .partition_bits
         .saturating_sub(outputs.next_power_of_two().trailing_zeros())
@@ -884,6 +899,16 @@ pub(super) fn try_plan(agg: &AggregateExec, context: &TaskContext) -> Option<Fus
         );
         if has_decimal && !estimate.fuse_decimal(outputs, row_bytes, window) {
             return None;
+        }
+        // When the key is estimated to be unique, aggregating the partitions
+        // again cannot save space and can expand raw rows into wider states.
+        // A product of distinct counts can easily overestimate the number of
+        // groups for correlated columns. Only use a single column's estimate.
+        if plan.group_exprs.len() == 1
+            && estimate.rows > 0
+            && estimate.groups == Some(estimate.rows)
+        {
+            plan.tuning.compact = false;
         }
         plan.sub_bits = sub_partition_bits(outputs, sub_bits, bytes, window);
     }
