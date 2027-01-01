@@ -29,12 +29,34 @@ select * from validate_partitioned_parquet order by col1, col2;
 1 Foo
 2 Bar
 
-# Reject NULL partition values instead of writing them into the zero partition.
+# NULL partition values go to the null partition, not to the zero partition.
 statement ok
 CREATE TABLE nullable_partition_source (id INT, p INT) AS VALUES (1, NULL), (2, 0);
 
-statement error DataFusion error: Execution error: NULL values are not supported for partition column 'p'
+query I
 COPY nullable_partition_source TO 'test_files/scratch/copy/null_partition/' STORED AS PARQUET PARTITIONED BY (p);
+----
+2
+
+statement ok
+CREATE EXTERNAL TABLE validate_null_partition (id INT, p INT)
+STORED AS PARQUET LOCATION 'test_files/scratch/copy/null_partition/' PARTITIONED BY (p);
+
+query II
+SELECT id, p FROM validate_null_partition ORDER BY id;
+----
+1 NULL
+2 0
+
+# Without a name for the null partition, NULL partition values are rejected.
+statement ok
+set datafusion.execution.listing_table_hive_default_partition_name = '';
+
+statement error DataFusion error: Execution error: NULL values are not supported for partition column 'p'
+COPY nullable_partition_source TO 'test_files/scratch/copy/unnamed_null_partition/' STORED AS PARQUET PARTITIONED BY (p);
+
+statement ok
+reset datafusion.execution.listing_table_hive_default_partition_name;
 
 # Nullable partition columns still work when the copied rows contain no NULLs.
 query I
