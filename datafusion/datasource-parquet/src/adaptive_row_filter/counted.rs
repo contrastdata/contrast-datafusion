@@ -285,7 +285,16 @@ impl PhysicalExpr for CountedExpr {
                     .downcast_ref::<DynamicFilterPhysicalExpr>()
                     .is_some()))
         .then(|| snapshot_generation(&self.filter));
-        let result = self.filter.evaluate(batch)?;
+        let result = match (self.filter.evaluate(batch), &self.stopped) {
+            (Ok(result), _) => result,
+            // It may have failed for a row that another conjunct rejects, as in
+            // `b <> 0 AND a / b > 1`. Its twin checks the rows that are left.
+            (Err(_), Some(stopped)) if !self.counts.dynamic => {
+                stopped.store(true, Ordering::Release);
+                return Ok(ColumnarValue::Scalar(ScalarValue::Boolean(Some(true))));
+            }
+            (Err(error), _) => return Err(error),
+        };
         // A dynamic filter still `true` checks nothing, so it has not yet
         // shown whether it pays.
         if self.counts.dynamic

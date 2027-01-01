@@ -34,7 +34,9 @@ use std::task::Poll;
 use arrow::datatypes::{DataType, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use datafusion_common::{Result, ScalarValue};
-use datafusion_physical_expr::expressions::{DynamicFilterPhysicalExpr, Literal};
+use datafusion_physical_expr::expressions::{
+    DynamicFilterPhysicalExpr, Literal, is_infallible,
+};
 use datafusion_physical_expr::utils::{collect_columns, conjunction, split_conjunction};
 use datafusion_physical_expr_common::physical_expr::{
     PhysicalExpr, is_volatile, snapshot_generation,
@@ -296,6 +298,13 @@ impl AdaptiveRowFilters {
                 stopped.store(true, Ordering::Release);
             }
         }
+        // Those that may fail follow all others, in the order of the query, in which
+        // one may guard the next.
+        after_decoding.sort_by_cached_key(|filter| {
+            let conjunct = placed_conjunct(filter);
+            (!is_infallible(conjunct, file_schema))
+                .then(|| conjuncts.iter().position(|c| Arc::ptr_eq(c, conjunct)))
+        });
         Ok(FileFilters {
             row_filter,
             after_decoding: (!after_decoding.is_empty())
@@ -401,6 +410,15 @@ impl PlacedConjuncts {
         let mut kept = 1.0;
         let mut unpaying = vec![];
         let spares_output = projected.iter().any(|column| !read.contains(column));
+        // A conjunct that may fail for the rows that those before it reject is not
+        // evaluated ahead of them, unless its twin can check the rest of the rows.
+        let guarded: Vec<bool> = fixed
+            .iter()
+            .enumerate()
+            .map(|(index, conjunct)| index > 0 && !is_infallible(conjunct, file_schema))
+            .collect();
+        let hands_off =
+            |index: usize| reads[index].iter().all(|column| projected.contains(column));
         // A volatile filter is evaluated once, after decoding.
         let candidates: Vec<bool> = fixed
             .iter()
@@ -426,7 +444,7 @@ impl PlacedConjuncts {
                     || (!others.is_empty()
                         && (!outputs_own
                             || column_bytes(&others) >= column_bytes(&reads[index])));
-                spares && !is_volatile(conjunct)
+                spares && !is_volatile(conjunct) && (!guarded[index] || hands_off(index))
             })
             .collect();
         // Files share the counts, the lock only while they look them up.
@@ -450,7 +468,7 @@ impl PlacedConjuncts {
             // not would have them decoded twice for that, so it is measured on
             // decoded batches before files evaluate it while decoding, and
             // checks to the end of the files that do.
-            let hands_off = reads[index].iter().all(|column| projected.contains(column));
+            let hands_off = hands_off(index);
             let decode_early = |counts: &Counts| {
                 let sampling = counts.sampling();
                 if sampling && !(hands_off && *promising) {
@@ -497,7 +515,7 @@ impl PlacedConjuncts {
                         cost,
                     });
                 }
-                None if !is_volatile(conjunct) => {
+                None if !is_volatile(conjunct) && !guarded[index] => {
                     unpaying.push((conjunct, measured, index))
                 }
                 None => self.after_decoding.push(Arc::clone(conjunct)),
@@ -988,6 +1006,15 @@ fn columns(filter: &Arc<dyn PhysicalExpr>) -> Vec<usize> {
 
 fn counted(filter: &Arc<dyn PhysicalExpr>, counts: Arc<Counts>) -> Arc<dyn PhysicalExpr> {
     Arc::new(CountedExpr::new(Arc::clone(filter), counts, None))
+}
+
+/// The conjunct that `filter`, which one file evaluates, checks.
+fn placed_conjunct(filter: &Arc<dyn PhysicalExpr>) -> &Arc<dyn PhysicalExpr> {
+    if filter.is::<CountedExpr>() || filter.is::<DeferredExpr>() {
+        filter.children()[0]
+    } else {
+        filter
+    }
 }
 
 fn is_true(expr: &Arc<dyn PhysicalExpr>) -> bool {
@@ -1900,6 +1927,59 @@ mod tests {
         let file = filters.place_conjuncts(&predicate, &[0, 1], sizes);
         assert_eq!(file.static_row_filters.len(), 1);
         assert_eq!(file.after_decoding.len(), 1);
+    }
+
+    #[test]
+    fn filter_that_may_fail_waits_for_its_guard() {
+        let rows = SAMPLE_ROWS as i32;
+        let fields = ["a", "b", "c"].map(|name| Field::new(name, DataType::Int32, false));
+        let schema = Arc::new(Schema::new(fields.to_vec()));
+        let numbers = || Arc::new(Int32Array::from_iter_values(0..rows)) as _;
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![numbers(), numbers(), numbers()],
+        )
+        .unwrap();
+        let column = |name: &str| col(name, &schema).unwrap();
+        let binary = |left, op, right| -> Arc<dyn PhysicalExpr> {
+            Arc::new(BinaryExpr::new(left, op, right))
+        };
+        let guard = binary(column("b"), Operator::GtEq, lit(rows / 32 * 31));
+        let quotient = binary(column("a"), Operator::Divide, column("b"));
+        let quotient = binary(quotient, Operator::Eq, lit(1));
+        let predicate = conjunction([Arc::clone(&guard), Arc::clone(&quotient)]);
+
+        // The scan does not output what it divides, so nothing could check the rows
+        // later for which it fails while decoding, whatever its guard is known to keep.
+        let filters = AdaptiveRowFilters::default();
+        let first = filters.place_in_file(&predicate, &schema, &[2], sizes);
+        kept(&first.after_decoding[0], &batch);
+        let file = filters.place_in_file(&predicate, &schema, &[2], sizes);
+        let [only] = file.static_row_filters.as_slice() else {
+            panic!("{file:?}");
+        };
+        assert!(Arc::ptr_eq(&only.conjunct, &guard));
+        assert!(file.trailing_row_filters.is_empty());
+        assert_eq!(file.after_decoding.len(), 1);
+        assert!(Arc::ptr_eq(&file.after_decoding[0], &quotient));
+
+        // Where the scan outputs its columns, its twin takes over.
+        let wide = |columns: &[usize]| {
+            let bytes = |&column: &usize| if column == 2 { 100.0 } else { 1.0 };
+            columns.iter().map(bytes).sum()
+        };
+        let filters = AdaptiveRowFilters::default();
+        let file = filters.place_in_file(&predicate, &schema, &[0, 1, 2], wide);
+        let [_, second] = file.static_row_filters.as_slice() else {
+            panic!("{file:?}");
+        };
+        let twin = second.after_decoding.as_ref().unwrap();
+        let rows = rows as usize;
+        assert_eq!(true_count(kept(twin, &batch), rows), rows);
+        assert_eq!(true_count(kept(&second.while_decoding, &batch), rows), rows);
+        assert!(twin.evaluate(&batch).is_err());
+        let checked = binary(guard, Operator::And, Arc::clone(twin));
+        assert_eq!(true_count(kept(&checked, &batch), rows), rows / 32);
     }
 
     #[test]

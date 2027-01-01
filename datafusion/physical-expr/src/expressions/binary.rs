@@ -24,7 +24,9 @@ use arrow::datatypes::*;
 use arrow::error::ArrowError;
 use datafusion_common::cast::as_boolean_array;
 use datafusion_common::float_semantics::{canonicalize_nans, canonicalize_scalar_nan};
-use datafusion_common::{Result, ScalarValue, internal_err, not_impl_err};
+use datafusion_common::{
+    DataFusionError, Result, ScalarValue, internal_err, not_impl_err,
+};
 
 use datafusion_expr::binary::BinaryTypeCoercer;
 use datafusion_expr::interval_arithmetic::{Interval, apply_operator};
@@ -710,7 +712,10 @@ impl PhysicalExpr for BinaryExpr {
             }
         }
 
-        let rhs = self.right.evaluate(batch)?;
+        let rhs = match self.right.evaluate(batch) {
+            Ok(rhs) => rhs,
+            Err(error) => return self.evaluate_or_where_undecided(batch, lhs, error),
+        };
         let left_data_type = lhs.data_type();
         let right_data_type = rhs.data_type();
 
@@ -1121,9 +1126,7 @@ impl BinaryExpr {
             fail_on_overflow,
         } = node.as_ref();
         let op = Operator::from_proto_name(op).ok_or_else(|| {
-            datafusion_common::DataFusionError::Internal(format!(
-                "Unsupported binary operator '{op}'"
-            ))
+            DataFusionError::Internal(format!("Unsupported binary operator '{op}'"))
         })?;
 
         if !operands.is_empty() {
@@ -1260,11 +1263,40 @@ impl BinaryExpr {
         }
     }
 
+    /// Evaluates the RHS of an `OR`, which failed with `error` for all rows, where the LHS
+    /// is not `true`: the result of the other rows does not depend on it, as in
+    /// `b = 0 OR a / b > 1`. Returns `error` if this is not an `OR` with such rows.
+    fn evaluate_or_where_undecided(
+        &self,
+        batch: &RecordBatch,
+        lhs: ColumnarValue,
+        error: DataFusionError,
+    ) -> Result<ColumnarValue> {
+        let (Operator::Or, ColumnarValue::Array(lhs)) = (self.op, lhs) else {
+            return Err(error);
+        };
+        let Some(lhs) = lhs.as_boolean_opt().filter(|lhs| lhs.has_true()) else {
+            return Err(error);
+        };
+        let undecided = not_true(lhs);
+        let rhs = self
+            .right
+            .evaluate(&filter_record_batch(batch, &undecided)?)?
+            .into_array(undecided.true_count())?;
+        let lhs = filter(lhs, &undecided)?;
+        let result = or_kleene(lhs.as_boolean(), rhs.as_boolean())?;
+        pre_selection_scatter(&undecided, Some(&result), true)
+    }
+
     /// Evaluates nested `AND`s together to avoid repeated filtering (#25035).
     ///
     /// When at most [`PRE_SELECTION_THRESHOLD`] of original rows remain,
     /// filters before conjuncts that may be costly or fail, so they never see
     /// rows nested evaluation would skip. `NULL` rows stay for a later `false`.
+    ///
+    /// Otherwise a conjunct sees all rows. If it fails, it is evaluated again for the
+    /// undecided ones only, so that a condition guards those after it at no cost to
+    /// conditions that do not fail.
     fn evaluate_conjunction(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
         // Keep each filter mask for the final scatter.
         let mut selections = vec![];
@@ -1273,24 +1305,34 @@ impl BinaryExpr {
 
         // Returns whether to go on to the next conjunct.
         let mut evaluate = |conjunct: &Arc<dyn PhysicalExpr>| -> Result<bool> {
-            if let Some(undecided) = rows_to_filter_before(
+            let mut undecided = rows_to_filter_before(
                 conjunct,
                 &result,
                 batch.schema_ref(),
                 batch.num_rows(),
-            ) {
-                let array = result.to_array(input.num_rows())?;
-                // Every kept row is true when there are no NULLs.
-                result = if array.null_count() == 0 {
-                    ColumnarValue::Scalar(ScalarValue::Boolean(Some(true)))
-                } else {
-                    ColumnarValue::Array(filter(&array, &undecided)?)
-                };
-                input = Cow::Owned(filter_record_batch(&input, &undecided)?);
-                selections.push(undecided);
-            }
-
-            let value = conjunct.evaluate(&input)?;
+            );
+            let value = loop {
+                if let Some(undecided) = undecided.take() {
+                    let array = result.to_array(input.num_rows())?;
+                    // Every kept row is true when there are no NULLs.
+                    result = if array.null_count() == 0 {
+                        ColumnarValue::Scalar(ScalarValue::Boolean(Some(true)))
+                    } else {
+                        ColumnarValue::Array(filter(&array, &undecided)?)
+                    };
+                    input = Cow::Owned(filter_record_batch(&input, &undecided)?);
+                    selections.push(undecided);
+                }
+                match conjunct.evaluate(&input) {
+                    Ok(value) => break value,
+                    // It may fail only for rows that an earlier conjunct decided, as the
+                    // division in `b <> 0 AND a / b > 1`, and they do not count.
+                    Err(error) => match undecided_rows(&result) {
+                        Some(rows) => undecided = Some(rows),
+                        None => return Err(error),
+                    },
+                }
+            };
             let so_far =
                 std::mem::replace(&mut result, ColumnarValue::Scalar(ScalarValue::Null));
             result = and_kleene_columnar(so_far, value, input.num_rows())?;
@@ -1538,16 +1580,11 @@ fn rows_to_filter_before(
     schema: &Schema,
     num_rows: usize,
 ) -> Option<BooleanArray> {
-    let ColumnarValue::Array(array) = result else {
-        return None;
-    };
-    let undecided = not_false(array.as_boolean());
-    let undecided_count = undecided.true_count();
     // Classify last: it walks the whole conjunct.
-    (undecided_count < array.len()
-        && undecided_count as f32 / num_rows as f32 <= PRE_SELECTION_THRESHOLD
-        && !is_cheap_and_infallible(conjunct, schema))
-    .then_some(undecided)
+    undecided_rows(result).filter(|undecided| {
+        undecided.true_count() as f32 / num_rows as f32 <= PRE_SELECTION_THRESHOLD
+            && !is_cheap_and_infallible(conjunct, schema)
+    })
 }
 
 /// Whether evaluating `expr` on all rows is cheap and cannot fail.
@@ -1593,6 +1630,56 @@ pub fn is_cheap_and_infallible(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) ->
             .all(|child| is_cheap_and_infallible(child, schema))
 }
 
+/// Whether evaluating `expr` cannot fail, whatever it costs. Errs on the side of
+/// `false`: functions do not tell.
+///
+/// A condition that may fail has to follow those before it, as `a / b > 1` in
+/// `b <> 0 AND a / b > 1`.
+pub fn is_infallible(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> bool {
+    use crate::expressions::{
+        CaseExpr, CastExpr, Column, InListExpr, IsNotNullExpr, IsNullExpr, LikeExpr,
+        Literal, NotExpr, TryCastExpr,
+    };
+    use Operator::*;
+
+    let itself = if let Some(binary) = expr.downcast_ref::<BinaryExpr>() {
+        match binary.op {
+            Eq | NotEq | Lt | LtEq | Gt | GtEq | IsDistinctFrom | IsNotDistinctFrom
+            | And | Or | LikeMatch | ILikeMatch | NotLikeMatch | NotILikeMatch
+            | StringConcat | BitwiseAnd | BitwiseOr | BitwiseXor => true,
+            Plus | Minus | Multiply => {
+                !binary.fail_on_overflow
+                    && [&binary.left, &binary.right].into_iter().all(|expr| {
+                        expr.data_type(schema)
+                            .is_ok_and(|t| t.is_integer() || t.is_floating())
+                    })
+            }
+            _ => false,
+        }
+    } else if let Some(cast) = expr.downcast_ref::<CastExpr>() {
+        cast.cast_options().safe
+            || cast
+                .expr()
+                .data_type(schema)
+                .is_ok_and(|from| cast.is_bigger_cast(&from))
+    } else {
+        expr.is::<Column>()
+            || expr.is::<Literal>()
+            || expr.is::<InListExpr>()
+            || expr.is::<LikeExpr>()
+            || expr.is::<CaseExpr>()
+            || expr.is::<TryCastExpr>()
+            || expr.is::<NotExpr>()
+            || expr.is::<IsNullExpr>()
+            || expr.is::<IsNotNullExpr>()
+    };
+    itself
+        && expr
+            .children()
+            .into_iter()
+            .all(|child| is_infallible(child, schema))
+}
+
 /// Calls `f` on each conjunct of the `AND` chain under `expr`, left to right,
 /// until it returns `false`. Walks the tree in place, so it doesn't allocate.
 fn for_each_conjunct(
@@ -1632,6 +1719,24 @@ fn unfilter(selection: BooleanArray, result: ColumnarValue) -> Result<ColumnarVa
         }
     }
     pre_selection_scatter(&selection, Some(result), false)
+}
+
+/// The rows of a conjunction that are not `false` yet, if some are.
+fn undecided_rows(result: &ColumnarValue) -> Option<BooleanArray> {
+    let ColumnarValue::Array(array) = result else {
+        return None;
+    };
+    let undecided = not_false(array.as_boolean());
+    (undecided.true_count() < undecided.len()).then_some(undecided)
+}
+
+/// A null-free mask of the rows of `array` that are `false` or `NULL`.
+fn not_true(array: &BooleanArray) -> BooleanArray {
+    let values = match array.nulls() {
+        Some(nulls) => &!array.values() | &!nulls.inner(),
+        None => !array.values(),
+    };
+    BooleanArray::new(values, None)
 }
 
 /// A null-free mask of the rows of `array` that are `true` or `NULL`.
@@ -7004,6 +7109,72 @@ mod tests {
     }
 
     #[test]
+    fn test_conditions_guard_those_after_them() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Int32, true),
+        ]));
+        let b = [Some(1), Some(2), Some(0), None, Some(1)];
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 1, 1, 1, 0])),
+                Arc::new(Int32Array::from(b.to_vec())),
+            ],
+        )?;
+        let (a, b) = (logical_col("a"), logical_col("b"));
+        let quotient = (a / b.clone()).gt_eq(expr_lit(1));
+        let evaluate = |expr: datafusion_expr::Expr| {
+            let result = logical2physical(&expr, &schema).evaluate(&batch)?;
+            let result = result.into_array(batch.num_rows())?;
+            Ok::<_, DataFusionError>(result.as_boolean().iter().collect::<Vec<_>>())
+        };
+        let is_zero = b.clone().eq(expr_lit(0));
+        let is_not_zero = b.clone().not_eq(expr_lit(0));
+
+        // Most rows need the division, and those with a NULL too.
+        let quotients = [Some(true), Some(false), Some(false), None, Some(false)];
+        assert_eq!(
+            evaluate(is_not_zero.clone().and(quotient.clone()))?,
+            quotients
+        );
+        // The guard may be any earlier condition, and the next ones see all its rows.
+        assert_eq!(
+            evaluate(
+                is_not_zero
+                    .clone()
+                    .and(b.clone().lt(expr_lit(5)))
+                    .and(quotient.clone())
+                    .and(quotient.clone())
+            )?,
+            quotients
+        );
+        assert_eq!(
+            evaluate(is_zero.clone().or(quotient.clone()))?,
+            [Some(true), Some(false), Some(true), None, Some(false)]
+        );
+        // One within the other.
+        assert_eq!(
+            evaluate(is_zero.clone().or(is_not_zero.and(quotient.clone())))?,
+            [Some(true), Some(false), Some(true), None, Some(false)]
+        );
+
+        // Conditions that decide other rows, or come after, are no guards.
+        for unguarded in [
+            quotient.clone(),
+            b.clone().gt_eq(expr_lit(0)).and(quotient.clone()),
+            b.clone().not_eq(expr_lit(1)).and(quotient.clone()),
+            b.clone().eq(expr_lit(1)).or(quotient.clone()),
+            quotient.clone().and(b.clone().not_eq(expr_lit(0))),
+            quotient.or(is_zero),
+        ] {
+            let error = evaluate(unguarded).unwrap_err().strip_backtrace();
+            assert!(error.contains("Divide by zero"), "{error}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_is_cheap_and_infallible() {
         use datafusion_expr::{binary_expr, cast, not};
 
@@ -7068,6 +7239,44 @@ mod tests {
             Operator::RegexMatch,
             expr_lit("x")
         )));
+    }
+
+    #[test]
+    fn test_is_infallible() {
+        use datafusion_expr::{cast, try_cast, when};
+
+        let schema = Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("s", DataType::Utf8, true),
+        ]);
+        let is_infallible = |expr: &datafusion_expr::Expr| {
+            is_infallible(&logical2physical(expr, &schema), &schema)
+        };
+        let (a, s) = (logical_col("a"), logical_col("s"));
+        let quotient = (expr_lit(10) / a.clone()).gt(expr_lit(1));
+
+        assert!(is_infallible(&s.clone().like(expr_lit("x%"))));
+        assert!(is_infallible(&a.clone().in_list(vec![expr_lit(1)], false)));
+        assert!(is_infallible(
+            &cast(a.clone(), DataType::Int64).lt(expr_lit(5i64))
+        ));
+        assert!(is_infallible(
+            &try_cast(s.clone(), DataType::Int32).lt(a.clone())
+        ));
+        assert!(is_infallible(
+            &when(a.clone().is_null(), expr_lit(true))
+                .otherwise(a.clone().gt(expr_lit(1)))
+                .unwrap()
+        ));
+
+        assert!(!is_infallible(&quotient));
+        assert!(!is_infallible(&cast(s, DataType::Int32).lt(a.clone())));
+        assert!(!is_infallible(&a.clone().is_null().or(quotient.clone())));
+        assert!(!is_infallible(
+            &when(a.is_null(), expr_lit(true))
+                .otherwise(quotient)
+                .unwrap()
+        ));
     }
 
     #[test]
