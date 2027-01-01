@@ -32,7 +32,7 @@ SELECT MIN(column1), MAX(column1) FROM VALUES
 (arrow_cast(make_array(NULL, 1, 2), 'FixedSizeList(3, Int64)')),
 (arrow_cast(make_array(1, 2), 'FixedSizeList(2, Int64)'));
 ----
-[1, 2] [NULL, 1, 2]
+[NULL, 1, 2] [1, 2]
 
 # Min/Max FixedSizeList with different lengths and nulls
 query ??
@@ -41,7 +41,7 @@ SELECT MIN(column1), MAX(column1) FROM VALUES
 (arrow_cast(make_array(1, 2), 'FixedSizeList(2, Int64)')),
 (arrow_cast(make_array(1, NULL, 3), 'FixedSizeList(3, Int64)'));
 ----
-[1, 2] [1, NULL, 3]
+[1, NULL, 3] [1, 2, 3, 4]
 
 # Min/Max FixedSizeList with only NULLs
 query ??
@@ -59,7 +59,7 @@ SELECT MIN(column1), MAX(column1) FROM VALUES
 (arrow_cast(make_array(NULL, 2, 3), 'FixedSizeList(3, Int64)')),
 (arrow_cast(make_array(1, 2, NULL), 'FixedSizeList(3, Int64)'));
 ----
-[1, 2, 3] [NULL, 2, 3]
+[NULL, 2, 3] [1, 2, 3]
 
 # Min/Max FixedSizeList grouped by key with NULLs and differing lengths
 query I?? rowsort
@@ -70,8 +70,8 @@ SELECT column1, MIN(column2), MAX(column2) FROM VALUES
 (1, arrow_cast(make_array(NULL, 5), 'FixedSizeList(2, Int64)'))
 GROUP BY column1;
 ----
-0 [1, 2, 3, 4] [1, NULL, 3]
-1 [1, 2] [NULL, 5]
+0 [1, NULL, 3] [1, 2, 3, 4]
+1 [NULL, 5] [1, 2]
 
 # Min/Max FixedSizeList grouped by key with NULLs and differing lengths
 query I?? rowsort
@@ -114,7 +114,7 @@ SELECT min(column1) OVER (ORDER BY column1) FROM VALUES
 ----
 [2, 3]
 [2, 3]
-[2, 3]
+[NULL]
 
 # Min/Max over FixedSizeList with a window function, nulls and ROWS BETWEEN statement
 query ?
@@ -124,8 +124,8 @@ SELECT min(column1) OVER (ORDER BY column1 ROWS BETWEEN 1 PRECEDING AND 1 FOLLOW
 (arrow_cast(make_array(2, 3), 'FixedSizeList(2, Int64)'))
 ----
 [2, 3]
-[2, 3]
-[4, 5]
+[NULL]
+[NULL]
 
 # Min/Max over FixedSizeList with a window function using a different column
 query ?

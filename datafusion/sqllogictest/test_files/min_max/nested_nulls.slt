@@ -27,13 +27,23 @@ select g, min(a), max(a) from nested_nulls group by g order by g;
 2 [1] [1, 3]
 
 query I
-select id from nested_nulls where a is not null order by a;
+select id from nested_nulls where a is not null order by a nulls first;
 ----
 2
 4
 5
 1
 6
+
+# A sort with NULLs last has them last inside values too
+query I
+select id from nested_nulls where a is not null order by a;
+----
+4
+1
+6
+5
+2
 
 query IBBB
 select id, a < [1], a >= [1, null], a > [null, 1] from nested_nulls where a is not null order by id;
