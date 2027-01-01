@@ -1016,3 +1016,28 @@ FROM (VALUES ('abc')) t(s);
 
 statement ok
 DROP VIEW guarded_cast;
+
+# A constant struct cannot have NULL fields, and the struct of a column can. Both are
+# results of one CASE, which has one type for grouping and for the files it is written to.
+statement ok
+CREATE TABLE nested_branches AS VALUES (1, 10), (2, NULL), (3, 30);
+
+query ?I rowsort
+SELECT CASE WHEN column1 = 1 THEN named_struct('x', 7) ELSE named_struct('x', column2) END AS s,
+  count(*)
+FROM nested_branches GROUP BY s;
+----
+{x: 30} 1
+{x: 7} 1
+{x: NULL} 1
+
+query II
+SELECT
+  count(DISTINCT CASE WHEN column1 > 0 THEN named_struct('x', 7) ELSE named_struct('x', column2) END),
+  count(DISTINCT CASE WHEN column1 > 1 THEN [named_struct('x', column2)] ELSE [named_struct('x', 7)] END)
+FROM nested_branches;
+----
+1 3
+
+statement ok
+DROP TABLE nested_branches;
