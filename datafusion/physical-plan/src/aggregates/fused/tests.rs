@@ -2223,19 +2223,56 @@ async fn fused_splits_preserve_groups_and_exchange_partitions() -> Result<()> {
 
 #[test]
 fn direct_merge_accounts_for_group_width_and_reduction() {
+    let tuning = Tuning::default();
     let mut observed = super::Reduction::default();
     // No history, or not enough of a reduction.
-    assert_eq!(observed.direct(100_000, 1, 16_384), None);
+    assert_eq!(observed.direct(100_000, 1, &tuning), None);
     observed.rows = 100_000;
     observed.groups = 90_000;
-    assert_eq!(observed.direct(100_000, 1, 16_384), None);
+    assert_eq!(observed.direct(100_000, 1, &tuning), None);
     // The same groups fit for a narrow sum, but not with ten more words
     // of keys and aggregate state.
     observed.groups = 4000;
-    assert!(observed.direct(100_000, 2, 16_384).is_some());
-    assert_eq!(observed.direct(100_000, 12, 16_384), None);
+    assert!(observed.direct(100_000, 2, &tuning).is_some());
+    assert_eq!(observed.direct(100_000, 12, &tuning), None);
     observed.groups = 1;
-    assert_eq!(observed.direct(65 * 16_384, 1, 16_384), None);
+    assert_eq!(observed.direct(65 * tuning.split_rows, 1, &tuning), None);
+}
+
+/// No earlier partition can tell us how many groups to expect. At 13/16
+/// occupancy, the last row takes the table from 4096 slots to 8192.
+#[tokio::test]
+async fn fused_direct_merge_fits_the_initial_table() -> Result<()> {
+    for rows in [3327, 3328] {
+        let mut case = simple(rows, 1 << 40)?;
+        case.keys = 1;
+        case.hashed = vec![0];
+        case.outputs = 1;
+        case.aggregates.truncate(4);
+        let expected = run(&case.plan()?, &context(session(257, None))).await?;
+        for (split_rows, final_slots) in [(1024, 4096), (1024, 2048), (512, 4096)] {
+            let tuning = Tuning {
+                own: false,
+                preagg: Preagg::Never,
+                partition_bits: 0,
+                split_rows,
+                final_slots,
+                ..Default::default()
+            };
+            let ctx = context(session(257, Some(&tuning)));
+            let plan = case.plan()?;
+            let ran = run(&plan, &ctx).await?;
+            assert!(ran.fused);
+            assert_eq!(ran.partitions, expected.partitions);
+            assert_eq!(ctx.memory_pool().reserved(), 0);
+            let fits = rows == 3327 && split_rows == 1024 && final_slots == 4096;
+            assert_eq!(
+                rows_of(&plan, "fused_direct_merge_rows"),
+                if fits { rows } else { 0 }
+            );
+        }
+    }
+    Ok(())
 }
 
 #[tokio::test]

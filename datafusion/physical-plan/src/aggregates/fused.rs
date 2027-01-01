@@ -6170,21 +6170,27 @@ struct Reduction {
 }
 
 impl Reduction {
-    /// Allow twice the observed group rate for skew. Only consider strong
-    /// reduction (at least eight rows per group) and cap the work between
-    /// yields at 64 split targets even if the first partition had one key.
-    fn direct(&self, rows: usize, stride: usize, target: usize) -> Option<usize> {
-        if self.rows < target
-            || rows > target.saturating_mul(64)
-            || self.groups > self.rows / 8
-        {
+    /// How many groups to size the table for if we can skip a split.
+    fn direct(&self, rows: usize, stride: usize, tuning: &Tuning) -> Option<usize> {
+        let target = tuning.split_rows;
+        // Cap the work between yields even if the first partition had one key.
+        if target == 0 || rows > target.saturating_mul(64) {
             return None;
         }
-        let groups = rows.checked_mul(self.groups)?.div_ceil(self.rows) * 2;
-        // Budget a narrow split (one key, address and about two slots per
-        // row). Wider keys and states fit proportionally fewer groups.
-        let words = groups * (stride + 1) + slots_for(groups);
-        (words <= target.saturating_mul(4)).then_some(groups)
+        // Budget a narrow split (one key, address and about two slots per row).
+        let budget = target.saturating_mul(4);
+        if self.rows >= target && self.groups <= self.rows / 8 {
+            // Allow twice the observed group rate for skew. Wider keys and
+            // states fit proportionally fewer groups.
+            let groups = rows.checked_mul(self.groups)?.div_ceil(self.rows) * 2;
+            if groups * (stride + 1) + slots_for(groups) <= budget {
+                return Some(groups);
+            }
+        }
+        // Even without a reduction, the rows can stay where phase 1 wrote
+        // them if the probe table fits the budget without growing. Reserve
+        // the addresses and any promoted states along with the slots below.
+        (slots_for(rows) <= budget.min(tuning.final_slots)).then_some(rows)
     }
 
     /// Even if every row turns out to be distinct, make room for the slot
@@ -6521,7 +6527,9 @@ impl Phase2 {
             return vec![input];
         }
         if let Some((held, direct_rows)) = in_memory
-            && let Some(groups) = self.reduction.direct(rows, self.plan.stride(), most)
+            && let Some(groups) =
+                self.reduction
+                    .direct(rows, self.plan.stride(), &self.plan.tuning)
         {
             let raw_rows: usize = input.raws.iter().map(|buf| buf.rows).sum();
             let bytes = Reduction::reservation(rows, raw_rows, self.plan.stride());
