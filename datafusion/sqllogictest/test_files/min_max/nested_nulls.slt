@@ -60,13 +60,13 @@ group by g order by g;
 
 # The bounds of the keys of the build side filter the scan of the other one
 query I
-copy nested_nulls to 'test_files/scratch/min_max/nested_nulls.parquet';
+copy nested_nulls to 'test_files/scratch/nested_nulls/rows.parquet';
 ----
 6
 
 statement ok
 create external table nested_nulls_file stored as parquet
-location 'test_files/scratch/min_max/nested_nulls.parquet';
+location 'test_files/scratch/nested_nulls/rows.parquet';
 
 query II
 select x.id, y.id
