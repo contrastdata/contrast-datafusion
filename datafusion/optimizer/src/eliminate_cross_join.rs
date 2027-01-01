@@ -87,11 +87,14 @@ impl OptimizerRule for EliminateCrossJoin {
 
         let parent_predicate = if let LogicalPlan::Filter(filter) = plan {
             // if input isn't a join that can potentially be rewritten
-            // avoid unwrapping the input
+            // avoid unwrapping the input. The equalities of the filter are not
+            // true for two NULLs, so they cannot be keys beside those of a join
+            // that matches them.
             let rewritable = matches!(
                 filter.input.as_ref(),
                 LogicalPlan::Join(Join {
                     join_type: JoinType::Inner,
+                    null_equality: NullEquality::NullEqualsNothing,
                     ..
                 })
             );
@@ -105,13 +108,9 @@ impl OptimizerRule for EliminateCrossJoin {
                 input, predicate, ..
             } = filter;
 
-            // Extract null_equality setting from the input join
-            if let LogicalPlan::Join(join) = input.as_ref() {
-                null_equality = join.null_equality;
-            }
-
             flatten_join_inputs(
                 Arc::unwrap_or_clone(input),
+                null_equality,
                 &mut possible_join_keys,
                 &mut all_inputs,
                 &mut all_filters,
@@ -126,13 +125,14 @@ impl OptimizerRule for EliminateCrossJoin {
                     null_equality: original_null_equality,
                     ..
                 }) => {
+                    null_equality = original_null_equality;
                     flatten_join_inputs(
                         plan,
+                        null_equality,
                         &mut possible_join_keys,
                         &mut all_inputs,
                         &mut all_filters,
                     );
-                    null_equality = original_null_equality;
                     None
                 }
                 _ => {
@@ -259,28 +259,34 @@ fn rewrite_children(
 }
 
 /// Recursively collect inputs, join keys, and filters from inner joins
-/// (including cross joins). Other nodes are retained as inputs without
-/// flattening them.
+/// (including cross joins) whose keys treat NULL as `null_equality` says. Other
+/// nodes are retained as inputs without flattening them.
 fn flatten_join_inputs(
     plan: LogicalPlan,
+    null_equality: NullEquality,
     possible_join_keys: &mut JoinKeySet,
     all_inputs: &mut Vec<LogicalPlan>,
     all_filters: &mut Vec<Expr>,
 ) {
     match plan {
-        LogicalPlan::Join(join) if join.join_type == JoinType::Inner => {
+        LogicalPlan::Join(join)
+            if join.join_type == JoinType::Inner
+                && join.null_equality == null_equality =>
+        {
             if let Some(filter) = join.filter {
                 all_filters.push(filter);
             }
             possible_join_keys.insert_all_owned(join.on);
             flatten_join_inputs(
                 Arc::unwrap_or_clone(join.left),
+                null_equality,
                 possible_join_keys,
                 all_inputs,
                 all_filters,
             );
             flatten_join_inputs(
                 Arc::unwrap_or_clone(join.right),
+                null_equality,
                 possible_join_keys,
                 all_inputs,
                 all_filters,
@@ -1490,6 +1496,54 @@ mod tests {
             "null_equality setting should be preserved after optimization"
         );
 
+        Ok(())
+    }
+
+    /// Joins that treat NULL otherwise, and the equalities of a filter above a
+    /// null-safe join, do not become keys of one join.
+    #[test]
+    fn keep_apart_keys_that_treat_null_otherwise() -> Result<()> {
+        let join = |left: LogicalPlan, name: &str, column: &str, null_equality| {
+            LogicalPlanBuilder::from(left)
+                .join_detailed(
+                    test_table_scan_with_name(name)?,
+                    JoinType::Inner,
+                    (
+                        vec![format!("t1.{column}")],
+                        vec![format!("{name}.{column}")],
+                    ),
+                    None,
+                    null_equality,
+                )?
+                .build()
+        };
+        let (safe, plain) = (
+            NullEquality::NullEqualsNull,
+            NullEquality::NullEqualsNothing,
+        );
+        for (first, second) in [(safe, plain), (plain, safe)] {
+            let plan = join(test_table_scan_with_name("t1")?, "t2", "a", first)?;
+            let plan = join(plan, "t3", "b", second)?;
+            let plan = LogicalPlanBuilder::from(plan)
+                .filter(col("t1.c").eq(col("t2.c")))?
+                .build()?;
+            let plan = EliminateCrossJoin::new()
+                .rewrite(plan, &OptimizerContext::new())?
+                .data;
+            let mut joins = vec![];
+            plan.apply(|plan| {
+                if let LogicalPlan::Join(join) = plan {
+                    let keys = join.on.iter().map(|(left, _)| left.to_string());
+                    joins.push((keys.collect::<Vec<_>>().join(","), join.null_equality));
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })?;
+            assert_eq!(
+                joins,
+                [("t1.b".to_string(), second), ("t1.a".to_string(), first)]
+            );
+            assert!(matches!(plan, LogicalPlan::Filter(_)), "{plan}");
+        }
         Ok(())
     }
 

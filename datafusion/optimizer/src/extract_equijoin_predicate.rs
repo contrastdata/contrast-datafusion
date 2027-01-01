@@ -109,12 +109,33 @@ impl OptimizerRule for ExtractEquijoinPredicate {
                 }
 
                 if !equijoin_predicates.is_empty() {
+                    // All keys of a join treat NULL alike, but these equalities
+                    // are not true for two NULLs.
+                    let mut filter = non_equijoin_expr;
+                    let null_equality = if on.is_empty() {
+                        NullEquality::NullEqualsNothing
+                    } else {
+                        null_equality
+                    };
+                    if null_equality == NullEquality::NullEqualsNull {
+                        for (left_key, right_key) in &equijoin_predicates {
+                            if left_key.nullable(left_schema)?
+                                && right_key.nullable(right_schema)?
+                            {
+                                let is_set = left_key.clone().is_not_null();
+                                filter = Some(match filter {
+                                    Some(filter) => filter.and(is_set),
+                                    None => is_set,
+                                });
+                            }
+                        }
+                    }
                     on.extend(equijoin_predicates);
                     Ok(Transformed::yes(LogicalPlan::Join(Join {
                         left,
                         right,
                         on,
-                        filter: non_equijoin_expr,
+                        filter,
                         join_type,
                         join_constraint,
                         schema,
@@ -342,6 +363,50 @@ mod tests {
         )?;
         assert!(keys.is_empty());
         assert_eq!(filter, Some(nullable_equality));
+        Ok(())
+    }
+
+    /// An equality that becomes a key beside null-safe ones still does not match
+    /// two NULLs.
+    #[test]
+    fn equality_beside_null_safe_keys() -> Result<()> {
+        let scan = |name: &str| {
+            let schema = arrow::datatypes::Schema::new(vec![
+                arrow::datatypes::Field::new("a", DataType::UInt32, true),
+                arrow::datatypes::Field::new("b", DataType::UInt32, true),
+                arrow::datatypes::Field::new("c", DataType::UInt32, false),
+            ]);
+            datafusion_expr::logical_plan::table_scan(Some(name), &schema, None)?.build()
+        };
+        let join = |keys: (Vec<&str>, Vec<&str>)| {
+            LogicalPlanBuilder::from(scan("l")?)
+                .join_detailed(
+                    scan("r")?,
+                    JoinType::Inner,
+                    keys,
+                    Some(col("l.b").eq(col("r.b")).and(col("l.c").eq(col("r.c")))),
+                    NullEquality::NullEqualsNull,
+                )?
+                .build()
+        };
+        let rewrite = |plan: LogicalPlan| -> Result<Join> {
+            let config = crate::OptimizerContext::new();
+            match ExtractEquijoinPredicate::new().rewrite(plan, &config)?.data {
+                LogicalPlan::Join(join) => Ok(join),
+                plan => panic!("not a join: {plan}"),
+            }
+        };
+
+        let beside = rewrite(join((vec!["l.a"], vec!["r.a"]))?)?;
+        assert_eq!(beside.on.len(), 3);
+        assert_eq!(beside.null_equality, NullEquality::NullEqualsNull);
+        // Of the two new keys, only `b` can be NULL.
+        assert_eq!(beside.filter, Some(col("l.b").is_not_null()));
+
+        let alone = rewrite(join((vec![], vec![]))?)?;
+        assert_eq!(alone.on.len(), 2);
+        assert_eq!(alone.null_equality, NullEquality::NullEqualsNothing);
+        assert_eq!(alone.filter, None);
         Ok(())
     }
 
