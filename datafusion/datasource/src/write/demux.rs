@@ -398,7 +398,7 @@ pub struct FileMetadata {
 fn compute_partition_keys_by_row<'a>(
     rb: &'a RecordBatch,
     partition_by: &'a [(String, DataType)],
-    null_partition_name: &str,
+    null_partition_name: &'a str,
 ) -> Result<Vec<Vec<Cow<'a, str>>>> {
     let mut all_partition_values = Vec::with_capacity(partition_by.len());
 
@@ -418,11 +418,16 @@ fn compute_partition_keys_by_row<'a>(
             "PartitionBy Column {} does not exist in source data! Got schema {schema}.",
             col
         ))?;
-        if col_array.logical_null_count() > 0 {
+        let nulls = col_array
+            .logical_nulls()
+            .filter(|nulls| nulls.null_count() > 0);
+        if nulls.is_some() && null_partition_name.is_empty() {
             return exec_err!(
                 "NULL values are not supported for partition column '{col}'"
             );
         }
+
+        let is_null = |i| nulls.as_ref().is_some_and(|nulls| nulls.is_null(i));
 
         match dtype {
             DataType::Utf8 => {
@@ -454,6 +459,11 @@ fn compute_partition_keys_by_row<'a>(
                 // ISO-8601/RFC3339 format - yyyy-mm-dd
                 let format = "%Y-%m-%d";
                 for i in 0..rb.num_rows() {
+                    // The slot of a NULL may hold any number
+                    if is_null(i) {
+                        partition_values.push(Cow::from(null_partition_name));
+                        continue;
+                    }
                     let date = NaiveDate::from_num_days_from_ce_opt(
                         EPOCH_DAYS_FROM_CE + array.value(i),
                     )
@@ -468,6 +478,11 @@ fn compute_partition_keys_by_row<'a>(
                 // ISO-8601/RFC3339 format - yyyy-mm-dd
                 let format = "%Y-%m-%d";
                 for i in 0..rb.num_rows() {
+                    // The slot of a NULL may hold any number
+                    if is_null(i) {
+                        partition_values.push(Cow::from(null_partition_name));
+                        continue;
+                    }
                     let date = NaiveDate::from_num_days_from_ce_opt(
                         EPOCH_DAYS_FROM_CE + (array.value(i) / 86_400_000) as i32,
                     )
@@ -566,12 +581,21 @@ fn compute_partition_keys_by_row<'a>(
         }
 
         if !null_partition_name.is_empty()
-            && partition_values.iter().any(|v| v == null_partition_name)
+            && (partition_values.iter().enumerate())
+                .any(|(i, v)| v == null_partition_name && !is_null(i))
         {
             return exec_err!(
                 "Cannot write value '{null_partition_name}' for partition column '{col}': \
                  it is the null partition name and would be read back as NULL"
             );
+        }
+
+        if let Some(nulls) = &nulls {
+            for (value, valid) in partition_values.iter_mut().zip(nulls) {
+                if !valid {
+                    *value = Cow::from(null_partition_name);
+                }
+            }
         }
 
         all_partition_values.push(partition_values);
@@ -643,7 +667,10 @@ fn compute_hive_style_file_path(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow::array::{Array, ArrayRef, DictionaryArray, Int32Array};
+    use arrow::array::{
+        Array, ArrayRef, Date32Array, Date64Array, DictionaryArray, Int32Array,
+    };
+    use arrow::buffer::{NullBuffer, OffsetBuffer};
     use arrow::datatypes::Int32Type;
     use datafusion_common::config::HIVE_DEFAULT_PARTITION_NAME;
 
@@ -652,20 +679,44 @@ mod tests {
     }
 
     #[test]
-    fn partition_keys_reject_null_values() {
-        let columns: Vec<ArrayRef> = vec![
-            Arc::new(Int32Array::from(vec![Some(0), None])),
-            Arc::new(StringArray::from(vec![Some(""), None])),
+    fn partition_keys_name_null_values() {
+        let nulls = Some(NullBuffer::from(vec![true, false]));
+        let columns: Vec<(ArrayRef, &str)> = vec![
+            (Arc::new(Int32Array::from(vec![Some(0), None])), "0"),
+            (Arc::new(StringArray::from(vec![Some(""), None])), ""),
+            // The slot of the NULL holds no date, and the null partition name.
+            (
+                Arc::new(Date32Array::new(vec![0, i32::MAX].into(), nulls.clone())),
+                "1970-01-01",
+            ),
+            (
+                Arc::new(Date64Array::new(vec![0, i64::MAX].into(), nulls.clone())),
+                "1970-01-01",
+            ),
+            (
+                Arc::new(StringArray::new(
+                    OffsetBuffer::from_lengths([1, HIVE_DEFAULT_PARTITION_NAME.len()]),
+                    format!("a{HIVE_DEFAULT_PARTITION_NAME}")
+                        .into_bytes()
+                        .into(),
+                    nulls,
+                )),
+                "a",
+            ),
         ];
-        for column in columns {
+        for (column, first) in columns {
             let partition_by = vec![("p".to_string(), column.data_type().clone())];
             let batch = partition_batch(column);
-            let err = compute_partition_keys_by_row(
+            let keys = compute_partition_keys_by_row(
                 &batch,
                 &partition_by,
                 HIVE_DEFAULT_PARTITION_NAME,
             )
-            .unwrap_err();
+            .unwrap();
+            assert_eq!(keys, vec![vec![first, HIVE_DEFAULT_PARTITION_NAME]]);
+
+            let err =
+                compute_partition_keys_by_row(&batch, &partition_by, "").unwrap_err();
             assert_eq!(
                 err.strip_backtrace(),
                 "Execution error: NULL values are not supported for partition column 'p'"
@@ -696,24 +747,21 @@ mod tests {
     }
 
     #[test]
-    fn partition_keys_reject_dictionary_null_values() {
+    fn partition_keys_name_dictionary_null_values() {
         let column = dictionary_with_null_value();
         let partition_by = vec![("p".to_string(), column.data_type().clone())];
         let batch = partition_batch(Arc::new(column));
-        let err = compute_partition_keys_by_row(
+        let keys = compute_partition_keys_by_row(
             &batch,
             &partition_by,
             HIVE_DEFAULT_PARTITION_NAME,
         )
-        .unwrap_err();
-        assert_eq!(
-            err.strip_backtrace(),
-            "Execution error: NULL values are not supported for partition column 'p'"
-        );
+        .unwrap();
+        assert_eq!(keys, vec![vec!["a", HIVE_DEFAULT_PARTITION_NAME]]);
     }
 
     #[test]
-    fn partition_keys_reject_dictionary_null_keys() {
+    fn partition_keys_name_dictionary_null_keys() {
         let column = DictionaryArray::<Int32Type>::try_new(
             Int32Array::from(vec![Some(0), None]),
             Arc::new(StringArray::from(vec!["a"])),
@@ -721,16 +769,13 @@ mod tests {
         .unwrap();
         let partition_by = vec![("p".to_string(), column.data_type().clone())];
         let batch = partition_batch(Arc::new(column));
-        let err = compute_partition_keys_by_row(
+        let keys = compute_partition_keys_by_row(
             &batch,
             &partition_by,
             HIVE_DEFAULT_PARTITION_NAME,
         )
-        .unwrap_err();
-        assert_eq!(
-            err.strip_backtrace(),
-            "Execution error: NULL values are not supported for partition column 'p'"
-        );
+        .unwrap();
+        assert_eq!(keys, vec![vec!["a", HIVE_DEFAULT_PARTITION_NAME]]);
     }
 
     #[test]
