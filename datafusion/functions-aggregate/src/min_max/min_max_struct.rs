@@ -13,7 +13,7 @@ use arrow::{
 };
 use datafusion_common::{
     Result, ScalarValue, internal_err,
-    scalar::{compact_struct, partial_cmp_struct},
+    scalar::{compact_struct, partial_cmp_nested},
 };
 use datafusion_expr::{EmitTo, GroupSelection, GroupsAccumulator};
 use datafusion_functions_aggregate_common::aggregate::groups_accumulator::nulls::apply_filter_as_nulls;
@@ -95,11 +95,11 @@ impl GroupsAccumulator for MinMaxStructAccumulator {
         let array = apply_filter_as_nulls(array, opt_filter)?;
 
         fn struct_min(a: &StructArray, b: &StructArray) -> bool {
-            matches!(partial_cmp_struct(a, b), Some(Ordering::Less))
+            matches!(partial_cmp_nested(a, b), Some(Ordering::Less))
         }
 
         fn struct_max(a: &StructArray, b: &StructArray) -> bool {
-            matches!(partial_cmp_struct(a, b), Some(Ordering::Greater))
+            matches!(partial_cmp_nested(a, b), Some(Ordering::Greater))
         }
 
         if self.is_min {
