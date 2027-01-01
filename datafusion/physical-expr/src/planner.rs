@@ -11,12 +11,12 @@ use crate::{
     expressions::{self, Column, Literal, binary, like, similar_to},
 };
 
-use arrow::datatypes::Schema;
+use arrow::datatypes::{DataType, FieldRef, Fields, Schema};
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::datatype::FieldExt;
 use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::{
-    DFSchema, Result, ScalarValue, TableReference, ToDFSchema, exec_err,
+    DFSchema, HashSet, Result, ScalarValue, TableReference, ToDFSchema, exec_err,
     internal_datafusion_err, not_impl_err, plan_datafusion_err, plan_err,
 };
 use datafusion_expr::execution_props::ExecutionProps;
@@ -352,12 +352,6 @@ pub fn create_physical_expr(
                 execution_props,
                 planning_ctx,
             )?;
-            let when_then_expr: Vec<(Arc<dyn PhysicalExpr>, Arc<dyn PhysicalExpr>)> =
-                when_expr
-                    .iter()
-                    .zip(then_expr.iter())
-                    .map(|(w, t)| (Arc::clone(w), Arc::clone(t)))
-                    .collect();
             let else_expr: Option<Arc<dyn PhysicalExpr>> =
                 if let Some(e) = &case.else_expr {
                     Some(create_physical_expr(
@@ -369,6 +363,11 @@ pub fn create_physical_expr(
                 } else {
                     None
                 };
+            let num_then = then_expr.len();
+            let results = then_expr.into_iter().chain(else_expr).collect();
+            let mut results = with_nulls_of_each_other(results, input_schema)?;
+            let else_expr = results.split_off(num_then).pop();
+            let when_then_expr = when_expr.into_iter().zip(results).collect();
             Ok(expressions::case(expr, when_then_expr, else_expr)?)
         }
         Expr::Cast(Cast { expr, field }) => expressions::cast_with_target_field(
@@ -692,6 +691,81 @@ pub fn create_physical_expr(
     }
 }
 
+/// Casts the results of a CASE to one type if their nested types differ in what may be
+/// null.
+///
+/// Type coercion gives them the same logical type, but an expression that became a
+/// literal has the narrower type of its value. The array of a CASE has the values of
+/// several results, or of any one of them, and needs a type that fits them all.
+fn with_nulls_of_each_other(
+    results: Vec<Arc<dyn PhysicalExpr>>,
+    input_schema: &Schema,
+) -> Result<Vec<Arc<dyn PhysicalExpr>>> {
+    let types = results
+        .iter()
+        .map(|result| result.data_type(input_schema))
+        .collect::<Result<Vec<_>>>()?;
+    let Some(common) = types
+        .iter()
+        .filter(|data_type| !data_type.is_null())
+        .cloned()
+        .reduce(|common, data_type| with_nulls_of(&common, &data_type))
+    else {
+        return Ok(results);
+    };
+    results
+        .into_iter()
+        .zip(types)
+        .map(|(result, data_type)| {
+            if !data_type.is_nested() || data_type.equals_datatype(&common) {
+                Ok(result)
+            } else {
+                expressions::cast(result, input_schema, common.clone())
+            }
+        })
+        .collect()
+}
+
+/// `data_type` with values that may be null where they may be in it or in `other`.
+///
+/// Structs are left as they are unless they have the same fields with unique names, as
+/// casts find fields by name.
+fn with_nulls_of(data_type: &DataType, other: &DataType) -> DataType {
+    let merged = |field: &FieldRef, other: &FieldRef| -> FieldRef {
+        let data_type = with_nulls_of(field.data_type(), other.data_type());
+        let nullable = field.is_nullable() || other.is_nullable();
+        let field = field.as_ref().clone().with_data_type(data_type);
+        Arc::new(field.with_nullable(nullable))
+    };
+    match (data_type, other) {
+        (DataType::List(field), DataType::List(other)) => {
+            DataType::List(merged(field, other))
+        }
+        (DataType::LargeList(field), DataType::LargeList(other)) => {
+            DataType::LargeList(merged(field, other))
+        }
+        (DataType::FixedSizeList(field, size), DataType::FixedSizeList(other, _)) => {
+            DataType::FixedSizeList(merged(field, other), *size)
+        }
+        (DataType::Struct(fields), DataType::Struct(others))
+            if have_same_unique_names(fields, others) =>
+        {
+            let fields = fields.iter().zip(others);
+            DataType::Struct(fields.map(|(field, other)| merged(field, other)).collect())
+        }
+        (DataType::Map(entries, sorted), DataType::Map(others, _)) => {
+            DataType::Map(merged(entries, others), *sorted)
+        }
+        _ => data_type.clone(),
+    }
+}
+
+fn have_same_unique_names(fields: &Fields, others: &Fields) -> bool {
+    let names = fields.iter().map(|field| field.name());
+    names.clone().eq(others.iter().map(|field| field.name()))
+        && names.collect::<HashSet<_>>().len() == fields.len()
+}
+
 /// Create vector of Physical Expression from a vector of logical expression
 ///
 /// See [`create_physical_expr`] for details on the `planning_ctx` argument.
@@ -728,16 +802,71 @@ pub fn logical2physical(expr: &Expr, schema: &Schema) -> Arc<dyn PhysicalExpr> {
 
 #[cfg(test)]
 mod tests {
-    use arrow::array::{ArrayRef, BooleanArray, RecordBatch, StringArray};
-    use arrow::datatypes::{DataType, Field, Metadata};
+    use arrow::array::{
+        ArrayRef, AsArray, BooleanArray, Int32Array, RecordBatch, StringArray,
+        StructArray,
+    };
+    use arrow::datatypes::{Field, Int32Type, Metadata};
     use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
     use datafusion_common::HashMap;
     use datafusion_expr::physical_planning_context::{
         ScalarSubqueryResults, SubqueryIndex,
     };
-    use datafusion_expr::{LogicalPlanBuilder, col, scalar_subquery};
+    use datafusion_expr::{LogicalPlanBuilder, col, scalar_subquery, when};
 
     use super::*;
+
+    /// A literal struct has a narrower type than a column, but the CASE returns one type
+    /// no matter which of its results a batch has.
+    #[test]
+    fn case_results_have_one_nested_type() -> Result<()> {
+        let literal = |value: i32| {
+            let value: ArrayRef = Arc::new(Int32Array::from(vec![value]));
+            let field = Arc::new(Field::new("x", DataType::Int32, false));
+            let value = StructArray::from(vec![(field, value)]);
+            Expr::Literal(ScalarValue::Struct(Arc::new(value)), None)
+        };
+        let fields = Fields::from(vec![Field::new("x", DataType::Int32, true)]);
+        let schema = Schema::new(vec![
+            Field::new("c", DataType::Int32, false),
+            Field::new("s", DataType::Struct(fields.clone()), true),
+        ]);
+        let df_schema = DFSchema::try_from(schema.clone())?;
+        let c = Arc::new(Int32Array::from(vec![1, 2, 3]));
+        let x = Arc::new(Int32Array::from(vec![Some(10), None, Some(30)]));
+        let s = Arc::new(StructArray::new(fields, vec![x], None));
+        let batch = RecordBatch::try_new(Arc::new(schema.clone()), vec![c, s])?;
+
+        for (expr, expected) in [
+            (
+                when(col("c").eq(lit(1)), literal(7)).otherwise(col("s"))?,
+                [Some(7), None, Some(30)],
+            ),
+            (
+                when(col("c").gt(lit(1)), col("s")).otherwise(literal(7))?,
+                [Some(7), None, Some(30)],
+            ),
+            (
+                when(col("c").gt(lit(0)), literal(7)).otherwise(col("s"))?,
+                [Some(7), Some(7), Some(7)],
+            ),
+            (
+                when(col("c").eq(lit(1)), literal(7))
+                    .when(col("c").eq(lit(2)), literal(8))
+                    .otherwise(col("s"))?,
+                [Some(7), Some(8), Some(30)],
+            ),
+        ] {
+            let physical = lower_cast_expr(&expr, &schema)?;
+            let data_type = physical.data_type(&schema)?;
+            assert_eq!(&data_type, df_schema.field(1).data_type(), "{expr}");
+            let array = physical.evaluate(&batch)?.into_array(3)?;
+            assert_eq!(array.data_type(), &data_type, "{expr}");
+            let x = array.as_struct().column(0).as_primitive::<Int32Type>();
+            assert_eq!(x.iter().collect::<Vec<_>>(), expected, "{expr}");
+        }
+        Ok(())
+    }
 
     fn test_cast_schema() -> Schema {
         Schema::new(vec![Field::new("a", DataType::Int32, false)])
