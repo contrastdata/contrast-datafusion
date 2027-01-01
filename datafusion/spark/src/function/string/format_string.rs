@@ -12,7 +12,7 @@ use arrow::{
     datatypes::{DataType, Field, FieldRef},
 };
 use bigdecimal::{
-    BigDecimal, ToPrimitive,
+    BigDecimal, RoundingMode, ToPrimitive,
     num_bigint::{BigInt, Sign},
 };
 use chrono::{DateTime, Datelike, Timelike, Utc};
@@ -264,7 +264,6 @@ impl<'a> Formatter<'a> {
     /// The parser performs extensive validation including:
     /// - Argument index bounds checking against the provided arg_types array
     /// - Format specifier syntax validation
-    /// - Type compatibility verification between conversion types and DataTypes
     /// - Detection of malformed numeric parameters and invalid flag combinations
     ///
     /// # Returns
@@ -300,8 +299,7 @@ impl<'a> Formatter<'a> {
                     let Some(p) = prev else {
                         return exec_err!("No previous argument to reference");
                     };
-                    let (spec, rest) =
-                        take_conversion_specifier(rest, p, &arg_types[p - 1])?;
+                    let (spec, rest) = take_conversion_specifier(rest, p)?;
                     res.push(FormatElement::Format(spec));
                     rem = rest;
                     continue;
@@ -329,12 +327,10 @@ impl<'a> Formatter<'a> {
                     );
                 }
 
-                let (spec, rest) = take_conversion_specifier(
-                    rest,
-                    current_argument_index,
-                    &arg_types[current_argument_index - 1],
-                )
-                .map_err(|e| exec_datafusion_err!("{:?}, format string: {:?}", e, fmt))?;
+                let (spec, rest) =
+                    take_conversion_specifier(rest, current_argument_index).map_err(
+                        |e| exec_datafusion_err!("{:?}, format string: {:?}", e, fmt),
+                    )?;
                 res.push(FormatElement::Format(spec));
                 prev = Some(spec.argument_index);
                 rem = rest;
@@ -579,16 +575,9 @@ impl TryFrom<char> for TimeFormat {
 }
 
 impl ConversionType {
-    pub fn validate(&self, arg_type: &DataType) -> Result<()> {
+    fn validate(&self, value: &ScalarValue) -> Result<()> {
+        let arg_type = &value.data_type();
         match self {
-            ConversionType::BooleanLower | ConversionType::BooleanUpper
-                if *arg_type != DataType::Boolean =>
-            {
-                return exec_err!(
-                    "Invalid argument type for boolean conversion: {:?}",
-                    arg_type
-                );
-            }
             ConversionType::CharLower | ConversionType::CharUpper
                 if !matches!(
                     arg_type,
@@ -645,58 +634,6 @@ impl ConversionType {
         Ok(())
     }
 
-    fn supports_integer(&self) -> bool {
-        matches!(
-            self,
-            ConversionType::DecInt
-                | ConversionType::HexIntLower
-                | ConversionType::HexIntUpper
-                | ConversionType::OctInt
-                | ConversionType::CharLower
-                | ConversionType::CharUpper
-                | ConversionType::StringLower
-                | ConversionType::StringUpper
-        )
-    }
-
-    fn supports_float(&self) -> bool {
-        matches!(
-            self,
-            ConversionType::DecFloatLower
-                | ConversionType::SciFloatLower
-                | ConversionType::SciFloatUpper
-                | ConversionType::CompactFloatLower
-                | ConversionType::CompactFloatUpper
-                | ConversionType::StringLower
-                | ConversionType::StringUpper
-                | ConversionType::HexFloatLower
-                | ConversionType::HexFloatUpper
-        )
-    }
-
-    fn supports_decimal(&self) -> bool {
-        matches!(
-            self,
-            ConversionType::DecFloatLower
-                | ConversionType::SciFloatLower
-                | ConversionType::SciFloatUpper
-                | ConversionType::CompactFloatLower
-                | ConversionType::CompactFloatUpper
-                | ConversionType::StringLower
-                | ConversionType::StringUpper
-        )
-    }
-
-    fn supports_time(&self) -> bool {
-        matches!(
-            self,
-            ConversionType::TimeLower(_)
-                | ConversionType::TimeUpper(_)
-                | ConversionType::StringLower
-                | ConversionType::StringUpper
-        )
-    }
-
     fn is_upper(&self) -> bool {
         matches!(
             self,
@@ -713,11 +650,10 @@ impl ConversionType {
     }
 }
 
-fn take_conversion_specifier<'a>(
-    mut s: &'a str,
+fn take_conversion_specifier(
+    mut s: &str,
     argument_index: usize,
-    arg_type: &DataType,
-) -> Result<(ConversionSpecifier, &'a str)> {
+) -> Result<(ConversionSpecifier, &str)> {
     let mut spec = ConversionSpecifier {
         argument_index,
         alt_form: false,
@@ -824,7 +760,6 @@ fn take_conversion_specifier<'a>(
         }
     };
 
-    spec.conversion_type.validate(arg_type)?;
     Ok((spec, &s[offset..]))
 }
 
@@ -893,8 +828,6 @@ trait IntegerFormatValue {
         spec: &ConversionSpecifier,
         writer: &mut String,
     ) -> Result<()>;
-
-    fn decimal_string(self) -> String;
 }
 
 macro_rules! signed_integer_value {
@@ -914,10 +847,6 @@ macro_rules! signed_integer_value {
                 writer: &mut String,
             ) -> Result<()> {
                 spec.format_signed(writer, self as i64)
-            }
-
-            fn decimal_string(self) -> String {
-                self.to_string()
             }
         }
     };
@@ -945,10 +874,6 @@ macro_rules! unsigned_integer_value {
                 writer: &mut String,
             ) -> Result<()> {
                 spec.format_unsigned(writer, self as u64)
-            }
-
-            fn decimal_string(self) -> String {
-                self.to_string()
             }
         }
     };
@@ -983,14 +908,34 @@ impl ConversionSpecifier {
     }
 
     pub fn format(&self, string: &mut String, value: &ScalarValue) -> Result<()> {
+        // A NULL has no type to check, and any other value is true.
+        let is_boolean = matches!(
+            self.conversion_type,
+            ConversionType::BooleanLower | ConversionType::BooleanUpper
+        );
+        if value.is_null() {
+            let text = if is_boolean { "false" } else { "null" };
+            return self.format_string(string, text);
+        }
+        if is_boolean && !matches!(value, ScalarValue::Boolean(_)) {
+            return self.format_string(string, "true");
+        }
+        let number = match self.conversion_type {
+            ConversionType::TimeLower(_) | ConversionType::TimeUpper(_) => None,
+            _ => internal_number(value),
+        };
+        let value = number.as_ref().unwrap_or(value);
+        self.conversion_type.validate(value)?;
+        if matches!(
+            self.conversion_type,
+            ConversionType::StringLower | ConversionType::StringUpper
+        ) {
+            let mut text = String::new();
+            write_java_string(&mut text, value)?;
+            return self.format_string(string, &text);
+        }
         match value {
-            ScalarValue::Boolean(value) => match self.conversion_type {
-                ConversionType::StringLower | ConversionType::StringUpper => {
-                    self.format_string(string, &value.unwrap_or(false).to_string())
-                }
-
-                _ => self.format_boolean(string, value.as_ref()),
-            },
+            ScalarValue::Boolean(value) => self.format_boolean(string, value.as_ref()),
             ScalarValue::Int8(value) => {
                 self.format_integer(string, value.as_ref(), "Int8")
             }
@@ -1025,14 +970,9 @@ impl ConversionSpecifier {
                     Some(value),
                 ) => self.format_float(string, value.to_f64().unwrap()),
                 (
-                    ConversionType::StringLower | ConversionType::StringUpper,
-                    Some(value),
-                ) => self.format_string(string, &value.to_f32().unwrap().spark_string()),
-                (
                     ConversionType::HexFloatLower | ConversionType::HexFloatUpper,
                     Some(value),
                 ) => self.format_hex_float(string, value.to_f64().unwrap()),
-                (t, None) if t.supports_float() => self.format_string(string, "null"),
                 _ => {
                     exec_err!(
                         "Invalid conversion type: {:?} for Float16",
@@ -1050,14 +990,9 @@ impl ConversionSpecifier {
                     Some(value),
                 ) => self.format_float(string, *value as f64),
                 (
-                    ConversionType::StringLower | ConversionType::StringUpper,
-                    Some(value),
-                ) => self.format_string(string, &value.spark_string()),
-                (
                     ConversionType::HexFloatLower | ConversionType::HexFloatUpper,
                     Some(value),
                 ) => self.format_hex_float(string, *value as f64),
-                (t, None) if t.supports_float() => self.format_string(string, "null"),
                 _ => {
                     exec_err!(
                         "Invalid conversion type: {:?} for Float32",
@@ -1075,14 +1010,9 @@ impl ConversionSpecifier {
                     Some(value),
                 ) => self.format_float(string, *value),
                 (
-                    ConversionType::StringLower | ConversionType::StringUpper,
-                    Some(value),
-                ) => self.format_string(string, &value.spark_string()),
-                (
                     ConversionType::HexFloatLower | ConversionType::HexFloatUpper,
                     Some(value),
                 ) => self.format_hex_float(string, *value),
-                (t, None) if t.supports_float() => self.format_string(string, "null"),
                 _ => {
                     exec_err!(
                         "Invalid conversion type: {:?} for Float64",
@@ -1141,13 +1071,6 @@ impl ConversionSpecifier {
                         | ConversionType::CompactFloatUpper,
                         Some(value),
                     ) => self.format_decimal(string, &value.to_string(), *scale as i64),
-                    (
-                        ConversionType::StringLower | ConversionType::StringUpper,
-                        Some(value),
-                    ) => self.format_string(string, &value.to_string()),
-                    (t, None) if t.supports_decimal() => {
-                        self.format_string(string, "null")
-                    }
 
                     _ => {
                         exec_err!(
@@ -1167,13 +1090,6 @@ impl ConversionSpecifier {
                         | ConversionType::CompactFloatUpper,
                         Some(value),
                     ) => self.format_decimal(string, &value.to_string(), *scale as i64),
-                    (
-                        ConversionType::StringLower | ConversionType::StringUpper,
-                        Some(value),
-                    ) => self.format_string(string, &value.to_string()),
-                    (t, None) if t.supports_decimal() => {
-                        self.format_string(string, "null")
-                    }
 
                     _ => {
                         exec_err!(
@@ -1189,11 +1105,6 @@ impl ConversionSpecifier {
                     ConversionType::TimeLower(_) | ConversionType::TimeUpper(_),
                     Some(value),
                 ) => self.format_time(string, *value as i64 * 1000000000, None),
-                (
-                    ConversionType::StringLower | ConversionType::StringUpper,
-                    Some(value),
-                ) => self.format_string(string, &value.to_string()),
-                (t, None) if t.supports_time() => self.format_string(string, "null"),
                 _ => {
                     exec_err!(
                         "Invalid conversion type: {:?} for Time32Second",
@@ -1207,11 +1118,6 @@ impl ConversionSpecifier {
                         ConversionType::TimeLower(_) | ConversionType::TimeUpper(_),
                         Some(value),
                     ) => self.format_time(string, *value as i64 * 1000000, None),
-                    (
-                        ConversionType::StringLower | ConversionType::StringUpper,
-                        Some(value),
-                    ) => self.format_string(string, &value.to_string()),
-                    (t, None) if t.supports_time() => self.format_string(string, "null"),
                     _ => {
                         exec_err!(
                             "Invalid conversion type: {:?} for Time32Millisecond",
@@ -1226,11 +1132,6 @@ impl ConversionSpecifier {
                         ConversionType::TimeLower(_) | ConversionType::TimeUpper(_),
                         Some(value),
                     ) => self.format_time(string, *value * 1000, None),
-                    (
-                        ConversionType::StringLower | ConversionType::StringUpper,
-                        Some(value),
-                    ) => self.format_string(string, &value.to_string()),
-                    (t, None) if t.supports_time() => self.format_string(string, "null"),
                     _ => {
                         exec_err!(
                             "Invalid conversion type: {:?} for Time64Microsecond",
@@ -1244,11 +1145,6 @@ impl ConversionSpecifier {
                     ConversionType::TimeLower(_) | ConversionType::TimeUpper(_),
                     Some(value),
                 ) => self.format_time(string, *value, None),
-                (
-                    ConversionType::StringLower | ConversionType::StringUpper,
-                    Some(value),
-                ) => self.format_string(string, &value.to_string()),
-                (t, None) if t.supports_time() => self.format_string(string, "null"),
                 _ => {
                     exec_err!(
                         "Invalid conversion type: {:?} for Time64Nanosecond",
@@ -1262,11 +1158,6 @@ impl ConversionSpecifier {
                         ConversionType::TimeLower(_) | ConversionType::TimeUpper(_),
                         Some(value),
                     ) => self.format_time(string, value * 1000000000, zone.as_ref()),
-                    (
-                        ConversionType::StringLower | ConversionType::StringUpper,
-                        Some(value),
-                    ) => self.format_string(string, &value.to_string()),
-                    (t, None) if t.supports_time() => self.format_string(string, "null"),
                     _ => {
                         exec_err!(
                             "Invalid conversion type: {:?} for TimestampSecond",
@@ -1281,12 +1172,7 @@ impl ConversionSpecifier {
                         ConversionType::TimeLower(_) | ConversionType::TimeUpper(_),
                         Some(value),
                     ) => self.format_time(string, *value * 1000000, zone.as_ref()),
-                    (
-                        ConversionType::StringLower | ConversionType::StringUpper,
-                        Some(value),
-                    ) => self.format_string(string, &value.to_string()),
 
-                    (t, None) if t.supports_time() => self.format_string(string, "null"),
                     _ => {
                         exec_err!(
                             "Invalid conversion type: {:?} for TimestampMillisecond",
@@ -1301,11 +1187,6 @@ impl ConversionSpecifier {
                         ConversionType::TimeLower(_) | ConversionType::TimeUpper(_),
                         Some(value),
                     ) => self.format_time(string, value * 1000, zone.as_ref()),
-                    (
-                        ConversionType::StringLower | ConversionType::StringUpper,
-                        Some(value),
-                    ) => self.format_string(string, &value.to_string()),
-                    (t, None) if t.supports_time() => self.format_string(string, "null"),
                     _ => {
                         exec_err!(
                             "Invalid conversion type: {:?} for timestampmicrosecond",
@@ -1321,11 +1202,6 @@ impl ConversionSpecifier {
                         ConversionType::TimeLower(_) | ConversionType::TimeUpper(_),
                         Some(value),
                     ) => self.format_time(string, *value, zone.as_ref()),
-                    (
-                        ConversionType::StringLower | ConversionType::StringUpper,
-                        Some(value),
-                    ) => self.format_string(string, &value.to_string()),
-                    (t, None) if t.supports_time() => self.format_string(string, "null"),
                     _ => {
                         exec_err!(
                             "Invalid conversion type: {:?} for TimestampNanosecond",
@@ -1339,11 +1215,6 @@ impl ConversionSpecifier {
                     ConversionType::TimeLower(_) | ConversionType::TimeUpper(_),
                     Some(value),
                 ) => self.format_date(string, *value as i64),
-                (
-                    ConversionType::StringLower | ConversionType::StringUpper,
-                    Some(value),
-                ) => self.format_string(string, &value.to_string()),
-                (t, None) if t.supports_time() => self.format_string(string, "null"),
                 _ => {
                     exec_err!(
                         "Invalid conversion type: {:?} for Date32",
@@ -1356,11 +1227,6 @@ impl ConversionSpecifier {
                     ConversionType::TimeLower(_) | ConversionType::TimeUpper(_),
                     Some(value),
                 ) => self.format_date(string, *value),
-                (
-                    ConversionType::StringLower | ConversionType::StringUpper,
-                    Some(value),
-                ) => self.format_string(string, &value.to_string()),
-                (t, None) if t.supports_time() => self.format_string(string, "null"),
                 _ => {
                     exec_err!(
                         "Invalid conversion type: {:?} for Date64",
@@ -1386,11 +1252,7 @@ impl ConversionSpecifier {
         T: Copy + IntegerFormatValue,
     {
         let Some(value) = value.copied() else {
-            return if self.conversion_type.supports_integer() {
-                self.format_string(writer, "null")
-            } else {
-                self.invalid_integer_conversion(type_name)
-            };
+            return self.format_string(writer, "null");
         };
 
         match self.conversion_type {
@@ -1402,9 +1264,6 @@ impl ConversionSpecifier {
             }
             ConversionType::CharLower | ConversionType::CharUpper => {
                 self.format_char(writer, value.to_char()?)
-            }
-            ConversionType::StringLower | ConversionType::StringUpper => {
-                self.format_string(writer, &value.decimal_string())
             }
             _ => self.invalid_integer_conversion(type_name),
         }
@@ -1898,47 +1757,38 @@ impl ConversionSpecifier {
     }
 
     fn format_str(&self, writer: &mut String, value: &str) -> Result<()> {
-        // Take care of precision, putting the truncated string in `content`
-        let precision: usize = match self.precision {
-            NumericParam::Literal(p) => p,
-            _ => i32::MAX,
-        }
-        .try_into()
-        .unwrap_or_default();
-        let content_len = {
-            let mut content_len = precision.min(value.len());
-            while !value.is_char_boundary(content_len) {
-                content_len -= 1;
-            }
-            content_len
+        // Java counts UTF-16 code units, both for the precision and for the width.
+        let precision = match self.precision {
+            NumericParam::Literal(p) => usize::try_from(p).unwrap_or_default(),
+            _ => usize::MAX,
         };
-        let content = &value[..content_len];
-
-        // Pad to width if needed, putting the padded string in `s`
-
-        if let NumericParam::Literal(width) = self.width {
-            let start_len = writer.len();
-            if self.left_adj {
-                writer.push_str(content);
-                while writer.len() - start_len < width as usize {
-                    writer.push(' ');
-                }
-            } else {
-                while writer.len() - start_len + content.len() < width as usize {
-                    writer.push(' ');
-                }
-                writer.push_str(content);
+        let mut length = 0;
+        let mut end = value.len();
+        for (index, char) in value.char_indices() {
+            if length + char.len_utf16() > precision {
+                end = index;
+                break;
             }
+            length += char.len_utf16();
+        }
+        let width = match self.width {
+            NumericParam::Literal(width) => usize::try_from(width).unwrap_or_default(),
+            _ => 0,
+        };
+        let padding = std::iter::repeat_n(' ', width.saturating_sub(length));
+        if self.left_adj {
+            writer.push_str(&value[..end]);
+            writer.extend(padding);
         } else {
-            writer.push_str(content);
+            writer.extend(padding);
+            writer.push_str(&value[..end]);
         }
         Ok(())
     }
 
     fn format_string(&self, writer: &mut String, value: &str) -> Result<()> {
         if self.conversion_type.is_upper() {
-            let upper = value.to_ascii_uppercase();
-            self.format_str(writer, &upper)
+            self.format_str(writer, &value.to_uppercase())
         } else {
             self.format_str(writer, value)
         }
@@ -2052,17 +1902,15 @@ impl ConversionSpecifier {
         precision: i32,
         strip_trailing_0s: bool,
     ) -> Result<String> {
-        if precision <= 0 {
-            Ok(decimal.round(0).to_string())
+        let scale = i64::from(precision.max(0));
+        let rounded = decimal.with_scale_round(scale, RoundingMode::HalfUp);
+        let (unscaled, _) = rounded.into_bigint_and_exponent();
+        let number = plain_decimal(&unscaled.to_string(), scale as usize);
+        Ok(if strip_trailing_0s && scale > 0 {
+            trim_trailing_0s(&number).to_owned()
         } else {
-            // Use BigDecimal's with_scale method for precise decimal formatting
-            let scaled = decimal.round(precision as i64);
-            let mut number = scaled.to_string();
-            if strip_trailing_0s {
-                number = trim_trailing_0s(&number).to_owned();
-            }
-            Ok(number)
-        }
+            number
+        })
     }
 
     fn format_decimal_scientific(
@@ -2246,20 +2094,149 @@ impl ConversionSpecifier {
     }
 }
 
-trait FloatFormattable: std::fmt::Display {
+/// The number that Spark stores for a date, a timestamp or an interval, which it formats in place of
+/// the value.
+fn internal_number(value: &ScalarValue) -> Option<ScalarValue> {
+    match value {
+        ScalarValue::Date32(value) | ScalarValue::IntervalYearMonth(value) => {
+            Some(ScalarValue::Int32(*value))
+        }
+        ScalarValue::Date64(value)
+        | ScalarValue::TimestampMicrosecond(value, _)
+        | ScalarValue::DurationMicrosecond(value) => Some(ScalarValue::Int64(*value)),
+        _ => None,
+    }
+}
+
+/// Writes a value as the `toString` of the object that Spark has for it.
+fn write_java_string(writer: &mut String, value: &ScalarValue) -> Result<()> {
+    if value.is_null() {
+        writer.push_str("null");
+        return Ok(());
+    }
+    if let Some(number) = internal_number(value) {
+        return write_java_string(writer, &number);
+    }
+    match value {
+        ScalarValue::Utf8(Some(value))
+        | ScalarValue::LargeUtf8(Some(value))
+        | ScalarValue::Utf8View(Some(value)) => writer.push_str(value),
+        ScalarValue::Float16(Some(value)) => {
+            writer.push_str(&f32::from(*value).java_string())
+        }
+        ScalarValue::Float32(Some(value)) => writer.push_str(&value.java_string()),
+        ScalarValue::Float64(Some(value)) => writer.push_str(&value.java_string()),
+        ScalarValue::Decimal128(Some(value), _, scale) => {
+            writer.push_str(&java_decimal(&value.to_string(), *scale))
+        }
+        ScalarValue::Decimal256(Some(value), _, scale) => {
+            writer.push_str(&java_decimal(&value.to_string(), *scale))
+        }
+        ScalarValue::List(array) => write_java_items(writer, &array.value(0))?,
+        ScalarValue::LargeList(array) => write_java_items(writer, &array.value(0))?,
+        ScalarValue::FixedSizeList(array) => write_java_items(writer, &array.value(0))?,
+        ScalarValue::Struct(array) => {
+            write_separated(writer, array.columns().iter().map(|column| (column, 0)))?
+        }
+        ScalarValue::Map(array) => {
+            let entries = array.value(0);
+            writer.push_str("keys: ");
+            write_java_items(writer, entries.column(0))?;
+            writer.push_str(", values: ");
+            write_java_items(writer, entries.column(1))?;
+        }
+        ScalarValue::Binary(_)
+        | ScalarValue::LargeBinary(_)
+        | ScalarValue::BinaryView(_)
+        | ScalarValue::FixedSizeBinary(..) => {
+            return exec_err!("format_string does not support BINARY arguments");
+        }
+        value => write!(writer, "{value}")
+            .map_err(|e| exec_datafusion_err!("Write error: {e}"))?,
+    }
+    Ok(())
+}
+
+fn write_java_items(writer: &mut String, items: &ArrayRef) -> Result<()> {
+    write_separated(writer, (0..items.len()).map(|index| (items, index)))
+}
+
+fn write_separated<'a>(
+    writer: &mut String,
+    items: impl Iterator<Item = (&'a ArrayRef, usize)>,
+) -> Result<()> {
+    writer.push('[');
+    for (position, (array, index)) in items.enumerate() {
+        if position > 0 {
+            writer.push(',');
+        }
+        write_java_string(writer, &ScalarValue::try_from_array(array, index)?)?;
+    }
+    writer.push(']');
+    Ok(())
+}
+
+/// `BigDecimal.toString` of Java: with an exponent if the adjusted one is below -6.
+fn java_decimal(unscaled: &str, scale: i8) -> String {
+    let (sign, digits) = match unscaled.strip_prefix('-') {
+        Some(digits) => ("-", digits),
+        None => ("", unscaled),
+    };
+    let exponent = digits.len() as i64 - 1 - i64::from(scale);
+    if scale >= 0 && exponent >= -6 {
+        return plain_decimal(unscaled, scale as usize);
+    }
+    if scale == 0 {
+        return unscaled.to_string();
+    }
+    let (first, rest) = digits.split_at(1);
+    let point = if rest.is_empty() { "" } else { "." };
+    format!("{sign}{first}{point}{rest}E{exponent:+}")
+}
+
+/// An integer divided by a power of ten, with all the digits of the fraction.
+fn plain_decimal(unscaled: &str, scale: usize) -> String {
+    let (sign, digits) = match unscaled.strip_prefix('-') {
+        Some(digits) => ("-", digits),
+        None => ("", unscaled),
+    };
+    if scale == 0 {
+        return unscaled.to_string();
+    }
+    let digits = format!("{digits:0>width$}", width = scale + 1);
+    let (integer, fraction) = digits.split_at(digits.len() - scale);
+    format!("{sign}{integer}.{fraction}")
+}
+
+trait FloatFormattable: std::fmt::Display + std::fmt::LowerExp {
     fn category(&self) -> FpCategory;
 
-    fn spark_string(&self) -> String {
+    /// `Double.toString` of Java: with an exponent below 10^-3 and from 10^7.
+    fn java_string(&self) -> String {
         match self.category() {
             FpCategory::Nan => "NaN".to_string(),
-            FpCategory::Infinite => {
-                if self.negative() {
-                    "-Infinity".to_string()
+            FpCategory::Infinite if self.negative() => "-Infinity".to_string(),
+            FpCategory::Infinite => "Infinity".to_string(),
+            FpCategory::Zero if self.negative() => "-0.0".to_string(),
+            FpCategory::Zero => "0.0".to_string(),
+            _ => {
+                let scientific = format!("{self:e}");
+                let (mantissa, exponent) =
+                    scientific.split_once('e').unwrap_or((&scientific, "0"));
+                let is_plain =
+                    exponent.parse::<i32>().is_ok_and(|e| (-3..7).contains(&e));
+                let number = if is_plain {
+                    self.to_string()
                 } else {
-                    "Infinity".to_string()
+                    mantissa.to_string()
+                };
+                let point = if number.contains('.') { "" } else { ".0" };
+                if is_plain {
+                    format!("{number}{point}")
+                } else {
+                    format!("{number}{point}E{exponent}")
                 }
             }
-            _ => self.to_string(),
         }
     }
     fn negative(&self) -> bool;
