@@ -997,9 +997,10 @@ impl ExecutionPlan for FilterExec {
             })
             .cloned();
 
-        let unhandled_filters = unsupported_parent_filters
-            .into_iter()
-            .chain(unsupported_self_filters)
+        // The filters of this node come first, as their rows were all that the parent's filters
+        // saw: in `b <> 0 AND a / b > 1` the first condition keeps the second from failing.
+        let unhandled_filters = unsupported_self_filters
+            .chain(unsupported_parent_filters)
             .collect_vec();
 
         // If we have unhandled filters, we need to create a new FilterExec
