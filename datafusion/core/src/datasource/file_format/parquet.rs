@@ -1374,6 +1374,34 @@ mod tests {
         Ok(())
     }
 
+    /// A directory without files would not be found again, and has no schema.
+    #[tokio::test]
+    async fn an_empty_result_leaves_a_file_in_its_directory() -> Result<()> {
+        let ctx = SessionContext::new();
+        let tmp_dir = tempfile::TempDir::new()?;
+        let directory = |name: &str| format!("{}/{name}/", tmp_dir.path().display());
+        let empty = || ctx.sql("SELECT CAST(1 AS INT) AS id, 'a' AS name LIMIT 0");
+        let options = crate::dataframe::DataFrameWriteOptions::new;
+
+        let path = directory("empty");
+        empty().await?.write_parquet(&path, options(), None).await?;
+        assert_eq!(std::fs::read_dir(&path)?.count(), 1);
+        let read = ctx.read_parquet(&path, ParquetReadOptions::new()).await?;
+        let names = read.schema().fields().iter().map(|field| field.name());
+        assert_eq!(names.collect::<Vec<_>>(), ["id", "name"]);
+        assert_eq!(read.count().await?, 0);
+
+        // A partitioned write has a directory for each of its partitions, and so none.
+        let path = directory("partitioned");
+        let partitioned = options().with_partition_by(vec!["name".to_string()]);
+        empty()
+            .await?
+            .write_parquet(&path, partitioned, None)
+            .await?;
+        assert!(!std::path::Path::new(&path).exists());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn parquet_sink_write_insert_schema_into_metadata() -> Result<()> {
         // expected kv metadata without schema

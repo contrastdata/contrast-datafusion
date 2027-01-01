@@ -243,11 +243,24 @@ async fn row_count_demuxer(
         next_send_steam = (next_send_steam + 1) % minimum_parallel_files;
     }
 
-    // if there is no batch send but with a single file, send an empty batch
-    if single_file_output && !is_batch_received {
+    // A result without rows leaves a file too, so that a reader finds the path and, in the
+    // formats that have one, the schema.
+    if !is_batch_received {
+        if open_file_streams.is_empty() {
+            let (file_stream, _) = create_new_file_stream(
+                &base_output_path,
+                &write_id,
+                part_idx,
+                &file_extension,
+                single_file_output,
+                max_buffered_batches,
+                &mut tx,
+            )?;
+            open_file_streams.push(file_stream);
+        }
         open_file_streams
             .first_mut()
-            .ok_or_else(|| internal_datafusion_err!("Expected a single output file"))?
+            .ok_or_else(|| internal_datafusion_err!("Expected an output file"))?
             .send(RecordBatch::new_empty(schema))
             .await
             .map_err(|_| {
