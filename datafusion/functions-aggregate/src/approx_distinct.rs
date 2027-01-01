@@ -842,7 +842,12 @@ impl AggregateUDFImpl for ApproxDistinct {
             DataType::Duration(TimeUnit::Nanosecond) => {
                 Box::new(NumericHLLAccumulator::<DurationNanosecondType>::new())
             }
-            DataType::Utf8
+            // The hash of a float is that of its value: equal for both zeros, and for all
+            // NaNs.
+            DataType::Float16
+            | DataType::Float32
+            | DataType::Float64
+            | DataType::Utf8
             | DataType::LargeUtf8
             | DataType::Utf8View
             | DataType::Binary
@@ -970,6 +975,9 @@ fn is_hll_groups_type(data_type: &DataType) -> bool {
             | DataType::Decimal128(_, _)
             | DataType::Decimal256(_, _)
             | DataType::Duration(_)
+            | DataType::Float16
+            | DataType::Float32
+            | DataType::Float64
             | DataType::Utf8
             | DataType::LargeUtf8
             | DataType::Utf8View
@@ -1002,6 +1010,9 @@ mod tests {
             DataType::UInt16,
             DataType::Int16,
             DataType::Int64,
+            DataType::Float16,
+            DataType::Float32,
+            DataType::Float64,
             DataType::Null,
             DataType::Utf8,
             DataType::Binary,
@@ -1021,22 +1032,6 @@ mod tests {
                 Box::new(DataType::Utf8)
             ))
         )));
-
-        // Unsupported value types are rejected
-        for value_type in [DataType::Float16, DataType::Float32, DataType::Float64] {
-            let dict_type = DataType::Dictionary(
-                Box::new(DataType::Int32),
-                Box::new(value_type.clone()),
-            );
-            let nested_dict_type = DataType::Dictionary(
-                Box::new(DataType::Int32),
-                Box::new(dict_type.clone()),
-            );
-            assert!(!is_hll_groups_type(&value_type));
-            assert!(!is_supported_type(&dict_type));
-            assert!(!is_hll_groups_type(&dict_type));
-            assert!(!is_hll_groups_type(&nested_dict_type));
-        }
     }
 
     #[cfg(not(feature = "force_hash_collisions"))]
