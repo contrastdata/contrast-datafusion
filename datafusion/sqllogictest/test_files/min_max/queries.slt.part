@@ -38,13 +38,13 @@ SELECT MIN(column1), MAX(column1) FROM min_max_bool;
 query ??
 SELECT MIN(column1), MAX(column1) FROM min_max_nullable_int;
 ----
-[1, 2] [NULL, 1, 2]
+[NULL, 1, 2] [1, 2]
 
 ## 5. Min/Max List with mixed lengths and nulls
 query ??
 SELECT MIN(column1), MAX(column1) FROM min_max_mixed_lengths_nulls;
 ----
-[1, 2] [1, NULL, 3]
+[1, NULL, 3] [1, 2, 3, 4]
 
 ## 6. Min/Max List with only NULLs
 query ??
@@ -56,14 +56,14 @@ SELECT MIN(column1), MAX(column1) FROM min_max_all_nulls;
 query ??
 SELECT MIN(column1), MAX(column1) FROM min_max_null_variants;
 ----
-[1, 2, 3] [NULL, 2, 3]
+[NULL, 2, 3] [1, 2, 3]
 
 ## 8. Min/Max List grouped by key with NULLs and differing lengths
 query I??
 SELECT column1, MIN(column2), MAX(column2) FROM min_max_grouped_nulls GROUP BY column1 ORDER BY column1;
 ----
-0 [1, 2, 3, 4] [1, NULL, 3]
-1 [] [NULL, 5]
+0 [1, NULL, 3] [1, 2, 3, 4]
+1 [] [1, 2]
 
 ## 9. Min/Max List grouped by key with only NULLs
 query I??
@@ -93,15 +93,15 @@ SELECT MIN(column1) OVER (ORDER BY column1) FROM min_window_with_null;
 ----
 [2, 3]
 [2, 3]
-[2, 3]
+[NULL]
 
 ## 13. Min over List with ROWS BETWEEN clause
 query ?
 SELECT MIN(column1) OVER (ORDER BY column1 ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM min_window_rows_between;
 ----
 [2, 3]
-[2, 3]
-[4, 5]
+[NULL]
+[NULL]
 
 ## 14. Max over List using different order column
 query ?

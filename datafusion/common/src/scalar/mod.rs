@@ -65,6 +65,7 @@ use arrow::array::{
     downcast_array, downcast_run_array, make_comparator, new_empty_array, new_null_array,
 };
 use arrow::buffer::{BooleanBuffer, ScalarBuffer};
+use arrow::compute::SortOptions;
 use arrow::compute::kernels::cast::{CastOptions, cast_with_options};
 use arrow::compute::kernels::numeric::{
     add, add_wrapping, div, mul, mul_wrapping, rem, sub, sub_wrapping,
@@ -757,18 +758,18 @@ impl PartialOrd for ScalarValue {
             (LargeBinary(_), _) => None,
             // ScalarValue::List / ScalarValue::FixedSizeList / ScalarValue::LargeList / ScalarValue::ListView / ScalarValue::LargeListView
             // are guaranteed to have length 1
-            (List(arr1), List(arr2)) => partial_cmp_list(arr1.as_ref(), arr2.as_ref()),
+            (List(arr1), List(arr2)) => partial_cmp_nested(arr1.as_ref(), arr2.as_ref()),
             (FixedSizeList(arr1), FixedSizeList(arr2)) => {
-                partial_cmp_list(arr1.as_ref(), arr2.as_ref())
+                partial_cmp_nested(arr1.as_ref(), arr2.as_ref())
             }
             (LargeList(arr1), LargeList(arr2)) => {
-                partial_cmp_list(arr1.as_ref(), arr2.as_ref())
+                partial_cmp_nested(arr1.as_ref(), arr2.as_ref())
             }
             (ListView(arr1), ListView(arr2)) => {
-                partial_cmp_list(arr1.as_ref(), arr2.as_ref())
+                partial_cmp_nested(arr1.as_ref(), arr2.as_ref())
             }
             (LargeListView(arr1), LargeListView(arr2)) => {
-                partial_cmp_list(arr1.as_ref(), arr2.as_ref())
+                partial_cmp_nested(arr1.as_ref(), arr2.as_ref())
             }
             (List(_), _)
             | (LargeList(_), _)
@@ -776,10 +777,12 @@ impl PartialOrd for ScalarValue {
             | (ListView(_), _)
             | (LargeListView(_), _) => None,
             (Struct(struct_arr1), Struct(struct_arr2)) => {
-                partial_cmp_struct(struct_arr1.as_ref(), struct_arr2.as_ref())
+                partial_cmp_nested(struct_arr1.as_ref(), struct_arr2.as_ref())
             }
             (Struct(_), _) => None,
-            (Map(map_arr1), Map(map_arr2)) => partial_cmp_map(map_arr1, map_arr2),
+            (Map(map_arr1), Map(map_arr2)) => {
+                partial_cmp_nested(map_arr1.as_ref(), map_arr2.as_ref())
+            }
             (Map(_), _) => None,
             (Date32(v1), Date32(v2)) => v1.partial_cmp(v2),
             (Date32(_), _) => None,
@@ -849,128 +852,18 @@ impl PartialOrd for ScalarValue {
     }
 }
 
-/// List/LargeList/FixedSizeList/ListView/LargeListView scalars always have a single element
-/// array. This function returns that array
-fn first_array_for_list(arr: &dyn Array) -> ArrayRef {
-    assert_eq!(arr.len(), 1);
-    if let Some(arr) = arr.as_list_opt::<i32>() {
-        arr.value(0)
-    } else if let Some(arr) = arr.as_list_opt::<i64>() {
-        arr.value(0)
-    } else if let Some(arr) = arr.as_fixed_size_list_opt() {
-        arr.value(0)
-    } else if let Some(arr) = arr.as_list_view_opt::<i32>() {
-        arr.value(0)
-    } else if let Some(arr) = arr.as_list_view_opt::<i64>() {
-        arr.value(0)
-    } else {
-        unreachable!(
-            "Since only List / LargeList / FixedSizeList / ListView / LargeListView are supported, this should never happen"
-        )
-    }
-}
-
-/// Compares two List/LargeList/FixedSizeList/ListView/LargeListView scalars
-fn partial_cmp_list(arr1: &dyn Array, arr2: &dyn Array) -> Option<Ordering> {
-    if arr1.data_type() != arr2.data_type() {
+/// Compares two nested values, each of which is the only element of an array.
+///
+/// The order is the one in which Arrow sorts nested values and in which the
+/// comparison operators order them: element by element, where a NULL is lower
+/// than any other element and a prefix is lower than what it is a prefix of.
+/// Values that are ordered by this function, such as the bounds of the keys of a
+/// join, are also compared with the operators, so the two must agree.
+pub fn partial_cmp_nested(left: &dyn Array, right: &dyn Array) -> Option<Ordering> {
+    if left.len() != 1 || right.len() != 1 || left.data_type() != right.data_type() {
         return None;
     }
-    let arr1 = first_array_for_list(arr1);
-    let arr2 = first_array_for_list(arr2);
-
-    let min_length = arr1.len().min(arr2.len());
-    let arr1_trimmed = arr1.slice(0, min_length);
-    let arr2_trimmed = arr2.slice(0, min_length);
-
-    let lt_res = arrow::compute::kernels::cmp::lt(&arr1_trimmed, &arr2_trimmed).ok()?;
-    let eq_res = arrow::compute::kernels::cmp::eq(&arr1_trimmed, &arr2_trimmed).ok()?;
-
-    for j in 0..lt_res.len() {
-        // In Postgres, NULL values in lists are always considered to be greater than non-NULL values:
-        //
-        // $ SELECT ARRAY[NULL]::integer[] > ARRAY[1]
-        // true
-        //
-        // These next two if statements are introduced for replicating Postgres behavior, as
-        // arrow::compute does not account for this.
-        if arr1_trimmed.is_null(j) && !arr2_trimmed.is_null(j) {
-            return Some(Ordering::Greater);
-        }
-        if !arr1_trimmed.is_null(j) && arr2_trimmed.is_null(j) {
-            return Some(Ordering::Less);
-        }
-
-        if lt_res.is_valid(j) && lt_res.value(j) {
-            return Some(Ordering::Less);
-        }
-        if eq_res.is_valid(j) && !eq_res.value(j) {
-            return Some(Ordering::Greater);
-        }
-    }
-
-    Some(arr1.len().cmp(&arr2.len()))
-}
-
-fn flatten<'a>(array: &'a StructArray, columns: &mut Vec<&'a ArrayRef>) {
-    for i in 0..array.num_columns() {
-        let column = array.column(i);
-        if let Some(nested_struct) = column.as_any().downcast_ref::<StructArray>() {
-            // If it's a nested struct, recursively expand
-            flatten(nested_struct, columns);
-        } else {
-            // If it's a primitive type, add directly
-            columns.push(column);
-        }
-    }
-}
-
-pub fn partial_cmp_struct(s1: &StructArray, s2: &StructArray) -> Option<Ordering> {
-    if s1.len() != s2.len() {
-        return None;
-    }
-
-    if s1.data_type() != s2.data_type() {
-        return None;
-    }
-
-    let mut expanded_columns1 = Vec::with_capacity(s1.num_columns());
-    let mut expanded_columns2 = Vec::with_capacity(s2.num_columns());
-
-    flatten(s1, &mut expanded_columns1);
-    flatten(s2, &mut expanded_columns2);
-
-    for col_index in 0..expanded_columns1.len() {
-        let arr1 = expanded_columns1[col_index];
-        let arr2 = expanded_columns2[col_index];
-
-        let lt_res = arrow::compute::kernels::cmp::lt(arr1, arr2).ok()?;
-        let eq_res = arrow::compute::kernels::cmp::eq(arr1, arr2).ok()?;
-
-        for j in 0..lt_res.len() {
-            if lt_res.is_valid(j) && lt_res.value(j) {
-                return Some(Ordering::Less);
-            }
-            if eq_res.is_valid(j) && !eq_res.value(j) {
-                return Some(Ordering::Greater);
-            }
-        }
-    }
-    Some(Ordering::Equal)
-}
-
-fn partial_cmp_map(m1: &Arc<MapArray>, m2: &Arc<MapArray>) -> Option<Ordering> {
-    if m1.len() != m2.len() {
-        return None;
-    }
-
-    if m1.data_type() != m2.data_type() {
-        return None;
-    }
-
-    // Keep ScalarValue ordering consistent with Arrow sorting and nested comparison.
-    // Maps compare lexicographically by entry (key, value), including offsets and nulls.
-    let comparator =
-        make_comparator(m1.as_ref(), m2.as_ref(), Default::default()).ok()?;
+    let comparator = make_comparator(left, right, SortOptions::default()).ok()?;
     Some(comparator(0, 0))
 }
 
@@ -7616,7 +7509,7 @@ mod tests {
                     Some(3),
                 ])]),
             ));
-        assert_eq!(a.partial_cmp(&b), Some(Ordering::Greater));
+        assert_eq!(a.partial_cmp(&b), Some(Ordering::Less));
 
         let a = ScalarValue::LargeList(Arc::new(LargeListArray::from_iter_primitive::<
             Int64Type,
@@ -7636,7 +7529,7 @@ mod tests {
             Some(2),
             Some(3),
         ])])));
-        assert_eq!(a.partial_cmp(&b), Some(Ordering::Greater));
+        assert_eq!(a.partial_cmp(&b), Some(Ordering::Less));
 
         let a = ScalarValue::FixedSizeList(Arc::new(
             FixedSizeListArray::from_iter_primitive::<Int64Type, _, _>(
@@ -7650,7 +7543,7 @@ mod tests {
                 3,
             ),
         ));
-        assert_eq!(a.partial_cmp(&b), Some(Ordering::Greater));
+        assert_eq!(a.partial_cmp(&b), Some(Ordering::Less));
 
         let a = ScalarValue::ListView(Arc::new(ListViewArray::from_iter_primitive::<
             Int64Type,
@@ -7670,7 +7563,7 @@ mod tests {
             Some(2),
             Some(3),
         ])])));
-        assert_eq!(a.partial_cmp(&b), Some(Ordering::Greater));
+        assert_eq!(a.partial_cmp(&b), Some(Ordering::Less));
 
         let a =
             ScalarValue::LargeListView(Arc::new(
@@ -7684,7 +7577,55 @@ mod tests {
                     vec![Some(1), Some(2), Some(3)],
                 )]),
             ));
-        assert_eq!(a.partial_cmp(&b), Some(Ordering::Greater));
+        assert_eq!(a.partial_cmp(&b), Some(Ordering::Less));
+    }
+
+    #[test]
+    fn a_null_is_the_lowest_value_in_a_nested_value() -> Result<()> {
+        let lists: ArrayRef =
+            Arc::new(ListArray::from_iter_primitive::<Int64Type, _, _>([
+                Some(vec![]),
+                Some(vec![None]),
+                Some(vec![None, Some(7)]),
+                Some(vec![Some(1)]),
+                Some(vec![Some(1), None]),
+                Some(vec![Some(1), Some(2)]),
+            ]));
+        let field = |name: &str, data_type| Arc::new(Field::new(name, data_type, true));
+        let structs: ArrayRef = Arc::new(StructArray::from(vec![
+            (
+                field("x", DataType::Int64),
+                Arc::new(Int64Array::from(vec![
+                    None,
+                    None,
+                    Some(1),
+                    Some(1),
+                    Some(1),
+                ])) as ArrayRef,
+            ),
+            (
+                field("y", DataType::Utf8),
+                Arc::new(StringArray::from(vec![
+                    None,
+                    Some("z"),
+                    None,
+                    Some("a"),
+                    Some("b"),
+                ])) as ArrayRef,
+            ),
+        ]));
+        for array in [lists, structs] {
+            for i in 0..array.len() {
+                for j in 0..array.len() {
+                    let (left, right) = (
+                        ScalarValue::try_from_array(&array, i)?,
+                        ScalarValue::try_from_array(&array, j)?,
+                    );
+                    assert_eq!(left.partial_cmp(&right), Some(i.cmp(&j)));
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

@@ -15,8 +15,9 @@ use arrow::array::{
     Time32SecondArray, Time64MicrosecondArray, Time64NanosecondArray,
     TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
     TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+    make_comparator,
 };
-use arrow::compute;
+use arrow::compute::{self, SortOptions};
 use arrow::datatypes::{DataType, IntervalUnit, TimeUnit};
 use datafusion_common::float_semantics::{FloatSemantics, compare_floats};
 use datafusion_common::{
@@ -819,28 +820,23 @@ pub fn min_batch(values: &ArrayRef) -> Result<ScalarValue> {
     })
 }
 
-/// Generic min/max implementation for complex types
+/// Generic min/max implementation for complex types, in the order of
+/// [`ScalarValue`]s: a later value replaces the best one so far if the best one
+/// compares to it as `ordering`.
 fn min_max_batch_generic(array: &ArrayRef, ordering: Ordering) -> Result<ScalarValue> {
-    if array.len() == array.null_count() {
+    let nulls = array.logical_nulls();
+    let mut valid = (0..array.len())
+        .filter(|i| nulls.as_ref().is_none_or(|nulls| nulls.is_valid(*i)));
+    let Some(mut best) = valid.next() else {
         return ScalarValue::try_from(array.data_type());
-    }
-    let mut extreme = ScalarValue::try_from_array(array, 0)?;
-    for i in 1..array.len() {
-        let current = ScalarValue::try_from_array(array, i)?;
-        if current.is_null() {
-            continue;
-        }
-        if extreme.is_null() {
-            extreme = current;
-            continue;
-        }
-        let cmp = extreme.try_cmp(&current)?;
-        if cmp == ordering {
-            extreme = current;
+    };
+    let compare = make_comparator(array, array, SortOptions::default())?;
+    for i in valid {
+        if compare(best, i) == ordering {
+            best = i;
         }
     }
-
-    Ok(extreme)
+    ScalarValue::try_from_array(array, best)
 }
 
 /// dynamically-typed max(array) -> ScalarValue

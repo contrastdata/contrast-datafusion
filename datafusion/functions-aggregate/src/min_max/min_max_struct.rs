@@ -13,7 +13,7 @@ use arrow::{
 };
 use datafusion_common::{
     Result, ScalarValue, internal_err,
-    scalar::{compact_struct, partial_cmp_struct},
+    scalar::{compact_struct, partial_cmp_nested},
 };
 use datafusion_expr::{EmitTo, GroupSelection, GroupsAccumulator};
 use datafusion_functions_aggregate_common::aggregate::groups_accumulator::nulls::apply_filter_as_nulls;
@@ -95,11 +95,11 @@ impl GroupsAccumulator for MinMaxStructAccumulator {
         let array = apply_filter_as_nulls(array, opt_filter)?;
 
         fn struct_min(a: &StructArray, b: &StructArray) -> bool {
-            matches!(partial_cmp_struct(a, b), Some(Ordering::Less))
+            matches!(partial_cmp_nested(a, b), Some(Ordering::Less))
         }
 
         fn struct_max(a: &StructArray, b: &StructArray) -> bool {
-            matches!(partial_cmp_struct(a, b), Some(Ordering::Greater))
+            matches!(partial_cmp_nested(a, b), Some(Ordering::Greater))
         }
 
         if self.is_min {
@@ -538,8 +538,10 @@ mod tests {
         assert_eq!(min_result.len(), 1);
         let int_array = min_result.column(0).as_primitive::<Int32Type>();
         let str_array = min_result.column(1).as_string::<i32>();
-        assert_eq!(int_array.value(0), 1);
-        assert_eq!(str_array.value(0), "a");
+        // The struct whose fields are NULL is not NULL itself, and comes before the others.
+        assert!(min_result.is_valid(0));
+        assert!(int_array.is_null(0));
+        assert!(str_array.is_null(0));
 
         assert_eq!(max_result.len(), 1);
         let int_array = max_result.column(0).as_primitive::<Int32Type>();
